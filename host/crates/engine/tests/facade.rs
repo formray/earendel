@@ -3794,6 +3794,11 @@ fn an_answer_from_a_stand_in_names_the_model_that_answered() {
         assert_eq!(status, 200, "{}", String::from_utf8_lossy(&body));
         body
     };
+    let (status, _) = request(w.port, "POST", "/api/chat", Some(json!({
+        "model":"qwen3.8:27b","messages":[{"role":"user","content":"Choose an action"}],
+        "options":{"earendel_internal":true,"earendel_selected_router":true},
+    })));
+    assert_eq!(status, 503, "a routing decision cannot be attributed to an available stand-in");
     let v: Value = serde_json::from_slice(&ask(json!({}))).unwrap();
     assert!(v["message"]["content"].as_str().unwrap().contains("rispondo con Arc Heavy"), "{v}");
     assert_eq!(v["model"], "qwen3.6:35b-coding", "{v}");

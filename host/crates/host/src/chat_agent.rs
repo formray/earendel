@@ -1,28 +1,11 @@
-//! Port of `scripts/chat_agent.py`.
+//! Selects the chat, file, command or project path for one turn.
 //!
-//! The chat's first action is the model's: it calls a tool or it answers.
-//!
-//! No selector stands in front of the model. The model the person chose (Light, Medium or
-//! Heavy) reads the recent conversation with two tools available through Ollama tool calling:
-//!
-//! - `start_project` starts the existing developer job (tool loop, build, tests, review);
-//! - `create_file` takes the existing file-action path (one attachment in the chat).
-//!
-//! Text instead of a tool call means "answer in the chat" (a reply, an explanation, or a
-//! question back when the request is unclear); the turn then continues on the normal chat
-//! path, which also brings attachments, web search and memory. The task module asks once
-//! per turn, before anything else reads the request, and carries the result in the body as
-//! `earendel_route` so the developer runtime, the file path, the reasoning choice and the
-//! Open WebUI filter follow the same decision. A client-supplied route is discarded first.
-//!
-//! The "Progetto" button is an explicit override: only `start_project` is offered.
-//!
-//! Keyword rules (developer_intent, file_contract) decide nothing here. Their opinion is
-//! kept only to flag a likely mismatch in the diagnostics.
-//!
-//! Python's module state is explicit here: the route memo is a [`Routes`] the caller owns and
-//! `ROUTES_FILE` is passed where it is read. The model stream is a [`ModelStream`]: Ollama over
-//! HTTP in the host ([`OllamaHttp`]), a Python fake in the bridge.
+//! In Auto the selected model returns a structured decision using tool calling or the
+//! local router schema. A cloud classifier receives only the current instruction via
+//! the authenticated engine. Unavailable or malformed decisions surface as errors.
+//! Explicit project mode, stopping a project, and retrieving its existing files keep
+//! their dedicated paths. The server discards a client-supplied route and records its
+//! own in `earendel_route`; keyword advice is retained for diagnostics.
 
 mod http;
 pub(crate) mod support;
@@ -65,8 +48,8 @@ pub const AGENT_TIMEOUT_S: f64 = 1_000.0;
 
 /// A tool call is written in a loop when the last [`REPEAT_WINDOW`] characters of its arguments are one
 /// piece of at most [`REPEAT_UNIT`] characters repeated (eight times at least): a model stuck, not a long
-/// command (review of 273b4b57: with no output cap such a call ran until the wall clock). The route then
-/// falls back to the chat, as for any route that gives no action.
+/// command (review of 273b4b57: with no output cap such a call ran until the wall clock). The host
+/// reports the failure and leaves the command unexecuted.
 pub const REPEAT_WINDOW: usize = 2048;
 pub const REPEAT_UNIT: usize = 256;
 
@@ -205,11 +188,16 @@ pub const THINKING_KEY: &str = "earendel_thinking";
 /// developer_runtime::project_request copies it into the contract's `thinking`.
 pub const JOB_THINKING_KEY: &str = "earendel_job_thinking";
 pub const RUNTIMES: [&str; 5] = ["rust", "python", "node", "shell", "generic"];
-pub const FILE_FORMATS: [&str; 18] =
-    ["pdf", "csv", "txt", "md", "json", "html", "docx", "xlsx", "py", "js", "ts", "css", "xml", "yaml", "yml", "sh", "swift", "rs"];
+pub const FILE_FORMATS: &[&str] = &[
+    "pdf", "docx", "xlsx", "pptx", "epub", "csv", "tsv", "txt", "md", "json", "html", "py",
+    "js", "ts", "css", "xml", "yaml", "yml", "sh", "swift", "rs", "ipynb", "srt", "vtt",
+    "ics", "vcf", "geojson", "gpx", "kml", "dot", "tex", "bib", "sql", "toml", "ini",
+    "m3u", "m3u8", "plist",
+];
 
 pub const SYSTEM: &str = concat!(
-    "You are Arc, an assistant running locally on the user's Mac. Choose your first action ",
+    "You are deciding how Earendel should handle a message. Classify the requested outcome. ",
+    "Input formats and code examples may differ from the requested deliverable. Choose the first action ",
     "for the user's latest message by calling exactly one tool:\n",
     "- start_project: the user asks for software to be written, changed or fixed and kept ",
     "(an app, program, tool, game, service, library or script, new or an existing project);\n",
@@ -242,6 +230,7 @@ pub fn start_project_tool() -> Value {
             "runtime": {"type": "string", "enum": ["rust", "python", "node", "shell", "generic", "unknown"],
                         "description": concat!("Language the user named or clearly implied (node for ",
                                                "JavaScript/TypeScript, shell for a bash, zsh or sh script). Use generic for any other language; unknown if unspecified.")},
+            "delivery": {"type": "string", "enum": ["auto", "project_zip"], "description": "Use project_zip when the requested deliverable is an archive containing the project sources. An archive used as input does not determine delivery."},
             "graphical": {"type": "boolean", "description": "The software shows a window or visual interface."},
             "save_to_desktop": {"type": "boolean", "description": "The user wants the result on the Desktop."}
         }, "required": ["task", "runtime", "graphical", "save_to_desktop"]}}})
@@ -468,6 +457,9 @@ pub fn action_from_call(call: &Value) -> Result<Option<Value>, Raise> {
         Some("start_project") => {
             let runtime = arg("runtime");
             let mut out = empty_action("develop");
+            if let Some(delivery @ ("auto" | "project_zip")) = arg("delivery").as_str() {
+                out.insert("delivery".into(), json!(delivery));
+            }
             out.insert("runtime".into(), if runtime.as_str().is_some_and(|r| RUNTIMES.contains(&r)) { runtime.clone() } else { Value::Null });
             out.insert("graphical".into(), json!(arg("graphical") == &json!(true)));
             out.insert("desktop".into(), json!(arg("save_to_desktop") == &json!(true)));
@@ -698,12 +690,13 @@ fn compact_payload(messages: &Value, model: &Value, project_mode: bool) -> Resul
         "Classify the latest user message in context. chat: answer, explain, search, discuss or read an attachment. ",
         "question: clarification needed. file: create or edit a downloadable document; give its format. ",
         "develop: build or change software to keep; give its runtime, graphical (native window) and desktop (save there). ",
-        "command: run a program once on data now. Omit irrelevant or unspecified fields."
+        "command: run a program once on data now. Classify the requested outcome, independently of the language of the request or formats consumed by the software. ",
+        "For develop, set delivery to project_zip if the person wants the project sources delivered as an archive. Omit irrelevant or unspecified fields."
     );
     let schema = json!({"type":"object","properties":{
         "route":{"type":"string","enum":routes},
         "format":{"type":"string","enum":FILE_FORMATS},
-        "runtime":{"type":"string","enum":RUNTIMES},
+        "runtime":{"type":"string","enum":RUNTIMES}, "delivery":{"type":"string","enum":["auto","project_zip"]},
         "graphical":{"type":"boolean"},"desktop":{"type":"boolean"}
     },"required":["route"],"additionalProperties":false});
     Ok(json!({"model":model, "stream":true, "think":false,
@@ -712,7 +705,8 @@ fn compact_payload(messages: &Value, model: &Value, project_mode: bool) -> Resul
 }
 
 fn compact_action(messages: &Value, model: &Value, project_mode: bool, timeout: f64, stream: &mut dyn ModelStream) -> Result<Value, AgentError> {
-    let body = compact_payload(messages, model, project_mode)?;
+    let mut body = compact_payload(messages, model, project_mode)?;
+    body["options"]["earendel_selected_router"] = json!(true);
     stream.start(&body, timeout).map_err(stream_error)?;
     let mut text = String::new();
     while let Some(chunk) = stream.next_chunk().map_err(stream_error)? {
@@ -741,6 +735,7 @@ fn compact_action(messages: &Value, model: &Value, project_mode: bool, timeout: 
         let mut command = payload(messages, model, false, &json!(false))?;
         command["messages"][0]["content"] = json!("Prepare the requested one-off command by calling run_command with its inputs.");
         command["tools"] = json!([run_command_tool()]);
+        command["options"]["earendel_selected_router"] = json!(true);
         let action = read_tool_action(&command, timeout, stream)?;
         return if action["route"] == "command" { Ok(action) } else { Err(invalid()) };
     }
@@ -749,6 +744,9 @@ fn compact_action(messages: &Value, model: &Value, project_mode: bool, timeout: 
         "chat" | "question" => { action.insert("reply".into(), json!(if route == "question" { "question" } else { "answer" })); }
         "file" => { action.insert("file_format".into(), json!(choice["format"].as_str().filter(|f| FILE_FORMATS.contains(f)).unwrap_or(""))); }
         "develop" => {
+            if let Some(delivery @ ("auto" | "project_zip")) = choice["delivery"].as_str() {
+                action.insert("delivery".into(), json!(delivery));
+            }
             action.insert("runtime".into(), json!(choice["runtime"].as_str().filter(|r| RUNTIMES.contains(r))));
             action.insert("graphical".into(), json!(choice["graphical"] == true));
             action.insert("desktop".into(), json!(choice["desktop"] == true));
@@ -940,7 +938,8 @@ pub fn first_action_once(
     stream: &mut dyn ModelStream,
     think: &Value,
 ) -> Result<Value, AgentError> {
-    let payload = payload(messages, model, project_mode, think)?;
+    let mut payload = payload(messages, model, project_mode, think)?;
+    payload["options"]["earendel_selected_router"] = json!(true);
     read_tool_action(&payload, timeout, stream)
 }
 
@@ -980,6 +979,10 @@ fn read_tool_action(payload: &Value, timeout: f64, stream: &mut dyn ModelStream)
             other => return Err(Raise::new("TypeError", format!("'{}' object is not iterable", pyobj::type_name(other))).into()),
         };
         for call in &calls {
+            let name = &call["function"]["name"];
+            if !payload["tools"].as_array().is_some_and(|tools| tools.iter().any(|tool| &tool["function"]["name"] == name)) {
+                return Err(AgentError::Unavailable("invalid_response".into()));
+            }
             if let Some(action) = action_from_call(call)? {
                 return Ok(action);
             }
@@ -1007,6 +1010,9 @@ fn read_tool_action(payload: &Value, timeout: f64, stream: &mut dyn ModelStream)
     }
     if text::strip(&text_so_far).is_empty() {
         return Err(AgentError::Unavailable("empty".into()));
+    }
+    if payload["options"]["earendel_selected_router"] == true {
+        return Err(AgentError::Unavailable("invalid_response".into()));
     }
     Ok(Value::Object(empty_action("chat")))
 }
@@ -1108,7 +1114,7 @@ pub fn project_note(body: &Value, current: &str, history: Option<&Value>, routes
     let Some(route) = chat_project(body, current, history, routes)? else { return Ok(String::new()) };
     let runtime = get(&route, "runtime").as_str().filter(|r| *r != "generic" && earendel_core::developer_intent::known_runtime(r)).unwrap_or("software");
     // Naming start_project here made Light deliberate past its output cap on plain questions.
-    Ok(trf!("[Il progetto {} di questa chat è già scritto, verificato e consegnato.]", runtime))
+    Ok(trf!("[Un turno precedente di questa chat ha avviato un progetto {}.]", runtime))
 }
 
 /// The project route of this chat (its branch, else the saved history), None when it has none.
@@ -1128,22 +1134,6 @@ fn chat_project(body: &Value, current: &str, history: Option<&Value>, routes: &R
     Ok(nearest_route(&priors, routes).filter(|r| get(r, "route") == &json!("develop")))
 }
 
-/// Live final27s (2026-11-03): in a project chat, «Nel progetto trova in quali file e in quali righe si
-/// calcola la media dei voti…» waited 8.69 s for the classifier, went to the chat and ended as a
-/// calculation. A request to find or show the project's code ([`di::inspection_requested`]) in a chat
-/// that has a project continues that project, read-only (the contract's run_only): its route.
-fn project_read(body: &Value, current: &str, history: Option<&Value>, routes: &Routes) -> Result<Option<Map<String, Value>>, Raise> {
-    if !di::inspection_requested(current) || carries_images(body, history) {
-        return Ok(None);
-    }
-    let Some(prior) = chat_project(body, current, history, routes)? else { return Ok(None) };
-    let mut route = empty_action("develop");
-    for key in ["runtime", "graphical", "desktop"] {
-        route.insert(key.into(), get(&prior, key).clone());
-    }
-    route.insert("rescued".into(), json!("project_read"));
-    Ok(Some(route))
-}
 
 /// Verbs that ask to make something, in the forms people write them.
 const MAKE_VERBS: [&str; 48] = [
@@ -1255,65 +1245,6 @@ const KNOW_VERBS: [&str; 20] = [
     "know", "understand", "see", "try", "use", "choose", "find", "learn", "read",
 ];
 
-/// A turn that asks to change or fix the project this chat already has («non funziona…», «fai che…»,
-/// «aggiungi…»): its route, so the job reopens that project. A plain question stays the classifier's.
-fn project_followup(body: &Value, current: &str, history: Option<&Value>, routes: &Routes) -> Result<Option<Value>, Raise> {
-    let words = plain_words(current);
-    let broken = has_phrase(&words, &["non funziona", "non va", "non parte", "non compila", "non si apre", "non si sente", "non si vede",
-        "doesn t work", "does not work", "isn t working", "is not working", "it crashes", "si blocca"]);
-    // "Make the button blue" changes an existing control, as does "make it blue".
-    let edit = words.iter().map(String::as_str).skip_while(|w| matches!(*w, "please" | "now")).collect::<Vec<_>>();
-    let alter_control = matches!(edit.as_slice(),
-        ["make", "the", control, _, ..] | ["can" | "could", "you", "make", "the", control, _, ..]
-        if matches!(*control, "button" | "background" | "window" | "title" | "font" | "text" | "menu" | "label"));
-    // A requested change to a named output or control in an existing project.
-    let feature = match words.iter().map(String::as_str).collect::<Vec<_>>().as_slice() {
-        ["i", "d", "like", "the", noun, "to", ..] | ["i", "would", "like", "the", noun, "to", ..] =>
-            matches!(*noun, "names" | "filenames" | "button" | "menu" | "labels"),
-        ["vorrei", "che", "i" | "le" | "il", noun, _, ..] =>
-            matches!(*noun, "nomi" | "pulsante" | "menu" | "etichette"),
-        _ => false,
-    };
-    let wish = feature || alter_control || has_phrase(&words, &["fai che", "fa che", "fallo", "falla", "dovrebbe", "invece di", "make it"]);
-    // «Traduci/riscrivi» changes the project only when the message names it (a program, a thing it
-    // made, a file), not «traduci questa frase» (audit 2026-11-29).
-    let names_project = words.iter().any(|w| PROGRAM_WORDS.contains(&w.as_str()) || MADE_THINGS.contains(&w.as_str()))
-        || names_file_or_place(current);
-    // A change verb counts as an imperative only: «I'll test it tomorrow», «how do I update it» ask nothing.
-    let imperative = |i: usize| {
-        !(i > 0 && matches!(words[i - 1].as_str(), "ll" | "will" | "i" | "we"))
-            && !(i > 1 && words[i - 2] == "going" && words[i - 1] == "to")
-    };
-    let change = words.iter().take(6).enumerate().filter(|(i, _)| imperative(*i)).any(|(_, w)| {
-        (CHANGE_VERBS.contains(&w.as_str()) && (names_project || !matches!(w.as_str(), "traduci" | "riscrivi" | "translate" | "rewrite")))
-            || matches!(w.as_str(), "aggiungi" | "togli" | "cambia" | "metti" | "sposta" | "rendi" | "add" | "remove" | "change")
-    });
-    // A question («perché non funziona con Python 3.9?») is the classifier's, unless it also asks
-    // for a change; praise or thanks alone («Ho provato, funziona, grazie») is not a correction.
-    let question = current.trim_end().ends_with('?')
-        && words.iter().find(|w| !QUESTION_LEADS.contains(&w.as_str())).is_some_and(|w| QUESTION_STARTS.contains(&w.as_str()));
-    // «fai che / fallo / make it / invece di» ask for a change even after praise; «dovrebbe» alone does not.
-    let asks = alter_control || has_phrase(&words, &["fai che", "fa che", "fallo", "falla", "invece di", "make it"]);
-    let praise = words.iter().any(|w| PRAISE_WORDS.contains(&w.as_str())) || has_phrase(&words, &["va bene", "va benissimo"]);
-    let but = words.iter().any(|w| matches!(w.as_str(), "ma" | "però" | "pero" | "but" | "however"));
-    let praise_alone = praise && !broken && !change && !asks && !but;
-    // «How do I make it start at login?»: a how-to question asks for an answer; the classifier reads it.
-    let how_to = current.trim_end().ends_with('?') && {
-        let lead: Vec<&str> = words.iter().map(String::as_str).skip_while(|w| QUESTION_LEADS.contains(w)).take(3).collect();
-        let lead = format!("{} ", lead.join(" "));
-        HOW_TO_LEADS.iter().any(|p| lead.starts_with(&format!("{p} ")))
-    };
-    let unfinished = &body[DELIVERED_KEY];
-    if unfinished["unfinished"] == true && resume_request(&words) {
-        return Ok(Some(unfinished.clone()));
-    }
-    let asked = change || wish || (broken && !question);
-    if !asked || how_to || praise_alone || (question && !change && !wish) || di::ends_project(current) {
-        return Ok(None);
-    }
-    if unfinished["unfinished"] == true { return Ok(Some(unfinished.clone())); }
-    chat_project(body, current, history, routes)
-}
 
 /// A request to resume the interrupted work. Match the whole instruction so an unrelated
 /// question or an explicit different object ("continue the story") cannot reopen the job.
@@ -1676,31 +1607,6 @@ pub fn read_small_text_in_chat(action: &mut Map<String, Value>, body: &Value) {
     }
 }
 
-/// A command that only reads attached tables is the chat: its query_table answers over every row by
-/// the host's DuckDB (docs/design/big-tables.md). Live final28h: «i cinque clienti con più importo da
-/// incassare» went to run_command, which listed the five largest invoices as client totals. Audit
-/// 2026-11-29: a command that makes a file (it writes to out/, or the message asks for a file to keep
-/// or a chart) stays a command, since the chat writes no file. This turn's attachments decide; with
-/// none, the tables of earlier messages do (a command cannot read those, the chat can).
-fn tables_in_chat(action: &mut Map<String, Value>, body: &Value, current: &str, history: Option<&Value>) -> Result<(), Raise> {
-    if action.get("route") != Some(&json!("command")) {
-        return Ok(());
-    }
-    let mut names: Vec<String> = crate::chat_commands::attachments(body)?.iter().map(attachment_name).collect();
-    if names.is_empty() {
-        names = attached_names(body, history)?;
-    } else if action.get("command").and_then(Value::as_str).is_some_and(|c| c.contains("out/")) || asks_for_a_made_file(current) {
-        return Ok(());
-    }
-    if !names.is_empty() && names.iter().all(|n| TABLE_SUFFIXES.iter().any(|s| n.ends_with(s))) {
-        action.insert("route".into(), json!("chat"));
-        action.insert("reply".into(), json!("answer"));
-        action.remove("command");
-        action.remove("inputs");
-        action.insert("rescued".into(), json!("table_command"));
-    }
-    Ok(())
-}
 
 /// Words that ask for a chart or a converted copy: a file the chat cannot write.
 const MADE_FILE_WORDS: [&str; 14] = ["grafico", "grafici", "istogramma", "chart", "charts", "plot", "graph", "converti", "convertila",
@@ -2034,19 +1940,12 @@ pub fn chat_model(body: &Value) -> &str {
     }
 }
 
-/// The classifier for this body's chat: [`ROUTER_MODEL`] for every chat model, or the model named
-/// by `EARENDEL_ROUTER_MODEL` (the memory-configuration measure, output/memoria-modelli).
-pub fn agent_model(_body: &Value) -> &'static str {
-    static OVERRIDE: std::sync::OnceLock<Option<&'static str>> = std::sync::OnceLock::new();
-    OVERRIDE
-        .get_or_init(|| std::env::var("EARENDEL_ROUTER_MODEL").ok().filter(|m| !m.is_empty()).map(|m| &*Box::leak(m.into_boxed_str())))
-        .unwrap_or(ROUTER_MODEL)
-}
-
-/// `EARENDEL_ROUTER_QUICK_ONLY=1`: the quick choice (no thinking) always stands; the measure of a
-/// classifier that never reasons (one model in memory, output/memoria-modelli).
-fn quick_only() -> bool {
-    std::env::var("EARENDEL_ROUTER_QUICK_ONLY").as_deref() == Ok("1")
+/// The host resolves the cloud choice for this authenticated turn before routing.
+pub fn agent_model(body: &Value) -> &str {
+    body.get(crate::cloud_projects::JOB_KEY).and_then(Value::as_str)
+        .filter(|model| model.starts_with("cloud/"))
+        .or_else(|| body["model"].as_str().filter(|model| !model.is_empty() && !model.starts_with("cloud/")))
+        .unwrap_or(DEFAULT_MODEL)
 }
 
 /// Ask once; store the action in body[ROUTE_KEY] and remember it by text.
@@ -2062,25 +1961,34 @@ pub fn route_request(
     routes_file: Option<&Path>,
     stream: &mut dyn ModelStream,
 ) -> Result<Option<Value>, Raise> {
+    // Test runs (scripts/check.sh) set this so no test reaches a live model.
+    if std::env::var("EARENDEL_AGENT_OFF").as_deref() == Ok("1") && decide.is_none() {
+        return Ok(None);
+    }
+    route_selected(body, project_mode, history, decide, routes, routes_file, stream)
+}
+
+fn route_selected(
+    body: &mut Value,
+    project_mode: bool,
+    history: Option<&Value>,
+    decide: Option<&mut dyn FnMut(Value, bool) -> Result<Value, AgentError>>,
+    routes: &mut Routes,
+    routes_file: Option<&Path>,
+    stream: &mut dyn ModelStream,
+) -> Result<Option<Value>, Raise> {
     let Value::Object(map) = body else { return Ok(None) };
     map.shift_remove(ROUTE_KEY);
     map.shift_remove(LEAD_KEY);
     let cloud_choice = map.shift_remove(CLOUD_KEY);
     let approved_project = project_mode && cloud_choice.as_ref().and_then(Value::as_str) == Some(APPROVED_PROJECT);
-    let cloud = cloud_choice == Some(json!(true)) || crate::cloud_gate::names_cloud(body);
     let current = di::current(body);
-    // Test runs (scripts/check.sh) set this so no test reaches a live model.
-    if std::env::var("EARENDEL_AGENT_OFF").as_deref() == Ok("1") && decide.is_none() {
-        return Ok(None);
-    }
     if di::normalize_developer_intent(&Value::String(current.clone())).is_empty() {
         return Ok(None);
     }
     if let Some(route) = local_handover(body, &current, routes)? {
         return Ok(Some(route));
     }
-    // The person already chose a project and authorized its cloud actor. Leave the runtime
-    // to the normal contract, which reads any explicit requirements from the request.
     if approved_project {
         let mut route = empty_action("develop");
         route.insert("task".into(), json!(text::head(&current, 300)));
@@ -2092,160 +2000,45 @@ pub fn route_request(
         route.insert("keyword".into(), json!(keyword_opinion(body, routes)?));
         return keep_route(body, &current, Value::Object(route), routes, routes_file).map(Some);
     }
-    if !project_mode {
-        // A request to make something, or a correction of a project this chat already has, is the
-        // project path by rule: the classifier never turns it into a chat answer (coordinator,
-        // 2026-11-25: builds 21-22 answered «preparami un gioco…» and «scrivi uno script…» with code
-        // to copy, and a follow-up «non funziona…» changed a copy the person never saw).
-        // With attachments the classifier still decides (a script on the person's file may be a command).
-        if crate::chat_commands::attachments(body)?.is_empty() && !carries_images(body, history) {
-            // A picture, chart, GIF, sound or video, a database, an archive or a binary file to make is a short
-            // script run once: the project job (live test 2026-11-30, item 8: a one-off command could only print
-            // a library's version; item 19: a SQLite database ended «The command succeeded and printed nothing»).
-            let media = di::asks_for_program_made_file(&current);
-            let make = asks_to_make(&current) || media;
-            let followup = if make { None } else { project_followup(body, &current, history, routes)? };
-            if make || followup.is_some() {
-                let mut route = empty_action("develop");
-                // No classifier reads a rule-routed request: a native window it asks for is said here.
-                route.insert("graphical".into(), json!(di::asks_for_window(&current)));
-                if let Some(prior) = &followup {
-                    for key in ["runtime", "graphical", "desktop"] {
-                        route.insert(key.into(), get(prior, key).clone());
-                    }
-                }
-                route.insert("task".into(), json!(text::head(&current, 300)));
-                route.insert("rescued".into(), json!(if followup.is_some() { "project_followup" } else if media { "media_file" } else { "make_request" }));
-                route.insert("source".into(), json!("rule"));
-                route.insert("model".into(), json!(""));
-                route.insert("text_sha256".into(), json!(text_sha256(Some(&current))));
-                route.insert("elapsed_ms".into(), json!(0));
-                route.insert("keyword".into(), json!(keyword_opinion(body, routes)?));
-                return keep_route(body, &current, Value::Object(route), routes, routes_file).map(Some);
-            }
-            // A document in a named format is the file path by rule (live 2026-11-29: «scrivermi ora il
-            // pdf» waited on an unavailable classifier and was refused as a chat turn). One made from a web
-            // page too: the file turn keeps the web tools then (reasoning::apply_request).
-            let words = plain_words(&current);
-            let column_edit = matches!(words.iter().map(String::as_str).collect::<Vec<_>>().as_slice(),
-                ["add", "a", "column", "for" | "with" | "named" | "called", _, ..] |
-                ["aggiungi", "una", "colonna", "per" | "con" | "chiamata" | "denominata", _, ..]);
-            let prior = column_edit.then(|| {
-                di::branch_users(body, &current).last().and_then(|last| di::route_of(body, Some(last), routes)).map(|r| r.value)
-            }).flatten();
-            let table = prior.as_ref().filter(|p| p["route"] == "file").and_then(|p| p["file_format"].as_str())
-                .filter(|f| matches!(*f, "csv" | "xlsx" | "tsv"));
-            if let Some(format) = asks_for_a_document(&current).or(table) {
-                let mut route = empty_action("file");
-                route.insert("file_format".into(), json!(format));
-                if file_contract::names_web_source(&current) {
-                    route.insert("web".into(), json!(true));
-                }
-                route.insert("source".into(), json!("rule"));
-                route.insert("model".into(), json!(""));
-                route.insert("text_sha256".into(), json!(text_sha256(Some(&current))));
-                route.insert("elapsed_ms".into(), json!(0));
-                route.insert("keyword".into(), json!(keyword_opinion(body, routes)?));
-                return keep_route(body, &current, Value::Object(route), routes, routes_file).map(Some);
-            }
-        }
-        if let Some(mut route) = project_read(body, &current, history, routes)? {
-            route.insert("source".into(), json!("rule"));
-            route.insert("model".into(), json!(""));
-            route.insert("text_sha256".into(), json!(text_sha256(Some(&current))));
-            route.insert("elapsed_ms".into(), json!(0));
-            route.insert("keyword".into(), json!(keyword_opinion(body, routes)?));
-            return keep_route(body, &current, Value::Object(route), routes, routes_file).map(Some);
-        }
-        if let Some(path) = rule_route(body, history, routes)? {
-            let mut route = empty_action(path);
-            route.insert("reply".into(), json!("answer"));
-            route.insert("source".into(), json!("rule"));
-            route.insert("model".into(), json!(""));
-            route.insert("text_sha256".into(), json!(text_sha256(Some(&current))));
-            route.insert("elapsed_ms".into(), json!(0));
-            route.insert("keyword".into(), json!(path));
-            if asks_table_figures(body, &current)? {
-                // The chat filter computes the answer's figures (context_budget.figures_note).
-                route.insert("figures".into(), json!(true));
-            }
-            return keep_route(body, &current, Value::Object(route), routes, routes_file).map(Some);
-        }
-        // A cloud chat starts as fast as the cloud allows: with no sign of other work it is the
-        // chat, without the local classifier (live final27d: 1.1-16.8 s before a 1-5 s answer).
-        if cloud && !shows_other_work(body, &current, history, routes, asks_table_figures(body, &current)?)? {
-            let mut route = empty_action("chat");
-            route.insert("reply".into(), json!("answer"));
-            route.insert("source".into(), json!("cloud"));
-            route.insert("model".into(), json!(""));
-            route.insert("text_sha256".into(), json!(text_sha256(Some(&current))));
-            route.insert("elapsed_ms".into(), json!(0));
-            route.insert("keyword".into(), json!("chat"));
-            return keep_route(body, &current, Value::Object(route), routes, routes_file).map(Some);
-        }
+    if !project_mode && di::ends_project(&current) {
+        let mut stop = empty_action("chat");
+        stop.insert("reply".into(), json!("answer"));
+        stop.insert("source".into(), json!("rule"));
+        stop.insert("text_sha256".into(), json!(text_sha256(Some(&current))));
+        return keep_route(body, &current, Value::Object(stop), routes, routes_file).map(Some);
     }
-    // Light yielded its room (Heavy first): the engine would run the classifier on the chat model in
-    // its place, in its only slot, sending the chat's cached context away (live final28b: 12-13 s per
-    // route, then 34k tokens read again). A turn that asks for no work is the chat then; one that does
-    // still asks the model (Heavy as classifier also chose projects for read-only requests, see
-    // AGENT_MODELS).
-    // The shortcut needs a positive sign of a question (a question mark), never only the absence of a
-    // work word: «Set up a tiny Express server…» and «I'd like a brick breaker…» have none of the
-    // listed words and were taken for a chat (collaudo 2026-11-26: both failed in about 10 s).
-    if !project_mode && decide.is_none() && current.contains('?') && !asks_for_work(&current) && !shows_other_work(body, &current, history, routes, true)?
-        && stream.router_away()
-    {
-        let mut route = empty_action("chat");
-        route.insert("reply".into(), json!("answer"));
-        route.insert("source".into(), json!("keyword"));
-        route.insert("model".into(), json!(""));
-        route.insert("text_sha256".into(), json!(text_sha256(Some(&current))));
-        route.insert("elapsed_ms".into(), json!(0));
-        route.insert("keyword".into(), json!("chat"));
-        return keep_route(body, &current, Value::Object(route), routes, routes_file).map(Some);
+    let model = agent_model(body).to_owned();
+    let cloud = model.starts_with("cloud/");
+    if !cloud && crate::cloud_gate::names_cloud(body) {
+        return Err(Raise::new("RoutingUnavailable", "The cloud choice could not be authenticated for this turn."));
     }
-    let model = agent_model(body).to_string();
     let started = monotonic();
-    let mut reason = String::new();
-    let messages = conversation(body, history, routes)?;
+    let messages = if cloud {
+        // Only the user's current instruction is authorized for this extra cloud call.
+        // Project state, saved history, local references and attachment previews stay local.
+        json!([{"role":"user","content":classifier_text(&current)}])
+    } else {
+        conversation(body, history, routes)?
+    };
     let decided = match decide {
         Some(decide) => decide(messages.clone(), project_mode),
-        None if stream.compact_router() => first_action_busy(&messages, &json!(model), project_mode, agent_timeout_s(), stream, &json!(false), true),
+        None if cloud => first_action_once(&messages, &json!(model), project_mode, agent_timeout_s(), stream, &json!(false)),
         None => {
-            let quick = first_action_with(&messages, &json!(model), project_mode, agent_timeout_s(), stream, false);
-            // A cloud turn never waits for the thinking confirmation (10-14 s on Light), and a model not
-            // measured to route better when it reasons never gets one (audit 2026-11-29: it ran for any
-            // Light; Gemma 4 E4B routes 65/68 without thinking and 62/68 with 384 tokens of it,
-            // output/ragionamento-2026-11-29/RAPPORTO.md).
-            if cloud || quick_only() || quick_choice_stands(&quick, body, &current, history, routes)? || stream.one_model() || !stream.router_thinks() {
-                quick
-            } else {
-                first_action_with(&messages, &json!(model), project_mode, agent_timeout_s(), stream, true)
-            }
+            let compact = stream.compact_router();
+            first_action_busy(&messages, &json!(model), project_mode, agent_timeout_s(), stream, &json!(false), compact)
         }
     };
     capture_routing(&messages, &decided);
     let (mut action, source) = match decided {
         Ok(action) => (action, if project_mode { "project" } else { "model" }),
+        Err(AgentError::Unavailable(why)) if why == "repetition" => {
+            return Err(Raise::new("RoutingUnavailable", crate::language::tr(REPETITION_NOTE)));
+        }
         Err(AgentError::Unavailable(why)) => {
-            reason = why;
-            // The model gave no action. Project mode still means a project, and so does a chat that
-            // has one, unless the message is plainly small talk (live test 2026-11-30, item 7: a change
-            // to the delivered script went to the chat, which promised to make it in the project and
-            // could not). Anything else continues as chat, where the person sees the answer or the failure.
-            let prior = if project_mode || small_talk(&current) { None } else { chat_project(body, &current, history, routes)? };
-            match prior {
-                Some(prior) => {
-                    let mut route = empty_action("develop");
-                    for key in ["runtime", "graphical", "desktop"] {
-                        route.insert(key.into(), get(&prior, key).clone());
-                    }
-                    route.insert("task".into(), json!(text::head(&current, 300)));
-                    route.insert("rescued".into(), json!("project_unavailable"));
-                    (Value::Object(route), "unavailable")
-                }
-                None => (Value::Object(empty_action(if project_mode { "develop" } else { "chat" })), if project_mode { "project_unavailable" } else { "unavailable" }),
-            }
+            return Err(Raise::new("RoutingUnavailable", format!("{} ({model}, {why})", earendel_i18n::pick(
+                "Il modello selezionato non ha potuto scegliere come gestire il messaggio. Riprova.",
+                "The selected model could not route this message. Please try again.",
+            ))));
         }
         Err(AgentError::Raise(r)) => return Err(r),
     };
@@ -2255,35 +2048,19 @@ pub fn route_request(
         map.insert("route".into(), json!("develop"));
     }
     let Value::Object(mut route) = action.clone() else { return Err(not_mapping(&action)) };
-    rescue_refused_command(&mut route, body, &current, routes);
-    rescue_project_command(&mut route, body, &current, routes);
-    rescue_answer_format(&mut route, &current);
-    rescue_page_to_project(&mut route, &current);
-    tables_in_chat(&mut route, body, &current, history)?;
-    read_small_text_in_chat(&mut route, body);
+    if route.get("route").is_some_and(|r| r == "file") && file_contract::names_web_source(&current) {
+        route.insert("web".into(), json!(true));
+    }
+    if route.get("route").is_some_and(|r| r == "chat") && asks_table_figures(body, &current)? {
+        route.insert("figures".into(), json!(true));
+    }
     route.insert("source".into(), json!(source));
     route.insert("model".into(), json!(model));
     route.insert("text_sha256".into(), json!(text_sha256(Some(&current))));
     let elapsed_ms = ((monotonic() - started) * 1000.0) as i64;
     route.insert("elapsed_ms".into(), json!(elapsed_ms));
-    // Why the classifier gave no action is logged with it (live test 2026-11-30: the log said only
-    // «(unavailable)», and the cause could not be read afterwards).
-    let why = if reason.is_empty() { String::new() } else { format!(": {reason}") };
-    eprintln!("[earendel-host] route {} by {model} ({source}{why}) in {elapsed_ms} ms", route.get("route").and_then(Value::as_str).unwrap_or(""));
+    eprintln!("[earendel-host] route {} by {model} ({source}) in {elapsed_ms} ms", route.get("route").and_then(Value::as_str).unwrap_or(""));
     route.insert("keyword".into(), json!(keyword_opinion(body, routes)?));
-    if !reason.is_empty() {
-        route.insert("unavailable_reason".into(), json!(reason));
-    }
-    // A command written as one short piece repeated over and over ([`loops`]) is not run: the person
-    // is told so in one sentence, and what to do (review 2026-11-29: it fell back to the chat without a
-    // word). The host writes that sentence ahead of the answer ([`LEAD_KEY`]); the model only learns it
-    // was said, so its wording is never left to the model.
-    if reason == "repetition" && route.get("route") == Some(&json!("chat")) {
-        if let Value::Object(map) = body {
-            map.insert(LEAD_KEY.into(), json!(tr(REPETITION_NOTE)));
-        }
-        add_system_note(body, REPETITION_TOLD);
-    }
     keep_route(body, &current, Value::Object(route), routes, routes_file).map(Some)
 }
 
@@ -2292,18 +2069,9 @@ pub fn route_request(
 /// first words. Only the host sets it ([`route_request`] and `route_entry` drop a client's).
 pub const LEAD_KEY: &str = "earendel_lead";
 
-/// What the chat model is told when a command was not run because it was written in a loop: the
-/// person already has the host's sentence ([`REPETITION_NOTE`]) above its answer.
-pub const REPETITION_TOLD: &str = "Earendel: the command the person asked for was not run, because it was being written in a loop, and Earendel has already told the person so above your answer. Do not repeat that; answer as best you can without running anything.";
 /// The sentence the person reads above the answer when a command was not run because it was written in a loop.
 pub const REPETITION_NOTE: &str = "Non ho eseguito il comando: mentre lo scriveva il modello ripeteva lo stesso pezzo senza fine; invia di nuovo il messaggio, magari con i dati in un file allegato.";
 
-/// Adds `text` as a system message at the head of the body's messages.
-fn add_system_note(body: &mut Value, text: &str) {
-    if let Some(messages) = body.get_mut("messages").and_then(Value::as_array_mut) {
-        messages.insert(0, json!({"role": "system", "content": text}));
-    }
-}
 
 /// Put the route in the body and remember it by text; a project route is also saved to the file.
 fn keep_route(body: &mut Value, current: &str, route: Value, routes: &mut Routes, routes_file: Option<&Path>) -> Result<Value, Raise> {
@@ -2319,28 +2087,6 @@ fn keep_route(body: &mut Value, current: &str, route: Value, routes: &mut Routes
     Ok(route)
 }
 
-/// The classifier's quick answer (no thinking) stands only when it is the chat in a chat without
-/// attachments or images, or on attached text documents when the message asks for no work
-/// ([`asks_for_work`]) and shows no other ([`shows_other_work`] as a read); any other path is decided again with
-/// thinking. Live 2026-11-02 (bench/routing, 279 cases, Light): without thinking 2 s instead of about
-/// 12, but 9 chat requests went to a project, a file or a command and 3 commands on attachments stayed
-/// in the chat. Live final28c (2026-11-03): three questions on a 120 KB attached text waited 13-15 s
-/// for the thinking call although they asked for nothing but an answer.
-fn quick_choice_stands(quick: &Result<Value, AgentError>, body: &Value, current: &str, history: Option<&Value>, routes: &Routes) -> Result<bool, Raise> {
-    let Ok(action) = quick else { return Ok(false) };
-    if action.get("route").and_then(Value::as_str) != Some("chat") {
-        return Ok(false);
-    }
-    if crate::chat_commands::attachments(body)?.is_empty() && !carries_media(body, history) {
-        return Ok(true);
-    }
-    // Text documents only: a table's figures are computed by the chat only on the rules' path
-    // (asks_table_figures), and a log, an image or code may need a command (bench/routing k14, k18).
-    let names = attached_names(body, history)?;
-    let documents = !names.is_empty()
-        && names.iter().all(|n| DOCUMENT_SUFFIXES.iter().any(|s| n.ends_with(s)) && !TABLE_SUFFIXES.iter().any(|s| n.ends_with(s)));
-    Ok(documents && !asks_for_work(current) && !shows_other_work(body, current, history, routes, true)?)
-}
 
 /// Words that open a question.
 const QUESTION_STARTS: [&str; 31] = [
@@ -3079,3 +2825,6 @@ mod project_command_tests {
         }
     }
 }
+
+#[cfg(test)]
+mod semantic_tests;

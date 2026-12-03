@@ -84,6 +84,15 @@ impl<'de> Deserialize<'de> for Contract {
     }
 }
 
+/// Old saved jobs predate the delivery field and retain their original selection.
+pub fn requests_project_archive(contract: &Value) -> bool {
+    match contract.get(Field::Delivery.name()).and_then(Value::as_str) {
+        Some(delivery) => delivery == "project_zip",
+        None => contract.get(Field::Request.name()).and_then(Value::as_str)
+            .is_some_and(crate::developer_intent::project_archive_request),
+    }
+}
+
 impl Contract {
     pub fn runtime(&self) -> Option<Runtime> {
         self.runtime
@@ -210,6 +219,7 @@ contract_fields! {
     SkillVersion => "skill_version",
     SourceReadonly => "source_readonly",
     StaticFormat => "static_format",
+    Delivery => "delivery",
     Thinking => "thinking",
     WindowApp => "window_app",
 }

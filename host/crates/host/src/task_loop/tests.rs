@@ -1087,6 +1087,88 @@ fn pdf_proof() -> (Value, Vec<u8>, Value) {
 }
 
 #[test]
+fn file_handoff_keeps_the_turn_model_scope_and_verified_inputs_and_runs_only_once() {
+    struct Adopting(Arc<Mutex<Vec<Value>>>);
+    impl DeveloperRuntime for Adopting {
+        fn pending_clarification<'a>(&'a self, _: &'a Arc<Host>, _: &'a Value, _: &'a Headers) -> LocalFuture<'a, Res<Option<Value>>> {
+            Box::pin(async { Ok(None) })
+        }
+        fn dispatch<'a>(&'a self, _: &'a Arc<Host>, _: &'a Writer, _: &'a Value, _: &'a Headers, _: &'a TraceRef) -> LocalFuture<'a, Res<bool>> {
+            panic!("must not start a second turn")
+        }
+        fn stop_owned<'a>(&'a self, _: &'a Arc<Host>, _: &'a TurnRef) -> LocalFuture<'a, Res<bool>> { Box::pin(async { Ok(true) }) }
+        fn adopt_file_turn<'a>(&'a self, host: &'a Arc<Host>, turn: &'a TurnRef, body: &'a Value, _: &'a Headers, _: &'a TraceRef) -> LocalFuture<'a, Res<bool>> {
+            Box::pin(async move {
+                assert!(host.active_is("m", turn));
+                lock(&self.0).push(body.clone());
+                Ok(true)
+            })
+        }
+    }
+    let folder = scratch("file-handoff");
+    let attempts = Arc::new(Mutex::new(Vec::new()));
+    let mut services = quiet_services();
+    services.runtime = Box::new(Adopting(attempts.clone()));
+    services.pins = Box::new(super::pins::NativePins { scripts: folder.clone() });
+    let (mut message, payload, card) = pdf_proof();
+    let items = message["output"].as_array_mut().unwrap();
+    for (name, id, result) in [
+        ("write_file", "w", json!({"operation":"write_file","ok":false,"refused":"file_conflict"})),
+        ("continue_in_workspace", "p", json!({"operation":"continue_in_workspace","ok":true,"previous_refusal":"file_conflict","chat_id":"c","message_id":"m"})),
+    ] {
+        items.push(json!({"type":"function_call","name":name,"call_id":id}));
+        items.push(json!({"type":"function_call_output","call_id":id,"status":"completed","output":result.to_string()}));
+    }
+    let checked = card.clone();
+    let corrupt = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let bad_bytes = corrupt.clone();
+    let (host, _) = host_with(&folder, services, Box::new(move |call| {
+        assert_eq!(call.headers["authorization"], "Bearer fixture");
+        if call.path == "/api/tasks/chat/c" {
+            return ok(200, br#"{"task_ids":[]}"#);
+        }
+        if call.path.ends_with("/content") {
+            return ok(200, if bad_bytes.load(std::sync::atomic::Ordering::SeqCst) { b"changed" } else { payload.as_slice() });
+        }
+        ok(200, &super::view::dumps(&json!({"filename":checked["name"],"meta":checked})))
+    }));
+    let auth = headers(&[("authorization","Bearer fixture"), ("x-earendel-window","window")]);
+    let input = json!({"type":"file","id":"source","name":"original.txt"});
+    let body = json!({"id":"m","chat_id":"c","user_message":{"role":"user","id":"u","content":"Create a zipped Python program."},
+        "model":"qwen3.6:35b-coding","files":[input],"earendel_route":{"route":"file"}});
+    let fresh = || {
+        let turn = Turn::new(super::state::begin_data("m","c",super::view::auth_from(&auth),"window",monotonic()), true);
+        turn.set("file_contract",json!({"suffix":".pdf"}));
+        turn.set("deadline", json!(monotonic() + 60.0));
+        *lock(&turn.file_attempt_tasks) = Some(vec!["original-provider-task".into()]);
+        *lock(&turn.diagnostics) = Some(host.new_trace(Some(&body)));
+        host.active_set("m",turn.clone()); turn
+    };
+    run(&host, async {
+        let transfer = |turn, req| super::recall::transfer_file_turn(&host, turn, req, &auth, "c", "m", &message);
+        let turn = fresh();
+        turn.set("cancelled",json!(true)); assert!(!transfer(&turn,&body).await.unwrap());
+        let turn = fresh();
+        let mut cloud = body.clone(); cloud["model"] = json!("cloud/provider/model");
+        assert!(!transfer(&turn,&cloud).await.unwrap());
+        let mut chat = body.clone(); chat["earendel_route"]["route"] = json!("chat");
+        assert!(!transfer(&turn,&chat).await.unwrap());
+        assert!(!transfer(&turn,&body).await.unwrap(), "unverified file content");
+        corrupt.store(false,std::sync::atomic::Ordering::SeqCst);
+        let turn = fresh();
+        assert!(transfer(&turn,&body).await.unwrap());
+        assert!(!transfer(&turn,&body).await.unwrap());
+        let all = lock(&attempts);
+        assert_eq!(all.len(),1);
+        assert_eq!(all[0]["id"], "m"); assert_eq!(all[0]["chat_id"], "c");
+        assert_eq!(all[0]["user_message"],body["user_message"]);
+        assert_eq!(all[0]["model"],body["model"]);
+        assert_eq!(all[0]["files"],json!([input,card]));
+        assert!(crate::developer_runtime::project_request(&all[0],&host.routes()).is_object());
+    });
+}
+
+#[test]
 fn test_authorized_download_metadata_hash_and_pdf_required() {
     let (message, payload, card) = pdf_proof();
     let state = Arc::new(Mutex::new((200i128, payload.clone(), card.clone())));
@@ -1103,6 +1185,12 @@ fn test_authorized_download_metadata_hash_and_pdf_required() {
     run(&host, async {
         let contract = json!({"suffix": ".pdf"});
         assert_eq!(verify_file_message(&host, &message, &contract, &auth).await.unwrap(), Some(vec![card.clone()]));
+        let mut partial = message.clone();
+        let items = partial["output"].as_array_mut().unwrap();
+        items.push(json!({"type":"function_call","name":"write_file","call_id":"second"}));
+        items.push(json!({"type":"function_call_output","call_id":"second","status":"completed",
+            "output": json!({"operation":"write_file","ok":false,"refused":"file_conflict","message":"Only the first file was saved."}).to_string()}));
+        assert_eq!(verify_file_message(&host, &partial, &contract, &auth).await.unwrap(), None);
         lock(&state).0 = 403;
         assert_eq!(verify_file_message(&host, &message, &contract, &auth).await.unwrap(), None);
         lock(&state).0 = 200;
@@ -2454,6 +2542,32 @@ fn scoped_stop_during_routing_discards_only_its_own_route_before_admission() {
         assert_eq!(host.routing_values().len(), 1);
         assert!(host.routing_pop(&sibling).unwrap()["cancelled"].is_null());
     });
+}
+
+#[test]
+fn an_unavailable_model_returns_a_readable_retry_without_starting_work() {
+    struct Offline;
+    impl RouteModel for Offline {
+        fn route_request(&self, _: &Host, _: &mut Value, _: bool, _: Option<&Value>) -> Res<Option<Value>> {
+            Err(super::Fail::new("RoutingUnavailable", "The model is unavailable. Try again."))
+        }
+    }
+    let mut services = quiet_services();
+    services.route_model = Box::new(Offline);
+    let (host, calls) = host_with(&scratch("route-unavailable"), services, Box::new(two_accounts));
+    let auth = headers(&[("authorization","Bearer alice"),("x-earendel-window",WINDOW_A)]);
+    let body = json!({"id":"offline-router","chat_id":"chat","model":"qwen3.5:9b","messages":[{"role":"user","content":"Build a clock"}]});
+    run(&host, async {
+        let writer = Writer::buffer();
+        super::completion::complete_traced(&host, &writer, "/api/chat/completions", &auth,
+            super::view::dumps(&body), &host.new_trace(Some(&body))).await.unwrap();
+        let reply = String::from_utf8(writer.written().await).unwrap();
+        assert!(reply.starts_with("HTTP/1.1 503"), "{reply}");
+        let response: Value = serde_json::from_str(reply.split_once("\r\n\r\n").unwrap().1).unwrap();
+        assert_eq!(response["detail"], "The model is unavailable. Try again.");
+    });
+    assert!(host.routing_values().is_empty());
+    assert!(!paths(&calls).iter().any(|p| p.contains("/completions")));
 }
 
 #[test]

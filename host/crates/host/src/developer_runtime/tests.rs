@@ -1281,6 +1281,7 @@ fn diff_cards_stay_bounded_and_fenced() {
 #[derive(Default)]
 struct ChatFollowupEnv {
     defer_worker: bool,
+    installed_models: Vec<&'static str>,
     held: RefCell<Option<crate::cloud_projects::CloudHold>>,
     events: RefCell<Vec<Value>>,
     strict_cloud_fixture: bool,
@@ -1324,6 +1325,8 @@ impl Env for ChatFollowupEnv {
                 self.turn.borrow_mut().insert("declared".into(),json!({"args":args,"kwargs":kwargs}));
                 Ok(json!(true))
             }
+            Some("auth_from") if self.defer_worker && self.turn.borrow().contains_key("workspace_handoff") =>
+                Ok(Value::Object(crate::task_loop::view::auth_from(args[0].as_object().unwrap()))),
             Some("auth_from") => Ok(json!({"authorization": "Bearer t"})),
             Some("messages_of") => Ok(crate::task_loop::view::messages_of(&args[0])),
             Some("remember" | "trace_finish") if args.first().is_some_and(Self::is_turn) => {
@@ -1350,6 +1353,10 @@ impl Env for ChatFollowupEnv {
         Ok(json!([true, obj_ref("turn")]))
     }
     fn get(&self, obj: &Value, key: &Value, _: bool) -> R<Value> {
+        if obj == &obj_ref("active") && self.turn.borrow().get("workspace_handoff") == Some(&json!(true))
+            && self.turn.borrow().get("message_id") == Some(key) {
+            return Ok(obj_ref("turn"));
+        }
         Ok(if Self::is_turn(obj) { key.as_str().and_then(|k| self.turn.borrow().get(k).cloned()).unwrap_or(Value::Null) } else { Value::Null })
     }
     fn item(&self, obj: &Value, key: &str, _: bool) -> R<Value> {
@@ -1378,7 +1385,7 @@ impl Env for ChatFollowupEnv {
     }
     fn attr(&self, _: &Value, name: &str, default: Option<Value>, _: bool) -> R<Value> {
         Ok(match name {
-            "CHAT_MODELS" => json!(["qwen3.6:35b-coding"]),
+            "CHAT_MODELS" => json!(["qwen3.5:9b", "qwen3.8:27b", "qwen3.6:35b-coding"]),
             "WINDOW_HEADER" => json!("x-earendel-window"),
             "ACTIVE" => obj_ref("active"),
             _ => default.unwrap_or(Value::Null),
@@ -1462,7 +1469,7 @@ impl Env for ChatFollowupEnv {
         Ok(json!("qwen3.6:35b-coding"))
     }
     fn heavy_inventory(&self) -> R<Value> {
-        Ok(json!([]))
+        Ok(json!(self.installed_models))
     }
     fn job_class(&self, choice: &JobChoice) -> R<Value> {
         Ok(choice.to_value())
@@ -1610,9 +1617,13 @@ fn a_cloud_chats_project_job_runs_locally_without_consent_and_says_why() {
 
 #[test]
 fn queued_cloud_project_persists_selection_during_authorized_admission() {
-    for (new_chat, message) in [(false, "queued-existing-chat"), (true, "queued-new-chat")] {
+    for (new_chat, message, installed_models, local_identity) in [
+        (false, "queued-existing-chat", vec!["qwen3.6:35b-coding"], "qwen3.6:35b-coding"),
+        (true, "queued-new-chat", vec!["qwen3.6:35b-coding"], "qwen3.6:35b-coding"),
+        (true, "queued-no-heavy", vec![], "qwen3.5:9b"),
+    ] {
         let dir = std::fs::canonicalize(scratch("queued-cloud-identity")).unwrap().to_string_lossy().into_owned();
-        let env = ChatFollowupEnv { projects: Some(dir.clone()), defer_worker: true, strict_cloud_fixture: true, ..Default::default() };
+        let env = ChatFollowupEnv { installed_models, projects: Some(dir.clone()), defer_worker: true, strict_cloud_fixture: true, ..Default::default() };
         let cloud = "cloud/chatgpt/gpt-6.2-sol";
 
         let brief = "Create a Python app for inventory";
@@ -1638,7 +1649,7 @@ fn queued_cloud_project_persists_selection_during_authorized_admission() {
         let records = std::path::Path::new(&dir).join(&pycompat::text::sha256_hex(b"fixture-user")[..24]).join(".earendel-jobs");
         let file = records.join(format!("{}.json", pycompat::text::sha256_hex(message.as_bytes())));
         let receipt: Value = serde_json::from_slice(&std::fs::read(file).unwrap()).unwrap();
-        assert_eq!(receipt["identity"]["model"], "qwen3.6:35b-coding");
+        assert_eq!(receipt["identity"]["model"], local_identity);
         assert_eq!(receipt["assistant_message_id"], message);
         assert_eq!(receipt["answer_model"], cloud);
         assert_eq!(receipt["requested_model"], cloud);
@@ -2294,7 +2305,7 @@ fn the_pictures_sounds_and_videos_a_job_made_are_handed_to_the_chat() {
     let _ = std::fs::remove_dir_all(&root);
 }
 
-/// The classifier always says chat and the job always appends the user's words to main.py.
+/// The classifier selects the action for each turn and the job appends the user's words to main.py.
 /// Everything between those two seams is the host's router, saved branch, admission and receipts.
 #[test]
 fn conversations_edit_only_the_delivered_project_in_english_and_italian() {
@@ -2392,16 +2403,21 @@ fn run_conversation(steps: &[ConversationStep], ending: Option<(&str, &str)>) {
                 // The host's text route cache is optional. The bound receipt survives a restart.
                 env.routes.borrow_mut().clear();
             }
-            let mut decide = |_: Value, _: bool| {
-                assert!(ending.is_none(), "classifier asked after {ending:?}: {text}");
-                Ok(json!({"route":"chat", "reply":"answer", "task":""}))
+            let mut decisions = 0;
+            let mut decide = |messages: Value, _: bool| {
+                decisions += 1;
+                assert!(messages.as_array().unwrap().last().unwrap()["content"].as_str().unwrap().contains(text));
+                Ok(if project.is_some() {
+                    json!({"route":"develop", "runtime":"python"})
+                } else {
+                    json!({"route":"chat", "reply":"answer"})
+                })
             };
             let route = chat_agent::route_request(&mut body, false, Some(&json!(history)), Some(&mut decide),
                 &mut env.routes.borrow_mut(), Some(&routes_file), &mut Offline).unwrap().unwrap();
             assert_eq!(route["route"], if project.is_some() { "develop" } else { "chat" }, "{text}");
-            if ending.is_some() && project == Some(0) && i == 1 {
-                assert_eq!(route["source"], "rule", "{text}");
-            }
+            assert_eq!(decisions, 1, "{text}");
+            assert_eq!(route["source"], "model", "{text}");
             env.turn.borrow_mut().clear();
             let handled = Rt::new(&env).dispatch(&obj_ref("loop"), &obj_ref("writer"), &body, &headers, &obj_ref("trace")).unwrap();
             assert_eq!(handled, project.is_some(), "{text}");
@@ -2944,6 +2960,37 @@ fn edit_after_stop_before_job_start_keeps_only_completed_briefs() {
         }
         std::fs::remove_dir_all(root).unwrap();
     }
+}
+
+#[test]
+fn existing_writer_turn_enters_normal_admission_with_its_selected_local_model() {
+    let dir = std::fs::canonicalize(scratch("writer-project-admission")).unwrap().to_string_lossy().into_owned();
+    let env = ChatFollowupEnv { projects: Some(dir.clone()), strict_cloud_fixture: true, defer_worker: true, ..Default::default() };
+    let mut body = cloud_admission::routed_body("Build my requested Python program.", "chat", "m");
+    let model = json!("qwen3.5:9b");
+    body["model"] = model.clone();
+    body.as_object_mut().unwrap().remove(crate::cloud_projects::JOB_KEY);
+    let headers = json!({"authorization":"Bearer t","x-earendel-window":WINDOW});
+    env.chats.replace(json!({"chat":{"models":[model],"history":{"messages":{"u":body["user_message"],"m":{
+        "id":"m","parentId":"u","role":"assistant","content":"","done":true,"output":[]}}}}}));
+    let rt = Rt::new(&env);
+    env.turn.borrow_mut().extend(json!({"workspace_handoff":true,"message_id":"m","chat_id":"chat","auth":{"authorization":"Bearer t"},
+        "window_id":WINDOW,"stopped_event":obj_ref("stopped"),"file_contract":{"suffix":".txt"}}).as_object().unwrap().clone());
+    let apply = |headers: &Value| rt.adopt_file_turn(&obj_ref("loop"), &obj_ref("writer"), &body, headers,
+        &obj_ref("trace"), &obj_ref("turn")).unwrap();
+    let mut other = headers.clone(); other["authorization"] = json!("Bearer someone-else");
+    assert!(!apply(&other));
+    assert!(apply(&headers));
+    let replies = env.project_test_replies.borrow();
+    assert_eq!(replies.last().unwrap()[0], json!(200), "{replies:?}");
+    drop(replies);
+    assert_eq!(env.turn.borrow()["developer_job_model"],model);
+    assert_eq!(env.chats.borrow()["chat"]["history"]["messages"]["m"]["model"],model);
+    assert_eq!(env.turn.borrow()["task"],obj_ref("queued-job"));
+    assert!(env.project_hold_requests.borrow().is_empty());
+    assert!(!apply(&headers));
+    assert_eq!(env.project_test_replies.borrow().len(),1);
+    std::fs::remove_dir_all(dir).unwrap();
 }
 
 #[test]

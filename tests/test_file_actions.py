@@ -181,28 +181,88 @@ class FileTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(kept, answer)
         self.assertIs(await Filter().request(processed, __metadata__=metadata), processed)
 
-    @patch.dict(sys.modules, {'fpdf': None})  # the plain PDF writer, whose text is readable in its bytes
-    async def test_concurrent_and_changed_retry_produce_one_artifact(self):
-        stores, events = [], []
-        async def store(name, data, user):
-            stores.append(data)
+    async def test_single_file_contract_retries_only_the_confirmed_write(self):
+        meta = {'chat_id': 'chat', 'message_id': 'reply'}
+        req = body('Create a text file named first.txt.')
+        await Filter().inlet(req, __metadata__=meta)
+        self.assertEqual(meta['earendel_file_contract']['operation'], 'write_file')
+        writes, events = [], []
+        async def store(name, payload, user):
+            writes.append((name, payload))
             await asyncio.sleep(.01)
-            return 'one'
+            return 'first-id'
         async def emit(event):
             events.append(event)
-        kw = {'__user__': {'id': 'user'}, '__metadata__': {'message_id': 'reply', 'earendel_file_contract': True},
-              '__event_emitter__': emit}
-        with patch.object(writer, 'store', store):
-            a, b = await asyncio.gather(writer.Tools().write_file('a.pdf', PROCEDURE, **kw),
-                                        writer.Tools().write_file('b.pdf', PROCEDURE + ' Retry', **kw))
-            c = await writer.Tools().write_file('c.pdf', 'Retry', **kw)
-        self.assertEqual(a, b)
-        self.assertEqual(a, c)
-        self.assertEqual(len(stores), 1)
+        async def call(name, text):
+            return json.loads(await writer.Tools().write_file(
+                name, text, __user__={'id': 'user'}, __metadata__=meta, __event_emitter__=emit))
+        with patch.object(writer, 'store', store), patch.object(writer, 'earlier_file', AsyncMock(return_value=None)):
+            first, same, other = await asyncio.gather(call('first.txt', 'first'), call('first.txt', 'first'), call('second.txt', 'second'))
+            changed = await call('first.txt', 'changed')
+            renamed = await call('renamed.txt', 'first')
+            retry = await call('first.txt', 'first')
+        self.assertEqual(first, same)
+        self.assertEqual(first, retry)
+        self.assertEqual(writes, [('first.txt', b'first')])
         self.assertEqual(len(events), 1)
-        receipt = json.loads(a)
-        self.assertEqual(receipt['sha256'], hashlib.sha256(stores[0]).hexdigest())
-        self.assertIn(b'200 ml', stores[0])
+        self.assertEqual(first['sha256'], hashlib.sha256(writes[0][1]).hexdigest())
+        for conflict in [other, changed, renamed]:
+            self.assertIs(conflict['ok'], False)
+            self.assertEqual(conflict['refused'], 'file_conflict')
+            self.assertNotIn('file', conflict)
+            self.assertEqual(conflict['confirmed'], {'file': first['file'], 'sha256': first['sha256']})
+
+    async def test_writer_handoff_only_after_explicit_model_call_for_this_local_file_turn(self):
+        tool = writer.Tools()
+        meta = {'chat_id': 'c', 'message_id': 'm', 'earendel_file_route': True,
+                'earendel_file_contract': {'operation':'write_file','suffix':'.txt'}}
+        saved = {'type':'function','function':{'name':'continue_in_workspace','parameters':{'type':'object','properties':{}}}}
+        whole = [{'type':'function','function':{'name':'write_file'}}, saved]
+        meta['tools'] = {s['function']['name']:{'tool_id':'write_file','spec':s['function']} for s in whole}
+        request = {'tools': whole, 'model':'qwen3.6:35b-coding'}
+        meta['earendel_developer'] = False
+        await Filter().request(request, __metadata__=meta)
+        self.assertEqual([x['function']['name'] for x in request['tools']], ['write_file'])
+        self.assertFalse(json.loads(await tool.continue_in_workspace(__metadata__=meta))['ok'])
+        failed = json.loads(await tool.write_file('example.zip','data',__user__={'id':'u'},__metadata__=meta))
+        self.assertEqual(failed['refused'], 'format')
+        chat_request = {'tools': whole, 'model': request['model']}
+        await Filter().request(chat_request, __metadata__={**meta, 'earendel_file_route': False})
+        self.assertEqual([x['function']['name'] for x in chat_request['tools']], ['write_file'])
+        await Filter().request(request, __metadata__=meta)
+        self.assertEqual(request['tools'], whole)
+        self.assertFalse(json.loads(await tool.continue_in_workspace(__metadata__={**meta,'message_id':'another'}))['ok'])
+        receipt = json.loads(await tool.continue_in_workspace(__metadata__=meta))
+        self.assertEqual(receipt, {'ok':True,'operation':'continue_in_workspace','previous_refusal':'format','chat_id':'c','message_id':'m'})
+        await Filter().request(request, __metadata__=meta)
+        self.assertNotIn('tools', request)
+        cloud = {'tools':whole,'model':'cloud/provider/chosen'}
+        await Filter().request(cloud, __metadata__=meta)
+        self.assertEqual([x['function']['name'] for x in cloud['tools']],['write_file'])
+
+    async def test_identical_document_retries_reuse_the_bytes_actually_rendered(self):
+        meta = {'chat_id': 'chat', 'message_id': 'reply'}
+        await Filter().inlet(body(), __metadata__=meta)
+        self.assertEqual(meta['earendel_file_contract']['suffix'], '.pdf')
+        store = AsyncMock(return_value='confirmed')
+        with patch.object(writer, 'prepare', side_effect=[('guide.pdf', b'first render'), AssertionError('rendered twice')]), \
+                patch.object(writer, 'earlier_file', AsyncMock(return_value=None)), patch.object(writer, 'store', store):
+            async def write():
+                return await writer.Tools().write_file('guide.pdf', PROCEDURE, __user__={'id': 'user'}, __metadata__=meta)
+            first, retry = await write(), await write()
+        self.assertEqual(first, retry)
+        self.assertEqual(json.loads(retry)['sha256'], hashlib.sha256(b'first render').hexdigest())
+        store.assert_awaited_once_with('guide.pdf', b'first render', {'id': 'user'})
+
+    async def test_uncontracted_distinct_writes_keep_their_own_receipts(self):
+        meta = {'chat_id': 'chat', 'message_id': 'reply', 'earendel_file_contract': None}
+        store = AsyncMock(side_effect=['one', 'two'])
+        with patch.object(writer, 'earlier_file', AsyncMock(return_value=None)), patch.object(writer, 'store', store):
+            for name, file_id in [('one.py', 'one'), ('two.py', 'two')]:
+                receipt = json.loads(await writer.Tools().write_file(name, name, __user__={'id': 'user'}, __metadata__=meta))
+                self.assertEqual((receipt['file']['name'], receipt['file']['id']), (name, file_id))
+                self.assertEqual(receipt['sha256'], hashlib.sha256(name.encode()).hexdigest())
+        self.assertEqual(store.await_count, 2)
 
     async def test_failed_store_and_cancel_can_retry(self):
         kw = {'__user__': {'id': 'user'}, '__metadata__': {'message_id': 'reply'}}
@@ -232,7 +292,9 @@ class FileTests(unittest.IsolatedAsyncioTestCase):
         with patch.object(writer, 'store', store) as storage:
             with self.assertRaises(OSError):
                 await writer.Tools().write_file('a.pdf', PROCEDURE, __event_emitter__=emit, **kw)
-            result = json.loads(await writer.Tools().write_file('retry.pdf', PROCEDURE, **kw))
+            refusal = json.loads(await writer.Tools().write_file('retry.pdf', PROCEDURE, **kw))
+            self.assertEqual(refusal['refused'], 'file_conflict')
+            result = json.loads(await writer.Tools().write_file('a.pdf', PROCEDURE, **kw))
         self.assertEqual(result['file']['id'], 'existing')
         self.assertEqual(result['file']['name'], 'a.pdf')
 

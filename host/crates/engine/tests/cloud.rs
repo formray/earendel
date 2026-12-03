@@ -1188,6 +1188,10 @@ fn chatgpt_usage_limit_falls_back_locally_and_points_to_chatgpt_usage_settings()
     connect(&w, &fake);
     assert!(listed(&w, "cloud/chatgpt/gpt-test"));
     *fake.responses.lock().unwrap() = Some(Reply::Status(429, json!({"error": {"code": "subscription_sharing_usage_limit_exceeded", "message": "limit"}}), vec![("x-request-id".into(), "req_lim".into())]));
+    let mut classification = chat("cloud/chatgpt/gpt-test");
+    classification["options"] = json!({"earendel_internal":true,"earendel_selected_router":true});
+    assert_eq!(from_earendel(&w, "/api/chat", classification).0, 409);
+    assert!(!w.router.lock().unwrap().iter().any(|r| r.path == "/v1/chat/completions"));
     let text = text_of(&lines(&from_earendel(&w, "/api/chat", chat("cloud/chatgpt/gpt-test")).1));
     assert!(text.contains("Locale") && text.contains("chatgpt.com/settings/usage"), "{text}");
     assert!(cloud_status(&w)["chatgpt"]["limit_reached_at"].is_u64());

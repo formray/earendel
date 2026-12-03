@@ -521,6 +521,53 @@ fn unsupported() -> &'static Re {
                   r"(?:\b(?:golang|java|kotlin|swift|ruby|php)\b|\bc(?:\+\+|#))\s+(?:program\w*|app\w*|script|tool|cli|library|server|game|project)\b"), I)
 }
 
+/// The object of an explicit construction request is a source project. Its sample input,
+/// report format and README are requirements of that project, not separate chat deliverables.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ProjectDelivery { Sources, Zip }
+
+fn source_project_delivery(request: &str) -> Option<ProjectDelivery> {
+    let intent = normalize_developer_intent(&py::s(after_follow(request)));
+    let request = implementation_clause(&intent);
+    if request.ends_with('?') && !pyre!(r"^(?:puoi|potresti|can you|could you)\b", I).is_match(request) {
+        return None;
+    }
+    let object = pyre!(concat!(
+        r"^(?:(?:please|per favore|puoi|potresti|can you|could you)\s+)*",
+        r"(?:build|create|make|write|implement|develop|scaffold|generate|prepare|crea(?:mi)?|scrivi(?:mi)?|prepara(?:mi)?|realizza(?:mi)?|costruisci(?:mi)?|implementa|sviluppa)\s+",
+        r"(?:(?:e|and)\s+(?:consegna(?:mi)?|invia(?:mi)?|deliver|send|return)\s+)?",
+        r"(?:(?:a|an|the|un|uno|una|lo|il)\s+)?",
+        r"(?:(?P<archive>zip(?:\s+archive)?|archivio\s+zip)\s+(?:di|del|of|containing)\s+(?:(?:un|uno|a|an|the)\s+)?)?",
+        r"(?:(?:nuovo|piccolo|semplice|new|small|simple|tiny|complete|multi[- ]?file)\s+)*",
+        r"(?:(?!existing\b|current\b|this\b|that\b|my\b|nostro\b|mio\b|tuo\b)[\w.+#-]+\s+)?",
+        r"(?P<noun>project|progetto|workspace|crate|package|pacchetto|program|programma|app|cli|tool|utility)\b",
+        r"(?!\s+(?:esistente|attuale|proposal|plan|brief|description|report|documentation)\b)"
+    ), I).match_(request)?;
+    let multiple_sources = pyre!(r"\b(?:multi[- ]?file|modules|moduli|crates|source files|sorgenti)\b", I).is_search(request);
+    let zip_output = pyre!(concat!(
+        r"(?:^|[.;,!?:]\s*|\b(?:and|e|poi|then)\s+)(?:please\s+)?",
+        r"(?:return|deliver|send|attach|provide|consegna(?:mi)?|invia(?:mi)?|allega(?:mi)?|restituisci(?:mi)?)\s+",
+        r"(?:(?:it|everything|all sources|the (?:project|sources|source code)|il progetto|i sorgenti|tutto)\s+)?",
+        r"(?:(?:as|in|come|in formato)\s+)?(?:(?:a|an|one|the|un|uno|lo|il)\s+)?",
+        r"(?:zip\b|archivio zip\b|[\w-]+\.zip\b)"
+    ), I).is_search(request);
+    let archive = object.name("archive").is_some() || zip_output;
+    let project_noun = matches!(object.name("noun")?.to_ascii_lowercase().as_str(),
+                                "project" | "progetto" | "workspace" | "crate" | "package" | "pacchetto");
+    if !project_noun && !multiple_sources && !archive { return None; }
+    // A project can be non-technical. Only route it directly with positive software evidence.
+    let software = pyre!(r"\b(?:cargo|crate|cli|unittest|unit tests?|test suite|source code|codice sorgente|readme)\b", I);
+    let first_clause = request.split(['.', ';', ':', '\n']).next().unwrap_or("");
+    if !(multiple_sources || software.is_search(request) || names_runtime(first_clause)) { return None; }
+    Some(if archive { ProjectDelivery::Zip } else { ProjectDelivery::Sources })
+}
+
+pub fn source_project_request(request: &str) -> bool { source_project_delivery(request).is_some() }
+
+/// An explicitly requested source-project ZIP. A mention of an archive the program reads
+/// or generates, and a request to reattach a saved ZIP, do not establish this contract.
+pub fn project_archive_request(request: &str) -> bool { source_project_delivery(request) == Some(ProjectDelivery::Zip) }
+
 /// An explicit request to create one script or source file. Match the object being created:
 /// reading one input file, or asking for a document file, says nothing about the project scope.
 pub fn single_source_request(request: &str) -> bool {
@@ -839,7 +886,7 @@ pub fn asks_for_data_file(request: &str) -> bool {
     let rest = &intent[verb.end()..];
     let clause = pyre!(r"[,;:!?]|\.(?!\w)|\b(?:with|that|which|for|from|of|about|on|con|che|per|di|da|su|sul|sulla)\b", I);
     let head = clause.search(rest).map_or(rest, |cut| &rest[..cut.start()]);
-    made.is_search(head) && !interface.is_search(head)
+    made.is_search(head) && !interface.is_search(head) && !source_project_request(request)
 }
 
 /// The text file kind a request names in what is made (live test 2026-11-30, item 32: «Make a Jupyter
@@ -1255,7 +1302,7 @@ pub fn static_file_format(request: &str) -> Option<&'static str> {
     if let Some(path) = named_static_output(original) {
         return static_extension(&path);
     }
-    if executable_target(&text) {
+    if executable_target(&text) || source_project_request(after_follow(request)) {
         return None;
     }
     // The type of the requested artifact is independent of the verb or its conjugation.
@@ -1522,6 +1569,9 @@ pub fn routed_contract(request: &str, route: &Value) -> Value {
         Value::Object(o) => o,
         _ => unreachable!(),
     };
+    if let Some(delivery @ ("auto" | "project_zip")) = get(route, "delivery").as_str() {
+        Field::Delivery.insert(&mut result, py::s(delivery));
+    }
     let runtime = get(route, "runtime").as_str().filter(|r| known_runtime(r));
     // A single named implementation takes precedence over a routing guess.
     let intent = selection_str(request);
@@ -1880,6 +1930,16 @@ mod tests {
 
     /// The English app joins a project's requests with English labels, and requests joined in either
     /// language are read back (2026-11-29: «Richiesta successiva dell’utente» in the English job).
+    #[test]
+    fn archive_selection_follows_the_routed_delivery_through_the_wire() {
+        let request = "Reúne los módulos que acabas de elaborar en un único descargable.";
+        for (delivery, expected) in [("project_zip", true), ("auto", false)] {
+            let contract = routed_contract(request, &json!({"route":"develop", "runtime":"rust","delivery":delivery}));
+            assert_eq!(contract["delivery"], delivery);
+            assert_eq!(crate::developer_contract::requests_project_archive(&contract), expected);
+        }
+    }
+
     #[test]
     fn follow_up_labels_are_english_in_the_english_app_and_read_in_both() {
         earendel_i18n::FORCED.with(|f| f.set(Some(true)));

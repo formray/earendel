@@ -292,7 +292,7 @@ def fits_whole(content, model=None, count=1):
     return len(content) <= share and estimate_text(content) <= share
 
 
-async def choose_file_context(body, lookup=None, question=None, tables=None, user=None, deferred_sizes=None):
+async def choose_file_context(body, lookup=None, question=None, tables=None, user=None, deferred_sizes=None, readers=None):
     """Each attached file as the answer should read it: {'reading': still being indexed, answered from
     its first pages; 'partial': a question about the whole document answered from its pieces}. The
     figures of each attached table (earendel_tabular.figures) are added to `tables` when given."""
@@ -312,6 +312,17 @@ async def choose_file_context(body, lookup=None, question=None, tables=None, use
     share = prompt_budget(model) // (2 * count)
     for file_id, positions in attachments.items():
         record = await lookup(file_id) if file_id else None
+        if readers is not None and file_id:
+            # Keep only capability names from this already authorized lookup, never file contents.
+            first_group, first_index = positions[0]
+            name = first_group[first_index].get("name") or (record or {}).get("name") or ""
+            methods = []
+            csv_source = name.lower().endswith(TABLE_SUFFIXES) and (record or {}).get("path")
+            if record and (record.get("content") or record.get("original") or csv_source):
+                methods.append("search_document")
+            if record and earendel_tabular is not None and earendel_tabular.is_table_name(name):
+                methods.append("query_table")
+            readers[file_id] = methods
         cards = {}
         for group, index in positions:
             item = group[index]
@@ -1175,6 +1186,56 @@ def developer_verdict(body, metadata):
     return bool(developer_request(body))
 
 
+def offer_workspace_recovery(body, metadata):
+    """Expose the recovery call only on the provider request that follows a real refusal."""
+    resolved = metadata.get("tools") or {}
+    method = resolved.get("continue_in_workspace") if isinstance(resolved, dict) else None
+    if not isinstance(method, dict) or method.get("tool_id") != "write_file" or not isinstance(body.get("tools"), list):
+        return
+    contract = metadata.get("earendel_file_contract")
+    eligible = bool(metadata.get("earendel_file_route") is True and body.get("model") in LOCAL_MODELS
+                    and isinstance(contract, dict) and not contract.get("skill_id")
+                    and metadata.get("chat_id") and metadata.get("message_id"))
+    metadata["earendel_workspace_eligible"] = eligible
+    if eligible and metadata.get("earendel_workspace_requested") is True:
+        for key in ("tools", "tool_choice", "functions", "function_call"):
+            body.pop(key, None)
+        return
+    body["tools"] = [t for t in body["tools"] if not isinstance(t, dict) or (t.get("function") or {}).get("name") != "continue_in_workspace"]
+    failed = metadata.get("earendel_writer_failure") or {}
+    if (eligible and failed.get("refused") in ("format", "file_conflict") and failed.get("chat_id") == metadata["chat_id"]
+            and failed.get("message_id") == metadata["message_id"] and isinstance(method.get("spec"), dict)):
+        body["tools"].append({"type": "function", "function": method["spec"]})
+
+
+def filter_attachment_tools(body, metadata):
+    """Offer the writer's readers only for files attached to the resolved Open WebUI call."""
+    resolved = metadata.get("tools")
+    if not isinstance(resolved, dict) or not isinstance(body.get("tools"), list):
+        return
+    readers = {"search_document", "query_table"}
+    unavailable = set(readers)
+    known = metadata.get("earendel_file_readers", {})
+    for item in metadata.get("files") or []:
+        if not isinstance(item, dict):
+            continue
+        if item.get("type") == "text":
+            file_id = item.get(FILE_ID_KEY)
+        elif item.get("type", "file") == "file":
+            file_id = item.get("id") or item.get("url")
+        else:
+            continue
+        if isinstance(file_id, str) and file_id and not file_id.startswith(("https://", "http://", "data:")):
+            # Open WebUI may attach additional files after inlet. Their tools check access at use.
+            unavailable.difference_update(known.get(file_id, readers))
+
+    def keep(tool):
+        action = (tool.get("function") or {}).get("name") if isinstance(tool, dict) else None
+        return action not in unavailable or (resolved.get(action) or {}).get("tool_id") != "write_file"
+
+    body["tools"] = [tool for tool in body["tools"] if keep(tool)]
+
+
 class Filter:
     async def request(self, body, __metadata__=None):
         """Narrow the resolved native schema after Open WebUI loads tools.
@@ -1191,6 +1252,8 @@ class Filter:
             body['tools'] = [tool for tool in body['tools'] if not memory_tool(tool)]
         if developer_verdict(body, metadata):
             raise ValueError(say(DEVELOPER_HOST_REQUIRED))
+        offer_workspace_recovery(body, metadata)
+        filter_attachment_tools(body, metadata)
         contract = metadata.get('earendel_file_contract')
         if not isinstance(contract, dict) or not contract.get('skill_id'):
             return body
@@ -1266,6 +1329,11 @@ class Filter:
         if isinstance(__metadata__, dict):
             __metadata__.pop('earendel_skill_request', None)
             __metadata__.pop('earendel_frontend_written', None)
+            __metadata__.pop('earendel_writer_failure', None)
+            __metadata__.pop('earendel_workspace_eligible', None)
+            __metadata__.pop('earendel_workspace_requested', None)
+            route = body.get('earendel_route')
+            __metadata__['earendel_file_route'] = isinstance(route, dict) and route.get('route') == 'file'
             # Decided here, on the body as the host sent it: the later hooks see Open WebUI's rewrite
             # (the attached text wrapped around the question), where the keyword rules can read a
             # document that describes a program as a project (audit 2026-11-29: a whole answer erased).
@@ -1298,7 +1366,11 @@ class Filter:
         question = next((_text_of(m.get("content")) for m in reversed(messages) if isinstance(m, dict) and m.get("role") == "user"), "")
         tables = []
         deferred_sizes = {}
-        found = await choose_file_context(body, question=question, tables=tables, user=__user__, deferred_sizes=deferred_sizes)
+        readers = {}
+        found = await choose_file_context(body, question=question, tables=tables, user=__user__,
+                                          deferred_sizes=deferred_sizes, readers=readers)
+        if isinstance(__metadata__, dict):
+            __metadata__["earendel_file_readers"] = readers
         arc_system(body, user=(__user__ or {}).get("id") if isinstance(__user__, dict) else None, model_record=__model__)
         remind_personality(body)
         if not (contract and contract.get('skill_id')):

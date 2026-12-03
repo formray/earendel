@@ -163,13 +163,14 @@ class EndToEnd(unittest.TestCase):
 
     # -- the assertions ---------------------------------------------------------------------------
 
-    def test_every_question_on_an_attached_table_is_the_chat_never_a_command_or_a_job(self):
+    def test_model_choices_on_tables_reach_the_requested_handler(self):
         for name, questions in QUESTIONS.items():
             self.assertIn(name, self.fixtures)
             for i, question in enumerate(questions):
-                for classifier in ('run_command', 'start_project'):
+                for classifier, route in [('reply', 'chat'), ('run_command', 'command'), ('start_project', 'develop')]:
                     answer = self.route(self.request(name, question, follow_up=i > 0), classifier)
-                    self.assertEqual(answer['route']['route'], 'chat', f'{name}: {question} ({classifier}) -> {answer}')
+                    self.assertEqual(answer['classifier_asked'], 1)
+                    self.assertEqual(answer['route']['route'], route, f'{name}: {question} ({classifier}) -> {answer}')
 
     def test_the_model_request_carries_the_card_and_no_rows(self):
         for name, f in self.fixtures.items():

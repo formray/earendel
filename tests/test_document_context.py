@@ -7,6 +7,8 @@ Live final27m: a 121 KB text with planted facts must reach the model whole (WHOL
 that it is searched and the answer says so; an attached file is never answered with «allegalo»."""
 import asyncio
 from pathlib import Path
+from copy import deepcopy
+from unittest.mock import patch
 import sys
 import unittest
 
@@ -31,6 +33,37 @@ def lookup_of(records):
 class DocumentContext(unittest.TestCase):
     def choose(self, body, records, question="Chi firma la relazione?"):
         return asyncio.run(cb.choose_file_context(body, lookup_of(records), question))
+
+    def test_resolved_writer_readers_follow_the_files_passed_to_the_tool(self):
+        names = ["write_file", "search_document", "query_table", "other_search"]
+        resolved = {name: {"tool_id": "write_file" if name != "other_search" else "plugin"}
+                    for name in names}
+
+        def offered(files, records, owners=resolved):
+            # Open WebUI forwards the retained files from earlier turns even when the new
+            # user message contains no files. After inlet it moves that list into metadata.
+            metadata = {"tools": owners, "chat_id": "c", "message_id": "m"}
+            body = {"files": deepcopy(files), "messages": [{"role": "user", "content": "Ciao."}]}
+            async def run():
+                with patch.object(cb, "file_record", lookup_of(records)), patch.dict("os.environ", {"EARENDEL_AGENT_OFF": "1"}):
+                    await cb.Filter().inlet(body, __metadata__=metadata)
+                metadata["files"] = body.pop("files")
+                body["tools"] = [{"type": "function", "function": {"name": n}} for n in names]
+                await cb.Filter().request(body, __metadata__=metadata)
+                return [t["function"]["name"] for t in body["tools"]]
+            return asyncio.run(run())
+
+        write_only = ["write_file", "other_search"]
+        self.assertEqual(offered([], {}), write_only)
+        self.assertEqual(offered([{"type": "text", "content": "inline only"}], {}), write_only)
+        previous = [{"type": "file", "id": "previous", "name": "report.txt"}]
+        self.assertEqual(offered(previous, {}), write_only)
+        self.assertEqual(offered(previous, {"previous": {"content": "Meeting notes"}}),
+                         ["write_file", "search_document", "other_search"])
+        table = [{"type": "file", "id": "table", "name": "costs.csv"}]
+        self.assertEqual(offered(table, {"table": {"content": "a,b", "original": "a,b", "path": "/test/costs.csv"}}), names)
+        external = {**resolved, "search_document": {"tool_id": "elsewhere"}}
+        self.assertEqual(offered([], {}, external), ["write_file", "search_document", "other_search"])
 
     def test_repeated_attachment_references_share_one_authorized_lookup_per_request(self):
         calls = []

@@ -637,6 +637,9 @@ impl<'e> Rt<'e> {
             let task = self.env.create_task(&runner, args, runner_kwargs)?;
             self.set(turn, "task", task.clone())?;
             self.env.on_done_finish_owned(&task, vec![lp.clone(), turn.clone(), record_value, identity, chat_id, message_id.clone()])?;
+            if py::truthy(&self.get(turn, "workspace_handoff")?) {
+                self.set(turn, "workspace_adopted", json!(true))?;
+            }
             Ok(())
         };
         if let Err(error) = register() {

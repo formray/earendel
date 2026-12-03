@@ -774,6 +774,7 @@ impl<'e> Rt<'e> {
         // The job's own mode when it says it: a run-only contract on an empty project made files.
         let run_only = py::dget(&contract, Field::RunOnly.name())? == json!(true) && self.dict_get_default(&result_ref, "run_only", json!(true))? != json!(false);
         let request = py::str_of(&py::dget(&contract, Field::Request.name())?);
+        let archive_requested = !run_only && earendel_core::developer_contract::requests_project_archive(&contract);
         let brief = self.attr_or_none(&job, "brief")?;
         let live = self.get(turn, "developer_live")?;
         if py::truthy(&brief) && !live.is_null() {
@@ -796,16 +797,21 @@ impl<'e> Rt<'e> {
             let root = std::path::PathBuf::from(self.str(&root)?);
             let started = py::number(&self.dict_get_default(turn, "started_at", pycompat::json::float(monotonic()))?).unwrap_or_else(|_| monotonic());
             let since = std::time::SystemTime::now() - std::time::Duration::from_secs_f64((monotonic() - started).max(0.0));
-            (made, facts) = self.hand_over_media(lp, turn, &root, since, &request)?;
+            (made, facts) = self.hand_over_media(lp, turn, &root, since, &request, self.get(&result_ref, "project_archive")?.as_str())?;
             if !run_only {
                 let (documents, described) = self.hand_over_named(lp, turn, &root, &super::answer::named_documents(&files, &request))?;
                 made.extend(documents);
                 facts.extend(described);
             }
-            if made.is_empty() && !run_only {
+            if made.is_empty() && !run_only && !archive_requested {
                 if let Some(path) = super::answer::single_source(&files) {
                     single = self.hand_over_named(lp, turn, &root, &[path])?.0;
                 }
+            }
+        }
+        if archive_requested {
+            if let Some(name) = card["name"].as_str() {
+                facts.push(name.to_owned());
             }
         }
         let mut more_facts = vec![self.migration_notice(turn)?];
@@ -820,7 +826,7 @@ impl<'e> Rt<'e> {
             py::str_of(&self.get(turn, "developer_cloud_note")?),
         ];
         let summary = self.get(&result_ref, "finish_summary")?;
-        let file_asked = !made.is_empty() && super::answer::file_asked(&request);
+        let file_asked = !archive_requested && !made.is_empty() && super::answer::file_asked(&request);
         let parts = if run_only {
             // A run-only answer is Arc's own: the host's headline and the answer, as they were.
             let mut result = vec![super::run_only_text(&acceptance, &summary)];
@@ -861,7 +867,11 @@ impl<'e> Rt<'e> {
                             s(&self.with_details(turn, &parts.result, &parts.facts, &parts.details)?)];
             // A run-only answer carries no archive in the chat; the receipt keeps it (replays, Artefatti).
             // The files made are the result; the ZIP is a chip only when nothing else is (a project).
-            let files = super::message_files(&made, file_asked, &single, &card, run_only);
+            let files = if archive_requested {
+                super::project_files(&card, &made)
+            } else {
+                super::message_files(&made, file_asked, &single, &card, run_only)
+            };
             self.declare(lp, args, vec![("files", files), ("guard", turn.clone()), ("file_event", json!(true))])
         })?;
         self.cancelled_check(turn)?;
@@ -1023,6 +1033,27 @@ impl<'e> Rt<'e> {
 
     /// `_dispatch(loop, writer, body, headers, trace, claimed)`: False for ordinary chat; fail
     /// closed before developer host effects.
+    pub fn adopt_file_turn(&self, lp: &Value, writer: &Value, body: &Value, headers: &Value, trace: &Value, turn: &Value) -> R<bool> {
+        let lock = self.module_value("ADMISSION");
+        self.env.acquire(&lock)?;
+        let result = (|| {
+            self.cancelled_check(turn)?;
+            let id = self.message_id_of(body)?;
+            let current = self.env.get(&self.attr_ref(lp, "ACTIVE")?, &id, true)?;
+            if !self.env.same(&current, turn) || !py::truthy(&self.get(turn, "workspace_handoff")?)
+                || py::truthy(&self.get(turn, "developer_contract")?) || py::truthy(&self.get(turn, "developer_response")?)
+                || !py::eq(&self.get(turn, "chat_id")?, &body["chat_id"])
+                || !py::eq(&self.get(turn, "auth")?, &self.sync(lp, Some("auth_from"), vec![headers.clone()])?)
+                || !py::eq(&self.get(turn, "window_id")?, &self.window_of(lp, headers)?) {
+                return Ok(false);
+            }
+            // The chat's explicitly selected local model owns the new job too.
+            self.set(turn, "developer_job_model", body["model"].clone())?;
+            self.dispatch_inner(lp, writer, body, headers, trace, turn)
+        })();
+        finally(result, self.env.release(&lock))
+    }
+
     pub fn dispatch_inner(&self, lp: &Value, writer: &Value, body: &Value, headers: &Value, trace: &Value, claimed: &Value) -> R<bool> {
         if let Some(g) = self.global("_dispatch") {
             let args = vec![lp.clone(), writer.clone(), body.clone(), headers.clone(), trace.clone()];

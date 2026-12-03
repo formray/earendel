@@ -286,22 +286,68 @@ fn output_value(value: &Value) -> Option<Value> {
     }
 }
 
-/// The answer of a write_file call that refused the file's format for good (`{"ok": false, "refused":
-/// "format", "message": …}`, scripts/write_file_tool.py): the person reads it as the answer, not a generic
-/// failure, and no retry is asked (live test 2026-11-30, item 17: «Make an EPUB…» ended «could not create a
-/// verified attachment» without saying what could be made).
-pub fn format_refusal(message: &Value) -> Option<String> {
-    list(get(message, "output")).iter().rev().find_map(|item| {
-        if !item.is_object() || get(item, "type").as_str() != Some("function_call_output") {
-            return None;
+/// A workspace handoff needs the model's explicit tool call after the writer refused.
+pub fn workspace_request(message: &Value, chat: &str, assistant: &str) -> Option<&'static str> {
+    let output = message["output"].as_array()?;
+    let mut calls = std::collections::HashMap::new();
+    let mut refusal = None;
+    for item in output {
+        let Some(id) = item["call_id"].as_str().filter(|s| !s.is_empty()) else { continue };
+        if item["type"] == "function_call" {
+            if let Some(name) = item["name"].as_str() { calls.insert(id, name); }
+            continue;
         }
-        let value = output_value(get(item, "output"))?;
-        (get(&value, "ok") == &Value::Bool(false) && get(&value, "operation").as_str() == Some("write_file")
-            && get(&value, "refused").as_str() == Some("format"))
-            .then(|| get(&value, "message").as_str().map(str::to_string))
-            .flatten()
-            .filter(|m| !m.trim().is_empty())
-    })
+        if item["type"] != "function_call_output" || item["status"] != "completed" { continue; }
+        let Some(name) = calls.remove(id) else { continue };
+        let Some(value) = output_value(&item["output"]) else { continue };
+        if value["operation"] != name { continue; }
+        match name {
+            "write_file" => {
+                refusal = match (value["ok"].as_bool(), value["refused"].as_str()) {
+                    (Some(false), Some("file_conflict")) => Some("file_conflict"),
+                    (Some(false), Some("format")) => Some("format"),
+                    _ => None,
+                };
+            }
+            "continue_in_workspace" if value["ok"] == true && value["chat_id"] == chat
+                && value["message_id"] == assistant && refusal.is_some()
+                && value["previous_refusal"].as_str() == refusal => return refusal,
+            _ => {}
+        }
+    }
+    None
+}
+
+/// A format refusal can be recovered by a subsequent successful write. A conflicting
+/// write is a different file that the single-attachment tool could not deliver.
+pub fn write_refusal(message: &Value) -> Option<String> {
+    let output = list(get(message, "output"));
+    let writers: Vec<&str> = output.iter().filter(|item|
+        get(item, "type") == "function_call" && get(item, "name") == "write_file"
+    ).filter_map(|item| get(item, "call_id").as_str()).collect();
+    let mut refusal = None;
+    for item in output {
+        if get(item, "type") != "function_call_output"
+            || !get(item, "call_id").as_str().is_some_and(|id| writers.contains(&id))
+        {
+            continue;
+        }
+        let Some(value) = output_value(get(item, "output")) else { continue };
+        if get(&value, "operation") != "write_file" { continue; }
+        if get(&value, "ok") == &Value::Bool(true) {
+            if truthy(get(get(&value, "file"), "id")) && truthy(get(&value, "sha256")) {
+                refusal = None;
+            }
+        } else if get(&value, "ok") == &Value::Bool(false) {
+            let Some(text) = get(&value, "message").as_str().filter(|s| !s.trim().is_empty()) else { continue };
+            match get(&value, "refused").as_str() {
+                Some("file_conflict") => return Some(text.to_owned()),
+                Some("format") => refusal = Some(text.to_owned()),
+                _ => {}
+            }
+        }
+    }
+    refusal
 }
 
 /// Only fixed structured writer errors; never persist provider exception text.
@@ -560,6 +606,28 @@ mod tests {
     }
 
     #[test]
+    fn only_a_paired_workspace_decision_after_a_refusal_can_transfer_its_own_turn() {
+        let call = |name, id| json!({"type":"function_call","name":name,"call_id":id});
+        let reply = |id, payload: Value| json!({"type":"function_call_output","call_id":id,"status":"completed","output":payload.to_string()});
+        let denied = reply("w", json!({"ok":false,"operation":"write_file","refused":"file_conflict"}));
+        let decision = reply("p", json!({"ok":true,"operation":"continue_in_workspace","previous_refusal":"file_conflict","chat_id":"c","message_id":"m"}));
+        let steps = vec![call("write_file","w"),denied,call("continue_in_workspace","p"),decision];
+        let saved = |steps: &[Value]| json!({"output":steps});
+        let workspace_requested = |value: &Value, c, m| workspace_request(value, c, m).is_some();
+        assert!(workspace_requested(&saved(&steps), "c", "m"));
+        assert!(!workspace_requested(&saved(&steps), "c", "another"));
+        assert!(!workspace_requested(&saved(&steps[..2]), "c", "m"));
+        assert!(!workspace_requested(&saved(&steps[1..]), "c", "m"));
+        assert!(!workspace_requested(&saved(&steps[2..]), "c", "m"));
+        let mut spoof = steps.clone();
+        spoof[2]["name"] = json!("some_other_tool");
+        assert!(!workspace_requested(&saved(&spoof), "c", "m"));
+        let retry = [steps[0].clone(), steps[1].clone(), call("write_file","retry"),
+            reply("retry",json!({"ok":true,"operation":"write_file"})), steps[2].clone(), steps[3].clone()];
+        assert!(!workspace_requested(&saved(&retry), "c", "m"));
+    }
+
+    #[test]
     fn keyword_and_instruction() {
         let r = Routes::new();
         assert_eq!(requested_file(&user("Crea un file csv con i dati"), &r).unwrap()["suffix"], ".csv");
@@ -593,9 +661,27 @@ mod tests {
             {"type": "function_call", "name": "write_file", "call_id": "c1"},
             {"type": "function_call_output", "call_id": "c1", "status": "completed",
              "output": "{\"ok\": false, \"operation\": \"write_file\", \"refused\": \"format\", \"message\": \"I did not create the file: .sqlite…\"}"}]});
-        assert_eq!(format_refusal(&refused).as_deref(), Some("I did not create the file: .sqlite…"));
+        assert_eq!(write_refusal(&refused).as_deref(), Some("I did not create the file: .sqlite…"));
         let other = json!({"output": [{"type": "function_call_output", "output": "I did not create the file: the complete content is missing."}]});
-        assert_eq!(format_refusal(&other), None);
+        assert_eq!(write_refusal(&other), None);
+    }
+
+    #[test]
+    fn only_a_confirmed_writer_can_recover_a_format_refusal() {
+        let refusal = json!({"operation":"write_file","ok":false,"refused":"format","message":"Unsupported format"});
+        let success = json!({"operation":"write_file","ok":true,"file":{"id":"a"},"sha256":"digest"});
+        let mut message = json!({"output":[
+            {"type":"function_call","name":"write_file","call_id":"writer"},
+            {"type":"function_call_output","call_id":"writer","output":success},
+            {"type":"function_call_output","call_id":"writer","output":refusal},
+            {"type":"function_call","name":"search_document","call_id":"reader"},
+            {"type":"function_call_output","call_id":"reader","output":success}
+        ]});
+        assert_eq!(write_refusal(&message).as_deref(), Some("Unsupported format"));
+        message["output"].as_array_mut().unwrap().push(json!({"type":"function_call_output","call_id":"writer","output":success}));
+        assert_eq!(write_refusal(&message), None);
+        message["output"][2]["output"]["refused"] = json!("file_conflict");
+        assert!(write_refusal(&message).is_some());
     }
 
     #[test]

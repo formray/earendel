@@ -192,10 +192,10 @@ fn common(out: &mut Map<String, Value>, body: &Value, defaults: &Map<String, Val
         other => return Err(format!("invalid format: {other}")),
     }
     sampling(out, body, defaults)?;
-    // Inkling can still reason at «none». Bounded calls allow for this except the compact
-    // classifier, which continues directly in the answer channel.
+    // Inkling can still reason at «none», including in an answer-prefilled schema call.
+    // Reserve its measured allowance for live decisions. Idle schema primers stay short.
     if let (Control::Effort { off_floor, .. }, Some(bound)) = (control, caller_bound(body, defaults)) {
-        if applied.level == thinking::OFF && off_floor > 0 && !compact_route(body) {
+        if applied.level == thinking::OFF && off_floor > 0 && (!compact_route(body) || crate::facade::selected_router(body)) {
             out.insert("max_tokens".into(), json!((bound + i64::from(off_floor)).min(MAX_OUTPUT_TOKENS)));
         }
     }

@@ -1084,6 +1084,24 @@ mod tests {
     }
 
     #[test]
+    fn playlist_preservation_check_reaches_the_developer() {
+        let request = "Reverse a playlist while preserving each track and its annotations.";
+        let check = "Compare the returned playlist with the original tracks and annotations in reverse order.";
+        let proposed = json!({"goal": request, "requirements": [request], "acceptance": [check],
+                              "interfaces": [], "constraints": [], "open_questions": []});
+        let chat = Scripted(std::sync::Mutex::new(vec![proposed, json!({"contradictions":[]})]), std::sync::Mutex::new(vec![]));
+        let tracks = json!([["tracks.txt", "Live take (alternate mix)"]]);
+        let (brief, _) = crate::bridge::block_on(make_brief(
+            &json!("m"), &json!(request), &json!("generic"), &json!(60), &chat, &tracks, None, true,
+        )).unwrap();
+        let calls = chat.1.into_inner().unwrap();
+        assert!(calls[0][0]["content"].as_str().unwrap().contains("compare the result with the original"));
+        assert!(calls[0][1]["content"].as_str().unwrap().contains(request));
+        let actor: Value = serde_json::from_str(&render_for_model(&brief).unwrap()).unwrap();
+        assert_eq!(actor["acceptance"], json!([check]));
+    }
+
+    #[test]
     fn a_compact_brief_is_compared_by_the_actor_when_it_starts_work() {
         let mut plan = brief();
         plan["requirements"] = json!(["Count the matching rows."]);

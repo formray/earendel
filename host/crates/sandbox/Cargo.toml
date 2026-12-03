@@ -7,6 +7,7 @@ publish.workspace = true
 description = "Earendel workspace security boundary: path rules, no-follow file operations, SBPL policies, test-port lease"
 
 [dependencies]
+zip = { version = "=8.6.0", default-features = false, features = ["deflate"] }
 # Programs the host process starts inherit no stray descriptor (earendel-child).
 earendel-child = { path = "../child" }
 earendel-i18n = { path = "../i18n" }

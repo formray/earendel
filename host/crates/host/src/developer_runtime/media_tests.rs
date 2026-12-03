@@ -185,7 +185,7 @@ fn a_chart_the_job_made_reaches_the_chat_as_a_picture_and_a_chip_before_the_arch
     let env = FakeChat { stored: RefCell::new(Vec::new()), refuse: Some("broken.png") };
     let rt = Rt::new(&env);
     let turn = json!({"auth": {"authorization": "Bearer t"}, "deadline": monotonic() + 60.0});
-    let (made, facts) = rt.hand_over_media(&Value::Null, &turn, &root, since, "Make a JPEG chart and a WAV tone").unwrap();
+    let (made, facts) = rt.hand_over_media(&Value::Null, &turn, &root, since, "Make a JPEG chart and a WAV tone", None).unwrap();
 
     let stored: Vec<(String, String, Vec<u8>)> = env.stored.borrow().iter().map(|(_, n, k, d)| (n.clone(), k.clone(), d.clone())).collect();
     assert_eq!(stored, vec![
@@ -202,6 +202,9 @@ fn a_chart_the_job_made_reaches_the_chat_as_a_picture_and_a_chip_before_the_arch
 
     let archive = json!({"type": "file", "id": "z1", "name": "progetto.zip", "size": 3, "content_type": "application/zip"});
     let files = message_files(&made, true, &[], &archive, false);
+    let explicit = project_files(&archive, &made);
+    assert_eq!(explicit[0], archive);
+    assert_eq!(&explicit.as_array().unwrap()[1..], made.as_slice());
     // Founder, 2026-11-30: the files made are the result; the ZIP is linked in the answer's details.
     assert_eq!(files.as_array().unwrap().iter().map(|f| f["name"].as_str().unwrap()).collect::<Vec<_>>(),
                vec!["chart.jpg", "chart.jpg", "tone.wav", "tone.wav"], "the produced files, no ZIP beside them");
@@ -346,7 +349,7 @@ fn media_delivery_attaches_both_named_outputs_before_any_intermediate_clips() {
     let rt = Rt::new(&env);
     let turn = json!({"auth": {"authorization":"Bearer t"}, "deadline":monotonic() + 60.0});
     let request = "Genera semaforo.mp4 con tre secondi di colori e un tono, e tono.wav con il suono. Usa ffmpeg sul Mac e consegnami entrambi i file.";
-    let (made, _) = rt.hand_over_media(&Value::Null, &turn, &root, std::time::UNIX_EPOCH, request).unwrap();
+    let (made, _) = rt.hand_over_media(&Value::Null, &turn, &root, std::time::UNIX_EPOCH, request, None).unwrap();
     let files = message_files(&made, answer::file_asked(request), &[], &json!({"name":"progetto.zip"}), false);
     let entries: Vec<_> = files.as_array().unwrap().iter().map(|f| (f["name"].as_str(), f["type"].as_str())).collect();
     assert_eq!(entries, vec![(Some("semaforo.mp4"), Some("video")), (Some("semaforo.mp4"), Some("file")),
@@ -407,4 +410,20 @@ fn the_primary_file_snapshot_is_uploaded_and_read_back_with_its_own_type() {
         assert_eq!(py::bytes_like(&downloaded).unwrap(), bytes);
     }
     std::fs::remove_dir_all(folder).unwrap();
+}
+
+#[test]
+fn the_declared_project_archive_is_not_uploaded_again_as_a_separate_output() {
+    let root = project("archive-chips");
+    for name in ["bundle.zip", "data.zip"] {
+        std::fs::write(root.join(name), b"PK\x03\x04payload").unwrap();
+    }
+    let env = FakeChat { stored: RefCell::new(Vec::new()), refuse: None };
+    let rt = Rt::new(&env);
+    let turn = json!({"auth":{"authorization":"Bearer t"},"deadline":monotonic() + 60.0});
+    let (made, _) = rt.hand_over_media(&Value::Null, &turn, &root, std::time::UNIX_EPOCH,
+        "Create a ZIP archive.", Some("bundle.zip")).unwrap();
+    assert_eq!(made.len(), 1);
+    assert_eq!(made[0]["name"], "data.zip");
+    std::fs::remove_dir_all(root).unwrap();
 }

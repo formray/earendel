@@ -715,6 +715,9 @@ impl Workspace for RustWs {
     fn package_app(&self) -> JR<()> {
         self.with(|ws| ws.package_app("Progetto")).map(|_| ())
     }
+    fn export_declared_archive(&self, name: &str, digest: &str) -> JR<(Value, bool)> {
+        self.with(|ws| ws.export_project_zip(Some((name, digest)))).map(|(bytes, matched)| (py::bytes_value(&bytes), matched))
+    }
     fn export_zip(&self) -> JR<Value> {
         self.with(|ws| ws.export_zip()).map(|b| py::bytes_value(&b))
     }

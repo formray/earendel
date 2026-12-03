@@ -210,6 +210,7 @@ NO_ENGINE = ("Il motore delle tabelle di Earendel non risponde ora. Non dare cif
              "persona che la tabella non si è potuta interrogare.")
 UNPREPARED = "Non riesco a preparare la tabella: {}. Dillo alla persona con queste parole e non dare cifre."
 NOT_SAVED = "Non ho creato il file: il salvataggio nella chat non è riuscito."
+FILE_CONFLICT = "Questo turno ha già creato {name}. La seconda scrittura non è stata eseguita."
 UNAVAILABLE_FORMAT = ('Non ho creato il file: il formato {} non si può creare qui. Posso crearlo in PDF, Word (.docx), '
                       'Excel (.xlsx), EPUB, CSV, Markdown (.md) o testo (.txt).')
 # Live test 2026-11-30, item 17: Markdown was saved as `the-lantern.epub`, which no reader opens. A binary
@@ -228,6 +229,7 @@ REPLACED_NOTE = ('Il file {name} ha sostituito quello con lo stesso nome già in
                  'metti questo link, che lo apre: [{name}]({link})')
 # What the tools answer the model and the person in the English app (2026-11-29), keyed by the Italian.
 ENGLISH = {
+    FILE_CONFLICT: "This turn already created {name}. The second write was not performed.",
     SINGLE_TOTAL_NOTE: 'The sums in "totals" are exact sums over one matching row: use them as they are.',
     TOTALS_NOTE: 'The sums in "totals" are exact sums over all {} rows found, the ones not shown included: use them as they are.',
     NO_ROWS_NOTE: 'No row found: no total computed, do not give numbers as computed from the file. '
@@ -274,6 +276,20 @@ def say(text):
 
 
 class Tools:
+    async def continue_in_workspace(self, __metadata__=None) -> str:
+        """Prosegui la richiesta originale in un progetto locale se lo strumento per il singolo file non riesce a consegnarla.
+        Scegli questa azione solo se la richiesta richiede strumenti di progetto o più file."""
+        metadata = __metadata__ if isinstance(__metadata__, dict) else {}
+        failed = metadata.get('earendel_writer_failure')
+        chat, message = metadata.get('chat_id'), metadata.get('message_id')
+        if not (metadata.get('earendel_workspace_eligible') is True and chat and message
+                and isinstance(failed, dict) and failed.get('chat_id') == chat and failed.get('message_id') == message
+                and failed.get('refused') in ('file_conflict', 'format')):
+            return json.dumps({'ok': False, 'operation': 'continue_in_workspace', 'refused': 'unavailable'})
+        metadata['earendel_workspace_requested'] = True
+        return json.dumps({'ok': True, 'operation': 'continue_in_workspace', 'previous_refusal': failed['refused'],
+                           'chat_id': chat, 'message_id': message})
+
     async def search_document(
         self,
         text: str,
@@ -418,7 +434,13 @@ class Tools:
         guarded = original_skill is not None or skill is not None or (isinstance(supplied, dict) and 'skill_id' in supplied)
         def denied(reason):
             return json.dumps({'ok': False, 'operation': 'write_file', 'skill_error': reason})
+        def remember_refusal(reason):
+            if metadata.get('earendel_workspace_eligible') is True:
+                metadata['earendel_writer_failure'] = {'chat_id': metadata['chat_id'], 'message_id': metadata['message_id'],
+                                                       'refused': reason}
+
         def completed(result):
+            metadata.pop('earendel_writer_failure', None)
             if guarded and skill['skill_id'] == FRONTEND_ID:
                 metadata['earendel_frontend_written'] = {
                     'chat_id': metadata['chat_id'], 'message_id': metadata['message_id'],
@@ -443,45 +465,60 @@ class Tools:
         # No refusal from the wording of the person's message: the model's call is the request in a
         # generic turn (live 2026-11-29: «scrivermi ora il pdf» was refused three times while the router
         # was unavailable, and the model told the person to ask again). Skill turns stay bound above.
-        try:
-            if guarded and skill['skill_id'] == FRONTEND_ID:
-                name, payload = skill['name'], render_prototype(content, skill)
-            elif path.strip().lower().endswith(".pptx"):
-                picture = await presentation_picture(__files__, __user__, __messages__)
-                name, payload = prepare(path, content, picture=picture)
-            else:
-                name, payload = prepare(path, content)
-        except FormatRefused as error:
-            # Final: no retry makes this format. The host shows this message as the answer (live test
-            # 2026-11-30, item 17: the refusal was replaced by a generic «could not create»).
-            return json.dumps({'ok': False, 'operation': 'write_file', 'refused': 'format', 'message': str(error)},
-                              ensure_ascii=False)
-        except ValueError as error:
-            return denied('invalid_design') if guarded and skill['skill_id'] == FRONTEND_ID else str(error)
         user_id = field(__user__, "id")
         if not user_id:
             return say("Non ho creato il file: manca l'utente della chat.")
-        message_id = ""
-        if isinstance(__metadata__, dict):
-            message_id = str(__metadata__.get("message_id") or __metadata__.get("assistant_message_id") or "")
-        key = file_key(user_id, message_id, name, payload)
-        if message_id and (__metadata__ or {}).get('earendel_file_contract'):
-            key = (user_id, message_id, 'file-action')
+        chat_id = str(metadata.get('chat_id') or '')
+        message_id = str(metadata.get('message_id') or metadata.get('assistant_message_id') or '')
+        picture = None
+        if path.strip().lower().endswith(".pptx"):
+            picture = await presentation_picture(__files__, __user__, __messages__)
+            if isinstance(picture, (str, os.PathLike)):
+                try:
+                    with open(picture, 'rb') as image:
+                        picture = io.BytesIO(image.read())
+                except OSError:
+                    picture = None
+        # Reserve before rendering: office formats may embed a creation time, so an exact retry
+        # must replay the original bytes instead of rendering a new document to compare them.
+        identity = (output_name(path), hashlib.sha256(content.encode(errors="surrogatepass")).digest(),
+                    hashlib.sha256(picture.getbuffer()).digest() if picture is not None else None,
+                    hashlib.sha256(json.dumps(skill, sort_keys=True).encode()).digest() if guarded else None)
+        scope = (user_id, chat_id, message_id)
+        key = (*scope, 'file-action') if message_id and supplied else (*scope, identity)
         state, info = reserve_write(key)
-        if state == "done":
-            if guarded and not matches_skill_receipt(info, skill, payload):
-                return denied('input_mismatch')
-            return completed(info)
-        if state == "wait":
-            result = await info
-            if not result:
+        if state != "own":
+            saved = await info if state == "wait" else info
+            if saved is None:
                 return denied('storage_failed') if guarded else say(NOT_SAVED)
-            if guarded and not matches_skill_receipt(result, skill, payload):
+            confirmed_identity, result = saved
+            if identity == confirmed_identity:
+                return completed(result)
+            if guarded:
                 return denied('input_mismatch')
-            return completed(result)
+            receipt = json.loads(result)
+            remember_refusal('file_conflict')
+            return json.dumps({'ok': False, 'operation': 'write_file', 'refused': 'file_conflict',
+                               'message': say(FILE_CONFLICT).format(name=receipt['file']['name']),
+                               'confirmed': {'file': receipt['file'], 'sha256': receipt['sha256']}}, ensure_ascii=False)
+        try:
+            if guarded and skill['skill_id'] == FRONTEND_ID:
+                name, payload = skill['name'], render_prototype(content, skill)
+            else:
+                name, payload = prepare(path, content, picture=picture)
+        except FormatRefused as error:
+            fail_write(key)
+            remember_refusal('format')
+            return json.dumps({'ok': False, 'operation': 'write_file', 'refused': 'format', 'message': str(error)},
+                              ensure_ascii=False)
+        except ValueError as error:
+            fail_write(key)
+            return denied('invalid_design') if guarded and skill['skill_id'] == FRONTEND_ID else str(error)
+        except BaseException:
+            fail_write(key)
+            raise
         # The same name written again in this chat replaces the file the tool made before (live
         # 2026-11-30: «make the total bold» gave a second invoice.pdf beside the first): one file, the latest.
-        chat_id = str(metadata.get('chat_id') or '')
         try:
             earlier = None if guarded or not chat_id else await earlier_file(chat_id, user_id, name)
             file_id = await replace(earlier, name, payload) if earlier else await store(name, payload, __user__)
@@ -507,24 +544,10 @@ class Tools:
         result = json.dumps({'ok': True, 'operation': 'write_file', 'file': card,
                              'sha256': hashlib.sha256(payload).hexdigest(), **opened,
                              **({'skill_id': skill['skill_id'], 'skill_version': skill['skill_version']} if guarded else {})}, ensure_ascii=False)
-        finish_write(key, result)
+        finish_write(key, (identity, result))
         if __event_emitter__ and not guarded:
             await __event_emitter__({"type": "files", "data": {"files": [card]}})
         return completed(result)
-
-
-def matches_skill_receipt(result, skill, payload):
-    try:
-        receipt = json.loads(result)
-        return (receipt.get('skill_id') == skill['skill_id'] and receipt.get('skill_version') == skill['skill_version']
-                and receipt['file']['name'] == skill['name']
-                and receipt['sha256'] == hashlib.sha256(payload).hexdigest())
-    except (ValueError, KeyError, TypeError):
-        return False
-
-
-def file_key(user_id: str, message_id: str, name: str, payload: bytes) -> tuple:
-    return (user_id, message_id, name, hashlib.sha256(payload).hexdigest())
 
 
 def reserve_write(key):
@@ -539,13 +562,13 @@ def reserve_write(key):
         return "own", None
 
 
-def finish_write(key, file_id):
+def finish_write(key, saved):
     with WRITE_GUARD:
-        WRITTEN[key] = file_id
+        WRITTEN[key] = saved
         waiters = IN_FLIGHT.pop(key, [])
     for future in waiters:
         if not future.done():
-            future.set_result(file_id)
+            future.set_result(saved)
 
 
 def fail_write(key):
@@ -562,8 +585,12 @@ def field(value, key: str) -> str:
     return str(getattr(value, key, "") or "")
 
 
+def output_name(path: str) -> str:
+    return path.strip().replace("\\", "/").split("/")[-1].strip()
+
+
 def prepare(path: str, content: str, picture=None) -> tuple[str, bytes]:
-    name = path.strip().replace("\\", "/").split("/")[-1].strip()
+    name = output_name(path)
     if not name or name in (".", "..") or "\x00" in name or len(name) > 180:
         raise ValueError(say("Non ho creato niente: serve un nome di file, per esempio nota.txt."))
     if len(content) > MAX_CHARS:
@@ -2259,6 +2286,8 @@ def zip_bytes(parts: dict[str, str]) -> bytes:
 # The tools as the model reads them in the English app (Open WebUI builds each tool's description from
 # its docstring when it loads this module), the same parameters in the same order.
 TOOL_DOCS_EN = {
+    'continue_in_workspace': """Continue the original request in a local project when the single-file tool cannot deliver it.
+Choose this only if fulfilling the user's request needs project tools or multiple files.""",
     'search_document': """Search an exact text in the documents attached to the chat and count the occurrences, with the lines found. In a table it also gives the exact sums of the numeric columns of the lines found. Always use it to count, list every time something appears or add up data from an attached document: answer from the result, do not count by eye.
 :param text: The text to search for, for example the name of a company or a person; in a table, a column's name takes all the rows
 :param also: Optional: a second text that must be on the same line, for example a year such as 2016

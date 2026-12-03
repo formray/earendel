@@ -153,6 +153,8 @@ struct Writer {
     /// The tool call running now, for the commands it starts.
     current: Option<String>,
     streams: u64,
+    // None marks an archive already present on first observation. It is never a job output.
+    archives: BTreeMap<String, Option<String>>,
 }
 
 /// One open job journal.
@@ -186,7 +188,27 @@ fn line_of(fields: Map<String, Value>) -> String {
     format!("{},\"crc\":\"{crc}\"}}\n", &body[..body.len() - 1])
 }
 
+fn root_zip(name: &str) -> bool {
+    name.chars().all(|c| c.is_alphanumeric() || matches!(c, ' ' | '.' | '_' | '-' | '(' | ')'))
+        && name.to_ascii_lowercase().ends_with(".zip")
+}
+
 impl Journal {
+    /// An archive named by the finish and created by this job, bound to its last observed bytes.
+    pub fn declared_archive(&self, summary: &str) -> Option<(String, String)> {
+        let w = self.lock();
+        let boundary = |c: char| !c.is_alphanumeric() && !matches!(c, '_' | '-' | '/' | '\\');
+        let mut named = w.archives.iter().filter_map(|(name, hash)| {
+            let hash = hash.as_ref().filter(|hash| !hash.is_empty())?;
+            summary.match_indices(name).any(|(i, _)| {
+                summary[..i].chars().next_back().is_none_or(boundary)
+                    && summary[i + name.len()..].chars().next().is_none_or(boundary)
+            }).then(|| (name.clone(), hash.clone()))
+        });
+        let first = named.next()?;
+        named.next().is_none().then_some(first)
+    }
+
     /// Open a new journal for `job_id` under `root` and write `job_start`, `request` and the
     /// `baseline` (every source file's hash, each file copied to the blob store), fsynced.
     /// `fields` may hold `request` (its text), `model`, `route` and anything else for `job_start`.
@@ -202,7 +224,7 @@ impl Journal {
             fs,
             job_id: job_id.to_string(),
             path,
-            w: Mutex::new(Writer { file, seq: 0, broken: false, calls: (0, 0), current: None, streams: 0 }),
+            w: Mutex::new(Writer { file, seq: 0, broken: false, calls: (0, 0), current: None, streams: 0, archives: baseline.keys().filter(|p| root_zip(p)).map(|p| (p.clone(), None)).collect() }),
             ended: std::sync::atomic::AtomicBool::new(false),
         };
         let mut start = Map::new();
@@ -343,6 +365,12 @@ impl Journal {
                 let (b, a) = (before.get(path), after.get(path));
                 if b == a {
                     continue;
+                }
+                if root_zip(path) {
+                    let output = w.archives.entry(path.clone()).or_insert_with(|| b.is_none().then(String::new));
+                    if let Some(hash) = output {
+                        *hash = a.cloned().unwrap_or_default();
+                    }
                 }
                 changes.push(Change { path: path.clone(), before: b.cloned(), after: a.cloned() });
                 let op = match (b, a) {
@@ -831,6 +859,9 @@ impl Workspace for Journaled<'_> {
     }
     fn package_app(&self) -> JR<()> {
         self.inner.package_app()
+    }
+    fn export_declared_archive(&self, name: &str, digest: &str) -> JR<(Value, bool)> {
+        self.inner.export_declared_archive(name, digest)
     }
     fn export_zip(&self) -> JR<Value> {
         self.inner.export_zip()

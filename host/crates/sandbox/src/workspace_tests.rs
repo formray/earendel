@@ -2443,3 +2443,35 @@ fn open_admission_with_apple_developer_python() {
     workspace.tools = workspace.open_tools_on("/usr/bin:/bin");
     assert_eq!(workspace.admission().unwrap()["ok"], true);
 }
+
+#[test]
+fn a_declared_project_archive_is_folded_only_when_all_other_files_match() {
+    let dir = Temp::new();
+    let mut ws = open(&dir.0);
+    ws.set_terminal(crate::terminal::Terminal::Open);
+    ws.write_file("start.py", "print(1)").unwrap();
+    let mut asset = crate::artifacts::ZipWriter::default();
+    asset.add("map.txt", b"level", 0o644).unwrap();
+    let asset = asset.finish();
+    std::fs::write(dir.0.join("asset.zip"), &asset).unwrap();
+    for prefix in ["", "Workshop/"] {
+        let mut archive = crate::artifacts::ZipWriter::default();
+        for (name, data) in [("start.py", b"print(1)".as_slice()), ("asset.zip", &asset)] {
+            archive.add(&format!("{prefix}{name}"), data, 0o644).unwrap();
+        }
+        let archive = archive.finish();
+        let hash = digest(&archive);
+        std::fs::write(dir.0.join("Workshop.zip"), archive).unwrap();
+        let (snapshot, matched) = ws.export_project_zip(Some(("Workshop.zip", &hash))).unwrap();
+        assert!(matched);
+        let zip = zip::ZipArchive::new(std::io::Cursor::new(snapshot)).unwrap();
+        assert_eq!(zip.file_names().collect::<std::collections::BTreeSet<_>>(),
+            ["start.py", "asset.zip"].into_iter().collect());
+        for declared in [None, Some(("Workshop.zip", "stale")), Some(("asset.zip", &digest(&asset)))] {
+            assert!(!ws.export_project_zip(declared).unwrap().1);
+        }
+        ws.write_file("changes.txt", "new").unwrap();
+        assert!(!ws.export_project_zip(Some(("Workshop.zip", &hash))).unwrap().1);
+        std::fs::remove_file(dir.0.join("changes.txt")).unwrap();
+    }
+}

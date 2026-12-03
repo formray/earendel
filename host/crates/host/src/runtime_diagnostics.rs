@@ -50,6 +50,7 @@ fn enum_values(key: &str) -> Option<&'static [&'static str]> {
         "route_source" => &["model", "rule", "unavailable", "project", "project_unavailable", "clarification", "cloud", "keyword"],
         "keyword_route" => &["develop", "file", "chat"],
         "file_reason" => &[
+            "write_refused",
             "no_receipt", "skill_mismatch", "wrong_suffix", "metadata_unavailable", "metadata_mismatch", "content_mismatch", "not_a_pdf",
             "more_than_one",
         ],

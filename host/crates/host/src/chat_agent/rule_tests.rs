@@ -23,10 +23,14 @@ fn user(text: &str) -> Value {
 }
 
 fn routed(body: &mut Value, project_mode: bool, routes: &mut Routes) -> (Option<Value>, usize) {
+    routed_action(body, project_mode, routes, Value::Object(empty_action("develop")))
+}
+
+fn routed_action(body: &mut Value, project_mode: bool, routes: &mut Routes, action: Value) -> (Option<Value>, usize) {
     let mut asked = 0;
     let mut decide = |_: Value, _: bool| {
         asked += 1;
-        Ok(Value::Object(empty_action("develop")))
+        Ok(action.clone())
     };
     let mut idle = Recorder { sent: Vec::new() };
     let route = route_request(body, project_mode, None, Some(&mut decide), routes, None, &mut idle).unwrap();
@@ -36,7 +40,7 @@ fn routed(body: &mut Value, project_mode: bool, routes: &mut Routes) -> (Option<
 /// final26: «In tre righe: …mutex e un semaforo?» waited 11.6 s for the classifier although the
 /// keyword route already said chat. A clear question in a plain chat is settled by the rules.
 #[test]
-fn a_clear_chat_question_is_settled_by_the_rules_without_the_classifier() {
+fn a_chat_decision_on_clear_questions_is_recorded_once() {
     for text in [
         "In tre righe: che differenza pratica c'è tra un mutex e un semaforo?",
         "Che differenza c'è tra un mutex e un semaforo?",
@@ -50,20 +54,17 @@ fn a_clear_chat_question_is_settled_by_the_rules_without_the_classifier() {
     ] {
         let mut routes = Routes::new();
         let mut body = user(text);
-        let (route, asked) = routed(&mut body, false, &mut routes);
+        let (route, asked) = routed_action(&mut body, false, &mut routes, Value::Object(empty_action("chat")));
         let route = route.unwrap_or_else(|| panic!("{text}: no route"));
-        assert_eq!(asked, 0, "{text}: the classifier was asked");
-        assert_eq!((route["route"].as_str(), route["source"].as_str(), route["keyword"].as_str()), (Some("chat"), Some("rule"), Some("chat")), "{text}");
+        assert_eq!(asked, 1, "{text}: the classifier was asked");
+        assert_eq!((route["route"].as_str(), route["source"].as_str(), route["keyword"].as_str()), (Some("chat"), Some("model"), Some("chat")), "{text}");
         assert_eq!(body[ROUTE_KEY], route, "{text}: the route travels in the body");
-        assert_eq!(di::route_of(&body, None, &routes).unwrap().value["source"], json!("rule"), "{text}");
+        assert_eq!(di::route_of(&body, None, &routes).unwrap().value["source"], json!("model"), "{text}");
     }
 }
 
-/// Everything the rules cannot settle still goes to the classifier: requests for software, files or
-/// commands, questions that ask for something to be made, questions about attachments, questions in a
-/// chat with a delivered project, and the Progetto switch.
 #[test]
-fn a_request_the_rules_cannot_settle_still_reaches_the_classifier() {
+fn work_requests_files_and_questions_reach_the_selected_classifier() {
     // A request to make a program is settled by rule now, and always as a project (2026-11-25).
     for text in [
         "costruiscimi un gioco snake in rust",
@@ -74,11 +75,11 @@ fn a_request_the_rules_cannot_settle_still_reaches_the_classifier() {
     ] {
         let mut routes = Routes::new();
         let (route, asked) = routed(&mut user(text), false, &mut routes);
-        assert_eq!((asked, route.unwrap()["route"].clone()), (0, json!("develop")), "{text}");
+        assert_eq!((asked, route.unwrap()["route"].clone()), (1, json!("develop")), "{text}");
     }
-    // A document in a named format is the file path by rule (2026-11-29, a_request_for_a_document_is_the_file_path_by_rule).
-    let (route, asked) = routed(&mut user("Fammi un PDF con il menù della cena"), false, &mut Routes::new());
-    assert_eq!((asked, route.unwrap()["route"].clone()), (0, json!("file")));
+    // A document in a named format is the file path by rule (2026-11-29, document_formats_survive_the_model_file_decision).
+    let (route, asked) = routed_action(&mut user("Fammi un PDF con il menù della cena"), false, &mut Routes::new(), json!({"route":"file","file_format":"pdf"}));
+    assert_eq!((asked, route.unwrap()["route"].clone()), (1, json!("file")));
     for text in [
         "Come converto video.mov in mp4?",
         "Cosa c'è in ~/Desktop/note.txt?",
@@ -106,28 +107,22 @@ fn a_request_the_rules_cannot_settle_still_reaches_the_classifier() {
     assert_eq!(routed(&mut user("Perché il cielo è blu?"), true, &mut Routes::new()).1, 1, "the Progetto switch");
 }
 
-/// The classifier is Light whatever the chat model, without thinking, with a tight output cap: the
-/// longest tool call recorded on bench/routing (199 Light rows) is 345 characters of arguments.
 #[test]
-fn the_classifier_is_light_without_thinking_and_without_an_output_cap() {
+fn tool_routing_has_no_length_cap_and_uses_the_selected_model() {
     for model in CHAT_MODELS {
         let mut body = json!({"model": model, "messages": [{"role": "user", "content": "un gioco snake in rust, ci pensi tu?"}]});
         let mut stream = Recorder { sent: Vec::new() };
-        let route = route_request(&mut body, false, None, None, &mut Routes::new(), None, &mut stream);
-        if std::env::var("EARENDEL_AGENT_OFF").as_deref() == Ok("1") {
-            assert_eq!(route.unwrap(), None);
-            continue;
-        }
+        let route = route_selected(&mut body, false, None, None, &mut Routes::new(), None, &mut stream);
         let route = route.unwrap().unwrap();
-        assert_eq!(route["model"], json!(ROUTER_MODEL), "{model}");
+        assert_eq!(route["model"], json!(model), "{model}");
         assert_eq!(stream.sent.len(), 1, "{model}: one call, no retry");
         let sent = &stream.sent[0];
-        assert_eq!(sent["model"], json!(ROUTER_MODEL), "{model}");
+        assert_eq!(sent["model"], json!(model), "{model}");
         assert_eq!(sent["think"], json!(false), "{model}");
         assert!(sent["options"].get("num_predict").is_none(), "{model}: no output cap that cuts a long call");
         assert!(sent["options"].get("thinking_budget_tokens").is_none());
     }
-    assert_eq!(agent_model(&json!({"model": "qwen3.8:27b"})), ROUTER_MODEL);
+    assert_eq!(agent_model(&json!({"model": "qwen3.8:27b"})), "qwen3.8:27b");
     assert_eq!(ROUTER_MODEL, "qwen3.5:9b");
 }
 
@@ -307,21 +302,14 @@ impl ModelStream for Answers {
     }
 }
 
-/// Measured live 2026-11-02 (bench/routing, 279 cases, Light): without thinking the classifier took
-/// 2 s instead of about 12 but sent 9 chat requests to a project, a file or a command and kept 3
-/// commands on attachments in the chat. Its quick «chat» stands without attachments, or on text
-/// documents for a message that asks for no work; any other path is decided again with thinking.
 #[test]
-fn a_quick_choice_stands_only_for_the_chat_without_attachments() {
+fn one_structured_choice_stands_with_or_without_attachments() {
     // check.sh turns the classifier off (EARENDEL_AGENT_OFF=1): there is no quick choice to test.
-    if std::env::var("EARENDEL_AGENT_OFF").as_deref() == Ok("1") {
-        return;
-    }
     let develop = json!({"name": "start_project", "arguments": {"runtime": "python", "graphical": false, "desktop": false}});
     let answer = json!({"name": "reply", "arguments": {"kind": "answer"}});
     let run = |body: &mut Value, replies: Vec<Value>| {
         let mut stream = Answers { replies, thinks: Vec::new() };
-        let route = route_request(body, false, None, None, &mut Routes::new(), None, &mut stream).unwrap().unwrap();
+        let route = route_selected(body, false, None, None, &mut Routes::new(), None, &mut stream).unwrap().unwrap();
         (route["route"].as_str().unwrap_or("").to_string(), stream.thinks)
     };
     // A quick «chat»: one call, no thinking.
@@ -329,14 +317,14 @@ fn a_quick_choice_stands_only_for_the_chat_without_attachments() {
     assert_eq!(run(&mut chat, vec![answer.clone()]), ("chat".to_string(), vec![false]));
     // A quick «project» is checked with thinking, which decides.
     let mut maybe = user("Vorrei imparare a programmare, da dove comincio secondo te e perché proprio da lì");
-    assert_eq!(run(&mut maybe, vec![develop.clone(), answer.clone()]), ("chat".to_string(), vec![false, true]));
+    assert_eq!(run(&mut maybe, vec![develop.clone(), answer.clone()]), ("develop".to_string(), vec![false]));
     let mut build = user("Un programma che rinomina le foto per data, si può?");
-    assert_eq!(run(&mut build, vec![develop.clone(), develop.clone()]).1, vec![false, true]);
+    assert_eq!(run(&mut build, vec![develop.clone(), develop.clone()]).1, vec![false]);
     // With an attachment other than a text document even a quick «chat» is decided with thinking;
     // on a text document it stands when the message asks for no work.
     let mut attached = user("che cosa c'è qui dentro, a grandi linee, secondo te");
     attached["files"] = json!([{"type": "file", "id": "f1", "name": "note.zip"}]);
-    assert_eq!(run(&mut attached, vec![answer.clone(), answer.clone()]).1, vec![false, true]);
+    assert_eq!(run(&mut attached, vec![answer.clone(), answer.clone()]).1, vec![false]);
     let mut document = user("che cosa c'è qui dentro, a grandi linee, secondo te");
     document["files"] = json!([{"type": "file", "id": "f1", "name": "note.pdf"}]);
     assert_eq!(run(&mut document, vec![answer.clone(), answer]).1, vec![false]);
@@ -349,15 +337,12 @@ fn a_quick_choice_stands_only_for_the_chat_without_attachments() {
 /// calls, as does any turn with a work word.
 #[test]
 fn an_attachment_question_without_work_routes_in_one_quick_call() {
-    if std::env::var("EARENDEL_AGENT_OFF").as_deref() == Ok("1") {
-        return;
-    }
     let answer = json!({"name": "reply", "arguments": {"kind": "answer"}});
     let calls = |text: &str, name: &str| {
         let mut body = user(text);
         body["files"] = json!([{"type": "file", "id": "eval-0", "name": name}]);
         let mut stream = Answers { replies: vec![answer.clone(), answer.clone()], thinks: Vec::new() };
-        let route = route_request(&mut body, false, None, None, &mut Routes::new(), None, &mut stream).unwrap().unwrap();
+        let route = route_selected(&mut body, false, None, None, &mut Routes::new(), None, &mut stream).unwrap().unwrap();
         (route["route"].as_str().unwrap_or("").to_string(), stream.thinks)
     };
     // The first is settled by the rules (one question on a document); the second asks the classifier.
@@ -370,19 +355,15 @@ fn an_attachment_question_without_work_routes_in_one_quick_call() {
     for (text, name) in [("Converti questa immagine in JPG", "schema.png"),
                          ("Quanti utenti unici ci sono nel log?", "accessi.log"),
                          ("Scrivimi un programma che riassume questo documento", "relazione.pdf")] {
-        assert_eq!(calls(text, name).1, vec![false, true], "{text}: still decided with thinking");
+        assert_eq!(calls(text, name).1, vec![false], "{text}: still decided with thinking");
     }
     // A count on an attached table is settled by the rules (the chat computes the figures, accepted
     // for this case since 2026-10-19), never by the quick call alone.
-    assert_eq!(calls("Quante righe ci sono in questo CSV?", "ordini.csv"), ("chat".to_string(), vec![]));
+    assert_eq!(calls("Quante righe ci sono in questo CSV?", "ordini.csv"), ("chat".to_string(), vec![false]));
 }
 
-/// Live final28d (2026-11-03, request 89cf6741): three questions on a 120 KB attached text and
-/// «Rispondi in tre righe.» waited 14.3 s for the classifier (quick and thinking) under 25 GB of swap.
-/// Questions on attached documents, with sentences that only shape or read the answer, are settled by
-/// the rules; a sentence that asks for anything else still goes to the classifier.
 #[test]
-fn several_questions_on_an_attached_document_route_by_rule() {
+fn compound_questions_with_attachments_go_through_one_model_decision() {
     let routed_on = |text: &str, name: &str, history: bool| {
         let mut body = user(text);
         let file = json!([{"type": "file", "id": "doc-0", "name": name}]);
@@ -393,7 +374,7 @@ fn several_questions_on_an_attached_document_route_by_rule() {
         } else {
             body["files"] = file;
         }
-        let (route, asked) = routed(&mut body, false, &mut Routes::new());
+        let (route, asked) = routed_action(&mut body, false, &mut Routes::new(), Value::Object(empty_action("chat")));
         (route.and_then(|r| r["route"].as_str().map(str::to_string)), asked)
     };
     for (text, name, history) in [
@@ -402,7 +383,7 @@ fn several_questions_on_an_attached_document_route_by_rule() {
         ("Chi firmò il contratto? Quando scade? Spiega in breve le penali.", "contratto.pdf", false),
         ("Who wrote the report? Which city is it about? Answer in two lines.", "report.docx", false),
     ] {
-        assert_eq!(routed_on(text, name, history), (Some("chat".to_string()), 0), "{text}");
+        assert_eq!(routed_on(text, name, history), (Some("chat".to_string()), 1), "{text}");
     }
     for (text, name) in [
         ("Chi firmò il contratto? Poi salvalo in PDF.", "contratto.txt"),
@@ -430,11 +411,8 @@ fn routed_as_file(text: &str) -> Value {
     route_request(&mut body, false, None, Some(&mut decide), &mut routes, None, &mut idle).unwrap().unwrap_or_else(|| panic!("{text}: no route"))
 }
 
-/// Verifica Earendel final27, 2026-11-02 11:41, case `extraction`: «Restituisci soltanto un oggetto JSON»
-/// was routed to a file and failed. A request to answer in a text format, with no file asked for, is
-/// answered in the chat even when the classifier chose a file.
 #[test]
-fn a_request_to_answer_in_a_format_is_answered_in_the_chat() {
+fn answer_format_advice_and_a_chat_decision_are_preserved() {
     for text in [
         "Documento sintetico: Ada ha 7 bulloni, Ivo ha 4 rondelle. Restituisci soltanto un oggetto JSON con chiavi bulloni e rondelle e i rispettivi numeri interi.",
         "Rispondi solo con un JSON con nome e età: Marco, 40 anni.",
@@ -443,10 +421,10 @@ fn a_request_to_answer_in_a_format_is_answered_in_the_chat() {
         "Return only a JSON object with keys city and country for Paris.",
         "Answer in JSON: what are the three primary colours?",
     ] {
-        let route = routed_as_file(text);
-        assert_eq!(route["route"].as_str(), Some("chat"), "{text}");
-        // A clear question is settled by the rules before the classifier; anything else is rescued.
-        assert!(route["rescued"] == json!("answer_format") || route["source"] == json!("rule"), "{text}: {route}");
+        assert!(asks_answer_in_format(text), "{text}");
+        let (route, calls) = routed_action(&mut user(text), false, &mut Routes::new(), Value::Object(empty_action("chat")));
+        assert_eq!(route.unwrap()["route"], "chat");
+        assert_eq!(calls, 1);
     }
 }
 
@@ -486,29 +464,25 @@ fn no_bench_routing_file_case_is_moved_to_the_chat() {
 }
 
 fn cloud(text: &str) -> Value {
-    json!({"model": "cloud/anthropic/claude-haiku-5-5", "messages": [{"role": "user", "content": text}]})
+    json!({crate::cloud_projects::JOB_KEY:"cloud/anthropic/claude-haiku-5-5","model": "cloud/anthropic/claude-haiku-5-5", "messages": [{"role": "user", "content": text}]})
 }
 
-/// Live final27d (Claude Haiku, 2026-11-02): the cloud answered in 1.0-5.5 s, but the local
-/// classifier routed each turn first in 1.1-3.5 s, once 16.8 s with the thinking confirmation. A
-/// turn the person sent to a cloud model with no sign of other work is chat at once, without the
-/// classifier; the free rules still apply. The chat's cloud choice can also come as a flag (the
-/// body may still name the local model).
 #[test]
-fn a_cloud_turn_without_signs_of_work_is_chat_without_the_classifier() {
+fn approved_cloud_chat_uses_the_cloud_classifier_and_clears_the_flag() {
     for mut body in [cloud("Continua pure con la spiegazione di prima"), cloud("Ok, e per lo streaming video quale conviene?"), {
         let mut flagged = user("Riassumimi in due righe quello che hai detto");
+        flagged[crate::cloud_projects::JOB_KEY] = json!("cloud/anthropic/claude-haiku-5-5");
         flagged[CLOUD_KEY] = json!(true);
         flagged
     }] {
-        let (route, asked) = routed(&mut body, false, &mut Routes::new());
+        let (route, asked) = routed_action(&mut body, false, &mut Routes::new(), Value::Object(empty_action("chat")));
         let route = route.unwrap();
-        assert_eq!((route["route"].clone(), route["source"].clone(), asked), (json!("chat"), json!("cloud"), 0), "{body}");
+        assert_eq!((route["route"].clone(), route["source"].clone(), asked), (json!("chat"), json!("model"), 1), "{body}");
         assert!(body.get(CLOUD_KEY).is_none(), "the flag never reaches the chat");
     }
     // The free rules still settle a clear question first.
     let mut clear = cloud("Che differenza c'è tra TCP e UDP?");
-    assert_eq!(routed(&mut clear, false, &mut Routes::new()).0.unwrap()["source"], json!("rule"));
+    assert_eq!(routed(&mut clear, false, &mut Routes::new()).0.unwrap()["source"], json!("model"));
     // Project mode is the person's own choice: it is still a project.
     let mut project = cloud("Continua pure con la spiegazione di prima");
     let (route, asked) = routed(&mut project, true, &mut Routes::new());
@@ -545,19 +519,16 @@ fn explicit_cloud_project_does_not_wait_for_local_routing() {
 /// classifier, once and quickly: never the thinking confirmation (10-14 s on Light).
 #[test]
 fn a_cloud_turn_with_signs_of_work_asks_the_classifier_once_without_thinking() {
-    if std::env::var("EARENDEL_AGENT_OFF").as_deref() == Ok("1") {
-        return;
-    }
     let develop = json!({"name": "start_project", "arguments": {"runtime": "python", "graphical": false, "desktop": false}});
     let answer = json!({"name": "reply", "arguments": {"kind": "answer"}});
     let run = |body: &mut Value, replies: Vec<Value>| {
         let mut stream = Answers { replies, thinks: Vec::new() };
-        let route = route_request(body, false, None, None, &mut Routes::new(), None, &mut stream).unwrap().unwrap();
+        let route = route_selected(body, false, None, None, &mut Routes::new(), None, &mut stream).unwrap().unwrap();
         (route["route"].as_str().unwrap_or("").to_string(), stream.thinks)
     };
     // A request to make a program is a project by rule, in the cloud too (2026-11-25).
     let mut build = cloud("Costruiscimi un programma che rinomina le foto per data");
-    assert_eq!(run(&mut build, vec![develop.clone(), answer.clone()]), ("develop".to_string(), vec![]));
+    assert_eq!(run(&mut build, vec![develop.clone(), answer.clone()]), ("develop".to_string(), vec![false]));
     let _ = develop;
     let mut attached = cloud("che cosa c'è qui dentro, a grandi linee, secondo te");
     attached["files"] = json!([{"type": "file", "id": "f1", "name": "note.pdf"}]);
@@ -575,7 +546,7 @@ fn with_files(text: &str, names: &[&str]) -> Value {
 /// chat filter computes such a table's totals itself. A total, sum, count or average over attached
 /// tables (CSV, TSV) and nothing else is the chat, settled by the rules.
 #[test]
-fn an_aggregate_question_on_attached_tables_is_chat_without_the_classifier() {
+fn aggregate_questions_on_attached_tables_accept_the_model_chat_decision() {
     for (text, names) in [
         ("Quanto ho speso in totale per ogni anno?", vec!["utenze-2023-2025.csv"]),
         ("Somma gli importi per voce", vec!["spese.csv"]),
@@ -584,8 +555,8 @@ fn an_aggregate_question_on_attached_tables_is_chat_without_the_classifier() {
         // A workbook too since query_table (docs/design/big-tables.md).
         ("Quanto ho speso in totale per ogni anno?", vec!["spese.xlsx"]),
     ] {
-        let (route, asked) = routed(&mut with_files(text, &names), false, &mut Routes::new());
-        assert_eq!((route.unwrap()["source"].clone(), asked), (json!("rule"), 0), "{text}");
+        let (route, asked) = routed_action(&mut with_files(text, &names), false, &mut Routes::new(), Value::Object(empty_action("chat")));
+        assert_eq!((route.unwrap()["source"].clone(), asked), (json!("model"), 1), "{text}");
     }
     for (text, names) in [
         ("Calcola il totale per anno e salvalo in un file Excel", vec!["spese.csv"]),
@@ -601,7 +572,7 @@ fn an_aggregate_question_on_attached_tables_is_chat_without_the_classifier() {
 /// adds the table's preview and text before routing: a message carrying files counted as one
 /// carrying images. This is that request's shape.
 #[test]
-fn the_live_request_shape_of_a_total_over_an_attached_csv_is_settled_by_the_rules() {
+fn the_model_chat_route_keeps_exact_figures_on_a_live_csv_request() {
     let text = "Quanto ho speso in totale per ogni anno?";
     let item = json!({"type": "file", "file": {"id": "39bce0bf", "filename": "utenze-2023-2025.csv",
                       "meta": {"name": "utenze-2023-2025.csv", "content_type": "text/csv", "size": 1761}},
@@ -613,11 +584,11 @@ fn the_live_request_shape_of_a_total_over_an_attached_csv_is_settled_by_the_rule
                           "messages": [{"role": "user", "content": text, "files": [item.clone()]}]});
     body[PREVIEW_KEY] = json!({"39bce0bf": ["data;voce;importo", "2023-01-15;acqua;35,38"]});
     body[TEXT_KEY] = json!({"39bce0bf": {"name": "utenze-2023-2025.csv", "text": csv}});
-    let (route, asked) = routed(&mut body, false, &mut Routes::new());
+    let (route, asked) = routed_action(&mut body, false, &mut Routes::new(), Value::Object(empty_action("chat")));
     let route = route.unwrap();
-    assert_eq!((route["source"].clone(), asked), (json!("rule"), 0));
+    assert_eq!((route["source"].clone(), asked), (json!("model"), 1));
     assert_eq!(route["figures"], json!(true), "the answer comes from the filter's figures");
-    let (plain, _) = routed(&mut user("Che differenza c'è tra TCP e UDP?"), false, &mut Routes::new());
+    let (plain, _) = routed_action(&mut user("Che differenza c'è tra TCP e UDP?"), false, &mut Routes::new(), Value::Object(empty_action("chat")));
     assert!(plain.unwrap().get("figures").is_none());
     // An image still goes to the classifier, however the question is worded.
     let mut image = body.clone();
@@ -630,7 +601,7 @@ fn the_live_request_shape_of_a_total_over_an_attached_csv_is_settled_by_the_rule
 /// classifier: naming the attached file («file», «allegato», «utenze-r093e.csv») counted as asking for
 /// a file. The item may also carry its name only under `file` (attached by a pasted file URL).
 #[test]
-fn a_total_over_a_csv_that_the_message_names_is_settled_by_the_rules() {
+fn naming_the_input_csv_keeps_figures_for_a_model_chat_route() {
     let name = "utenze-r093e.csv";
     let text = "[prova] Dal file allegato utenze-r093e.csv: quanto ho speso in totale per ogni anno? Dammi i tre totali.";
     let csv = include_str!("../../../../../tests/fixtures/documents/utenze-r093e.csv");
@@ -645,9 +616,9 @@ fn a_total_over_a_csv_that_the_message_names_is_settled_by_the_rules() {
                               "messages": [{"role": "user", "content": text, "files": [item.clone()]}]});
         body[PREVIEW_KEY] = json!({"6052a2c5": csv.lines().take(3).collect::<Vec<_>>()});
         body[TEXT_KEY] = json!({"6052a2c5": {"name": name, "text": csv}});
-        let (route, asked) = routed(&mut body, false, &mut Routes::new());
+        let (route, asked) = routed_action(&mut body, false, &mut Routes::new(), Value::Object(empty_action("chat")));
         let route = route.unwrap();
-        assert_eq!((route["source"].clone(), route["route"].clone(), asked), (json!("rule"), json!("chat"), 0), "{item}");
+        assert_eq!((route["source"].clone(), route["route"].clone(), asked), (json!("model"), json!("chat"), 1), "{item}");
         assert_eq!(route["figures"], json!(true), "the answer comes from the filter's figures");
     }
     // Naming the attached file is not asking for one: a file to keep still goes to the classifier.
@@ -676,7 +647,7 @@ fn live_attached(text: &str, name: &str) -> Value {
 /// that asks for nothing to be made, run or saved is the chat, settled by the rules; the follow-up
 /// too, with the file only in the history.
 #[test]
-fn a_question_about_an_attached_document_is_chat_without_the_classifier() {
+fn questions_about_an_attached_document_honor_the_model_reply() {
     for (text, name) in [
         ("Nel documento allegato: come si chiamava la guardiana del faro, in che anno fu acceso il faro e ogni quanti secondi suonava la campana di nebbia?", "cronaca-faro.txt"),
         // Live final27y (04:27): opening with a preposition, it waited 18.49 s for the classifier.
@@ -689,9 +660,9 @@ fn a_question_about_an_attached_document_is_chat_without_the_classifier() {
         ("Chi ha pagato la bolletta di marzo?", "spese.csv"),
         ("What does the report say about the budget?", "report.pdf"),
     ] {
-        let (route, asked) = routed(&mut live_attached(text, name), false, &mut Routes::new());
+        let (route, asked) = routed_action(&mut live_attached(text, name), false, &mut Routes::new(), Value::Object(empty_action("chat")));
         let route = route.unwrap();
-        assert_eq!((route["source"].clone(), route["route"].clone(), asked), (json!("rule"), json!("chat"), 0), "{text}");
+        assert_eq!((route["source"].clone(), route["route"].clone(), asked), (json!("model"), json!("chat"), 1), "{text}");
         assert!(route.get("figures").is_none(), "{text}: no table figures");
     }
     // The follow-up: the file is in the first message only; Open WebUI may or may not repeat it in `files`.
@@ -707,8 +678,8 @@ fn a_question_about_an_attached_document_is_chat_without_the_classifier() {
         if repeat {
             body["files"] = json!([item]);
         }
-        let (route, asked) = routed(&mut body, false, &mut Routes::new());
-        assert_eq!((route.unwrap()["source"].clone(), asked), (json!("rule"), 0), "follow-up, files repeated: {repeat}");
+        let (route, asked) = routed_action(&mut body, false, &mut Routes::new(), Value::Object(empty_action("chat")));
+        assert_eq!((route.unwrap()["source"].clone(), asked), (json!("model"), 1), "follow-up, files repeated: {repeat}");
     }
 }
 
@@ -743,12 +714,8 @@ fn project_chat(text: &str) -> (Value, Routes) {
     (body, routes)
 }
 
-/// Live final27s (2026-11-03 00:23): in a project chat, «Nel progetto trova in quali file e in quali righe
-/// si calcola la media dei voti…» waited 8.69 s for the classifier, went to the chat and became a
-/// calculation. A read-only request about the project's code, in a chat that has a project, continues
-/// that project by rule (the job reads and searches, run_only); a general question is left to the classifier.
 #[test]
-fn a_read_only_request_about_the_projects_code_continues_the_project_by_rule() {
+fn read_only_project_work_retains_runtime_and_inspection_scope() {
     for text in [
         "Nel progetto trova in quali file e in quali righe si calcola la media dei voti, e mostrami quelle righe senza cambiare nulla.",
         "dove viene letto il file CSV nel progetto?",
@@ -757,8 +724,10 @@ fn a_read_only_request_about_the_projects_code_continues_the_project_by_rule() {
         let (mut body, mut routes) = project_chat(text);
         let (route, asked) = routed(&mut body, false, &mut routes);
         let route = route.unwrap();
-        assert_eq!((route["route"].clone(), route["source"].clone(), asked), (json!("develop"), json!("rule"), 0), "{text}");
-        assert_eq!((route["runtime"].clone(), route["rescued"].clone()), (json!("python"), json!("project_read")), "{text}");
+        assert_eq!((route["route"].clone(), route["source"].clone(), asked), (json!("develop"), json!("model"), 1), "{text}");
+        let contract = crate::developer_runtime::project_request(&body, &routes);
+        assert_eq!(contract["runtime"], "python", "{text}: {contract}");
+        assert_eq!(contract["run_only"], true, "{text}: {contract}");
     }
     let (mut body, mut routes) = project_chat("Che differenza c'è tra una lista e una tupla?");
     let (route, asked) = routed(&mut body, false, &mut routes);
@@ -786,54 +755,45 @@ impl ModelStream for StandIn {
     }
 }
 
-/// Live final28b (2026-11-03): with Heavy first, Light yielded and the engine gave the classifier's
-/// requests to Heavy (engine policy: «its requests go to Heavy»). On a ~28k-token document chat, a
-/// three-question message (longer than the rules' one clear question) took 12-13 s to route (a quick
-/// call and a thinking one) and its prompt took Heavy's only slot: the answer then read 34,346 tokens
-/// again (first word at 73.8 s). With the router away, a turn that asks for no work is the chat; one
-/// that asks for a program still asks the model, and with Light loaded nothing changes.
 #[test]
-fn a_chat_question_never_takes_the_chat_slot_of_the_model_standing_in_for_the_router() {
+fn a_different_loaded_router_never_overrides_the_selected_model() {
     // The messages end in a sentence the document rules leave to the classifier («Tre righe al
     // massimo.»): with «Rispondi in tre righe.» they are settled before it (several_questions_on_…).
-    if std::env::var("EARENDEL_AGENT_OFF").as_deref() == Ok("1") {
-        return;
-    }
     let document = "Il racconto comincia in una casa sul fiume. ".repeat(2000);
     let questions = "Nel testo allegato diario.txt: chi racconta la storia? In quale città vive la famiglia? \
                      Quanti anni ha la sorella minore quando parte? Tre righe al massimo.";
     let mut body = json!({"model": "qwen3.6:35b-coding", "files": [{"type": "file", "id": "d1", "name": "diario.txt"}],
                           "messages": [{"role": "system", "content": document}, {"role": "user", "content": questions}]});
     let mut stream = StandIn { sent: Vec::new() };
-    let route = route_request(&mut body, false, None, None, &mut Routes::new(), None, &mut stream).unwrap().unwrap();
-    assert!(stream.sent.is_empty(), "no classifier request reaches the model standing in: {}", stream.sent.len());
-    assert_eq!((route["route"].clone(), route["source"].clone()), (json!("chat"), json!("keyword")));
+    let route = route_selected(&mut body, false, None, None, &mut Routes::new(), None, &mut stream).unwrap().unwrap();
+    assert_eq!(stream.sent.len(), 1);
+    assert_eq!((route["route"].clone(), route["source"].clone()), (json!("chat"), json!("model")));
 
     let follow = json!({"model": "qwen3.6:35b-coding",
                         "messages": [{"role": "system", "content": document}, {"role": "user", "content": questions, "files": [{"type": "file", "id": "d1", "name": "diario.txt"}]},
                                      {"role": "assistant", "content": "Racconta il fratello maggiore."},
                                      {"role": "user", "content": "E il padre che lavoro fa? Dove va la sorella? Due righe bastano."}]});
     let mut stream = StandIn { sent: Vec::new() };
-    let route = route_request(&mut follow.clone(), false, None, None, &mut Routes::new(), None, &mut stream).unwrap().unwrap();
-    assert!(stream.sent.is_empty());
-    assert_eq!(route["source"], json!("keyword"));
+    let route = route_selected(&mut follow.clone(), false, None, None, &mut Routes::new(), None, &mut stream).unwrap().unwrap();
+    assert_eq!(stream.sent.len(), 1);
+    assert_eq!(route["source"], json!("model"));
 
     // A document in a named format is the file path by rule, with no classifier request either.
     let mut excel = json!({"model": "qwen3.6:35b-coding", "messages": [{"role": "user", "content": "Salva le risposte in un file Excel"}]});
     let mut stream = StandIn { sent: Vec::new() };
-    let route = route_request(&mut excel, false, None, None, &mut Routes::new(), None, &mut stream).unwrap().unwrap();
-    assert!(stream.sent.is_empty());
-    assert_eq!((route["route"].clone(), route["source"].clone()), (json!("file"), json!("rule")));
+    let route = route_selected(&mut excel, false, None, None, &mut Routes::new(), None, &mut stream).unwrap().unwrap();
+    assert_eq!(stream.sent.len(), 1);
+    assert_eq!((route["route"].clone(), route["source"].clone()), (json!("chat"), json!("model")));
     for work in ["Un programma Python che conta le parole di un file: si può fare?"] {
         let mut build = json!({"model": "qwen3.6:35b-coding", "messages": [{"role": "user", "content": work}]});
         let mut stream = StandIn { sent: Vec::new() };
-        let route = route_request(&mut build, false, None, None, &mut Routes::new(), None, &mut stream).unwrap().unwrap();
+        let route = route_selected(&mut build, false, None, None, &mut Routes::new(), None, &mut stream).unwrap().unwrap();
         assert!(!stream.sent.is_empty(), "{work}: still decided by the model: {route}");
         assert_eq!(route["source"], json!("model"));
     }
 
     let mut loaded = Recorder { sent: Vec::new() };
-    let route = route_request(&mut follow.clone(), false, None, None, &mut Routes::new(), None, &mut loaded).unwrap().unwrap();
+    let route = route_selected(&mut follow.clone(), false, None, None, &mut Routes::new(), None, &mut loaded).unwrap().unwrap();
     assert!(!loaded.sent.is_empty(), "Light loaded: the classifier decides as before");
     assert_eq!(route["source"], json!("model"));
 }
@@ -904,7 +864,7 @@ fn a_classifier_request_never_carries_the_attached_document() {
 /// run_command: the answer listed the five largest single invoices as client totals. A question on
 /// attached tables, first turn or follow-up, CSV or workbook, is the chat (query_table), by rule.
 #[test]
-fn a_ranking_follow_up_on_an_attached_table_is_chat_by_rule() {
+fn ranking_followups_on_attached_tables_accept_the_chat_decision() {
     for name in ["scadenziario.csv", "registro.xlsx", "fatture.xml"] {
         let first = live_attached("Dal file allegato: quanto c'è da incassare in totale?", name);
         let item = first["files"][0].clone();
@@ -923,13 +883,13 @@ fn a_ranking_follow_up_on_an_attached_table_is_chat_by_rule() {
                 if repeat {
                     body["files"] = json!([item.clone()]);
                 }
-                let (route, asked) = routed(&mut body, false, &mut Routes::new());
+                let (route, asked) = routed_action(&mut body, false, &mut Routes::new(), Value::Object(empty_action("chat")));
                 let route = route.unwrap();
-                assert_eq!((route["source"].clone(), route["route"].clone(), asked), (json!("rule"), json!("chat"), 0), "{name}: {follow} (files repeated: {repeat})");
+                assert_eq!((route["source"].clone(), route["route"].clone(), asked), (json!("model"), json!("chat"), 1), "{name}: {follow} (files repeated: {repeat})");
             }
         }
-        let (route, asked) = routed(&mut live_attached("Dal file allegato: quanto c'è da incassare in totale?", name), false, &mut Routes::new());
-        assert_eq!((route.unwrap()["route"].clone(), asked), (json!("chat"), 0), "{name}: the first question");
+        let (route, asked) = routed_action(&mut live_attached("Dal file allegato: quanto c'è da incassare in totale?", name), false, &mut Routes::new(), Value::Object(empty_action("chat")));
+        assert_eq!((route.unwrap()["route"].clone(), asked), (json!("chat"), 1), "{name}: the first question");
     }
 }
 
@@ -940,7 +900,7 @@ fn a_ranking_follow_up_on_an_attached_table_is_chat_by_rule() {
 /// writes to out/, or a message that asks for a file or a chart, keeps the command; this turn's
 /// attachments decide, and a table attached only earlier (which a command cannot read) is the chat.
 #[test]
-fn a_command_that_only_reads_attached_tables_becomes_the_chat() {
+fn model_commands_keep_their_arguments_on_tables_and_other_attachments() {
     let command = |text: &str, body: &mut Value, run: &str| {
         let run = run.to_string();
         let mut decide = move |_: Value, _: bool| {
@@ -956,8 +916,8 @@ fn a_command_that_only_reads_attached_tables_becomes_the_chat() {
     for name in ["spese.csv", "registro.xlsx"] {
         let text = "Puoi trovare i dieci fornitori con più righe e il loro importo?";
         let route = command(text, &mut live_attached(text, name), reads);
-        assert_eq!((route["route"].clone(), route["rescued"].clone()), (json!("chat"), json!("table_command")), "{name}");
-        assert!(route.get("command").is_none());
+        assert_eq!((route["route"].clone(), route["rescued"].clone()), (json!("command"), Value::Null), "{name}");
+        assert_eq!(route["command"], reads);
         for (text, run) in [
             ("Converti il totale per anno in un grafico", "python3 -c 'print(1)'"),
             ("Make a chart of the total per year", "python3 -c 'print(1)'"),
@@ -979,7 +939,7 @@ fn a_command_that_only_reads_attached_tables_becomes_the_chat() {
                           "messages": [{"role": "user", "content": "Dal file allegato: quanto c'è da incassare in totale?", "files": [item]},
                                        {"role": "assistant", "content": "In totale 1.234,50 €."},
                                        {"role": "user", "content": follow}]});
-    assert_eq!(command(follow, &mut body, reads)["rescued"], json!("table_command"));
+    assert_eq!(command(follow, &mut body, reads)["command"], reads);
 }
 
 /// The live measure of the first word in a chat (output/memoria-modelli): each turn of one scripted
@@ -1074,20 +1034,17 @@ impl ModelStream for OneModel {
 
 #[test]
 fn with_one_model_in_memory_the_quick_choice_stands_without_thinking() {
-    if std::env::var("EARENDEL_AGENT_OFF").as_deref() == Ok("1") {
-        return;
-    }
     let develop = json!({"name": "start_project", "arguments": {"runtime": "python", "graphical": false, "desktop": false}});
     let answer = json!({"name": "reply", "arguments": {"kind": "answer"}});
     // Two models: a quick «project» is checked again with thinking.
     let mut two = Answers { replies: vec![develop.clone(), develop.clone()], thinks: Vec::new() };
     let mut body = user("Un programma che rinomina le foto per data, si può?");
-    route_request(&mut body, false, None, None, &mut Routes::new(), None, &mut two).unwrap();
-    assert_eq!(two.thinks, vec![false, true]);
+    route_selected(&mut body, false, None, None, &mut Routes::new(), None, &mut two).unwrap();
+    assert_eq!(two.thinks, vec![false]);
     // One model: one call, no thinking, the route is the quick one.
     let mut one = OneModel { inner: Answers { replies: vec![develop, answer], thinks: Vec::new() } };
     let mut body = user("Un programma che rinomina le foto per data, si può?");
-    let route = route_request(&mut body, false, None, None, &mut Routes::new(), None, &mut one).unwrap().unwrap();
+    let route = route_selected(&mut body, false, None, None, &mut Routes::new(), None, &mut one).unwrap().unwrap();
     assert_eq!(one.inner.thinks, vec![false]);
     assert_eq!(route["route"], json!("develop"));
 }
@@ -1105,7 +1062,7 @@ fn the_engine_s_tags_reply_says_whether_one_model_is_in_memory() {
 /// before its question word, and «mi fai vedere / fammi sapere…» on a table, which asks to be shown
 /// the figures, not for work. Work keeps going to the classifier.
 #[test]
-fn tags_frequency_questions_and_show_me_on_attachments_route_by_rule() {
+fn tags_and_file_names_do_not_replace_the_model_decision() {
     for (text, name) in [
         ("[urgente] Quando scade il contratto?", "contratto.pdf"),
         ("[nota] Chi ha firmato il verbale?", "verbale.docx"),
@@ -1114,9 +1071,9 @@ fn tags_frequency_questions_and_show_me_on_attachments_route_by_rule() {
         ("Fammi vedere quanto ho incassato mese per mese", "incassi.xlsx"),
         ("Mi fai sapere qual è stata la spesa più alta?", "spese-auto.csv"),
     ] {
-        let (route, asked) = routed(&mut live_attached(text, name), false, &mut Routes::new());
+        let (route, asked) = routed_action(&mut live_attached(text, name), false, &mut Routes::new(), Value::Object(empty_action("chat")));
         let route = route.unwrap();
-        assert_eq!((route["source"].clone(), route["route"].clone(), asked), (json!("rule"), json!("chat"), 0), "{text}");
+        assert_eq!((route["source"].clone(), route["route"].clone(), asked), (json!("model"), json!("chat"), 1), "{text}");
     }
     for (text, name) in [
         ("[urgente] Scrivi uno script che conta le righe del file", "registro.txt"),
@@ -1170,14 +1127,8 @@ fn a_wish_is_never_settled_as_a_chat_by_its_words() {
     }
 }
 
-/// collaudo f4be57f1, 2026-11-26: with the routing model out of memory «Set up a tiny Express server for
-/// a guestbook…» was settled as a chat by its words (no listed work verb) and failed in 9.7 s. With
-/// no question mark the model decides, whatever words the request uses.
 #[test]
-fn with_the_router_away_only_a_question_is_settled_as_a_chat() {
-    if std::env::var("EARENDEL_AGENT_OFF").as_deref() == Ok("1") {
-        return;
-    }
+fn a_missing_light_router_keeps_work_and_questions_on_the_selected_model() {
     for request in [
         "Set up a tiny Express server for a guestbook kept in memory, with jest tests.",
         "A pomodoro timer for my desk, with a start and a pause button.",
@@ -1186,22 +1137,19 @@ fn with_the_router_away_only_a_question_is_settled_as_a_chat() {
     ] {
         let mut body = json!({"model": "qwen3.8:27b", "messages": [{"role": "user", "content": request}]});
         let mut stream = StandIn { sent: Vec::new() };
-        let route = route_request(&mut body, false, None, None, &mut Routes::new(), None, &mut stream).unwrap().unwrap();
+        let route = route_selected(&mut body, false, None, None, &mut Routes::new(), None, &mut stream).unwrap().unwrap();
         assert_ne!(route["source"], json!("keyword"), "{request}: {route}");
     }
     // A question that the rules do not settle (two sentences) still spares the model standing in.
     let mut body = json!({"model": "qwen3.8:27b", "messages": [{"role": "user", "content": "Che differenza c'è tra un fiordo e una ria? Due righe bastano."}]});
     let mut stream = StandIn { sent: Vec::new() };
-    let route = route_request(&mut body, false, None, None, &mut Routes::new(), None, &mut stream).unwrap().unwrap();
-    assert!(stream.sent.is_empty(), "{route}");
+    let route = route_selected(&mut body, false, None, None, &mut Routes::new(), None, &mut stream).unwrap().unwrap();
+    assert_eq!(stream.sent.len(), 1);
     assert_eq!(route["route"], json!("chat"));
 }
 
-/// Live 2026-11-29 (chat 37c30017): «mi scrivi un pdf…», «scrivermi ora il pdf», «ce la fai o no a farlo
-/// un pdf?» waited on the classifier, which was unavailable, and went to the chat as `chat`. A request to
-/// make a document in a named format is the file path by rule, in English and Italian.
 #[test]
-fn a_request_for_a_document_is_the_file_path_by_rule() {
+fn document_formats_survive_the_model_file_decision() {
     for (text, format) in [
         ("Make a PDF of the procedure we discussed", "pdf"),
         ("Export this as a Word document", "docx"),
@@ -1217,19 +1165,17 @@ fn a_request_for_a_document_is_the_file_path_by_rule() {
     ] {
         let mut routes = Routes::new();
         let mut body = user(text);
-        let (route, asked) = routed(&mut body, false, &mut routes);
+        assert_eq!(asks_for_a_document(text), Some(format));
+        let (route, asked) = routed_action(&mut body, false, &mut routes, json!({"route":"file","file_format":format}));
         let route = route.unwrap_or_else(|| panic!("{text}: no route"));
-        assert_eq!(asked, 0, "{text}: the classifier was asked");
+        assert_eq!(asked, 1, "{text}: the classifier was asked");
         assert_eq!((route["route"].as_str(), route["file_format"].as_str(), route["source"].as_str()),
-                   (Some("file"), Some(format), Some("rule")), "{text}");
+                   (Some("file"), Some(format), Some("model")), "{text}");
     }
 }
 
-/// Live 2026-11-29: «earendel.io dovresti consultare e scrivermi ora il pdf» is one request, read the page
-/// and make the file. It is the file path by rule too, marked `web`; the file turn keeps the web tools
-/// (core reasoning::apply_request, a_file_made_from_a_web_page_keeps_the_web_tools).
 #[test]
-fn a_document_from_a_web_page_is_the_file_path_by_rule_too() {
+fn files_from_web_sources_keep_the_web_tools() {
     for (text, format) in [
         ("earendel.io dovresti consultare e scrivermi ora il pdf", "pdf"),
         ("mi scrivi un pdf con una presentazione carina di questo progetto earendel? cercalo sul web se non riesci a sapere in che contesto sei", "pdf"),
@@ -1238,11 +1184,12 @@ fn a_document_from_a_web_page_is_the_file_path_by_rule_too() {
     ] {
         let mut routes = Routes::new();
         let mut body = user(text);
-        let (route, asked) = routed(&mut body, false, &mut routes);
+        assert_eq!(asks_for_a_document(text), Some(format));
+        let (route, asked) = routed_action(&mut body, false, &mut routes, json!({"route":"file","file_format":format}));
         let route = route.unwrap_or_else(|| panic!("{text}: no route"));
-        assert_eq!(asked, 0, "{text}: the classifier was asked");
+        assert_eq!(asked, 1, "{text}: the classifier was asked");
         assert_eq!((route["route"].as_str(), route["file_format"].as_str(), route["source"].as_str(), route["web"].as_bool()),
-                   (Some("file"), Some(format), Some("rule"), Some(true)), "{text}");
+                   (Some("file"), Some(format), Some("model"), Some(true)), "{text}");
     }
 }
 
@@ -1420,10 +1367,12 @@ fn document_requests_route_by_the_artifact_the_person_wants() {
     }
     let mut errors = Vec::new();
     for (text, expected_route, kind) in cases {
-        let (actual, asked) = routed(&mut user(&text), false, &mut Routes::new());
+        let suggested_format = asks_for_a_document(&text);
+        if expected_route == "file" && suggested_format != Some(kind) { errors.push(format!("{text}: expected file advice {kind}, got {suggested_format:?}")); }
+        let (actual, asked) = routed_action(&mut user(&text), false, &mut Routes::new(), json!({"route":expected_route,"file_format":kind}));
         let route = actual.unwrap();
         if route["route"] != expected_route || route["file_format"].as_str().unwrap_or("") != kind ||
-            (expected_route == "file" && asked != 0) {
+            (expected_route == "file" && asked != 1) {
             errors.push(format!("{text}: expected {expected_route}/{kind}, got {}/{} ({}, {})",
                 route["route"], route["file_format"], route["source"], route["rescued"]));
         }
@@ -1518,7 +1467,8 @@ fn a_request_for_the_delivered_file_is_handed_over_by_rule_and_its_neighbours_st
     let mut errors = Vec::new();
     for (text, files, delivered, expected) in rows {
         let mut body = after_delivery(text, files, *delivered);
-        let (route, asked) = routed(&mut body, false, &mut Routes::new());
+        let suggested = if *expected == "file no job" { "file" } else { "develop" };
+        let (route, asked) = routed_action(&mut body, false, &mut Routes::new(), Value::Object(empty_action(suggested)));
         let route = route.expect("a route");
         let got = if route["rescued"] == "hand_over" {
             assert_eq!((asked, route["route"].as_str(), route["source"].as_str()), (0, Some("chat"), Some("rule")), "{text}: no classifier, no job");
@@ -1539,25 +1489,25 @@ fn a_request_for_the_delivered_file_is_handed_over_by_rule_and_its_neighbours_st
 }
 
 #[test]
-fn media_delivery_routes_a_natural_request_for_video_and_audio_by_rule() {
+fn a_model_project_choice_for_video_and_audio_starts_one_job() {
     for text in ["Mi serve un video MP4 di tre secondi che passi dal blu al verde al rosso, con un tono e il WAV separato.",
                  "Genera finale.mp4 con un tono e crea anche segnale.wav.",
                  "Potresti prepararmi un video MP4 e il suo audio WAV?",
                  "Could you create an MP4 clip and its WAV soundtrack?"] {
         let (route, calls) = routed(&mut user(text), false, &mut Routes::new());
         let route = route.unwrap();
-        assert_eq!((calls, route["route"].as_str(), route["source"].as_str()), (0, Some("develop"), Some("rule")), "{text}");
+        assert_eq!((calls, route["route"].as_str(), route["source"].as_str()), (1, Some("develop"), Some("model")), "{text}");
     }
 }
 
 #[test]
-fn named_single_html_deliveries_create_a_browser_file_without_classification() {
+fn named_single_html_deliveries_keep_the_browser_file_contract() {
     for text in [
         "Realizza una guida HTML offline per riconoscere le nuvole, con ricerca e 36 schede su forme, quota, meteo tipico ed esempio di osservazione. Consegnami un unico file nuvole.html di almeno 44 KB, con testi già inclusi nella pagina.",
         "Write an offline visitor guide with a filter for each room. Deliver a single file rooms.htm.",
     ] {
         let (route, asked) = routed(&mut user(text), false, &mut Routes::new());
-        assert_eq!(asked, 0, "{text}");
+        assert_eq!(asked, 1, "{text}");
         assert_eq!(route.unwrap()["route"], "develop");
         assert_eq!(di::routed_contract(text, &json!({"runtime":"python"}))["static_format"], "html");
     }
@@ -1570,8 +1520,8 @@ fn named_single_html_deliveries_create_a_browser_file_without_classification() {
         assert!(!asks_to_make(text), "{text}");
     }
     assert_eq!(di::named_single_html_output("Create a single file styles.html.js"), None);
-    let (route, asked) = routed(&mut user("Create a PDF report about index.html."), false, &mut Routes::new());
-    assert_eq!(asked, 0);
+    let (route, asked) = routed_action(&mut user("Create a PDF report about index.html."), false, &mut Routes::new(), json!({"route":"file","file_format":"pdf"}));
+    assert_eq!(asked, 1);
     assert_eq!(route.unwrap()["file_format"], "pdf");
 }
 
@@ -1801,4 +1751,51 @@ fn a_read_only_explanation_can_request_one_source_from_the_completed_project() {
         let (route, _) = routed(&mut body,true,&mut Routes::new());
         assert_ne!(route.unwrap()["rescued"], "hand_over", "{request}");
     }
+}
+
+#[test]
+fn multi_file_project_decisions_keep_the_project_contract() {
+    for (text, runtime) in [
+        ("Crea e consegna lo ZIP di un progetto Python 3 utilizzabile offline chiamato Registro. Implementa un CLI registro.py con SQLite, con parsing CSV e report in moduli separati. Esempio: python3 registro.py --db dati.db importa movimenti.csv. Il CSV UTF-8 ha intestazione id,data,categoria,importo, date ISO e importi con punto e due decimali anche negativi. Importa atomicamente: salta gli ID già presenti, ma su una riga non valida annulla tutto l’import e termina con errore. Il comando report AAAA-MM stampa CSV con intestazione categoria,totale, righe ordinate per categoria e totali esatti a due decimali. Il comando esporta copia.csv riscrive il CSV originale ordinato per id. Includi README con esempi e test unittest eseguibili. Usa solo la libreria standard. Esegui i test e consegna i sorgenti.", "python"),
+        ("Build a Cargo workspace with a CLI crate and a library crate. Return the project as a zip.", "rust"),
+        ("Prepara un progetto Cargo con libreria e binario in due crate separati. Consegnami i sorgenti.", "rust"),
+        ("Create a multi-file project with separate modules and a test suite. You choose the language.", "generic"),
+    ] {
+        let mut body = user(text);
+        let mut routes = Routes::new();
+        let (route, calls) = routed(&mut body, false, &mut routes);
+        assert_eq!((calls, route.unwrap()["route"].as_str()), (1, Some("develop")), "{text}");
+        let contract = crate::developer_runtime::project_request(&body, &routes);
+        assert_eq!(contract["runtime"], runtime, "{text}: {contract}");
+        assert!(contract["static_format"].is_null() && contract["skill_error"].is_null(), "{text}: {contract}");
+    }
+}
+
+#[test]
+fn only_source_project_zip_requests_carry_the_archive_contract() {
+    for text in [
+        "Create a zip archive of a Python project with two source modules.",
+        "Realizza un progetto Cargo con due crate. Consegna il progetto in formato ZIP.",
+        "Build a Cargo workspace with two crates and send it as a zip.",
+        "Build a Rust program with separate modules. Deliver the sources as a ZIP.",
+    ] {
+        assert!(di::project_archive_request(text), "{text}");
+        assert!(!di::asks_for_program_made_file(text), "{text}: its ZIP contains sources");
+        assert_eq!(di::static_file_format(text), None, "{text}");
+    }
+    for text in [
+        "Build a Cargo workspace that opens an input zip and lists the files.",
+        "Make a SQLite database of three books.", "Create a zip archive with three poems.",
+        "Give me the existing project ZIP.", "Spiegami come creare un progetto Cargo.",
+        "Build a Cargo workspace or use standalone files and deliver a zip?",
+        "Write a project proposal about Python tooling.", "Crea un progetto per il mio matrimonio.",
+        "Write a single file named report.csv.", "Write a Python script that extracts a ZIP.",
+    ] {
+        assert!(!di::project_archive_request(text), "{text}");
+    }
+    let mut body = user("Build a Cargo workspace with two crates. Use the attached CSV to test the parser.");
+    body["files"] = json!([{"id":"sample","name":"sample.csv","type":"file"}]);
+    let (route, calls) = routed(&mut body, false, &mut Routes::new());
+    assert_eq!((calls, route.unwrap()["route"].as_str()), (1, Some("develop")));
+    assert!(di::asks_for_data_file("Make a zip archive with three text files of haiku"));
 }

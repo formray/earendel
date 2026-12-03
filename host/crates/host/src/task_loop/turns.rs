@@ -97,6 +97,8 @@ pub fn schedule(host: &Arc<Host>, body: &Value, headers: &Headers, chat_id: &str
         let result = recall(host2.clone(), body, headers, chat_id, message_id.clone(), turn2.clone(), task.clone()).await;
         let cancelled = matches!(result, Ok(true));
         task.finish(cancelled);
+        // The adopted project has its own running task on this turn.
+        if turn2.truthy("workspace_adopted") { return; }
         // finished(done)
         host2.trace_finish(&turn2);
         turn2.set("pending_forward", json!(false));

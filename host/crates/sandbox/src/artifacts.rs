@@ -14,6 +14,34 @@ use crate::host::HostError;
 use crate::workspace::{digest, executable_file, Error, Kind, Marker, Result, Row, Workspace};
 use crate::{WorkspaceError, MAX_ARCHIVE_BYTES};
 
+/// Only compare bounded, regular files. The archive is never extracted or forwarded.
+fn project_copy<'a>(bytes: &[u8], rows: impl Iterator<Item = &'a Row>, limit: usize) -> bool {
+    use std::{collections::BTreeMap, io::{Cursor, Read}};
+    let mut expected: BTreeMap<_, _> = rows.map(|r| (r.path.as_str(), r)).collect();
+    if expected.is_empty() || expected.values().map(|r| r.bytes).sum::<u64>() > limit as u64 { return false; }
+    let Ok(mut zip) = zip::ZipArchive::new(Cursor::new(bytes)) else { return false };
+    let mut prefix = None;
+    for i in 0..zip.len() {
+        let Ok(member) = zip.by_index(i) else { return false };
+        if member.is_dir() { continue; }
+        if !matches!(member.unix_mode().unwrap_or(0) & 0o170000, 0 | 0o100000) { return false; }
+        let name = member.name();
+        let (directory, path) = if expected.contains_key(name) {
+            ("", name)
+        } else {
+            let Some(pair) = name.split_once('/') else { return false };
+            if pair.0.is_empty() || pair.0 == "." || pair.0 == ".." { return false; }
+            pair
+        };
+        if prefix.get_or_insert_with(|| directory.to_owned()) != directory { return false; }
+        let Some(row) = expected.remove(path) else { return false };
+        if member.size() != row.bytes { return false; }
+        let mut content = Vec::new();
+        if member.take(row.bytes + 1).read_to_end(&mut content).is_err() || digest(&content) != row.sha256 { return false; }
+    }
+    expected.is_empty()
+}
+
 /// The Mach-O magics `_record_artifact` and `package_app` accept.
 const MACHO: &[[u8; 4]] = &[
     [0xcf, 0xfa, 0xed, 0xfe],
@@ -516,17 +544,34 @@ impl Workspace {
 
     /// `export_zip()`: the sources and verified artifacts as a deterministic ZIP.
     pub fn export_zip(&self) -> Result<Vec<u8>> {
+        self.export_project_zip(None).map(|(bytes, _)| bytes)
+    }
+
+    /// Build the host's canonical archive. Omit a job-created delivery ZIP only if its
+    /// contents exactly duplicate the other exported files, optionally under one folder.
+    pub fn export_project_zip(&self, declared: Option<(&str, &str)>) -> Result<(Vec<u8>, bool)> {
         if self.busy() {
             return Err(WorkspaceError::WorkspaceBusy.into());
         }
         let mut rows = self.artifacts()?;
         let (_, _, max_archive) = self.limits();
+        let mut others = self.other_files()?;
+        let matched = declared.is_some_and(|(path, hash)| {
+            let all = rows.iter().chain(&others);
+            let Some(copy) = all.clone().find(|row| row.path == path && row.sha256 == hash) else { return false };
+            if copy.bytes > max_archive as u64 { return false; }
+            let Ok(bytes) = self.root.bytes(path, false, max_archive) else { return false };
+            digest(&bytes) == hash && project_copy(&bytes, all.filter(|r| r.path != path), max_archive)
+        });
+        if let Some((path, _)) = declared.filter(|_| matched) {
+            rows.retain(|row| row.path != path);
+            others.retain(|row| row.path != path);
+        }
         if rows.iter().map(|r| r.bytes).sum::<u64>() > max_archive as u64 {
             return Err(WorkspaceError::ArchiveLimit.into());
         }
         // What a command left that is no source (a chart, a table past the size of a source) is
         // part of the delivery too: each one that still fits goes in, smallest first.
-        let mut others = self.other_files()?;
         others.sort_by(|a, b| a.bytes.cmp(&b.bytes).then(a.path.cmp(&b.path)));
         let mut total: u64 = rows.iter().map(|r| r.bytes).sum();
         for row in others.into_iter().filter(|row| row.sha256.len() == 64) {
@@ -556,7 +601,7 @@ impl Workspace {
         if value.len() > max_archive {
             return Err(WorkspaceError::ArchiveLimit.into());
         }
-        Ok(value)
+        Ok((value, matched))
     }
 
     /// `export_source_zip(reason)`: export incomplete admitted sources, never verified build

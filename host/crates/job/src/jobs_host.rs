@@ -273,6 +273,9 @@ pub trait Workspace {
     fn install_package(&self, name: &Value, ecosystem: &Value) -> JR<Value>;
     fn package_app(&self) -> JR<()>;
     fn export_zip(&self) -> JR<Value>;
+    fn export_declared_archive(&self, _name: &str, _digest: &str) -> JR<(Value, bool)> {
+        self.export_zip().map(|bytes| (bytes, false))
+    }
     fn read_memory(&self) -> JR<Value>;
     fn write_memory(&self, text: &str) -> JR<()>;
     /// The imported project's recipe (`.earendel/recipe.json`), None when it has none.

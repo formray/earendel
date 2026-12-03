@@ -387,7 +387,8 @@ impl Job {
     // A named standalone deliverable uses its own snapshot in chat. The project still lives in
     // the workspace for later edits. Imported and read-only jobs retain their project contract.
     pub(crate) fn standalone_target(&self) -> Option<String> {
-        if self.run_only() || self.with_state(|st| st.source_readonly || !st.migration_binding.is_null()) {
+        if self.run_only() || earendel_core::developer_contract::requests_project_archive(self.inputs.as_value())
+            || self.with_state(|st| st.source_readonly || !st.migration_binding.is_null()) {
             return None;
         }
         self.inputs.named_output().map(str::to_owned).or_else(|| {
@@ -440,6 +441,7 @@ impl Job {
         self.progress_event(h, Some("export"), true, vec![]);
         self.phase(h, earendel_i18n::tr("Progetto: verifico gli artefatti.")).await?;
         let target = self.named_file_delivery(h)?;
+        let mut project_archive = None;
         let (payload, bytes, name, files) = if let Some(path) = target.as_deref() {
             if !py::list(&h.workspace.list_files()?).iter().any(|row| row["path"] == path) {
                 let mut missing = self.stop_result("missing_static_file");
@@ -451,10 +453,21 @@ impl Job {
                 .map_err(|error| JobError::raise("WorkspaceError", error.code()))?;
             (crate::jobs_py::bytes_value(&bytes), bytes, path.rsplit('/').next().unwrap_or(path), vec![path.to_owned()])
         } else {
-            let payload = h.workspace.export_zip()?;
+            let declared = if earendel_core::developer_contract::requests_project_archive(self.inputs.as_value()) {
+                self.journal().and_then(|j| self.with_state(|st| j.declared_archive(st.tl.finish_summary.as_str().unwrap_or(""))))
+            } else {
+                None
+            };
+            let payload = if let Some((name, digest)) = declared {
+                let (payload, matched) = h.workspace.export_declared_archive(&name, &digest)?;
+                if matched { project_archive = Some(name); }
+                payload
+            } else {
+                h.workspace.export_zip()?
+            };
             let bytes = py::bytes_of(&payload).ok_or_else(|| JobError::raise("TypeError", "export_zip must return bytes"))?;
             let files = zip_names(&bytes);
-            (payload, bytes, "progetto.zip", files)
+            (payload, bytes, project_archive.as_deref().unwrap_or("progetto.zip"), files)
         };
         self.save_memory(h, turn)?;
         if migrating {
@@ -476,6 +489,9 @@ impl Job {
             ("delivered_files", json!(files)),
             ("declared_output", s(target.as_deref().unwrap_or(""))),
         ]));
+        if let Some(name) = project_archive {
+            final_["project_archive"] = json!(name);
+        }
         // The job's own mode, which the chat's text follows: a run-only contract on an empty project
         // made files (run_only()).
         final_["run_only"] = json!(self.run_only());

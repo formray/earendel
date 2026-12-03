@@ -75,6 +75,11 @@ pub trait DeveloperRuntime: Send + Sync {
     /// `await developer_runtime.dispatch(loop, writer, body, headers, trace)`: handled or not.
     fn dispatch<'a>(&'a self, host: &'a Arc<Host>, writer: &'a Writer, body: &'a Value, headers: &'a Headers, trace: &'a TraceRef)
         -> LocalFuture<'a, Res<bool>>;
+    /// Admit a file turn using its current owner and normal project authorization.
+    fn adopt_file_turn<'a>(&'a self, _host: &'a Arc<Host>, _turn: &'a TurnRef, _body: &'a Value,
+                           _headers: &'a Headers, _trace: &'a TraceRef) -> LocalFuture<'a, super::Res<bool>> {
+        Box::pin(async { Ok(false) })
+    }
     /// `await developer_runtime.stop_owned(turn)`
     fn stop_owned<'a>(&'a self, host: &'a Arc<Host>, turn: &'a TurnRef) -> LocalFuture<'a, Res<bool>>;
     /// `clean_job_progress(turn['developer_job'].progress_snapshot(now=now))`, when there is a job.
@@ -339,7 +344,9 @@ impl RouteModel for NativeRouteModel {
         let mut routes = host.routes();
         let result = crate::chat_agent::route_request(body, project_mode, history, None, &mut routes, file.as_deref(), &mut stream);
         *super::state::lock(&host.routes) = routes;
-        result.map_err(|e| Fail::value(format!("{e:?}")))
+        result.map_err(|e| {
+            if e.kind == "RoutingUnavailable" { Fail::new("RoutingUnavailable", e.message) } else { Fail::value(format!("{e:?}")) }
+        })
     }
 }
 

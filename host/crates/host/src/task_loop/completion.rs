@@ -1326,9 +1326,13 @@ pub async fn complete_traced(host: &Arc<Host>, writer: &Writer, path: &str, head
     }
     let approved_model = approved_project.as_ref().map(|(model, _, _)| model.as_str());
     let raw = match route_entry_for_destination(host, &raw, headers, Some(trace), grant.is_some(), approved_model, local_handover_only).await {
-        Err(err) if err.kind == "RoutingCancelled" => {
+        Err(err) if matches!(err.kind, "RoutingCancelled" | "RoutingUnavailable") => {
             if let (Some((_, _, account)), Some(token)) = (&approved_project, grant.as_ref().and_then(Value::as_str)) {
                 crate::cloud_projects::turn::cancel(account, token);
+            }
+            if err.kind == "RoutingUnavailable" {
+                trace.finish("failed");
+                return refuse(writer, 503, &err.msg).await;
             }
             trace.finish("cancelled");
             return writer.write(&reply_json(200, &json!({"status":true,"chat_id":err.msg,"task_ids":[]}).to_string())).await;

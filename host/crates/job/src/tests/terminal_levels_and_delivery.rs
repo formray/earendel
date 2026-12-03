@@ -977,6 +977,7 @@ fn programs_multiple_outputs_and_imported_projects_keep_their_source_archive() {
         ("Build a Python tool that reads HTML. Give me the finished page as a single file named report.html.", false),
         ("Build a converter that generates a webpage. Return the page as one file named converted.html.", false),
         ("Create counts.csv and details.json.", false),
+        ("Build a project with a single file named counts.csv. Return the project as a ZIP.", false),
         ("Create counts.csv.", true),
     ] {
         let contract = crate::job_runner::contract_for(&json!({"language":"python"}), request).unwrap();
@@ -1255,4 +1256,54 @@ fn explicit_named_source_handoff_separates_the_requested_file_from_project_input
         }
         assert_eq!(ws.read_file(&s("cities.txt")).unwrap(), "Bern\nLima\n");
     }
+}
+
+#[test]
+fn an_archive_claim_belongs_to_the_job_that_created_it() {
+    use crate::journal::{Journal, Manifest};
+    let root = std::env::temp_dir().join(format!("earendel-archive-{}", crate::journal::new_job_id()));
+    let baseline: Manifest = [("input.zip".to_owned(), "baseline".to_owned())].into_iter().collect();
+    let journal = Journal::start(&root, "claim", json!({}), &baseline).unwrap();
+    let mut changed = baseline.clone();
+    changed.insert("input.zip".into(), "edited".into());
+    changed.insert("Project.zip".into(), "fresh".into());
+    let call = journal.intent(1, "run_command", &json!({}));
+    journal.result(&call, &json!({"ok":true}), Some(&baseline), Some(&changed));
+    assert_eq!(journal.declared_archive("Sources in Project.zip."), Some(("Project.zip".into(), "fresh".into())));
+    for claim in ["Share input.zip", "OtherProject.zip", "data/Project.zip", "No archive was named"] {
+        assert_eq!(journal.declared_archive(claim), None, "{claim}");
+    }
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn the_finished_job_delivers_its_named_project_zip_once() {
+    use crate::journal::{Journal, manifest_of};
+    let root = std::env::temp_dir().join(format!("earendel-delivery-{}", crate::journal::new_job_id()));
+    let ws = crate::job_runner::RustWs::open(&root, &earendel_sandbox::HostConfig { python:"/usr/bin/python3".into(), support_dir:None },
+        None, earendel_sandbox::exec::Event::new()).unwrap();
+    let cancel = Flag::default();
+    let h = host(&ws, &cancel, None, None, None);
+    let mut contract = contract("python");
+    contract["delivery"] = json!("project_zip");
+    let job = tool_job(contract);
+    block(job.init(&h, Value::Null)).unwrap();
+    job.init_tool_loop(4);
+    let before = manifest_of(&ws).unwrap();
+    let journal = Arc::new(Journal::start(&root, "delivery", json!({}), &before).unwrap());
+    job.attach_journal(journal.clone());
+    std::fs::write(root.join("main.py"), "print(2)").unwrap();
+    let mut zip = earendel_sandbox::artifacts::ZipWriter::default();
+    zip.add("example/main.py", b"print(2)", 0o644).unwrap();
+    std::fs::write(root.join("example.zip"), zip.finish()).unwrap();
+    let call = journal.intent(1, "run_command", &json!({}));
+    journal.result(&call, &json!({"ok":true}), Some(&before), Some(&manifest_of(&ws).unwrap()));
+    job.with_state(|st| st.tl.finish_summary = json!("Packaged the project in example.zip."));
+    let done = block(job.deliver(&h, 2)).unwrap().1.unwrap();
+    assert_eq!(done["name"], "example.zip");
+    assert_eq!(done["project_archive"], "example.zip");
+    assert_eq!(done["delivered_files"], json!(["main.py"]));
+    let bytes = py::bytes_of(&done["payload"]).unwrap();
+    assert_eq!(done["sha256"], pycompat::text::sha256_hex(&bytes));
+    std::fs::remove_dir_all(root).unwrap();
 }

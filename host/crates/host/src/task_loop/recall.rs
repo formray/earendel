@@ -598,6 +598,13 @@ pub async fn verify_file_message(host: &Host, message: &Value, contract: &Value,
 /// [`verify_file_message`] with the reason a file is not proven, a `file_reason` of the diagnostics.
 /// Verifica Earendel final27 (case `extraction`): the file path ended `failed` with no reason at all.
 pub async fn file_proof(host: &Host, message: &Value, contract: &Value, headers: &Headers) -> Res<Result<Vec<Value>, &'static str>> {
+    if fc::write_refusal(message).is_some() {
+        return Ok(Err("write_refused"));
+    }
+    verify_written_cards(host, message, contract, headers).await
+}
+
+async fn verify_written_cards(host: &Host, message: &Value, contract: &Value, headers: &Headers) -> Res<Result<Vec<Value>, &'static str>> {
     let proofs = fc::receipts(message);
     if proofs.is_empty() {
         return Ok(Err("no_receipt"));
@@ -741,6 +748,44 @@ pub async fn finish_file(host: &Arc<Host>, turn: &TurnRef, headers: &Headers, ch
     Ok(true)
 }
 
+/// A writer can request admission only from its existing authenticated local file turn.
+pub(super) async fn transfer_file_turn(host: &Arc<Host>, turn: &TurnRef, body: &Value, headers: &Headers,
+                            chat: &str, assistant: &str, message: &Value) -> Res<bool> {
+    let Some(refusal) = fc::workspace_request(message, chat, assistant) else { return Ok(false) };
+    let intent = earendel_core::developer_intent::current(body);
+    if turn.skill() || !turn.truthy("file_contract") || earendel_core::developer_intent::ends_project(&intent)
+        || message["model"].as_str().is_some_and(|model| body["model"] != model)
+        || !host.active_is(assistant, turn) || turn.truthy("cancelled") || turn.truthy("settled")
+        || !body["model"].as_str().is_some_and(|m| host.services.pins.chat_models().iter().any(|local| local == m))
+        || body[crate::cloud_projects::JOB_KEY].is_string() || body["earendel_route"]["route"] != "file"
+        || turn.auth().is_empty() || turn.auth() != view::auth_from(headers) || turn.str("window_id").is_empty()
+        || turn.str("window_id") != view::window_of(headers) || turn.str("chat_id") != chat || turn.str("message_id") != assistant {
+        return Ok(false);
+    }
+    if message["done"] != true || !file_attempt_finished(host, chat, &turn.auth(), turn).await? { return Ok(false); }
+    let Some(trace) = turn.trace() else { return Ok(false) };
+    // We fetch input and run admission asynchronously; take the sole transition first.
+    {
+        let mut data = lock(&turn.data);
+        if data["workspace_handoff"] == true { return Ok(false); }
+        data["workspace_handoff"] = json!(true);
+    }
+    let mut project = body.clone();
+    if refusal == "file_conflict" || !fc::receipts(message).is_empty() {
+        let Ok(cards) = verify_written_cards(host, message, &turn.get("file_contract"), headers).await? else { return Ok(false) };
+        let mut files = project["files"].as_array().cloned().unwrap_or_default();
+        files.extend(cards);
+        project["files"] = Value::Array(files);
+    }
+    if turn.truthy("cancelled") || !host.active_is(assistant, turn) { return Ok(false); }
+    project["chat_id"] = json!(chat);
+    project["earendel_route"] = json!({"route":"develop","source":"model","text_sha256":
+        pycompat::text::sha256_hex(intent.as_bytes())});
+    let admitted = host.services.runtime.adopt_file_turn(host, turn, &project, headers, &trace).await?;
+    if admitted { turn.set("workspace_adopted", json!(true)); }
+    Ok(admitted)
+}
+
 fn in_turn_language<T>(turn: &TurnRef, message: impl FnOnce() -> T) -> T {
     match turn.get("english").as_bool() {
         Some(english) => earendel_i18n::in_language(english, message),
@@ -833,7 +878,8 @@ pub async fn recall(host: Arc<Host>, body: Value, headers: Headers, chat_id: Str
                 return Ok(());
             }
             if turn.truthy("file_contract") {
-                if finish_file(&host, &turn, &auth, &chat_id, &message_id, &message).await? {
+                if transfer_file_turn(&host, &turn, &body, &headers, &chat_id, &message_id, &message).await?
+                    || finish_file(&host, &turn, &auth, &chat_id, &message_id, &message).await? {
                     line(step);
                     return Ok(());
                 }
@@ -853,7 +899,7 @@ pub async fn recall(host: Arc<Host>, body: Value, headers: Headers, chat_id: Str
                 }
                 let has_receipts = !fc::receipts(&message).is_empty();
                 // A format the tool does not write is said as the answer, with what it can make.
-                if let Some(refusal) = (!skill && !has_receipts).then(|| fc::format_refusal(&message)).flatten() {
+                if let Some(refusal) = (!skill).then(|| fc::write_refusal(&message)).flatten() {
                     let decided = json!({"outcome": "fallita", "text": refusal, "accept": false, "wait": false, "replaced": true});
                     apply_decision(&host, &turn, &auth, &chat_id, &message_id, Some(&message), &decided).await?;
                     line(step);
@@ -986,6 +1032,8 @@ pub async fn recall(host: Arc<Host>, body: Value, headers: Headers, chat_id: Str
             }
         }
     }
+    // The admitted job now owns Stop, the trace and the final reply.
+    if turn.truthy("workspace_adopted") { return result; }
     // finally:
     if !turn.truthy("settled") && !turn.truthy("cancelled") {
         // A watcher timeout must stop the provider and say so.

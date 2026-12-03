@@ -32,7 +32,9 @@ from, without losing anything the user asked for.
   as the environment says); where the result goes when the user says so (for example
   the Desktop); anything the user forbids.
 - acceptance: concrete checks a person could do to see that it works, with the expected
-  observable result, using only the commands the environment says exist.
+  observable result, using only the commands the environment says exist. For a request to preserve data,
+  compare the result with the original after applying only the requested transformations.
+  Choose representative values that would reveal an unintended change.
 - open_questions: only gaps that would change what gets built. Set changes_result to true
   only when the answer changes the result substantially and no reasonable default exists;
   otherwise false, with the default you will use. Prefer defaults: asking costs the user

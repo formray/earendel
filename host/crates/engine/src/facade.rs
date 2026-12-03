@@ -1079,6 +1079,12 @@ pub fn internal_call(body: &Value) -> bool {
     body["options"]["earendel_internal"] == json!(true)
 }
 
+/// A live routing decision must come from the selected chat actor. Idle primers
+/// do not carry this flag and keep the existing background admission policy.
+pub(crate) fn selected_router(body: &Value) -> bool {
+    internal_call(body) && body["options"]["earendel_selected_router"] == true
+}
+
 /// One model in memory: `by`, a chat level not loaded, takes the place of the chat levels in `leave`.
 /// They unload, then `by` loads at once, and engine.log says how long each part took (the person
 /// waits for both). False when this is not a switch of levels: the request loads `by` as usual. Err
@@ -2423,8 +2429,8 @@ fn complete(inner: &Arc<Inner>, body: Value, mode: Mode, peer: Option<Arc<std::n
             }
             response
         }
-        Err(why) if job_request(&body) => {
-            eprintln!("[earendel-engine] cloud project on {name} stopped: {why}");
+        Err(why) if job_request(&body) || selected_router(&body) => {
+            eprintln!("[earendel-engine] request for {name} stopped: {why}");
             Response::error(409, &why)
         }
         Err(why) => {
@@ -2721,6 +2727,7 @@ fn run_local(inner: &Arc<Inner>, body: Value, mode: Mode, peer: Option<Arc<std::
     let mut note: Option<String> = None;
     let r = match model(inner, &name) {
         Ok(r) => r,
+        Err(resp) if selected_router(&body) => return resp,
         Err(resp) => match pending(inner, &name) {
             None => return resp,
             Some(e) if e.role == Role::Vision => {
@@ -2772,7 +2779,7 @@ fn run_local(inner: &Arc<Inner>, body: Value, mode: Mode, peer: Option<Arc<std::
         let _one = inner.room.lock().unwrap_or_else(|e| e.into_inner());
         let models = router_models(inner).unwrap_or_default();
         let mut v = view(inner, &models);
-        let chosen = inner.cfg.one_model && !empty && !internal_call(&body);
+        let chosen = inner.cfg.one_model && !empty && (!internal_call(&body) || selected_router(&body));
         // Only the first live host job may lift its own hold to select its actor. A chat,
         // classifier or later job cannot evict this job's working level between two turns.
         let lease = body["earendel_job_id"].as_str().filter(|_| chosen && job_request(&body) && r.entry.role.chat());
@@ -2805,6 +2812,9 @@ fn run_local(inner: &Arc<Inner>, body: Value, mode: Mode, peer: Option<Arc<std::
                 }
                 if registered && by != id && why.is_none() {
                     return Response::error(503, earendel_i18n::pick("Il modello scelto per questo progetto non è disponibile. Riprova tra poco.", "The selected model is unavailable for this project. Try again shortly."));
+                }
+                if selected_router(&body) && by != id {
+                    return Response::error(503, earendel_i18n::pick("Il modello scelto non è disponibile per questo messaggio.", "The selected model is unavailable for this message."));
                 }
                 // Its window, smaller or back to the planned one, before it loads; never under a loaded model.
                 if v.model(&by).is_some_and(|m| !m.loaded) {

@@ -71,10 +71,16 @@ fn os_error(error: &std::io::Error) -> StreamError {
 }
 
 /// The request bytes urllib sends for `Request(url, data, {'Content-Type': ...}, 'POST')`.
+#[cfg(test)]
 pub fn request_bytes(host: &str, selector: &str, body: &[u8]) -> Vec<u8> {
+    chat_post(host, selector, body, None)
+}
+
+fn chat_post(host: &str, selector: &str, body: &[u8], pass: Option<&str>) -> Vec<u8> {
+    let gate = pass.map(|p| format!("{}: {p}\r\n", earendel_address::CLOUD_PASS_HEADER)).unwrap_or_default();
     let mut out = format!(
         "POST {selector} HTTP/1.1\r\nAccept-Encoding: identity\r\nContent-Length: {}\r\nHost: {host}\r\n\
-         User-Agent: Python-urllib/3.12\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n",
+         User-Agent: Python-urllib/3.12\r\nContent-Type: application/json\r\n{gate}Connection: close\r\n\r\n",
         body.len()
     )
     .into_bytes();
@@ -141,6 +147,15 @@ impl OllamaHttp {
     fn open(&mut self, payload: &Value, timeout: f64) -> Result<(), StreamError> {
         self.reader = None;
         let (host, port, netloc, selector) = split_url(&format!("{}/api/chat", self.base))?;
+        let cloud = crate::cloud_gate::names_cloud(payload);
+        let pass = if cloud {
+            if self.base != earendel_address::url() {
+                return Err(StreamError::Os("Cloud routing requires the Earendel engine on loopback".into()));
+            }
+            Some(earendel_address::cloud_pass().ok_or_else(|| StreamError::Os("Earendel engine authentication is unavailable".into()))?)
+        } else {
+            None
+        };
         let body = pycompat::json::dumps(payload).into_bytes();
         let limit = if timeout > 0.0 && timeout.is_finite() { Some(Duration::from_secs_f64(timeout)) } else { None };
         let addresses: Vec<_> = (host.as_str(), port)
@@ -171,7 +186,7 @@ impl OllamaHttp {
         let _ = stream.set_read_timeout(limit);
         let _ = stream.set_write_timeout(limit);
         stream
-            .write_all(&request_bytes(&netloc, &selector, &body))
+            .write_all(&chat_post(&netloc, &selector, &body, pass.as_deref()))
             .map_err(|e| StreamError::Os(format!("<urlopen error {}>", match os_error(&e) { StreamError::Os(t) => t, _ => String::new() })))?;
         let mut reader = BufReader::new(stream);
         // http.client.HTTPResponse.begin(): skip 100 Continue, then the real status.

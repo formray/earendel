@@ -1319,6 +1319,11 @@ pub fn hands_over(kind: &str, request: &str) -> bool {
     }
 }
 
+/// Keep the explicitly requested project first, beside any separately produced media.
+pub fn project_files(archive: &Value, extras: &[Value]) -> Value {
+    Value::Array(std::iter::once(archive.clone()).chain(extras.iter().filter(|item| *item != archive).cloned()).collect())
+}
+
 /// The answer's `files`: the files made when there are some (a picture, a sound, a document asked for),
 /// else the project's one source file, else the ZIP of the sources (a project of several files); none on a
 /// run-only answer that made nothing. The ZIP beside a file made is not one of them: the answer's
@@ -2624,10 +2629,11 @@ impl<'e> Rt<'e> {
     /// fails is left out; the others and the archive still go.
     /// Also the facts of each file handed over ([`media_fact`]), for «Files created».
     /// Each goes only when the `request` asked for a file of its kind ([`hands_over`]).
-    pub fn hand_over_media(&self, lp: &Value, turn: &Value, root: &std::path::Path, since: std::time::SystemTime, request: &str) -> R<(Vec<Value>, Vec<String>)> {
+    pub fn hand_over_media(&self, lp: &Value, turn: &Value, root: &std::path::Path, since: std::time::SystemTime, request: &str, project_archive: Option<&str>) -> R<(Vec<Value>, Vec<String>)> {
         let mut made = Vec::new();
         let mut facts = Vec::new();
-        let produced = produced_media(root, since);
+        let mut produced = produced_media(root, since);
+        produced.retain(|(relative, _, _)| Some(relative.as_str()) != project_archive);
         // Prefer requested filenames over same-format intermediate clips, even when intermediates
         // sort before the final file and would otherwise consume every attachment slot.
         let preferred = earendel_media::preferred_outputs(request, produced.iter().map(|(relative, _, kind)| (relative.as_str(), *kind)));

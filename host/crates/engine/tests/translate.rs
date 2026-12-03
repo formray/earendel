@@ -369,6 +369,20 @@ fn an_internal_schema_decision_starts_in_inklings_answer_and_keeps_its_hard_boun
 }
 
 #[test]
+fn the_selected_classifier_reserves_the_models_minimum_reasoning_before_the_json() {
+    use earendel_core::thinking::{Control, INKLING_LEVELS};
+    use earendel_engine::translate::chat_request_with;
+    let body = json!({"model":"heavy","messages":[{"role":"user","content":"Package the sources"}],
+        "think":false,"format":{"type":"object"},"options":{"earendel_internal":true,"earendel_selected_router":true,"num_predict":64}});
+    let control = Control::Effort { off:"none", off_floor:768, values:&INKLING_LEVELS };
+    let (heavy, _) = chat_request_with(&body, &Map::new(), "heavy", control).unwrap();
+    assert_eq!(heavy["max_tokens"], 832);
+    assert_eq!(heavy["response_format"]["json_schema"]["schema"], body["format"]);
+    let (ordinary, _) = chat_request_with(&body, &Map::new(), "local", Control::Unknown).unwrap();
+    assert_eq!(ordinary["max_tokens"], 64);
+}
+
+#[test]
 fn effort_off_omits_only_the_synthetic_zero_sampler_budget() {
     use earendel_core::thinking::{Control, INKLING_LEVELS};
     use earendel_engine::translate::chat_request_with;

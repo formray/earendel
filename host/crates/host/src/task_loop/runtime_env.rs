@@ -1597,6 +1597,20 @@ impl DeveloperRuntime for NativeRuntime {
         })
     }
 
+    fn adopt_file_turn<'a>(&'a self, host: &'a Arc<Host>, turn: &'a TurnRef, body: &'a Value, headers: &'a Headers,
+                           trace: &'a TraceRef) -> LocalFuture<'a, super::Res<bool>> {
+        Box::pin(async move {
+            let Some(env) = self.env(host) else { return Ok(false) };
+            let busy = env.busy();
+            let sink = Writer::buffer();
+            let (lp, w, t, claimed) = (env.loop_ref(), env.writer_ref(&sink), env.trace_ref(trace), env.turn_ref(turn));
+            let (body, headers) = (body.clone(), Value::Object(headers.clone()));
+            let handled = Self::coroutine(env, busy, Task::new(), move |rt| rt.adopt_file_turn(&lp, &w, &body, &headers, &t, &claimed))
+                .await.map_err(fail_rt)?;
+            Ok(handled && sink.written().await.starts_with(b"HTTP/1.1 200"))
+        })
+    }
+
     fn stop_owned<'a>(&'a self, host: &'a Arc<Host>, turn: &'a TurnRef) -> LocalFuture<'a, super::Res<bool>> {
         Box::pin(async move {
             let Some(env) = self.env(host) else { return Ok(false) };
