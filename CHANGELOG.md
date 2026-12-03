@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+### 0.4.0 RC7 candidate
+
+- Auto asks the selected model to distinguish an answer, a downloadable file, a command and a project. A model routing error is visible in the chat.
+- If the local file writer cannot fulfil the request, the model can continue the same turn in a project. Project delivery preserves a request for a ZIP throughout admission and publication.
+- A project-created ZIP named at finish can supply the download name. The host checks its contents against the source files and publishes one project archive. An existing ZIP used by the project stays in the source tree.
+- The planner carries data-preservation requirements into its proposed checks.
+
 ### 0.4.0 RC6 candidate
 
 - In Settings → Models → On the Mac, sort the library by recommendation, name or download size. Open the information button next to a model for its description, compatibility and license. Each row keeps the role and download controls aligned.

@@ -1,4 +1,4 @@
-Earendel 0.4.0 — release candidate 6
+Earendel 0.4.0 — release candidate 7
 
 WHAT IT IS
 A workshop for your Mac. Arc, its assistant, runs open-weight models on the Mac itself: it answers

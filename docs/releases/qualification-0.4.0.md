@@ -1,5 +1,13 @@
 # Earendel 0.4.0 release candidate qualification
 
+## RC7 candidate for Apple Silicon
+
+The build 14 source gate passed. Rust ran 3,009 tests in parallel with zero retries. Python reported 917 tests with 30 skipped. All 39 Node groups and 14 SDK tests passed.
+
+A replay of an earlier multi-file Python project exercised the updated archive exporter. The original 21,244-byte archive included a second ZIP alongside the source files. The resulting archive was 10,678 bytes and contained seven files with the same bytes as the originals. All ten bundled unit tests passed after extraction.
+
+The previous live build's export changed identifiers with leading zeroes. The planner now carries preservation requirements into its checks. The release trial checks exact exported data from a new chat on each Mac.
+
 ## RC6 for Apple Silicon
 
 The public release is **0.4.0-rc.6, build 10**. The ZIP is 869,934,668 bytes. SHA-256 is `e1af812a1094757068ae3eda3469500744f1dc193cbaf729340b25b98c2efdc3`. Apple accepted submission `9aa6debc-89fd-4c5f-adf5-79e03f4a8992`. The app extracted from that ZIP passed deep signature verification, ticket validation and Gatekeeper assessment. All 74,799 members matched the stapled app. [Public tag and assets](https://github.com/formray/earendel/releases/tag/v0.4.0-rc.6)
