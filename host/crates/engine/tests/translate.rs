@@ -408,3 +408,43 @@ fn effort_off_omits_only_the_synthetic_zero_sampler_budget() {
     on["think"] = json!("low");
     assert_eq!(translate(&on, control)["thinking_budget_tokens"], 0);
 }
+
+#[test]
+fn inkling_starts_the_jobs_structured_brief_in_the_answer_channel() {
+    use earendel_core::thinking::{Control, INKLING_LEVELS};
+    use earendel_engine::translate::chat_request_with;
+    use earendel_job::{developer_brief::{brief_schema, check_schema}, ollama::JOB_MARK};
+
+    let inkling = Control::Effort { off: "none", off_floor: 768, values: &INKLING_LEVELS };
+    let messages = json!([{"role":"system","content":"Plan."},{"role":"user","content":"Build a simulator."}]);
+    for schema in [brief_schema(), check_schema()] {
+        let body = json!({JOB_MARK:true,"messages":messages,"think":false,"tools":[],"format":schema});
+        let translate = |body: &Value, control| chat_request_with(body, &Map::new(), "heavy", control).unwrap().0;
+        let sent = translate(&body, inkling);
+        assert_eq!(sent["continue_final_message"], "content");
+        assert_eq!(sent["add_generation_prompt"], false);
+        assert_eq!(sent["response_format"]["json_schema"]["schema"], *schema);
+        assert_eq!(sent["messages"][2], json!({"role":"assistant","content":""}));
+        assert_eq!(translate(&body, Control::Unknown)["messages"], messages);
+        for (field, value) in [(JOB_MARK, json!(false)), ("think", json!(true)), ("format", json!({"type":"object"}))] {
+            let mut other = body.clone();
+            other[field] = value;
+            assert_eq!(translate(&other, inkling)["messages"], messages);
+        }
+    }
+}
+
+#[test]
+fn inkling_brief_keeps_the_jobs_reasoning_allowance_at_none() {
+    use earendel_core::thinking::{Control, INKLING_LEVELS};
+    use earendel_engine::translate::chat_request_with;
+    use earendel_job::{developer_brief::{brief_schema, BRIEF_THINK_TOKENS}, ollama::JOB_MARK};
+
+    // RC7 b15 on the 64 GB M2: without an allowance the brief reasoned for 31 minutes at «none».
+    let inkling = Control::Effort { off: "none", off_floor: 768, values: &INKLING_LEVELS };
+    let body = json!({JOB_MARK:true,"messages":[{"role":"user","content":"Plan."}],"think":false,"tools":[],
+                      "format":brief_schema(),"thinking_budget_tokens":BRIEF_THINK_TOKENS,"options":{"num_predict":262144}});
+    let sent = chat_request_with(&body, &Map::new(), "heavy", inkling).unwrap().0;
+    assert_eq!(sent["thinking_budget_tokens"], BRIEF_THINK_TOKENS);
+    assert_eq!(sent["continue_final_message"], "content");
+}

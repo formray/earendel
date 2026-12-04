@@ -4,6 +4,14 @@ One entry per session, the most recent at the top, at most ten lines: date, task
 measured result, next step. The log is in English from 2026-11-29; it keeps the ten most recent
 entries of the earlier Italian log, translated.
 
+## 2026-12-03 (night) — RC7: Registro delivered on both Macs
+
+Build 16 bounded Inkling's plan reasoning (31 minutes without an answer on builds 14–15); build 17 keeps stored
+identifiers as text. Same Registro request, Inkling 2 Mini Q8, lowest reasoning, Web off: M2 Max 25 min 12 s, M4 Max
+39 min 13 s, both 7/7 checks with IDs `01`…`05` kept. `check.sh` green (3,013 Rust tests). Published as
+0.4.0-rc.7. Next: the five 0.5.0 sessions (measure, chat protocol, thin harness, engine, workspace), then the web
+chat and the Tauri 2 shell. [Qualification](releases/qualification-0.4.0.md#rc7-for-apple-silicon)
+
 ## 2026-12-03 — RC6 local model library and 128 GiB catalog
 
 Integrated the reviewed native library and two optional Heavy offers with pinned artifacts. The catalog checks place both outside the 64 GiB budget and inside the 128 GiB budget at 32K. All 51 engine tests passed. Actual memory and tool use require a live trial. [Release notes](releases/0.4.0.md)

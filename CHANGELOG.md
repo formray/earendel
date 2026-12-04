@@ -8,6 +8,8 @@
 - If the local file writer cannot fulfil the request, the model can continue the same turn in a project. Project delivery preserves a request for a ZIP throughout admission and publication.
 - A project-created ZIP named at finish can supply the download name. The host checks its contents against the source files and publishes one project archive. An existing ZIP used by the project stays in the source tree.
 - The planner carries data-preservation requirements into its proposed checks.
+- Project planning on Inkling 2 Mini starts in the answer channel and has a bounded reasoning allowance, so a structured plan no longer runs for half an hour before the first file.
+- Generated programs keep stored identifiers and codes as text, so values such as `01` keep their leading zeros when they are written back.
 
 ### 0.4.0 RC6 candidate
 

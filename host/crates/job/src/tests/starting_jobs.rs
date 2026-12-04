@@ -134,6 +134,34 @@ fn the_brief_checker_reports_its_own_phase_before_the_actor_starts() {
     assert!(phase_at("checking_brief") < phase_at("first_action"));
 }
 
+/// RC7 b15 Registro on the 64 GB M2 (2026-12-03): Inkling 2 Mini at «none» deliberated the brief for
+/// 31 minutes without reaching its JSON answer. Replayed on the same engine, the b13 brief text answered
+/// after 4,848 tokens and the b15 text was still reasoning at 12,768; with a 4,096-token reasoning
+/// allowance the b15 text answered after 5,484. The brief and its check carry that allowance.
+#[test]
+fn the_brief_and_its_check_bound_the_reasoning_before_their_answer() {
+    let ws = MemWs::with(&[]);
+    let cancel = Flag::default();
+    let actor = Script::new(vec![turn(vec![call("list_files", json!({}))])]);
+    let plan = Script::new(vec![
+        json!({"content": three_part_brief().to_string()}),
+        json!({"content": "{\"contradictions\":[]}"}),
+    ]);
+    let mut h = host(&ws, &cancel, Some(&actor), None, None);
+    h.chat_turn_module = Some(&plan);
+    let attrs = ClassAttrs { brief_first: true, delegate: false, ..ClassAttrs::default() };
+    let job = Job::new(Kind { tool_loop: true, review_v2: false }, attrs, cfg(), contract("python"), s("fixture-model"), Value::Null);
+    block(job.init(&h, Value::Null)).unwrap();
+    job.init_tool_loop(1);
+    block(job.run_tool_loop(&h)).unwrap();
+    let options = plan.options.lock().unwrap();
+    assert_eq!(options.len(), 2, "{options:?}");
+    for sent in options.iter() {
+        assert_eq!(sent.get("thinking_budget_tokens"), Some(&json!(crate::developer_brief::BRIEF_THINK_TOKENS)), "{sent:?}");
+    }
+    assert!(actor.options.lock().unwrap()[0].get("thinking_budget_tokens").is_none());
+}
+
 /// Live test 2026-11-30, item 8 «redo» (journal of progetto-74f39de813c2): «Make a JPEG chart of these
 /// numbers…» spent 132 s on a brief before Arc's first turn, and the brief turned the request into a
 /// command-line program with an optional output path (then run twice, the extra copy removed). A new

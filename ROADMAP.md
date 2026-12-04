@@ -91,6 +91,8 @@ may be re-based once, with the reason written here, after their first baseline r
 
 ## Now
 
+0.4.0-rc.7 (build 17) delivered the same Registro request on both Macs and is the public candidate. 0.5.0 runs as five parallel sessions with briefs in [docs/prompts/0.5.0](docs/prompts/0.5.0/): measurement and Q4 test options, the host's own chat protocol and Open WebUI import, a thinner harness, the direct engine path and KV cache, APFS workspace snapshots. Then the web chat (after the protocol) and the Tauri 2 shell. [RC7 qualification](docs/releases/qualification-0.4.0.md#rc7-for-apple-silicon)
+
 RC6 adds optional Ling 3.2 Air Q4_K_M and gpt-oss-120b MXFP4 downloads to the local model library. Next, measure Inkling on both Macs using the same build and prompt, then measure the large-model candidates on the 128 GiB Mac. [Qualification](docs/releases/qualification-0.4.0.md)
 
 The M4 Max 128 GiB RC5 project trial exposed a Python launcher failure before inference. The candidate resolves the selected developer interpreter before confinement. [Qualification](docs/releases/qualification-0.4.0.md#apple-developer-python-on-the-m4-max)
@@ -640,6 +642,12 @@ runs need the founder at the Mac once to approve computer-use for Earendel; warn
 Switch = S1 ≥ 90 %, S2 and S3 passed, S4 5/5, S5 100 %.
 
 ## Founder decisions (newest first)
+
+- 2026-12-03: 0.5.0 replaces Open WebUI with Earendel's own web chat (TypeScript, React 19, Vite, Tailwind 4,
+  Radix), whose contract is generated from the Rust host's types; the shell is Tauri 2, macOS now and Windows
+  later. Technology is chosen on merit, current and not heavy, not by a house standard.
+- 2026-12-03: defaults stay GGUF Q8_0. Q4 builds may be offered only as opt-in test options in Settings, measured.
+  The served context never goes below 256K.
 
 - 2026-11-29: the MODEL runs offline; TOOLS may download what they need from official sources. The engine's
   pinned Node and Rust builds are used by default on a Mac without them, and a job's pip, npm and cargo reach their official

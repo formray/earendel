@@ -3823,3 +3823,20 @@ tracked removes them from the working tree. On 2026-11-27 this took `output/ear-
 `git rm -r --cached`. To stop tracking files that must stay: commit the removal in the checkout that holds them,
 or restore them right after the merge, and count the files before and after.
 
+## 2026-12-03 — RC7: a plan that never answers, IDs as numbers, and how to qualify a Mac nobody is at
+
+- **Inkling's structured plan ran 31 minutes in its reasoning channel and never answered** (builds 14 and 15, lowest
+  level). A strict-JSON call with no reasoning allowance lets the model think without end. Plan and check calls now
+  start in the answer channel with a 4,096-token reasoning allowance (`BRIEF_THINK_TOKENS`); build 16 planned in
+  about 4 minutes. The separate plan call still costs those minutes before the first file (0.5.0, session 3).
+- **Generated CSV tools wrote `01` back as `1`.** Models parse identifiers as integers unless told otherwise. One
+  sentence in the job's opening (identifiers and codes stay text as written) fixed it on build 17 on both Macs; a
+  length ratchet on the opening kept the sentence short.
+- **A watcher that matches «the newest card» can capture the previous chat's delivery.** The first build-17 capture
+  on the M2 was build 16's ZIP, byte for byte. A watcher must require the job's own project marker and reject the
+  stale one.
+- **A project job needs `X-Earendel-Window`**, which only the native window's page script adds. A chat driven from a
+  plain or headless browser is refused with 403. To qualify a Mac remotely: headless Chrome for Testing over SSH
+  with the same fetch wrapper, only `page.evaluate` (an SSH-launched Chrome cannot render: CVDisplayLink fails), and
+  the delivered file fetched from the chat's file address when the page stops answering.
+

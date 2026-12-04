@@ -35,6 +35,12 @@ use crate::pyshared::{pyv, Chat, ChatCall, PyFail};
 pub const SLOWEST_TOKENS_PER_S: i64 = 8;
 pub const BRIEF_TOKENS: i64 = crate::developer_tools::ACTOR_OUTPUT_TOKENS;
 pub const BRIEF_LIMIT_S: i64 = BRIEF_TOKENS / SLOWEST_TOKENS_PER_S + 120;
+/// Reasoning allowed before the brief's (and its check's) JSON answer, in tokens. Not a cap on the
+/// answer, which may still use the served context: a model that reasons at its lowest level (Inkling 2
+/// Mini «none») is moved on to its answer instead of deliberating without end. RC7 b15 on the 64 GB M2
+/// (2026-12-03): 31 minutes of brief reasoning, no answer; replayed, the b13 text answered after 4,848
+/// tokens (about 3,000 of them reasoning) and the b15 text answered after 5,484 with this allowance.
+pub const BRIEF_THINK_TOKENS: u32 = 4096;
 pub const MAX_ITEMS: usize = 30;
 /// An item the model wrote up to this length was cut by the schema mid-word (run 2: "forbids 'e").
 pub const ITEM_CHARS: usize = 600;

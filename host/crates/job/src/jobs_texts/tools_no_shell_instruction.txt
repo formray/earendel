@@ -78,6 +78,8 @@ real compiler and test output after each step, and fixing what fails.
   found and what you expected. Where the request fixes the format (a separator, the
   header, which input is an error), follow it exactly instead: when the request or its
   command names a column exactly, match that name exactly.
+- Values stored and written back but never computed with (identifiers, codes) stay text
+  as written: as numbers they lose leading zeros.
 - Write a general solution, not one shaped around the tests. Tests verify the
   behavior you implemented by asserting observable state or output of the real
   application code; they do not define it.

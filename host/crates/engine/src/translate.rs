@@ -298,7 +298,10 @@ pub fn chat_request_with(body: &Value, defaults: &Map<String, Value>, router_mod
     // Inkling's b12649 schema grammar permits any number of thinking blocks before the
     // structured answer. Continuing in its content channel puts the grammar directly at the
     // JSON value. The empty prefix leaves the entire JSON object in the response.
-    if compact_route(body) && matches!(control, Control::Effort { off_floor: 1.., .. }) {
+    let job_brief = body[earendel_job::ollama::JOB_MARK] == true && body["think"] == false
+        && (&body["format"] == earendel_job::developer_brief::brief_schema()
+            || &body["format"] == earendel_job::developer_brief::check_schema());
+    if (compact_route(body) || job_brief) && matches!(control, Control::Effort { off_floor: 1.., .. }) {
         converted.push(json!({"role":"assistant","content":""}));
         out.insert("add_generation_prompt".into(), json!(false));
         out.insert("continue_final_message".into(), json!("content"));

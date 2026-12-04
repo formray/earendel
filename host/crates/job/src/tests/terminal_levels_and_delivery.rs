@@ -1307,3 +1307,17 @@ fn the_finished_job_delivers_its_named_project_zip_once() {
     assert_eq!(done["sha256"], pycompat::text::sha256_hex(&bytes));
     std::fs::remove_dir_all(root).unwrap();
 }
+
+/// RC7 b13 and b16 (2026-12-03, 64 GB M2, Inkling 2 Mini): a CLI asked to rewrite a person's CSV read
+/// its identifiers with int() and stored them as INTEGER, so the rewritten file lost their leading
+/// zeros while the model's own tests (written with unpadded identifiers) passed. The job's opening at
+/// every level, and the one without a shell, says that stored values stay text as written.
+#[test]
+fn every_opening_keeps_stored_values_as_written() {
+    const RULE: &str = "(identifiers, codes) stay text\n  as written: as numbers they lose leading zeros.";
+    for level in ["open", "protected", "ask", "strict"] {
+        let (system, ..) = what_the_model_reads_for(level, "python", "Write a Python CLI that keeps a list of books in SQLite.");
+        assert!(system.contains(RULE), "{level}: {system}");
+    }
+    assert!(crate::developer_tools::NO_SHELL_INSTRUCTION.contains(RULE));
+}

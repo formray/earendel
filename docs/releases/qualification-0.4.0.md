@@ -1,12 +1,32 @@
 # Earendel 0.4.0 release candidate qualification
 
-## RC7 candidate for Apple Silicon
+## RC7 for Apple Silicon
 
-The build 14 source gate passed. Rust ran 3,009 tests in parallel with zero retries. Python reported 917 tests with 30 skipped. All 39 Node groups and 14 SDK tests passed.
+The public release is **0.4.0-rc.7, build 17** (source `3378e5a6e`). The ZIP is 869,133,685 bytes. SHA-256 is `e57417204b9093a31acac4a41cb1a2d325ff029cececb057dfe2e57c2270f92c`. Apple accepted submission `b2a91531-e351-4ae5-ac94-080b073ca344`. The app extracted from that ZIP passed deep signature verification, ticket validation and Gatekeeper assessment. All 82,970 entries matched the stapled app. [Public tag and assets](https://github.com/formray/earendel/releases/tag/v0.4.0-rc.7)
 
-A replay of an earlier multi-file Python project exercised the updated archive exporter. The original 21,244-byte archive included a second ZIP alongside the source files. The resulting archive was 10,678 bytes and contained seven files with the same bytes as the originals. All ten bundled unit tests passed after extraction.
+The source gate passed: `scripts/check.sh` 42 of 42 groups, 3,013 Rust host tests. One Python panel test (`test_project_panel.test_terminal_shell_tree_and_tabs`) failed once under load and passed alone and in the full rerun.
 
-The previous live build's export changed identifiers with leading zeroes. The planner now carries preservation requirements into its checks. The release trial checks exact exported data from a new chat on each Mac.
+### Same Registro request on both Macs, build 17
+
+Both Macs received the same Italian Registro request (a Python CLI with SQLite, CSV import, a monthly report and an export ordered by id), with Arc Heavy · Inkling 2 Mini Q8, the lowest reasoning level, Web Search off and Auto. One inference ran per Mac. The downloaded ZIP was checked by running it: import, duplicate import, an invalid row rejected with rollback, the exact monthly report, the export ordered by id, and the project's own tests.
+
+| Mac | Delivery time | ZIP from the chat (SHA-256) | Result |
+|---|---|---|---|
+| M2 Max, 64 GB, native window | 25 min 12 s | `e544b8390edd45c97519b72ac0ad4d314255ab500a3596a863123630b30995e9` | 7 of 7 checks; IDs `01`…`05` kept; no ZIP inside the ZIP |
+| M4 Max, 128 GB | 39 min 13 s | `31d8d824c54619aa7fc4e12519aa50b19cd88dec4f3a06fc8fb27eb3702426eb` | 7 of 7 checks; IDs `01`…`05` kept; no ZIP inside the ZIP |
+
+On the M4 nobody was at the keyboard. The chat ran in a headless Chrome for Testing driven over SSH, with the request header the native window adds to chat requests. The settings were read back before sending. That page stopped answering while the job ran, so the Download link was not clicked: the ZIP attached to the saved answer was fetched from the address that link opens. The M2 trial used the native window and the link.
+
+### How build 17 was reached
+
+- Builds 14 and 15: Inkling's structured plan ran in its reasoning channel for 31 minutes at the lowest level and never answered. Build 16 starts the plan in the answer channel and gives plan and check calls a 4,096-token reasoning allowance.
+- Build 16 delivered on the M2, but its export wrote the IDs as integers (`1` for `01`). Build 17 adds one sentence to the job's opening: values stored and written back but never computed with stay text as written.
+
+### Known issues found on build 17
+
+- On the M4 the delivery included `leggi_dati.py`, the host's data helper, which no delivered source imports.
+- A project job needs the native window's request header; a chat opened in a plain browser is refused with a clear reason.
+- The M4's job took 14 minutes longer than the M2's on the same request; the cause was not measured.
 
 ## RC6 for Apple Silicon
 

@@ -94,9 +94,13 @@ impl v2::Chat for NativeChat<'_> {
             if let Some(budget) = call.think_budget {
                 kwargs.insert("think_budget".into(), pycompat::json::float(budget));
             }
+            let reasoning = planning_reasoning(&call);
+            if let Some(tokens) = reasoning {
+                kwargs.insert("thinking_budget_tokens".into(), json!(tokens));
+            }
             let result = match self.python {
                 Some(f) => f.call(args, kwargs, self.scope.clone()).await,
-                None => native_chat(model, messages, tools, &call).await,
+                None => native_chat(model, messages, tools, &call, reasoning).await,
             };
             let value = result.map_err(JobError::into_fail)?;
             py::unpack2(value).map_err(JobError::into_fail)
@@ -104,7 +108,13 @@ impl v2::Chat for NativeChat<'_> {
     }
 }
 
-async fn native_chat(model: &Value, messages: Value, tools: Value, call: &ChatCall) -> JR<Value> {
+/// The brief and its check answer after a bounded amount of reasoning ([`crate::developer_brief::BRIEF_THINK_TOKENS`]).
+fn planning_reasoning(call: &ChatCall) -> Option<u32> {
+    let planning = &call.format_schema == crate::developer_brief::brief_schema() || &call.format_schema == crate::developer_brief::check_schema();
+    planning.then_some(crate::developer_brief::BRIEF_THINK_TOKENS)
+}
+
+async fn native_chat(model: &Value, messages: Value, tools: Value, call: &ChatCall, reasoning: Option<u32>) -> JR<Value> {
     use crate::ollama;
     let port = call.port.as_ref().and_then(Value::as_u64).and_then(|p| u16::try_from(p).ok()).unwrap_or_else(earendel_address::port);
     let turn = ollama::ChatTurn {
@@ -126,7 +136,7 @@ async fn native_chat(model: &Value, messages: Value, tools: Value, call: &ChatCa
         silence_s: None,
     };
     let mut sink = earendel_core::ollama_stream::NoSink;
-    match ollama::chat_turn(&turn, &mut sink, std::future::pending::<()>()).await {
+    match ollama::chat_turn_with_budget(&turn, &mut sink, std::future::pending::<()>(), reasoning, None, None, None).await {
         Ok((reply, metrics)) => Ok(py::tuple(vec![reply, Value::Object(metrics)])),
         Err(ollama::Raised(raised)) => Err(raised_error(&raised)),
     }
