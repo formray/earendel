@@ -143,7 +143,7 @@
     "type": "function",
     "function": {
       "name": "apply_edit",
-      "description": "Replace one exact literal fragment of an existing file. old must be copied from the current file and occur exactly once.",
+      "description": "Replace one fragment of an existing file. Copy old from the current file; it must name one place. Whole lines that differ only in whitespace, indentation or quote style still match, and new is indented as the file is.",
       "parameters": {
         "type": "object",
         "properties": {

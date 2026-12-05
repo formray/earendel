@@ -92,6 +92,7 @@ fn turn(port: u16) -> earendel_job::ollama::ChatTurn {
         stream_limit: 1 << 20,
         max_plan_bytes: 1 << 20,
         silence_s: Some(20.0),
+        wire: earendel_job::ollama::Wire::Ollama,
     }
 }
 

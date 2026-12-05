@@ -27,7 +27,7 @@ OUT = ROOT / "output" / "live" / "inventory"
 KEY_B, KEY_P, KEY_T, KEY_L, KEY_D, KEY_V, KEY_C, KEY_Q, KEY_SPACE = 11, 35, 17, 37, 2, 9, 8, 12, 49
 KEY_LEFT, KEY_RIGHT, KEY_DOWN, KEY_UP = 123, 124, 125, 126
 PROJECTS = SUPPORT / "Projects"
-PANEL_SHOW, PANEL_HIDE = "Mostra file e terminale", "Nascondi file e terminale"
+PANEL_SHOW, PANEL_HIDE = "Mostra il pannello laterale", "Nascondi il pannello laterale"
 
 
 def verdict(ctx, ok, evidence: str) -> tuple[str, str]:
@@ -799,10 +799,12 @@ def close_menu(ctx) -> None:
 
 
 def _trigger_match(ctx) -> str:
-    """The reasoning button's label: «Ragionamento: NAME (hint)» or «Ragionamento spento: …»
-    (loader.js paint). Looked up in the whole page: #earendel-thinking is a plain <div>, not in
-    the accessibility tree (night run F-015…F-020)."""
-    for m in ("^" + ctx.L("Ragionamento") + ":", "^" + ctx.L("Ragionamento spento")):
+    """The reasoning button's label: «Ragionamento: NAME (hint)», or with reasoning off «Richiede il
+    livello di ragionamento più basso del modello» (loader.js paint; «Ragionamento spento» of older
+    builds). Looked up in the whole page: #earendel-thinking is a plain <div>, not in the
+    accessibility tree (night run F-015…F-020)."""
+    for m in ("^" + ctx.L("Ragionamento") + ":", "^" + ctx.L("Richiede il livello di ragionamento più basso del modello"),
+              "^" + ctx.L("Ragionamento spento")):
         if web(ctx, m, limit=1):
             return m
     return "^" + ctx.L("Ragionamento") + ":"
@@ -817,7 +819,7 @@ def thinking_trigger(ctx) -> str:
 def thinking_menu_texts(ctx) -> list[str]:
     """The open reasoning menu's section labels and rows, read in the whole page: lookups «within»
     #earendel-thinking-menu found nothing on three passes (F-015…F-019), so nothing relies on it."""
-    labels = [ctx.L("OPZIONI"), "QUANTO RAGIONA"]
+    labels = [ctx.L("OPZIONI"), ctx.L("QUANTO RAGIONA")]
     return [l for l in labels if ctx.d.find("AXStaticText", "v=" + l, window=WORK, web=True, limit=1)]
 
 
@@ -841,7 +843,9 @@ def thinking_open(ctx) -> bool:
 def _menu_row(ctx, match: str) -> bool:
     """Presses a row of the open reasoning menu (a menu item, never the trigger): a real click in
     --foreground, AXPress otherwise or when the click found no frame."""
-    rows = [r for r in ctx.d.find("*", match, window=WORK, web=True) if r.get("role") != "AXPopUpButton"
+    # Not the trigger, and not the menu itself: its aria-label is «Ragionamento» too, so «=Ragionamento»
+    # found it before the switch row and the press landed in its middle, on a level (live 2026-12-05).
+    rows = [r for r in ctx.d.find("*", match, window=WORK, web=True) if r.get("role") not in ("AXPopUpButton", "AXMenu")
             and not (r.get("desc") or r.get("title") or "").startswith(ctx.L("Ragionamento") + ":")]
     if not rows:
         return False
@@ -849,7 +853,7 @@ def _menu_row(ctx, match: str) -> bool:
 
 
 def thinking_level(ctx, name: str) -> bool:
-    """Chooses a level by its shown name (Automatico, Rapido, Equilibrato, Accurato, Profondo);
+    """Chooses a level by its shown name (Automatico or one of the model's own levels);
     True once the button names it. Never raises: a restore that fails is reported by the caller."""
     if ctx.d.dry:
         return True

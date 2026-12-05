@@ -538,6 +538,12 @@ final class ConnectorPendingView: NSView {
 final class ConnectorsView: NSView {
     private let list = NSStackView()
     let heading = NSTextField(labelWithString: L("Connettori"))
+    /// The page's column: 720 pt over the chat, Settings' own column when Settings embeds it.
+    var columnWidth: CGFloat {
+        get { listWidth.constant }
+        set { listWidth.constant = newValue }
+    }
+    private lazy var listWidth = list.widthAnchor.constraint(equalToConstant: 720)
     let summary = NSTextField(wrappingLabelWithString:
         L("I servizi da cui Arc può leggere, in chat e nei progetti. Ognuno è spento finché non lo colleghi; le credenziali restano nel Portachiavi del Mac e ogni modifica a un servizio chiede prima la tua conferma. Per ogni servizio scegli gli strumenti che Arc può usare: quelli che modificano dati partono spenti."))
     let close = NSButton(title: L("Torna alla conversazione"), target: nil, action: nil)
@@ -590,7 +596,7 @@ final class ConnectorsView: NSView {
             close.centerYAnchor.constraint(equalTo: heading.centerYAnchor),
         ])
         [top, summary, scroll].forEach { $0.translatesAutoresizingMaskIntoConstraints = false; addSubview($0) }
-        let width = list.widthAnchor.constraint(equalToConstant: 720)
+        let width = listWidth
         width.priority = .wish
         NSLayoutConstraint.activate([
             top.topAnchor.constraint(equalTo: topAnchor, constant: 24),

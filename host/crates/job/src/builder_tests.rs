@@ -437,7 +437,7 @@ fn a_write_onto_a_file_too_large_to_keep_says_why() {
 /// collaudo-app, build 23 (progetto-3753cb058ab5): the football job delivered index.html and a tkinter
 /// main.py, and the follow-up changed main.py while the person opens index.html. The delivery records
 /// the file the person opens in ARC.md; in a later job a new program source in another language
-/// beside it is refused once in favour of that file, and written again it stays with a note.
+/// beside it is written, with a note in the delivery naming the file to open.
 #[test]
 fn a_follow_up_stays_on_the_file_the_person_opens() {
     let root = std::env::temp_dir().join(format!("earendel-open-{}-{}", std::process::id(), crate::journal::new_job_id()));
@@ -462,10 +462,9 @@ fn a_follow_up_stays_on_the_file_the_person_opens() {
         let arguments = job.tool_arguments("write_file", &json!({"path": "main.py", "content": "import tkinter\n"})).unwrap();
         crate::bridge::block_on(job.call_tool(&h, "write_file", &arguments, turn)).unwrap().0.unwrap()
     };
-    let refused = write(1);
-    assert_eq!(refused["reason"], json!("second_implementation"), "{refused}");
-    assert!(refused["detail"].as_str().unwrap().contains("index.html"), "{refused}");
-    assert_eq!(write(2)["ok"], json!(true), "written again, it stays");
+    // 0.5.0 thin harness: written at once (the refusal came after the file was generated); the
+    // delivery names the file to open.
+    assert_eq!(write(1)["ok"], json!(true), "written, it stays");
     job.with_state(|st| assert!(st.tl.delivery_notes.iter().any(|n| n.contains("main.py") && n.contains("index.html")), "{:?}", st.tl.delivery_notes));
 }
 
@@ -530,4 +529,45 @@ fn open_level_leftovers_builder_gives_usable_python_test_directions() {
     for text in [part.opening(true), check_detail(&part, "No module named 'pytest'", true)] {
         assert!(text.contains("pip install pytest") && !text.contains("install_package") && !text.contains("build/venv"), "{text}");
     }
+}
+
+/// 0.5.0: a builder's copy is a clone of the project's files, not its sources rewritten one by one:
+/// at the open level a data file that is no source (bytes that are not text) is in the copy, so the
+/// part's check can read it; the merge is unchanged (the part's files only, the project's own files
+/// untouched); the history row says the copy was cloned.
+#[test]
+fn a_builders_copy_is_a_clone_that_holds_the_projects_data_files() {
+    let root = std::env::temp_dir().join(format!("earendel-builder-clone-{}-{}", std::process::id(), crate::journal::new_job_id()));
+    std::fs::create_dir_all(root.join("data")).unwrap();
+    let root = Temp(root.canonicalize().unwrap());
+    std::fs::write(root.0.join("main.py"), "print('main')\n").unwrap();
+    std::fs::write(root.0.join("data/sample.bin"), [0u8, 0xff, 0xfe, 1]).unwrap();
+    let source = "def size(text):\n    return len(open('data/sample.bin', 'rb').read()) + len(text)\n";
+    let tests = "import unittest\nfrom sizes import size\n\nclass T(unittest.TestCase):\n    def test_it(self):\n        self.assertEqual(size('ab'), 6)\n\nif __name__ == '__main__':\n    unittest.main()\n";
+    let delegate = call("delegate", json!({"task": "Part sizes.", "kind": "build", "files": ["sizes.py", "tests/test_sizes.py"],
+                                          "check": {"profile": "python_test", "path": "tests"}}));
+    let script = vec![
+        turn(vec![call("write_file", json!({"path": "sizes.py", "content": source})), call("write_file", json!({"path": "tests/test_sizes.py", "content": tests}))]),
+        turn(vec![call("report", json!({"result": "sizes.size with its test"}))]),
+    ];
+    let model = Model { arc: Mutex::new(vec![turn(vec![delegate])]), parts: Mutex::new(vec![("Part sizes.".to_string(), script)]) };
+    let config = earendel_sandbox::HostConfig { python: python(), support_dir: None };
+    let ws = RustWs::open_at(&root.0, &config, None, earendel_sandbox::exec::Event::new(), "open").unwrap();
+    let cancel = Flag::default();
+    let h = host(&ws, &cancel, &model);
+    let contract = json!({"request": "Dimensioni.", "runtime": "python", "role": "development", "needs_launch": false, "limit_s": 3600});
+    let job = Job::new(Kind { tool_loop: true, review_v2: false }, ClassAttrs { delegate: true, ..ClassAttrs::default() },
+                       JobsConfig::default(), contract, s("fixture-model"), Value::Null);
+    crate::bridge::block_on(job.init(&h, Value::Null)).unwrap();
+    job.init_tool_loop(2);
+    let _ = crate::bridge::block_on(job.run_tool_loop(&h));
+    let rows: Vec<Value> = job.history().into_iter().filter(|r| r["phase"] == "delegate").collect();
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert_eq!((rows[0]["ok"].clone(), rows[0]["check_ok"].clone()), (json!(true), json!(true)), "{}", rows[0]);
+    #[cfg(target_os = "macos")]
+    assert_eq!(rows[0]["copy"], json!("cloned"), "{}", rows[0]);
+    assert_eq!(rows[0]["merged"], json!(["sizes.py", "tests/test_sizes.py"]), "{}", rows[0]);
+    assert_eq!(std::fs::read_to_string(root.0.join("main.py")).unwrap(), "print('main')\n");
+    assert_eq!(std::fs::read(root.0.join("data/sample.bin")).unwrap(), vec![0u8, 0xff, 0xfe, 1]);
+    assert!(root.0.join("sizes.py").is_file());
 }

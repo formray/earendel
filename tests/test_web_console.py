@@ -41,9 +41,15 @@ class Wiring(unittest.TestCase):
             self.assertNotIn(internal, window)
         self.assertIn('kind = value["kind"] as? String ?? "other"', window)
         self.assertIn('Self.suggestion(kind: project.kind, id: project.id)', window)
+        # 0.4.0: Analizza staticamente follows the host's `imported` (off on a project Arc made).
+        self.assertIn('imported = value["imported"] as? Bool ?? true', window)
+        self.assertIn('analyzeButton.isEnabled = available && selectedProject != nil && !previewActive && analysis.enabled', window)
+        self.assertIn('analysisHelp.stringValue = analysis.help', window)
+        self.assertIn('let project = selectedProject, project.imported else { return }', window)
         self.assertIn('case "python": return L("Modifica il programma Python del progetto chiamato', window)
         host = (ROOT / 'host/crates/host/src/developer_sessions.rs').read_text()
         self.assertIn('pub fn project_kind', host)
+        self.assertIn('"imported"', host)
 
     def test_both_previews_show_the_console_and_the_live_one_is_isolated(self):
         developer = (PACKAGING / 'DeveloperWindow.swift').read_text()

@@ -14,8 +14,9 @@ import py_compile
 import sys
 from pathlib import Path
 
-# Never imported by the host: test suites, GUI kits, and site-packages (only pip, 5.8 MiB of bytecode).
-SKIPPED = {'test', 'tests', 'idlelib', 'tkinter', 'turtledemo', 'ensurepip', 'lib2to3', 'site-packages'}
+# Test suites and site-packages (only pip, 5.8 MiB of bytecode). The rest is compiled: a chat command at the
+# open level makes a venv (ensurepip) and runs the person's scripts with this Python (live f36f87c2a).
+SKIPPED = {'test', 'tests', 'site-packages'}
 UNCHECKED_HASH = 0b01
 
 

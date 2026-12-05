@@ -52,6 +52,17 @@ pub fn delegate_at(path: &std::path::Path) -> bool {
     !matches!(value.as_ref().and_then(|v| v.get("delegate")), Some(Value::Bool(false)))
 }
 
+/// `"toolset"`: `small` offers the small toolset (earendel_job::developer_tools::SMALL_TOOLSET_DEFERRED
+/// found with find_tools), `full` the whole table; anything else (or no file) leaves the job's default.
+pub fn small_toolset_at(path: &std::path::Path) -> Option<bool> {
+    let value = std::fs::read_to_string(path).ok().and_then(|t| serde_json::from_str::<Value>(t.trim_start_matches('\u{feff}')).ok())?;
+    match value.get("toolset").and_then(Value::as_str).map(str::trim) {
+        Some(v) if v.eq_ignore_ascii_case("small") => Some(true),
+        Some(v) if v.eq_ignore_ascii_case("full") => Some(false),
+        _ => None,
+    }
+}
+
 /// developer-settings.json in this Mac's support folder (production).
 pub fn current_path() -> PyResult<PathBuf> {
     let over = Overrides::none();
@@ -76,6 +87,21 @@ mod tests {
         }
         std::fs::write(&file, "{\"engine\": \"plan\"}").unwrap();
         assert_eq!(engine(), "plan");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// 0.5.0 s3: `"toolset": "small"` offers the small toolset; `"full"` keeps the whole table even
+    /// when EARENDEL_TOOLSET asks for the small one; anything else leaves the job's default.
+    #[test]
+    fn the_toolset_setting_is_small_full_or_the_default() {
+        let dir = std::env::temp_dir().join(format!("earendel-settings-{}", io::uuid4_hex()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join(FILE);
+        assert_eq!(small_toolset_at(&file), None); // no file
+        for (text, want) in [("{\"toolset\": \"small\"}", Some(true)), ("{\"toolset\": \"full\"}", Some(false)), ("{\"toolset\": 3}", None), ("{}", None), ("not json", None)] {
+            std::fs::write(&file, text).unwrap();
+            assert_eq!(small_toolset_at(&file), want, "{text}");
+        }
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }

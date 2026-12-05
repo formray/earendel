@@ -2475,3 +2475,177 @@ fn a_declared_project_archive_is_folded_only_when_all_other_files_match() {
         std::fs::remove_file(dir.0.join("changes.txt")).unwrap();
     }
 }
+
+/// 0.5.0: the writers ask about one file instead of listing the project. Whatever a tree holds
+/// (generated and hidden folders, links to files and folders, binary and oversized files, the
+/// host's folders, library copies), the one-file answer is the listing's, for every path in it.
+#[test]
+fn the_one_file_answer_is_the_listings_answer_for_every_path() {
+    let temp = Temp::new();
+    let outside = temp.0.join("outside");
+    std::fs::create_dir_all(outside.join("inner")).unwrap();
+    std::fs::write(outside.join("inner/x.py"), "x = 1\n").unwrap();
+    let root = temp.0.join("project");
+    let mut workspace = open(&root);
+    for level in [crate::terminal::Terminal::Protected, crate::terminal::Terminal::Open] {
+        workspace.set_terminal(level);
+        let files: &[(&str, &[u8])] = &[
+            ("main.py", b"print(1)\n"), ("src/a/b.py", b"b = 2\n"), ("data/blob.bin", &[0, 0xff, 1]),
+            ("node_modules/pkg/index.js", b"x\n"), ("src/node_modules/m.js", b"y\n"), (".github/ci.yml", b"on: push\n"),
+            ("venv/lib/site.py", b"z\n"), ("build/out.txt", b"o\n"), (".hidden/h.txt", b"h\n"), ("docs/.env", b"K=1\n"),
+            ("__pycache__/c.py", b"c\n"), ("src/README.md", b"# r\n"),
+        ];
+        for (path, bytes) in files {
+            let full = root.join(path);
+            std::fs::create_dir_all(full.parent().unwrap()).unwrap();
+            std::fs::write(&full, bytes).unwrap();
+        }
+        std::fs::write(root.join("big.txt"), "a".repeat(workspace.source_file_limit() + 1)).unwrap();
+        let _ = std::os::unix::fs::symlink(&outside, root.join("linked"));
+        let _ = std::os::unix::fs::symlink(outside.join("inner/x.py"), root.join("src/link.py"));
+        let listed: Vec<String> = workspace.sources().unwrap().into_iter().map(|row| row.path).collect();
+        let mut asked: Vec<String> = files.iter().map(|(p, _)| p.to_string()).collect();
+        asked.extend(["big.txt", "linked/inner/x.py", "src/link.py", "missing.py", ".earendel/ARC.md"].map(String::from));
+        for path in &asked {
+            let one = workspace.listed_source(path);
+            assert_eq!(one.is_some(), listed.contains(path), "{level:?} {path}: listing {listed:?}");
+            if let Some(row) = one {
+                assert_eq!(Some(&row), workspace.sources().unwrap().iter().find(|r| r.path == *path), "{path}");
+            }
+        }
+    }
+}
+
+/// 0.5.0: what a listing knows about file contents is kept in the project between workspaces (a
+/// job opens a new one): an unchanged file is not read again, a changed one is, whatever its size.
+#[test]
+fn file_hashes_outlive_the_workspace_and_a_changed_file_is_hashed_again() {
+    let temp = Temp::new();
+    let root = temp.0.join("project");
+    std::fs::create_dir_all(&root).unwrap();
+    std::fs::write(root.join("kept.py"), "a = 1\n").unwrap();
+    std::fs::write(root.join("changed.py"), "b = 1\n").unwrap();
+    // Older than the racy window: their entries are written to the cache file.
+    std::thread::sleep(Duration::from_millis(2100));
+    let config = HostConfig { python: python(), support_dir: None };
+    let first = Workspace::new_at(&root, &config, crate::terminal::Terminal::Open).unwrap();
+    drop(first);
+    let cache = root.join(crate::hash_cache::FILE);
+    let text = std::fs::read_to_string(&cache).unwrap();
+    assert_eq!(text.lines().count(), 2, "{text}");
+    // A forged digest for the unchanged file proves the next workspace takes it from the cache.
+    let forged = text.replace(&digest(b"a = 1\n"), &"f".repeat(64));
+    std::fs::write(&cache, forged).unwrap();
+    std::fs::write(root.join("changed.py"), "b = 2\n").unwrap();
+    let second = Workspace::new_at(&root, &config, crate::terminal::Terminal::Open).unwrap();
+    let rows = second.sources().unwrap();
+    let sha = |p: &str| rows.iter().find(|r| r.path == p).unwrap().sha256.clone();
+    assert_eq!(sha("kept.py"), "f".repeat(64));
+    assert_eq!(sha("changed.py"), digest(b"b = 2\n"), "same size, new content: hashed again");
+    // A malformed cache is ignored, never trusted in part.
+    std::fs::write(&cache, "garbage\n").unwrap();
+    let third = Workspace::new_at(&root, &config, crate::terminal::Terminal::Open).unwrap();
+    assert_eq!(third.sources().unwrap().iter().find(|r| r.path == "kept.py").unwrap().sha256, digest(b"a = 1\n"));
+}
+
+/// A builder's copy (job crate `developer_builder`) at the open level is one clone of the project's
+/// top entries: what the project holds, unlisted large files included, links kept as links, without
+/// the host's folder, version control and dependencies. The fenced levels copy their listed files one
+/// by one, so nothing they do not list (a link, a restricted name) reaches the host's folder.
+#[test]
+fn a_builders_copy_is_a_clone_of_the_tree_at_the_open_level() {
+    use crate::snapshot::How;
+    let temp = Temp::new();
+    let root = temp.0.join("project");
+    let outside = temp.0.join("outside.txt");
+    std::fs::write(&outside, "secret\n").unwrap();
+    std::fs::create_dir_all(root.join("src")).unwrap();
+    std::fs::create_dir_all(root.join(".git")).unwrap();
+    std::fs::create_dir_all(root.join("node_modules/dep")).unwrap();
+    std::fs::write(root.join("src/main.py"), "print(1)\n").unwrap();
+    std::fs::write(root.join(".git/HEAD"), "ref\n").unwrap();
+    std::fs::write(root.join("node_modules/dep/index.js"), "x\n").unwrap();
+    std::fs::write(root.join("large.bin"), vec![7u8; 40 * 1024 * 1024]).unwrap();
+    std::os::unix::fs::symlink(&outside, root.join("link.txt")).unwrap();
+    let config = HostConfig { python: python(), support_dir: None };
+
+    let open = Workspace::new_at(&root, &config, crate::terminal::Terminal::Open).unwrap();
+    let (files, how) = open.clone_listed_into(".earendel/parts/a").unwrap();
+    assert_eq!(how, How::Cloned);
+    assert!(files >= 1);
+    let copy = root.join(".earendel/parts/a");
+    assert_eq!(std::fs::read_to_string(copy.join("src/main.py")).unwrap(), "print(1)\n");
+    assert_eq!(std::fs::metadata(copy.join("large.bin")).unwrap().len(), 40 * 1024 * 1024, "an unlisted large file is in the copy");
+    assert!(std::fs::symlink_metadata(copy.join("link.txt")).unwrap().file_type().is_symlink(), "a link stays a link");
+    assert!(!copy.join(".git").exists() && !copy.join("node_modules").exists() && !copy.join(".earendel").exists());
+
+    // Protected: its listed files, one by one; no link, no version control.
+    let protected = Workspace::new_at(&root, &config, crate::terminal::Terminal::Protected).unwrap();
+    protected.clone_listed_into(".earendel/parts/p").unwrap();
+    let copy = root.join(".earendel/parts/p");
+    assert_eq!(std::fs::read_to_string(copy.join("src/main.py")).unwrap(), "print(1)\n");
+    assert!(std::fs::symlink_metadata(copy.join("link.txt")).is_err() && !copy.join(".git").exists());
+
+    // Strict, on a project no job opened at a tolerant level: its listed files, one by one.
+    let root = temp.0.join("strict");
+    std::fs::create_dir_all(root.join("lib")).unwrap();
+    std::fs::write(root.join("main.py"), "print(2)\n").unwrap();
+    std::fs::write(root.join("lib/util.py"), "x = 1\n").unwrap();
+    let strict = Workspace::new_at(&root, &config, crate::terminal::Terminal::Strict).unwrap();
+    assert!(!strict.tolerant);
+    strict.clone_listed_into(".earendel/parts/b").unwrap();
+    let copy = root.join(".earendel/parts/b");
+    assert_eq!(std::fs::read_to_string(copy.join("lib/util.py")).unwrap(), "x = 1\n");
+    assert!(std::fs::symlink_metadata(&copy).unwrap().is_dir());
+}
+
+/// 0.5.0 session 5: the 128-file / 1 MB caps are Strict's fail-closed listing only. At the open
+/// level a project of hundreds of files and several megabytes is listed whole, and the writer adds,
+/// changes and deletes files in it; one source is bounded by its own size (8 MB), nothing else.
+#[test]
+fn the_open_level_has_no_file_count_or_total_size_cap() {
+    let temp = Temp::new();
+    let root = temp.0.join("project");
+    for i in 0..300 {
+        let dir = root.join(format!("pkg{}", i / 50));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join(format!("m{i}.py")), format!("# {i}\n{}\n", "x = 1\n".repeat(1700))).unwrap();
+    }
+    std::fs::write(root.join("big.py"), "y = 2\n".repeat(400_000)).unwrap(); // 2.4 MB, one source
+    let config = HostConfig { python: python(), support_dir: None };
+    let mut open = Workspace::new_at(&root, &config, crate::terminal::Terminal::Open).unwrap();
+    let rows = open.sources().unwrap();
+    assert_eq!(rows.len(), 301);
+    assert!(rows.iter().map(|r| r.bytes).sum::<u64>() > 5 * 1024 * 1024);
+    open.write_file("pkg9/new.py", "z = 3\n").unwrap();
+    open.write_file("big.py", &"y = 3\n".repeat(400_000)).unwrap();
+    open.delete_file("pkg0/m0.py").unwrap();
+    assert_eq!(open.sources().unwrap().len(), 301);
+    assert!(open.write_file("huge.py", &"#".repeat(crate::terminal::TOLERANT_MAX_FILE_BYTES + 1)).is_err(), "one source stays within its own size");
+
+    // The same project at Strict is past its caps.
+    let strict_root = temp.0.join("strict");
+    std::fs::create_dir_all(&strict_root).unwrap();
+    for i in 0..MAX_FILES {
+        std::fs::write(strict_root.join(format!("m{i}.py")), "a = 1\n").unwrap();
+    }
+    let mut strict = Workspace::new_at(&strict_root, &config, crate::terminal::Terminal::Strict).unwrap();
+    assert!(strict.write_file("one_more.py", "b = 1\n").is_err());
+}
+
+/// Live job on Django 5.1.4, 2026-12-04: the open level lists a hidden source
+/// (`tests/migrations/test_migrations_private/.util.py`), and the project's archive read it back
+/// with the fenced levels' rule and refused the whole delivery with `restricted_file`.
+#[test]
+fn the_open_levels_archive_holds_the_hidden_files_it_lists() {
+    let temp = Temp::new();
+    let root = temp.0.join("project");
+    std::fs::create_dir_all(root.join("pkg")).unwrap();
+    std::fs::write(root.join("main.py"), "print(1)\n").unwrap();
+    std::fs::write(root.join("pkg/.util.py"), "X = 1\n").unwrap();
+    let config = HostConfig { python: python(), support_dir: None };
+    let open = Workspace::new_at(&root, &config, crate::terminal::Terminal::Open).unwrap();
+    assert!(open.sources().unwrap().iter().any(|r| r.path == "pkg/.util.py"));
+    let archive = open.export_zip().expect("the archive");
+    assert!(zip_entries(&archive).iter().any(|(name, _)| name == "pkg/.util.py"));
+}

@@ -195,6 +195,7 @@
 "Ricetta…" = "Recipe…";
 "Annulla questo lavoro…" = "Undo this job…";
 "Analizza staticamente…" = "Analyze statically…";
+"L’analisi statica è per i progetti importati: questo l’ha creato Arc." = "Static analysis is for imported projects: Arc made this one.";
 "Avvia anteprima" = "Start preview";
 "Stop anteprima" = "Stop preview";
 "Copia database…" = "Copy database…";
@@ -540,6 +541,10 @@
 "Ha controllato " = "Checked ";
 "Sta controllando " = "Checking ";
 "Ha eseguito i test" = "Ran the tests";
+": %@ passato" = ": %@ passed";
+": %@ passati" = ": %@ passed";
+": %@ fallito su %@" = ": %@ failed of %@";
+": %@ falliti su %@" = ": %@ failed of %@";
 "Sta eseguendo i test" = "Running the tests";
 "Ha verificato il programma" = "Checked the program";
 "Sta verificando il programma" = "Checking the program";
@@ -1725,6 +1730,7 @@
 "Modifica il programma Python del progetto chiamato %@ …" = "Change the Python program of the project called %@ …";
 "Modifica il programma Rust del progetto chiamato %@ …" = "Change the Rust program of the project called %@ …";
 "%@ · creato da Arc, verrà tolto" = "%@ · created by Arc, will be removed";
+"%@ · cambiato dopo il lavoro di Arc, resta com’è" = "%@ · changed after Arc’s job, stays as it is";
 "%@ · cancellato da Arc, verrà ricreato" = "%@ · deleted by Arc, will be recreated";
 "Da leggere" = "Unread";
 "Da guardare" = "Needs a look";
@@ -1923,10 +1929,10 @@
 "Di IBM: denso, quindi più lento per parola delle versioni a esperti." = "By IBM: dense, so slower per word than the mixture-of-experts ones.";
 "Il Light fino al 29/11/2026: smista peggio di Gemma 4 E4B; usato a 32K." = "The Light until 29/11/2026: routes worse than Gemma 4 E4B; used at 32K.";
 "Il Heavy fino al 29/11/2026: esperti misti, veloce; testo soltanto." = "The Heavy until 29/11/2026: mixture of experts, fast; text only.";
-"Il modello di Arc Medium: denso, ragiona a livelli (basso, medio, altissimo); lento, 10-12 parole al secondo." = "Arc Medium's model: dense, reasons at levels (low, medium, extra high); slow, 10-12 words a second.";
+"Arc Medium fino al 5/12/2026: denso, ragiona a livelli (basso, medio, altissimo); lento, 10-12 parole al secondo." = "Arc Medium until 5 Dec 2026: dense, reasons at levels (low, medium, extra high); slow, 10-12 words a second.";
 "Il Medium fino al 29/11/2026: esperti misti, la scelta veloce (61-72 parole al secondo), con la sua testa MTP." = "The Medium until 29/11/2026: mixture of experts, the fast choice (61-72 words a second), with its MTP head.";
 "Denso, per i Mac da 32 e 48 GB: entra con il contesto pieno; 44-46 parole al secondo." = "Dense, for 32 and 48 GB Macs: fits with the full context; 44-46 words a second.";
-"Il modello di Arc Heavy: esperti misti a ciclo, il più capace, lento (24 parole al secondo)." = "Arc Heavy's model: looped mixture of experts, the most capable, slow (24 words a second).";
+"Il modello di Arc Medium dal 5/12/2026 (prima Heavy): esperti misti a ciclo, 24 parole al secondo; vede le immagini." = "Arc Medium's model since 5 Dec 2026 (Heavy before): looped mixture of experts, 24 words a second; sees images.";
 "Di RecursiveSI: denso, testo soltanto; risolve meno compiti di Qwen3.6." = "By RecursiveSI: dense, text only; solves fewer tasks than Qwen3.6.";
 "veloce, smista le richieste" = "fast, routes requests";
 "livello di lavoro su questo Mac" = "working level on this Mac";
@@ -1935,6 +1941,7 @@
 "Automatico (predefinito)" = "Automatic (default)";
 "Automatico (predefinito: spento)" = "Automatic (default: off)";
 "Automatico (predefinito: acceso)" = "Automatic (default: on)";
+"Medio (consigliato)" = "Medium (recommended)";
 "Acceso: ragiona quanto gli serve" = "On: reasons as far as it needs";
 "Quanto pensa Arc mentre lavora" = "How much Arc thinks while it works";
 "Quanto pensa Arc mentre lavora con questo modello. Automatico segue le regole misurate; nella chat puoi sceglierlo per un lavoro." = "How much Arc thinks while it works with this model. Automatic follows the measured rules; in the chat you can choose it for one job.";
@@ -2242,3 +2249,12 @@
 "124 miliardi, 5,5 attivi" = "124 billion, 5.5 billion active";
 "MXFP4 per ragionamento e codice. Memoria stimata a 32K; esecuzione su Mac da verificare." = "MXFP4 for reasoning and coding. Memory estimated at 32K. Operation on Mac has yet to be verified.";
 "117 miliardi, 5,1 attivi" = "117 billion, 5.1 billion active";
+"Compatta stringe righe, barra laterale e schede." = "Compact tightens rows, sidebar and cards.";
+"Latte e Mocha: pastelli morbidi." = "Latte and Mocha: soft pastels.";
+"Dawn e Pine: rosa, viola e pino." = "Dawn and Pine: rose, purple and pine.";
+"Sistema (SF Pro)" = "System (SF Pro)";
+"Arrotondato (SF Pro Rounded)" = "Rounded (SF Pro Rounded)";
+"Prova Q4" = "Q4 test option";
+"Prova a 4 bit di Qwen3.8 27B, da misurare contro il suo Q8_0: più piccolo, forse più veloce, forse meno preciso." = "A 4-bit trial of Qwen3.8 27B, to measure against its Q8_0: smaller, maybe faster, maybe less accurate.";
+"Prova a 4 bit del modello di Arc Medium, da misurare contro il suo Q8_0: più piccolo, forse più veloce, forse meno preciso." = "A 4-bit trial of Arc Medium's model, to measure against its Q8_0: smaller, maybe faster, maybe less accurate.";
+"Prova a 4 bit del modello di Arc Light, da misurare contro il suo Q8_0; senza testa MTP." = "A 4-bit trial of Arc Light's model, to measure against its Q8_0; without the MTP head.";

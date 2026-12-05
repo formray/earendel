@@ -2455,6 +2455,13 @@ fn job_request(body: &Value) -> bool {
     body[earendel_job::ollama::JOB_MARK] == json!(true)
 }
 
+/// A job's streamed turn on a local model sent to `/v1/chat/completions` (the job's direct wire,
+/// `earendel_job::ollama::Wire::Direct`). Every other OpenAI caller keeps llama-server's own path
+/// ([`passthrough`]); a cloud model keeps `/api/chat`, which its providers' bridge reads.
+fn direct_job(body: &Value) -> bool {
+    job_request(body) && body["stream"] == true && body["model"].as_str().is_some_and(|m| !m.starts_with(crate::cloud::PREFIX))
+}
+
 /// The rounds of tool calls since the person's last message: each round's calls (name and arguments)
 /// and the results that answered them.
 fn tool_rounds(messages: &[Value]) -> Vec<(Vec<(String, Value)>, Vec<String>)> {
@@ -2930,6 +2937,10 @@ fn run_local(inner: &Arc<Inner>, body: Value, mode: Mode, peer: Option<Arc<std::
     r.entry.ctx = ctx_now(inner, &r.entry);
     // What this model's template reads to think more or less (earendel_core::thinking), from its file.
     let family = earendel_core::thinking::family_of(metadata(inner, &r).as_ref());
+    // Earendel's thinking budget, an option off by default (thinking_budget.rs).
+    if let Some(why) = crate::thinking_budget::apply(&mut body, crate::thinking_budget::current(&inner.cfg.pieces_support), family.id) {
+        eprintln!("[earendel-engine] {why}");
+    }
     let request = match mode {
         Mode::Chat => translate::chat_request_with(&body, &r.params, &id, family.control),
         Mode::Generate => translate::generate_request_with(&body, &r.params, &id, family.control),
@@ -2966,6 +2977,8 @@ fn run_local(inner: &Arc<Inner>, body: Value, mode: Mode, peer: Option<Arc<std::
     }
     let mut request = request;
     let streaming = request["stream"] == true;
+    // A job's direct wire (`/v1/chat/completions`): llama-server's own chunks go back, not Ollama's frames.
+    let direct = body[translate::DIRECT_WIRE] == "direct" && streaming && mode == Mode::Chat;
     // Always streamed from llama-server, a whole answer too (gathered here): each piece and each reading
     // step (`return_progress`, also shown on the status line) says the server works, so only a server
     // that sends nothing is stopped, never a long answer (founder, 2026-11-29).
@@ -3061,6 +3074,11 @@ fn run_local(inner: &Arc<Inner>, body: Value, mode: Mode, peer: Option<Arc<std::
             http::Ended::TimeLimit => {
                 drop(guard);
                 restart_stuck(inner, &id);
+                if direct {
+                    let mut s = translate::SseRelay::new(&name).with_reasoning(Some(reasoning.clone()));
+                    s.stall();
+                    return Response::raw(200, "text/event-stream", format!("{}{}", s.note(tr(STALL_TEXT).trim_start()), s.finish()).into_bytes());
+                }
                 let mut answer = text_frame(&name, mode, tr(STALL_TEXT).trim_start(), true);
                 answer["done_reason"] = json!("length");
                 return Response::json(200, &answer);
@@ -3207,14 +3225,18 @@ fn run_local(inner: &Arc<Inner>, body: Value, mode: Mode, peer: Option<Arc<std::
     let inner = inner.clone();
     let internal = internal_call(&body);
     Response::stream(
-        "application/x-ndjson",
+        if direct { "text/event-stream" } else { "application/x-ndjson" },
         Box::new(move |out| {
             let _guard = guard;
             // The slot stays taken while the answer streams; freed here on every way out.
             let mut slot_guard = slot_guard;
-            let mut s = Stream::new(&name, mode).with_reasoning(Some(reasoning.clone())).with_call_progress(internal);
+            let mut s = if direct {
+                Relay::Direct(translate::SseRelay::new(&name).with_reasoning(Some(reasoning.clone())))
+            } else {
+                Relay::Ollama(Stream::new(&name, mode).with_reasoning(Some(reasoning.clone())).with_call_progress(internal), mode)
+            };
             if let Some(n) = &note {
-                out.send(format!("{}\n", text_frame(&name, mode, n, false)).as_bytes())?;
+                out.send(s.note(n).as_bytes())?;
             }
             let mut usage = slots::Usage::default();
             let _reading = ReadingEnd(&inner, &id);
@@ -3237,7 +3259,7 @@ fn run_local(inner: &Arc<Inner>, body: Value, mode: Mode, peer: Option<Arc<std::
                 }
             });
             if let Err(e) = reader {
-                return out.send(format!("{}\n", json!({"error": format!("llama-server stream: {e}")})).as_bytes());
+                return out.send(s.error(&format!("llama-server stream: {e}")).as_bytes());
             }
             let mut decoded: Option<i64> = None;
             loop {
@@ -3261,7 +3283,7 @@ fn run_local(inner: &Arc<Inner>, body: Value, mode: Mode, peer: Option<Arc<std::
                                 if let Some(w) = &watch {
                                     w.touch();
                                 }
-                                out.send(format!("{}\n", s.heartbeat()).as_bytes())?;
+                                out.send(s.heartbeat().as_bytes())?;
                                 last_sent = Instant::now();
                             }
                             SlotWork::Unreadable => {
@@ -3269,7 +3291,7 @@ fn run_local(inner: &Arc<Inner>, body: Value, mode: Mode, peer: Option<Arc<std::
                                 // that, but the server's silence keeps counting, so a server that sends
                                 // nothing and shows no work is stopped at its silence limit (review
                                 // 2026-11-29: these heartbeats reset it and a stuck server ran forever).
-                                out.send(format!("{}\n", s.heartbeat()).as_bytes())?;
+                                out.send(s.heartbeat().as_bytes())?;
                                 last_sent = Instant::now();
                             }
                             SlotWork::Idle => {}
@@ -3295,11 +3317,11 @@ fn run_local(inner: &Arc<Inner>, body: Value, mode: Mode, peer: Option<Arc<std::
                     // mid-answer (audit 2026-11-29). Not a finished answer: no closing frame, no
                     // half tool call, the slot is not saved as read.
                     Ok(None) if !s.finished() => {
-                        return out.send(format!("{}\n", json!({"error": "llama-server ended the answer early: its model stopped before finishing"})).as_bytes());
+                        return out.send(s.error("llama-server ended the answer early: its model stopped before finishing").as_bytes());
                     }
                     Ok(None) => break,
                     Err(e) => {
-                        return out.send(format!("{}\n", json!({"error": format!("llama-server stream ended: {e}")})).as_bytes());
+                        return out.send(s.error(&format!("llama-server stream ended: {e}")).as_bytes());
                     }
                 };
                 let Some(data) = line.strip_prefix("data:").map(str::trim) else { continue };
@@ -3310,7 +3332,7 @@ fn run_local(inner: &Arc<Inner>, body: Value, mode: Mode, peer: Option<Arc<std::
                 if let Some(p) = crate::prewarm::progress_of(&v) {
                     inner.reading.set(&id, p, false);
                     if last_sent.elapsed() >= heartbeat {
-                        out.send(format!("{}\n", s.heartbeat()).as_bytes())?;
+                        out.send(s.heartbeat().as_bytes())?;
                         last_sent = Instant::now();
                     }
                     continue;
@@ -3318,27 +3340,27 @@ fn run_local(inner: &Arc<Inner>, body: Value, mode: Mode, peer: Option<Arc<std::
                 usage = usage.merge(slots::Usage::of(&v));
                 if let Some(err) = v.get("error") {
                     let msg = err["message"].as_str().map(str::to_string).unwrap_or_else(|| err.to_string());
-                    return out.send(format!("{}\n", json!({"error": msg})).as_bytes());
+                    return out.send(s.error(&msg).as_bytes());
                 }
                 let frames = s.push(&v);
                 if frames.is_empty() && last_sent.elapsed() >= heartbeat {
-                    out.send(format!("{}\n", s.heartbeat()).as_bytes())?;
+                    out.send(s.heartbeat().as_bytes())?;
                     last_sent = Instant::now();
                 }
                 for f in frames {
                     inner.reading.clear(&id);
-                    out.send(format!("{f}\n").as_bytes())?;
+                    out.send(f.as_bytes())?;
                     last_sent = Instant::now();
                 }
             }
             drop(watch);
             if stalled {
                 restart_stuck(&inner, &id);
-                out.send(format!("{}\n", text_frame(&name, mode, tr(STALL_TEXT), false)).as_bytes())?;
+                out.send(s.note(tr(STALL_TEXT)).as_bytes())?;
             } else if s.cut() && say_cut {
-                out.send(format!("{}\n", text_frame(&name, mode, tr(CUT_TEXT), false)).as_bytes())?;
+                out.send(s.note(tr(CUT_TEXT)).as_bytes())?;
             }
-            out.send(format!("{}\n", s.finish()).as_bytes())?;
+            out.send(s.finish().as_bytes())?;
             // After the last frame: the caller has the answer while the slot is written.
             if !stalled {
                 slot_guard.finish(&inner.cfg, usage);
@@ -3596,6 +3618,64 @@ fn text_frame(name: &str, mode: Mode, text: &str, done: bool) -> Value {
     f
 }
 
+/// The relay's encoding of llama-server's stream: Ollama's NDJSON frames, or on a job's direct wire
+/// llama-server's own chunks as SSE ([`translate::SseRelay`]). Each method gives the bytes to send.
+enum Relay {
+    Ollama(Stream, Mode),
+    Direct(translate::SseRelay),
+}
+
+impl Relay {
+    fn push(&mut self, v: &Value) -> Vec<String> {
+        match self {
+            Relay::Ollama(s, _) => s.push(v).into_iter().map(|f| format!("{f}\n")).collect(),
+            Relay::Direct(s) => s.push(v),
+        }
+    }
+    fn heartbeat(&self) -> String {
+        match self {
+            Relay::Ollama(s, _) => format!("{}\n", s.heartbeat()),
+            Relay::Direct(s) => s.heartbeat(),
+        }
+    }
+    fn note(&self, text: &str) -> String {
+        match self {
+            Relay::Ollama(s, mode) => format!("{}\n", text_frame(s.model(), *mode, text, false)),
+            Relay::Direct(s) => s.note(text),
+        }
+    }
+    fn error(&self, message: &str) -> String {
+        match self {
+            Relay::Ollama(..) => format!("{}\n", json!({"error": message})),
+            Relay::Direct(_) => translate::SseRelay::error(message),
+        }
+    }
+    fn cut(&self) -> bool {
+        match self {
+            Relay::Ollama(s, _) => s.cut(),
+            Relay::Direct(s) => s.cut(),
+        }
+    }
+    fn finished(&self) -> bool {
+        match self {
+            Relay::Ollama(s, _) => s.finished(),
+            Relay::Direct(s) => s.finished(),
+        }
+    }
+    fn stall(&mut self) {
+        match self {
+            Relay::Ollama(s, _) => s.stall(),
+            Relay::Direct(s) => s.stall(),
+        }
+    }
+    fn finish(&mut self) -> String {
+        match self {
+            Relay::Ollama(s, _) => format!("{}\n", s.finish()),
+            Relay::Direct(s) => s.finish(),
+        }
+    }
+}
+
 /// A whole answer written by Earendel (no model runs), streamed or not as asked.
 fn text_answer(name: &str, mode: Mode, body: &Value, text: &str) -> Response {
     if body["stream"] == false {
@@ -3756,11 +3836,11 @@ fn models_disk_free_gb(inner: &Inner) -> Option<f64> {
     }
 }
 
-/// A Hugging Face level ([`Entry::hf`]): its GGUF and its MTP head, each resumed, hashed and marked
+/// A Hugging Face level ([`Entry::hf`]): its GGUF (every part of a split one) and its MTP head, each resumed, hashed and marked
 /// as the offers' downloads are, with `/api/pull`'s events (`digest`, `total`, `completed`).
 fn pull_hf(inner: &Inner, e: &Entry, progress: &mut dyn FnMut(Value), stop: &AtomicBool, floor_gb: f64) -> Result<(), String> {
     let models = &inner.cfg.store.own;
-    let files: Vec<&crate::catalog::HfFile> = e.hf.iter().chain(e.draft.iter()).collect();
+    let files: Vec<&crate::catalog::HfFile> = e.hf_files();
     let missing: Vec<&&crate::catalog::HfFile> = files.iter().filter(|f| f.present(models).is_none()).collect();
     if missing.is_empty() {
         progress(json!({"status": "success"}));
@@ -3967,7 +4047,7 @@ fn pull(inner: &Arc<Inner>, body: &Value) -> Response {
                 // digest and bytes, so its totals stay right) now, every so often while waiting for
                 // the next attempt or for the background holding the model, and just before the
                 // attempt. A stalled read (60 s) plus a re-hash and a connect stay under its limit.
-                let mut repeat = |out: &mut crate::http::Chunks, last: &mut (Option<Value>, Instant)| -> std::io::Result<()> {
+                let repeat = |out: &mut crate::http::Chunks, last: &mut (Option<Value>, Instant)| -> std::io::Result<()> {
                     if let Some(ev) = &last.0 {
                         out.send(format!("{ev}\n").as_bytes())?;
                     }
@@ -4266,7 +4346,7 @@ fn level_using(inner: &Inner, path: &std::path::Path) -> Option<Role> {
 fn protected_model_files(inner: &Inner) -> std::collections::HashSet<std::path::PathBuf> {
     let mut paths = Vec::new();
     for entry in &inner.base.entries {
-        for part in entry.hf.iter().chain(&entry.draft) {
+        for part in entry.hf_files() {
             paths.push(part.path(&inner.cfg.store.own));
         }
         if let Some(file) = &entry.file {
@@ -4362,10 +4442,17 @@ pub(crate) fn disk_free_gb(path: &std::path::Path) -> Option<f64> {
 pub fn quantization(tag: &str) -> String {
     // A Hugging Face level's tag is its file name (`Qwen3.5-4B-Q8_0.gguf`).
     let tag = tag.strip_suffix(".gguf").unwrap_or(tag);
+    // A split GGUF's part (`…-Q8_0-00001-of-00003`): the quantisation comes before the part number.
+    let tag = match tag.rsplitn(4, '-').collect::<Vec<_>>().as_slice() {
+        [total, "of", part, rest] if [total, part].iter().all(|n| n.len() == 5 && n.bytes().all(|b| b.is_ascii_digit())) => rest,
+        _ => tag,
+    };
     let quant = tag.rsplit('-').next().unwrap_or_default();
-    if quant.eq_ignore_ascii_case("MXFP4")
-        || (quant.starts_with(['q', 'Q']) && quant.as_bytes().get(1).is_some_and(u8::is_ascii_digit))
-    {
+    // Q8_0, Q4_K_M; i-quants: IQ4_NL, IQ4_XS.
+    let digit_after = |n: usize| quant.as_bytes().get(n).is_some_and(u8::is_ascii_digit);
+    let k_quant = quant.starts_with(['q', 'Q']) && digit_after(1);
+    let i_quant = quant.get(..2).is_some_and(|p| p.eq_ignore_ascii_case("IQ")) && digit_after(2);
+    if quant.eq_ignore_ascii_case("MXFP4") || k_quant || i_quant {
         quant.to_ascii_uppercase()
     } else {
         String::new()
@@ -4826,6 +4913,15 @@ fn handle(inner: &Arc<Inner>, req: Request) -> Response {
             let work = crate::prewarm::turn_of(&body).map(|turn| inner.working.enter(turn));
             holding(complete(inner, body, Mode::Chat, req.peer.clone(), from_earendel(inner, &req)), work)
         }
+        ("POST", "/v1/chat/completions") if direct_job(&body) => match translate::envelope_of_openai(&body) {
+            // A job's turn on the direct wire: the same admission, memory, slots and relay as /api/chat,
+            // llama-server's own chunks back.
+            Ok(envelope) => {
+                let work = crate::prewarm::turn_of(&envelope).map(|turn| inner.working.enter(turn));
+                holding(complete(inner, envelope, Mode::Chat, req.peer.clone(), from_earendel(inner, &req)), work)
+            }
+            Err(why) => Response::error(400, &why),
+        },
         ("POST", "/api/generate") => complete(inner, body, Mode::Generate, req.peer.clone(), from_earendel(inner, &req)),
         ("POST", "/api/embed") => embed(inner, &body, false),
         ("POST", "/api/embeddings") => embed(inner, &body, true),
@@ -4908,7 +5004,7 @@ fn handle(inner: &Arc<Inner>, req: Request) -> Response {
                     row["in_use"] = json!(catalog_now(inner).entries.iter().any(|e| e.file.as_ref().is_some_and(|f| done.as_ref().is_some_and(|(m, _)| *m == f.gguf))));
                     // Arc's own model for the level, in its own file: on the Mac, nothing to download;
                     // in use while «Usa per» has not given the level another file.
-                    let own = offer.arc.and_then(|name| inner.base.entries.iter().find(|e| e.name == name && e.role == offer.role));
+                    let own = inner.base.entries.iter().find(|e| offer.is_model_of(e));
                     if let Some(e) = own.filter(|e| inner.cfg.store.resolve(e).is_ok()) {
                         row["arc_level"] = json!(offer.role.as_str());
                         if catalog_now(inner).entries.iter().any(|c| c.name == e.name && c.role == e.role && c.file.is_none()) {
@@ -5098,16 +5194,16 @@ mod load_watch_tests {
     }
 
     /// A server that crashes while loading is reported with the model's name, not the level's caller
-    /// name alone (2026-11-29: Heavy's router id is `qwen3.6-35b-coding`, its model Inkling 2 Mini).
+    /// name alone (Heavy's router id is `qwen3.6-35b-coding`, its model Qwen4 35B-A3B since 2026-12-05).
     #[test]
     fn a_failed_load_names_the_model() {
         let catalog = crate::catalog::Catalog::pinned();
         let heavy = catalog.entries.iter().find(|e| e.role == crate::catalog::Role::Heavy).unwrap().router_id();
         let name = super::load_name(&catalog, &heavy);
-        assert_eq!(name, format!("Inkling 2 Mini ({heavy})"));
+        assert_eq!(name, format!("Qwen4 35B-A3B ({heavy})"));
         let mut w = LoadWatch { failed_before: false, loading_seen: true };
         let why = w.step(&name, listed(json!({"value": "unloaded", "failed": true, "exit_code": 139}))).unwrap().unwrap_err();
-        assert!(why.contains("Inkling 2 Mini") && why.contains("exit code 139"), "{why}");
+        assert!(why.contains("Qwen4 35B-A3B") && why.contains("exit code 139"), "{why}");
         assert_eq!(super::load_name(&catalog, "unknown-id"), "unknown-id");
     }
 

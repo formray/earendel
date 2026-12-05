@@ -71,7 +71,7 @@ pub fn check(file: &RoleFile, kv_cache: &str, slots: u32, max_ctx: u32) -> Resul
     let architecture = meta.get("general.architecture").and_then(Value::as_str).ok_or(earendel_i18n::tr("il file GGUF non dice la sua architettura"))?.to_string();
     let trained = meta.get(&format!("{architecture}.context_length")).and_then(Value::as_u64).unwrap_or(u64::from(max_ctx));
     let ctx = u32::try_from(trained.min(u64::from(max_ctx))).unwrap_or(max_ctx);
-    let mut bytes = std::fs::metadata(&file.gguf).map_err(|e| e.to_string())?.len();
+    let mut bytes = crate::gguf::model_bytes(&file.gguf, &meta).map_err(|e| e.to_string())?;
     if let Some(p) = &file.mmproj {
         let projector = crate::gguf::metadata(p).map_err(|e| earendel_i18n::trf!("{}: il proiettore delle immagini non si legge ({})", p.display(), e))?;
         if projector.get("general.architecture").and_then(Value::as_str) != Some("clip") {
@@ -83,7 +83,9 @@ pub fn check(file: &RoleFile, kv_cache: &str, slots: u32, max_ctx: u32) -> Resul
     let kv = crate::gguf::kv_bytes(&meta, ctx, kv_cache).ok_or(earendel_i18n::tr("il file GGUF non dice la forma della sua attenzione"))?;
     let _ = slots;
     let gb_per_slot = kv as f64 / 1e9;
-    let gb = bytes as f64 / 1e9 + gb_per_slot + BUFFERS_GB;
+    // A per-layer embedding table stays on the host, read as needed ([`crate::gguf::HOST_TABLE_PREFIX`]).
+    let host = crate::gguf::host_table_bytes(&file.gguf, &meta).map_err(|e| e.to_string())?;
+    let gb = bytes.saturating_sub(host) as f64 / 1e9 + gb_per_slot + BUFFERS_GB;
     let mtp_layers = meta.get(&format!("{architecture}.nextn_predict_layers")).and_then(Value::as_u64).and_then(|n| u32::try_from(n).ok()).unwrap_or(0);
     Ok(Checked { model_name: declared_name(&meta), architecture, ctx, bytes, gb, gb_per_slot, ubatch: None, mtp_layers })
 }
@@ -174,7 +176,7 @@ pub fn check_measured(file: &RoleFile, kv_cache: &str, max_ctx: u32, room_gb: Op
     let mtp_layers = meta.get(&format!("{architecture}.nextn_predict_layers")).and_then(Value::as_u64).and_then(|n| u32::try_from(n).ok()).unwrap_or(0);
     let mut contexts: Vec<u32> = vec![top];
     contexts.extend(CONTEXTS.iter().copied().filter(|&c| c < top));
-    let mut bytes = std::fs::metadata(&file.gguf).map_err(|e| e.to_string())?.len();
+    let mut bytes = crate::gguf::model_bytes(&file.gguf, &meta).map_err(|e| e.to_string())?;
     if let Some(p) = &file.mmproj {
         bytes += std::fs::metadata(p).map_err(|e| e.to_string())?.len();
     }

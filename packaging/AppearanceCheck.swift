@@ -507,7 +507,8 @@ enum AppearanceCheck {
         expect(NSImage(systemSymbolName: SettingsSection.appearance.symbol, accessibilityDescription: nil) != nil, "Aspetto's symbol")
         let ids = settingsIndex.filter { $0.section == .appearance }.map(\.id)
         expect(ids.count == 19, "indexed rows: \(ids)")
-        for id in ids where !["appearancePreview", "palette"].contains(id) { expect(settings.row(id)?.control != nil, "row \(id) with its control") }
+        for id in ids where !["appearancePreview", "palette", "layoutPreset"].contains(id) { expect(settings.row(id)?.control != nil, "row \(id) with its control") }
+        expect(settings.layoutPicker.superview === settings.row("layoutPreset"), "the layout cards inside their row")
         expect(settings.row("palette")?.subviews.contains(settings.gallery) == true, "the theme gallery in its row")
         expect(settings.row("appearancePreview")?.subviews.contains(settings.appearancePreview) == true, "the preview on top")
         for (query, id) in [("interlinea", "lineSpacing"), ("chiaro scuro", "theme"), ("solarized", "palette"), ("monospaziato", "codeFont"), ("animazioni", "reduceMotion"),

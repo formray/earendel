@@ -65,6 +65,8 @@ final class DeveloperWindow: NSObject, NSWindowDelegate, WKNavigationDelegate, W
         let leftOut: [(path: String, reason: String)]
         /// "web", "node", "python", "rust" or "other", from the copy's files (host project_kind).
         let kind: String
+        /// Imported from a folder of the person's (host `imported`); false for a project Arc made.
+        let imported: Bool
         var selectedData: SelectedData?
 
         init?(_ value: [String: Any]) {
@@ -79,6 +81,7 @@ final class DeveloperWindow: NSObject, NSWindowDelegate, WKNavigationDelegate, W
                 return (path, reason)
             }
             kind = value["kind"] as? String ?? "other"
+            imported = value["imported"] as? Bool ?? true
             if let raw = value["selected_data"], !(raw is NSNull) {
                 guard let data = raw as? [String: Any], let selected = SelectedData(data) else { return nil }
                 selectedData = selected
@@ -96,6 +99,7 @@ final class DeveloperWindow: NSObject, NSWindowDelegate, WKNavigationDelegate, W
     /// Annulla questo lavoro: the files of Arc's last job, then their restore (UndoJob.swift).
     private let undoFlow = UndoJobFlow()
     private let analyzeButton = NSButton(title: L("Analizza staticamente…"), target: nil, action: nil)
+    private let analysisHelp = NSTextField(wrappingLabelWithString: DeveloperWindow.analysis(imported: true).help)
     private let previewButton = NSButton(title: L("Avvia anteprima"), target: nil, action: nil)
     private let stopButton = NSButton(title: L("Stop anteprima"), target: nil, action: nil)
     private let importDataButton = NSButton(title: L("Copia database…"), target: nil, action: nil)
@@ -162,7 +166,6 @@ final class DeveloperWindow: NSObject, NSWindowDelegate, WKNavigationDelegate, W
         projectRow.orientation = .horizontal; projectRow.spacing = 10
         let actionRow = NSStackView(views: [copyButton, recipeButton, undoButton, previewButton, stopButton, activity])
         actionRow.orientation = .horizontal; actionRow.spacing = 10
-        let analysisHelp = NSTextField(wrappingLabelWithString: L("Prepara una domanda sui sorgenti, senza avviare il progetto."))
         let analysisRow = NSStackView(views: [analyzeButton, analysisHelp])
         analysisRow.orientation = .horizontal; analysisRow.spacing = 10
         let dataRow = NSStackView(views: [importDataButton, inspectDataButton, rollbackDataButton, cloudButton])
@@ -242,6 +245,14 @@ final class DeveloperWindow: NSObject, NSWindowDelegate, WKNavigationDelegate, W
         return false
     }
 
+    /// Analizza staticamente reads an imported project's owner receipt: on a project Arc made the chat
+    /// refuses it («Progetto importato non disponibile…»), so the button is off and the help says why
+    /// (0.4.0, coordinator 2026-12-04).
+    static func analysis(imported: Bool) -> (enabled: Bool, help: String) {
+        imported ? (true, L("Prepara una domanda sui sorgenti, senza avviare il progetto."))
+            : (false, L("L’analisi statica è per i progetti importati: questo l’ha creato Arc."))
+    }
+
     private var selectedProject: Project? {
         let index = projectsMenu.indexOfSelectedItem
         return projects.indices.contains(index) ? projects[index] : nil
@@ -255,7 +266,9 @@ final class DeveloperWindow: NSObject, NSWindowDelegate, WKNavigationDelegate, W
         copyButton.isEnabled = available && selectedProject != nil
         recipeButton.isEnabled = available && selectedProject != nil && !previewActive
         undoButton.isEnabled = available && selectedProject != nil && !previewActive
-        analyzeButton.isEnabled = available && selectedProject != nil && !previewActive
+        let analysis = Self.analysis(imported: selectedProject?.imported ?? true)
+        analyzeButton.isEnabled = available && selectedProject != nil && !previewActive && analysis.enabled
+        analysisHelp.stringValue = analysis.help
         previewButton.isEnabled = available && selectedProject != nil && !previewActive
         importDataButton.isEnabled = available && selectedProject != nil && !previewActive
         inspectDataButton.isEnabled = available && selectedProject != nil && !previewActive
@@ -303,7 +316,7 @@ final class DeveloperWindow: NSObject, NSWindowDelegate, WKNavigationDelegate, W
 
     @objc private func copyStaticAnalysisRequest() {
         guard !busy, !pickerOpen, !previewActive, !stopRequested, !closeRequested,
-              let project = selectedProject else { return }
+              let project = selectedProject, project.imported else { return }
         let alert = NSAlert()
         alert.messageText = L("Quale caratteristica vuoi analizzare?")
         alert.informativeText = L("Descrivi una sola caratteristica di \(project.id). La richiesta verrà copiata: incollala e inviala in chat per ottenere una spiegazione con riferimenti e un rapporto esportabile. Il progetto non viene avviato.")

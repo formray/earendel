@@ -40,8 +40,11 @@ class Wiring(unittest.TestCase):
         self.assertNotIn('packaging/WorkspacePagesCheck.swift', sources)  # its own @main
         window = (PACKAGING / 'EarendelWindow.swift').read_text()
         self.assertIn('pages.connect(sidebar, show: [', window)
-        for page in ('artifacts', 'capabilities', 'routines'):
+        # Every page the sidebar opens hides the others, Attività di Arc included: live on b17
+        # (2026-12-04) Memoria, Connettori and Capacità opened under an Attività di Arc still on screen.
+        for page in ('artifacts', 'capabilities', 'routines', 'memory', 'terminal', 'connectors'):
             self.assertIn(f'pages.register(.{page})', window)
+        self.assertNotIn('agents:', window[window.index('pages.connect(sidebar, show: ['):])
         # No page is shown from anywhere else: every row goes through connect.
         self.assertNotRegex(window, r'sidebar\.on(Artifacts|Capabilities|Routines|Agents) = ')
         self.assertRegex(window, r'private func navigate\(to path: String\) \{\n(?:[ \t]+[^\n]*\n)*?[ \t]+pages\.reveal\(nil\)\n')

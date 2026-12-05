@@ -1055,3 +1055,197 @@ fn a_picture_a_command_wrote_counts_at_finish_in_the_real_workspace() {
     let (refused, _) = crate::bridge::block_on(job.finish(&h, &s("Done."), 1)).unwrap();
     assert_eq!(refused.expect("nothing made")["reason"], json!("media_file_required"));
 }
+
+/// 2026-12-03 (0.5.0 measurement): bench jobs ran without a journal, so their tool calls, file writes
+/// and model turns could not be timed and a declared archive was not exported as in the app. The
+/// runner now opens one as the app does, named as the bench's.
+#[test]
+fn the_bench_runner_opens_the_journal_as_the_app_does() {
+    let t = Temp::new("bench-journal");
+    let root = t.0.as_path();
+    write(root, "main.py", "print('ciao')\n");
+    let ws = RustWs::open(root, &config(), None, earendel_sandbox::exec::Event::new()).unwrap();
+    let contract = json!({"request": "Fai un gioco.", "runtime": "python", "role": "development", "needs_launch": false, "limit_s": 3600});
+    let job = Job::new(Kind { tool_loop: true, review_v2: false }, ClassAttrs::default(), JobsConfig::default(), contract.clone(), s("m"), Value::Null);
+    crate::job_runner::open_bench_journal(&job, "ToolLoopJobReviewV2", "m", "python", "Fai un gioco.", &ws);
+    let journal = job.journal().expect("the bench job has a journal");
+    crate::journal::finish_job(&journal, &Ok(json!({"ok": true})), &ws);
+    let read = journal::read(journal.path()).unwrap();
+    let start = read.records.iter().find(|r| r["kind"] == "job_start").unwrap();
+    assert_eq!(start["source"], json!("bench"), "{start}");
+    assert_eq!(start["model"], json!("m"), "{start}");
+    assert!(read.records.iter().any(|r| r["kind"] == "end" && r["outcome"] == "delivered"), "{:?}", read.records);
+}
+
+fn blobs(root: &Path) -> Vec<String> {
+    let mut names: Vec<String> = std::fs::read_dir(root.join(journal::BLOBS)).map(|d| d.flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect()).unwrap_or_default();
+    names.sort();
+    names
+}
+
+fn snapshot_of(root: &Path, job_id: &str) -> PathBuf {
+    root.join(journal::SNAPSHOTS).join(job_id)
+}
+
+/// Waits for the background removal of a snapshot that `end` starts.
+fn gone(path: &Path) -> bool {
+    (0..100).any(|_| {
+        let gone = !path.exists();
+        if !gone {
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        gone
+    })
+}
+
+/// 0.5.0 session 5: a job's start clones the project folder (one `clonefile`, 74 ms on Django's
+/// 6,823 files, where copying every file into the blob store took 1.8 s); only the files the job
+/// changes get blobs of their earlier version, made from that snapshot. The review and the undo are
+/// as before, and the snapshot goes when the job ends.
+#[test]
+fn a_job_starts_from_a_cloned_snapshot_and_keeps_blobs_only_for_what_it_changed() {
+    let t = Temp::new("snapshot");
+    write(&t.0, "main.py", "a = 1\n");
+    write(&t.0, "lib/util.py", "def f():\n    return 1\n");
+    std::fs::write(t.0.join("data.bin"), [0u8, 1, 2, 255]).unwrap();
+    write(&t.0, "node_modules/dep/index.js", "module.exports = 1\n");
+    let job_id = run_job(&t.0, &[("apply_edit", json!({"path": "main.py", "old": "a = 1", "new": "a = 2"}))]);
+    let rows = records(&t.0, &job_id);
+    let baseline = rows.iter().find(|r| r["kind"] == "baseline").unwrap();
+    assert_eq!(baseline["snapshot"], json!(format!("{}/{job_id}", journal::SNAPSHOTS)), "APFS: the start is a clone: {baseline}");
+    assert!(baseline["files"]["lib/util.py"].is_string() && baseline["files"]["data.bin"].is_string(), "the baseline still names every file: {baseline}");
+    assert!(rows.last().unwrap().get("unsaved").is_none(), "{:?}", rows.last());
+    // Blobs: main.py before and after; not the files the job did not touch.
+    assert_eq!(blobs(&t.0), {
+        let mut v = vec![sha("a = 1\n"), sha("a = 2\n")];
+        v.sort();
+        v
+    });
+    assert!(gone(&snapshot_of(&t.0, &job_id)), "the snapshot is removed once the job ended with its blobs");
+
+    let review = journal::review(&t.0).unwrap();
+    assert_eq!(review["restorable"], json!(true), "{review}");
+    assert!(review["files"][0]["diff"].as_str().unwrap().contains("-a = 1\n+a = 2\n"), "{review}");
+    restore(&t.0, &job_id).unwrap();
+    assert_eq!(read(&t.0, "main.py").as_deref(), Some("a = 1\n"));
+    assert_eq!(std::fs::read(t.0.join("data.bin")).unwrap(), [0u8, 1, 2, 255]);
+}
+
+/// A file a command changed and no call recorded (the end's manifest finds it): its earlier version
+/// is saved from the snapshot at the end, so the undo puts it back.
+#[test]
+fn a_file_changed_outside_the_calls_is_saved_from_the_snapshot_at_the_end() {
+    let t = Temp::new("snapshot-outside");
+    write(&t.0, "main.py", "print('v1')\n");
+    write(&t.0, "notes.txt", "uno\n");
+    let ws = RustWs::open(&t.0, &config(), None, earendel_sandbox::exec::Event::new()).unwrap();
+    let opened = journal::begin(&ws, json!({"request": "x"})).expect("journal");
+    write(&t.0, "notes.txt", "due\n");
+    journal::finish_job(&opened, &Ok(json!({"ok": true})), &ws);
+    drop(ws);
+    let job_id = opened.job_id().to_string();
+    assert!(records(&t.0, &job_id).last().unwrap().get("unsaved").is_none());
+    assert!(blobs(&t.0).contains(&sha("uno\n")), "{:?}", blobs(&t.0));
+    assert!(gone(&snapshot_of(&t.0, &job_id)));
+    let review = journal::review(&t.0).unwrap();
+    assert_eq!(review["files"][0]["path"], json!("notes.txt"), "{review}");
+    restore(&t.0, &job_id).unwrap();
+    assert_eq!(read(&t.0, "notes.txt").as_deref(), Some("uno\n"));
+}
+
+/// A job stopped before its end (the host killed): no blob exists yet for what it changed outside
+/// its calls, and the review and the undo read the earlier version from its snapshot, which retention
+/// keeps as long as the journal. When the snapshot no longer holds those bytes the undo is refused, never wrong.
+#[test]
+fn a_job_stopped_before_its_end_is_undone_from_its_snapshot() {
+    let t = Temp::new("snapshot-crash");
+    write(&t.0, "main.py", "a = 1\n");
+    let job_id = {
+        let ws = RustWs::open(&t.0, &config(), None, earendel_sandbox::exec::Event::new()).unwrap();
+        let opened = journal::begin(&ws, json!({"request": "x"})).expect("journal");
+        let before = journal::manifest_of(&ws).unwrap();
+        let call = opened.intent(1, "run_command", &json!({"command": "edit"}));
+        write(&t.0, "main.py", "a = 2\n");
+        let after = journal::manifest_of(&ws).unwrap();
+        opened.result(&call, &json!({"ok": true}), Some(&before), Some(&after));
+        opened.job_id().to_string()
+    };
+    // The call made the earlier version's blob; take it away to read from the snapshot alone.
+    std::fs::remove_file(t.0.join(journal::BLOBS).join(sha("a = 1\n"))).unwrap();
+    assert!(records(&t.0, &job_id).iter().all(|r| r["kind"] != "end"));
+    journal::prune(&t.0, journal::KEEP_JOBS, journal::KEEP_BYTES).unwrap();
+    assert!(snapshot_of(&t.0, &job_id).is_dir(), "a job without an end keeps its snapshot");
+    let review = journal::review(&t.0).unwrap();
+    assert_eq!(review["restorable"], json!(true), "{review}");
+
+    std::fs::write(snapshot_of(&t.0, &job_id).join("main.py"), "something else\n").unwrap();
+    assert!(matches!(restore(&t.0, &job_id), Err(Refusal::SnapshotMissing(_))));
+    assert_eq!(read(&t.0, "main.py").as_deref(), Some("a = 2\n"));
+
+    std::fs::write(snapshot_of(&t.0, &job_id).join("main.py"), "a = 1\n").unwrap();
+    restore(&t.0, &job_id).unwrap();
+    assert_eq!(read(&t.0, "main.py").as_deref(), Some("a = 1\n"));
+}
+
+/// When the end cannot save an earlier version (the snapshot's copy no longer matches the baseline),
+/// the end names it as `unsaved` and the snapshot stays with the journal; retention removes the
+/// snapshot of a job that ended with everything saved, and one whose journal is gone.
+#[test]
+fn an_unsaved_earlier_version_is_named_and_its_snapshot_kept() {
+    let t = Temp::new("snapshot-unsaved");
+    write(&t.0, "main.py", "a = 1\n");
+    let ws = RustWs::open(&t.0, &config(), None, earendel_sandbox::exec::Event::new()).unwrap();
+    let opened = journal::begin(&ws, json!({"request": "x"})).expect("journal");
+    let job_id = opened.job_id().to_string();
+    std::fs::write(snapshot_of(&t.0, &job_id).join("main.py"), "changed in the snapshot\n").unwrap();
+    write(&t.0, "main.py", "a = 2\n");
+    journal::finish_job(&opened, &Ok(json!({"ok": true})), &ws);
+    drop(ws);
+    assert_eq!(records(&t.0, &job_id).last().unwrap()["unsaved"], json!(["main.py"]));
+    journal::prune(&t.0, journal::KEEP_JOBS, journal::KEEP_BYTES).unwrap();
+    assert!(snapshot_of(&t.0, &job_id).is_dir());
+    assert!(matches!(restore(&t.0, &job_id), Err(Refusal::SnapshotMissing(_))));
+
+    // Leftovers: the snapshot of a job that ended cleanly, and one with no journal.
+    let clean = run_job(&t.0, &[("write_file", json!({"path": "b.py", "content": "b = 1\n"}))]);
+    assert!(gone(&snapshot_of(&t.0, &clean)));
+    std::fs::create_dir_all(snapshot_of(&t.0, &clean)).unwrap();
+    let orphan = journal::new_job_id();
+    std::fs::create_dir_all(snapshot_of(&t.0, &orphan)).unwrap();
+    journal::prune(&t.0, journal::KEEP_JOBS, journal::KEEP_BYTES).unwrap();
+    assert!(!snapshot_of(&t.0, &clean).exists() && !snapshot_of(&t.0, &orphan).exists());
+    assert!(snapshot_of(&t.0, &job_id).is_dir());
+}
+
+/// A Stop drops the job during a command: its end has no manifest, and the file the command changed
+/// was never recorded. Its earlier version stays recoverable: the snapshot is kept with the journal.
+#[test]
+fn a_stopped_job_keeps_its_snapshot_with_the_journal() {
+    let t = Temp::new("snapshot-stop");
+    write(&t.0, "main.py", "a = 1\n");
+    let ws = RustWs::open(&t.0, &config(), None, earendel_sandbox::exec::Event::new()).unwrap();
+    let opened = journal::begin(&ws, json!({"request": "x"})).expect("journal");
+    let job_id = opened.job_id().to_string();
+    let _call = opened.intent(1, "run_command", &json!({"command": "edit"}));
+    write(&t.0, "main.py", "a = 2\n");
+    journal::close_dropped(&opened, "cancelled");
+    drop(ws);
+    std::thread::sleep(std::time::Duration::from_millis(500));
+    assert_eq!(std::fs::read_to_string(snapshot_of(&t.0, &job_id).join("main.py")).ok().as_deref(), Some("a = 1\n"));
+    journal::prune(&t.0, journal::KEEP_JOBS, journal::KEEP_BYTES).unwrap();
+    assert!(snapshot_of(&t.0, &job_id).is_dir(), "retention keeps it while the journal is kept");
+}
+
+/// The fenced levels keep the per-file undo copies: no folder clone under the host's folder.
+#[test]
+fn a_fenced_level_job_copies_its_listed_files_instead_of_cloning_the_folder() {
+    let t = Temp::new("snapshot-fenced");
+    write(&t.0, "main.py", "a = 1\n");
+    let ws = RustWs::open_at(&t.0, &config(), None, earendel_sandbox::exec::Event::new(), "protected").unwrap();
+    let opened = journal::begin(&ws, json!({"request": "x"})).expect("journal");
+    let job_id = opened.job_id().to_string();
+    assert!(!snapshot_of(&t.0, &job_id).exists());
+    assert!(blobs(&t.0).contains(&sha("a = 1\n")));
+    let rows = records(&t.0, &job_id);
+    assert!(rows.iter().find(|r| r["kind"] == "baseline").unwrap().get("snapshot").is_none());
+}

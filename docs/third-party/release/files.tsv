@@ -16,17 +16,17 @@ earendel-setup	Earendel repository / build-mac-app.sh
 fonts/JetBrainsMonoNerdFontMono-Bold.ttf	bundled JetBrains Mono Nerd Font Mono v3.4.0
 fonts/JetBrainsMonoNerdFontMono-Regular.ttf	bundled JetBrains Mono Nerd Font Mono v3.4.0
 heavy-discovery.js	Earendel repository / build-mac-app.sh
-llama.cpp/libggml-base.1.dylib	bundled llama.cpp b12649
-llama.cpp/libggml-blas.1.dylib	bundled llama.cpp b12649
-llama.cpp/libggml-cpu.1.dylib	bundled llama.cpp b12649
-llama.cpp/libggml-metal.1.dylib	bundled llama.cpp b12649
-llama.cpp/libggml-rpc.1.dylib	bundled llama.cpp b12649
-llama.cpp/libggml.1.dylib	bundled llama.cpp b12649
-llama.cpp/libllama-common.1.dylib	bundled llama.cpp b12649
-llama.cpp/libllama-server-impl.dylib	bundled llama.cpp b12649
-llama.cpp/libllama.1.dylib	bundled llama.cpp b12649
-llama.cpp/libmtmd.1.dylib	bundled llama.cpp b12649
-llama.cpp/llama-server	bundled llama.cpp b12649
+llama.cpp/libggml-base.1.dylib	bundled llama.cpp b12977
+llama.cpp/libggml-blas.1.dylib	bundled llama.cpp b12977
+llama.cpp/libggml-cpu.1.dylib	bundled llama.cpp b12977
+llama.cpp/libggml-metal.1.dylib	bundled llama.cpp b12977
+llama.cpp/libggml-rpc.1.dylib	bundled llama.cpp b12977
+llama.cpp/libggml.1.dylib	bundled llama.cpp b12977
+llama.cpp/libllama-common.1.dylib	bundled llama.cpp b12977
+llama.cpp/libllama-server-impl.dylib	bundled llama.cpp b12977
+llama.cpp/libllama.1.dylib	bundled llama.cpp b12977
+llama.cpp/libmtmd.1.dylib	bundled llama.cpp b12977
+llama.cpp/llama-server	bundled llama.cpp b12977
 loader.js	Earendel repository / build-mac-app.sh
 open-webui/site-packages/30fcd23745efe32ce681__mypyc.cpython-312-darwin.so	wheel black 26.5.1
 open-webui/site-packages/4ef79d6367bb14396397__mypyc.cpython-312-darwin.so	wheel chardet 7.4.3

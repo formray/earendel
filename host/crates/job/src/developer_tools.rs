@@ -16,8 +16,35 @@ use serde_json::{json, Map, Value};
 use std::sync::OnceLock;
 
 pub const MAX_TURNS: i64 = 80;
-/// Tool calls per turn that change or run something (writes, commands, checks, delegate…).
-pub const MAX_CALLS_PER_TURN: usize = 4;
+/// Tool calls per turn that change or run something (writes, commands, checks, delegate…). It was 4,
+/// a bound for weaker models; each call past it was answered «not_executed» and cost a whole model
+/// turn to send again (0.5.0 thin harness). `EARENDEL_MAX_CALLS_PER_TURN` sets another bound.
+pub const MAX_CALLS_PER_TURN: usize = 12;
+
+/// The bound a job runs with: `value` (from `EARENDEL_MAX_CALLS_PER_TURN`) when it is a positive
+/// number, else [`MAX_CALLS_PER_TURN`].
+pub fn max_calls_per_turn(value: Option<&str>) -> usize {
+    value.and_then(|v| v.trim().parse::<usize>().ok()).filter(|n| *n > 0).unwrap_or(MAX_CALLS_PER_TURN)
+}
+/// The small toolset (0.5.0 s3, an experiment measured against the full table): only these
+/// stay offered; the rest is found with find_tools and run with use_tool. The host's own build and
+/// tests at finish, run_command and search_files cover what they did.
+pub const SMALL_TOOLSET_DEFERRED: [&str; 6] = ["list_files", "delete_file", "run_check", "try_input_variants", QUERY_TABLE, crate::notebook_edit::NAME];
+
+/// Whether a job offers the small toolset: `value` (from `EARENDEL_TOOLSET` or the developer
+/// settings' `toolset`) is `small`. Anything else keeps the full table.
+pub fn small_toolset_wanted(value: Option<&str>) -> bool {
+    value.map(|v| v.trim().eq_ignore_ascii_case("small")).unwrap_or(false)
+}
+
+/// The instruction's words that name a deferred tool, said with the tools the small set offers.
+pub fn small_toolset_instruction(system: &str) -> String {
+    system
+        .replace(" run_check builds and tests the project.", "")
+        .replace("use list_files and read_file.", "use search_files, read_file and run_command (ls).")
+        .replace("(run_check cargo_build and cargo_test)", "(cargo build and cargo test with run_command)")
+}
+
 /// Reads per turn, beside those ([`is_read_tool`]): audit 2026-11-29, a turn that read six files got two
 /// «not_executed» and cost another model turn; each read is bounded by its own size limit.
 pub const MAX_READS_PER_TURN: usize = 16;
@@ -66,6 +93,28 @@ pub const ACCEPTANCE_BLOCKS_PER_JOB: i64 = 3;
 /// «act now» turn next, as a stopped one did.
 pub const ACTOR_THINK_BUDGET_BYTES: i64 = 0;
 
+/// A turn's reasoning allowance in tokens, sent to the engine's sampler (0.5.0 s3; a switch, off by
+/// default, because the founder decision of 2026-11-29 removed every thinking cap of Earendel's).
+/// In the 0.4.0 quick-bench baseline (Inkling 2 Mini Q8, 163 job turns) ordinary turns reasoned up to
+/// about 3,800 tokens, a few to 6,000-8,700, and the first design turn of a job 9,000-39,000; the
+/// eight longest turns took 53 % of the turns' time. The sampler closes the reasoning at the
+/// allowance and the model answers in the same call: nothing is dropped or asked again, unlike the
+/// host's byte stop. `value` (from `EARENDEL_ACTOR_THINK_TOKENS`) is used when it is a number from
+/// [`MIN_ACTOR_THINK_TOKENS`] up; anything else leaves the turn without an allowance.
+pub fn actor_think_tokens(value: Option<&str>) -> Option<u32> {
+    value.and_then(|v| v.trim().parse::<u32>().ok()).filter(|n| *n >= MIN_ACTOR_THINK_TOKENS)
+}
+/// Inkling 2 Mini Q8 on llama.cpp b12649 never answered under a sampler budget of 0, 8 or 16 tokens;
+/// 64 worked (LEARNINGS 2026-11-24).
+pub const MIN_ACTOR_THINK_TOKENS: u32 = 64;
+
+/// A job's reasoning level as the app sets it (`effort:low`, `on`, `off` …; see [`chosen_thinking`]),
+/// for a job run outside the app (0.5.0 s3, a measurement switch, off by default): `value` is
+/// `EARENDEL_JOB_THINK_LEVEL`. In the app the host sets the level after this default.
+pub fn job_think_level(value: Option<&str>) -> Option<String> {
+    value.map(str::trim).filter(|v| !v.is_empty()).map(str::to_string)
+}
+
 /// How a job's turn thinks when the person chose a level (earendel_core::thinking; in the chat for
 /// this job, or per model in Impostazioni › Modelli): the `think` to send. `None` (no choice,
 /// Automatico or a word that is no level) keeps the job's rule (think when the model can).
@@ -101,8 +150,22 @@ pub const DEADLINE_STRETCH: f64 = 1.5;
 pub const TOOL_CONTEXT_BYTES: usize = 144 * 1024;
 
 /// `TOOL_CONTEXT_BYTES = 144 * 1024 * ACTOR_NUM_CTX // 65536`: the view grows with the context, 288 KiB at 131072.
+/// [`VIEW_BYTES_SETTING`] replaces it, for a live check of compaction only.
 pub fn tool_context_bytes() -> usize {
-    TOOL_CONTEXT_BYTES * actor_num_ctx() as usize / 65536
+    tool_context_bytes_with(std::env::var(VIEW_BYTES_SETTING).ok().as_deref(), actor_num_ctx())
+}
+
+/// For a live check of compaction only (never set by the app): the view's byte budget at the actor's
+/// window, so a 30+ turn job compacts without a 256K-token prompt. Changes nothing the engine is sent
+/// (the window, the model), unlike `EARENDEL_ACTOR_NUM_CTX`, which the engine-measured window overrides.
+pub const VIEW_BYTES_SETTING: &str = "EARENDEL_VIEW_BYTES";
+
+/// [`tool_context_bytes`] with `setting` the value of [`VIEW_BYTES_SETTING`] (a byte count of at least 16 KiB).
+pub fn tool_context_bytes_with(setting: Option<&str>, actor_ctx: i64) -> usize {
+    match setting.and_then(|v| v.trim().parse::<usize>().ok()).filter(|n| *n >= 16 * 1024) {
+        Some(bytes) => bytes,
+        None => TOOL_CONTEXT_BYTES * actor_ctx as usize / 65536,
+    }
 }
 
 /// The shipped working windows when the engine has not reported the window of this load yet.
@@ -142,8 +205,20 @@ pub const MODEL_WAIT_LIMIT_S: f64 = f64::INFINITY;
 /// takes, so it never cuts a model before its context does (audit 2026-11-29: the 1 MiB of
 /// MAX_PLAN_BYTES could, for output of many bytes per token).
 pub const TURN_STREAM_BYTES: usize = 16 * ACTOR_OUTPUT_TOKENS as usize;
-pub const ELIDE_TARGET: f64 = 0.6;
-pub const KEEP_RECENT_EXCHANGES: usize = 6;
+/// The high-water mark: a turn whose prompt and output passed this share of the model's context
+/// compacts the view before the next turn (0.5.0 session 4: one explicit compaction instead of
+/// shortening old exchanges, which changed the prefix the engine had cached).
+pub const COMPACT_AT: f64 = 0.68;
+/// A compaction folds the oldest exchanges until the view is within this share of its byte budget,
+/// so the next one comes only after as many new bytes again.
+pub const COMPACT_TO: f64 = 0.4;
+
+/// The tokens a turn filled in the engine's context: what it read (new and from the cache) and what
+/// it wrote.
+pub fn turn_context_tokens(metrics: &Value) -> i64 {
+    let sum: f64 = ["prompt_eval_count", "prompt_cached_count", "eval_count"].iter().filter_map(|k| crate::jobs_py::num(&metrics[*k])).sum();
+    sum as i64
+}
 pub const READ_LIMIT_BYTES: usize = 32 * 1024;
 /// A generation the engine cut is retried this many times, after the engine answers again.
 pub const GENERATION_RETRIES: usize = 1;
@@ -675,11 +750,13 @@ pub struct ToolsConfig {
     pub review_blocks_per_job: i64,
     pub acceptance_blocks_per_job: i64,
     pub actor_think_budget_bytes: i64,
+    /// [`actor_think_tokens`]: the sampler's reasoning allowance of a turn; `None` leaves it free.
+    pub actor_think_tokens: Option<u32>,
     pub actor_turn_limit_s: i64,
     pub actor_turn_floor_s: i64,
     pub tool_context_bytes: usize,
-    pub elide_target: f64,
-    pub keep_recent_exchanges: usize,
+    pub compact_at: f64,
+    pub compact_to: f64,
     pub read_limit_bytes: usize,
     pub output_excerpt_bytes: usize,
     pub no_tool_streak_limit: i64,
@@ -711,7 +788,7 @@ pub struct ToolsConfig {
 impl Default for ToolsConfig {
     fn default() -> Self {
         ToolsConfig {
-            max_calls_per_turn: MAX_CALLS_PER_TURN,
+            max_calls_per_turn: max_calls_per_turn(std::env::var("EARENDEL_MAX_CALLS_PER_TURN").ok().as_deref()),
             actor_think: ACTOR_THINK,
             actor_output_tokens: ACTOR_OUTPUT_TOKENS,
             actor_num_ctx: actor_num_ctx(),
@@ -719,11 +796,12 @@ impl Default for ToolsConfig {
             review_blocks_per_job: REVIEW_BLOCKS_PER_JOB,
             acceptance_blocks_per_job: ACCEPTANCE_BLOCKS_PER_JOB,
             actor_think_budget_bytes: ACTOR_THINK_BUDGET_BYTES,
+            actor_think_tokens: actor_think_tokens(std::env::var("EARENDEL_ACTOR_THINK_TOKENS").ok().as_deref()),
             actor_turn_limit_s: ACTOR_TURN_LIMIT_S,
             actor_turn_floor_s: ACTOR_TURN_FLOOR_S,
             tool_context_bytes: tool_context_bytes(),
-            elide_target: ELIDE_TARGET,
-            keep_recent_exchanges: KEEP_RECENT_EXCHANGES,
+            compact_at: COMPACT_AT,
+            compact_to: COMPACT_TO,
             read_limit_bytes: READ_LIMIT_BYTES,
             output_excerpt_bytes: OUTPUT_EXCERPT_BYTES,
             no_tool_streak_limit: NO_TOOL_STREAK_LIMIT,
@@ -734,7 +812,7 @@ impl Default for ToolsConfig {
             generation_retries: GENERATION_RETRIES,
             subagent_turns: crate::developer_subagent::MAX_TURNS,
             subagent_think_bytes: crate::developer_subagent::THINK_BUDGET_BYTES as i64,
-            think_level: None,
+            think_level: job_think_level(std::env::var("EARENDEL_JOB_THINK_LEVEL").ok().as_deref()),
             model_wait_poll_s: MODEL_WAIT_POLL_S,
             model_wait_limit_s: MODEL_WAIT_LIMIT_S,
             command_wait_s: COMMAND_WAIT_S,
@@ -1482,36 +1560,6 @@ pub fn size(messages: &Value) -> JR<usize> {
     py::dumps_len_utf8(messages)
 }
 
-/// `ToolLoopJob.elided_call(call)`.
-pub fn elided_call(call: &Value) -> JR<Value> {
-    let function = get(call, "function");
-    let mut function: Map<String, Value> = if py::has(call, "function") {
-        match py::plain_dict(function) {
-            Some(m) => m.clone(),
-            None => return Err(crate::jobs_host::JobError::value("dictionary update sequence element #0 has length 1; 2 is required")),
-        }
-    } else {
-        Map::new()
-    };
-    // A plan stays whole: the latest one is the model's own list of what is left (tool_loop's view).
-    let plan = function.get("name").and_then(Value::as_str) == Some("update_plan");
-    if let Some(arguments) = function.get("arguments").and_then(py::plain_dict).filter(|_| !plan) {
-        let shortened: Map<String, Value> = arguments
-            .iter()
-            .map(|(key, value)| {
-                let short = match value.as_str() {
-                    Some(t) if text::len(t) > 160 => s(&format!("[{} bytes elided]", t.len())),
-                    _ => value.clone(),
-                };
-                (key.clone(), short)
-            })
-            .collect();
-        function.insert("arguments".into(), Value::Object(shortened));
-    }
-    let mut out = py::plain_dict(call).cloned().unwrap_or_default();
-    out.insert("function".into(), Value::Object(function));
-    Ok(Value::Object(out))
-}
 
 #[cfg(test)]
 mod environment_gap_tests;

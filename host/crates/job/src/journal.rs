@@ -31,7 +31,13 @@ use std::sync::{Arc, Mutex};
 
 /// The journal folder, relative to the project root.
 pub const DIR: &str = ".earendel/journal";
-const BLOBS: &str = ".earendel/journal/blobs";
+pub(crate) const BLOBS: &str = ".earendel/journal/blobs";
+/// Each job's starting snapshot: `<SNAPSHOTS>/<job_id>`, a clone of the project (APFS), kept until
+/// the job ends and the earlier version of every file it changed has its blob. Outside
+/// [`DIR`], whose size decides how many journals are kept.
+pub const SNAPSHOTS: &str = ".earendel/snapshots";
+/// A blob being cloned keeps this prefix until its content is checked (pruned when left behind).
+pub(crate) const PENDING: &str = ".pending-";
 const VERSION: i64 = 1;
 /// A stream keeps its first 64 KB and its last 192 KB (design §2.6).
 const STREAM_HEAD: usize = 64 * 1024;
@@ -155,6 +161,8 @@ struct Writer {
     streams: u64,
     // None marks an archive already present on first observation. It is never a job output.
     archives: BTreeMap<String, Option<String>>,
+    /// The paths the job's calls changed (their `file` records).
+    changed: BTreeSet<String>,
 }
 
 /// One open job journal.
@@ -165,6 +173,11 @@ pub struct Journal {
     w: Mutex<Writer>,
     /// `end` was written: a journal ends once.
     ended: std::sync::atomic::AtomicBool,
+    /// The job's starting snapshot (a host path of the project), while it is kept: the project's
+    /// files as they were at the start, from which the blobs of the files the job changes are made.
+    snapshot: Mutex<Option<String>>,
+    /// The baseline manifest: which digest each file had in the snapshot.
+    baseline: Manifest,
 }
 
 impl std::fmt::Debug for Journal {
@@ -213,6 +226,13 @@ impl Journal {
     /// `baseline` (every source file's hash, each file copied to the blob store), fsynced.
     /// `fields` may hold `request` (its text), `model`, `route` and anything else for `job_start`.
     pub fn start(root: &Path, job_id: &str, fields: Value, baseline: &Manifest) -> io::Result<Journal> {
+        Journal::start_at(root, job_id, fields, baseline, true)
+    }
+
+    /// [`Journal::start`]; `snapshot`: the start may be one clone of the project folder (the open
+    /// level). The fenced levels copy each listed file into the blob store, so nothing they do not
+    /// list is copied under the host's folder.
+    pub fn start_at(root: &Path, job_id: &str, fields: Value, baseline: &Manifest, snapshot: bool) -> io::Result<Journal> {
         if !valid_job_id(job_id) {
             return Err(io::Error::other("invalid_job_id"));
         }
@@ -224,8 +244,10 @@ impl Journal {
             fs,
             job_id: job_id.to_string(),
             path,
-            w: Mutex::new(Writer { file, seq: 0, broken: false, calls: (0, 0), current: None, streams: 0, archives: baseline.keys().filter(|p| root_zip(p)).map(|p| (p.clone(), None)).collect() }),
+            w: Mutex::new(Writer { file, seq: 0, broken: false, calls: (0, 0), current: None, streams: 0, archives: baseline.keys().filter(|p| root_zip(p)).map(|p| (p.clone(), None)).collect(), changed: BTreeSet::new() }),
             ended: std::sync::atomic::AtomicBool::new(false),
+            snapshot: Mutex::new(None),
+            baseline: baseline.clone(),
         };
         let mut start = Map::new();
         start.insert("job_id".into(), json!(job_id));
@@ -243,13 +265,29 @@ impl Journal {
         if let Some(text) = request {
             journal.append("request", obj(vec![("text", json!(text))]), false);
         }
+        // The project as it is now: one clone of the tree where the volume can (APFS, instant, no
+        // disk used), whose files become blobs only when the job changes them; elsewhere every file
+        // is copied to the blob store now.
+        let allowed = snapshot;
+        let snapshot = format!("{SNAPSHOTS}/{job_id}");
+        let cloned = allowed && journal.fs.clone_tree(&snapshot, earendel_sandbox::files::outside_snapshot).ok().flatten().is_some();
         let mut missing = Vec::new();
+        if cloned {
+            *journal.snapshot.lock().unwrap_or_else(|e| e.into_inner()) = Some(snapshot.clone());
+        }
+        // A listed file the snapshot left out (none, as the listings walk today) is copied now.
+        let outside = |path: &str| earendel_sandbox::files::outside_snapshot(path.split('/').next().unwrap_or(path));
         for (path, digest) in baseline {
-            if journal.store_blob(path, digest).is_err() {
-                missing.push(json!(path));
+            if !cloned || outside(path) {
+                if journal.store_blob(path, digest).is_err() {
+                    missing.push(json!(path));
+                }
             }
         }
         let mut row = obj(vec![("files", json!(baseline))]);
+        if cloned {
+            row.insert("snapshot".into(), json!(snapshot));
+        }
         if !missing.is_empty() {
             row.insert("unsaved".into(), Value::Array(missing));
         }
@@ -281,15 +319,62 @@ impl Journal {
 
     /// Copy the project file `path` into the blob store under its hash, once.
     fn store_blob(&self, path: &str, digest: &str) -> io::Result<()> {
+        self.store_blob_from(path, false, digest)
+    }
+
+    /// The blob of `path`'s version `digest`, from before this job changed it: already in the store,
+    /// or made now from the job's starting snapshot when that is the version the snapshot holds.
+    fn ensure_before(&self, path: &str, digest: &str) -> io::Result<()> {
+        if self.fs.path().join(format!("{BLOBS}/{digest}")).is_file() {
+            return Ok(());
+        }
+        let snapshot = self.snapshot.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        match snapshot {
+            Some(snapshot) if self.baseline.get(path).map(String::as_str) == Some(digest) => self.store_blob_from(&format!("{snapshot}/{path}"), true, digest),
+            _ => Err(io::Error::other("no_copy")),
+        }
+    }
+
+    /// [`Journal::store_blob`] of a file named by `source` (`internal`: a host path).
+    fn store_blob_from(&self, path: &str, internal: bool, digest: &str) -> io::Result<()> {
         let name = format!("{BLOBS}/{digest}");
         if self.fs.path().join(&name).is_file() {
             return Ok(());
         }
-        let bytes = self.fs.bytes(path, false, READ_LIMIT).map_err(fs_error)?;
-        if sha(&bytes) != digest {
-            return Err(io::Error::other("changed_while_saved"));
+        // A copy-on-write clone where the volume can (APFS): no data is copied and no disk is used
+        // until the project's file changes. It takes the blob's name only once its content is the
+        // one the listing hashed (a file written meanwhile is not saved under a wrong name).
+        let pending = format!("{BLOBS}/{PENDING}{}", random_hex(8));
+        match self.fs.clone_file(path, internal, &pending, true) {
+            Ok(Some(_)) => {
+                let checked = self.fs.bytes(&pending, true, READ_LIMIT).map(|bytes| sha(&bytes) == digest);
+                let named = match checked {
+                    Ok(true) => self.fs.parent(&pending, false, true, |dir, from| {
+                        rustix::fs::renameat(dir, from, dir, digest)?;
+                        Ok(())
+                    }),
+                    Ok(false) => Err(FsError::Workspace(earendel_sandbox::WorkspaceError::FileTooLarge)),
+                    Err(error) => Err(error),
+                };
+                if named.is_err() {
+                    let _ = std::fs::remove_file(self.fs.path().join(&pending));
+                }
+                match (named, checked) {
+                    (Ok(()), _) => Ok(()),
+                    (_, Ok(false)) => Err(io::Error::other("changed_while_saved")),
+                    (Err(error), _) => Err(fs_error(error)),
+                }
+            }
+            // Not a volume that clones: the bytes are copied.
+            Ok(None) => {
+                let bytes = self.fs.bytes(path, internal, READ_LIMIT).map_err(fs_error)?;
+                if sha(&bytes) != digest {
+                    return Err(io::Error::other("changed_while_saved"));
+                }
+                self.fs.atomic(&name, &bytes, true, 0o600).map_err(fs_error)
+            }
+            Err(error) => Err(fs_error(error)),
         }
-        self.fs.atomic(&name, &bytes, true, 0o600).map_err(fs_error)
     }
 
     fn append(&self, kind: &str, fields: Map<String, Value>, durable: bool) {
@@ -373,6 +458,7 @@ impl Journal {
                     }
                 }
                 changes.push(Change { path: path.clone(), before: b.cloned(), after: a.cloned() });
+                w.changed.insert(path.clone());
                 let op = match (b, a) {
                     (None, _) => "create",
                     (_, None) => "delete",
@@ -431,6 +517,9 @@ impl Journal {
         w.current = None;
         drop(w);
         for change in &changes {
+            if let Some(digest) = &change.before {
+                let _ = self.ensure_before(&change.path, digest);
+            }
             if let Some(digest) = &change.after {
                 let _ = self.store_blob(&change.path, digest);
             }
@@ -578,7 +667,44 @@ impl Journal {
         if let Some(manifest) = manifest {
             row.insert("manifest".into(), json!(manifest));
         }
+        // Every file the job changed keeps its earlier version as a blob, made from the starting
+        // snapshot; then the snapshot goes (in the background: removing a clone of thousands of
+        // files takes half a second). A version that could not be saved is named, and the snapshot
+        // is kept with the journal.
+        let unsaved = self.save_befores(manifest);
+        if !unsaved.is_empty() {
+            row.insert("unsaved".into(), json!(unsaved));
+        }
+        // Without the end's manifest (a Stop, a deadline, a listing that failed) a command may have
+        // changed files no record names: the snapshot stays as long as the journal does.
+        let keep = !unsaved.is_empty() || manifest.is_none();
+        let has_snapshot = self.snapshot.lock().unwrap_or_else(|e| e.into_inner()).is_some();
+        if keep && has_snapshot {
+            row.insert("snapshot_kept".into(), json!(true));
+        }
         self.append("end", row, true);
+        if !keep {
+            if let Some(snapshot) = self.snapshot.lock().unwrap_or_else(|e| e.into_inner()).take() {
+                let path = self.fs.path().join(snapshot);
+                let _ = std::thread::Builder::new().name("earendel-snapshot-removal".into()).spawn(move || {
+                    let _ = std::fs::remove_dir_all(path);
+                });
+            }
+        }
+    }
+
+    /// The blobs of the earlier versions of the files this job changed, from its snapshot: those
+    /// that differ between the baseline and `manifest` (the project at the end), and those its calls
+    /// recorded. The paths whose earlier version could not be saved.
+    fn save_befores(&self, manifest: Option<&Manifest>) -> Vec<String> {
+        if self.snapshot.lock().unwrap_or_else(|e| e.into_inner()).is_none() {
+            return Vec::new();
+        }
+        let mut paths: BTreeSet<String> = std::mem::take(&mut self.lock().changed);
+        if let Some(manifest) = manifest {
+            paths.extend(self.baseline.iter().filter(|(path, digest)| manifest.get(*path) != Some(*digest)).map(|(path, _)| path.clone()));
+        }
+        paths.into_iter().filter(|path| self.baseline.get(path).is_some_and(|digest| self.ensure_before(path, digest).is_err())).collect()
     }
 }
 
@@ -620,6 +746,9 @@ pub fn stream_exit(stream: &str) -> Option<i64> {
 /// sources (a picture or a data file a command wrote, where commands may write in the project): a
 /// command's files show in the job's changes and are undone like the ones written with write_file.
 pub fn manifest_of(ws: &dyn Workspace) -> JR<Manifest> {
+    if let Some(manifest) = ws.manifest()? {
+        return Ok(manifest);
+    }
     let mut manifest = Manifest::new();
     for row in py::list(&ws.list_files()?).iter().chain(py::list(&ws.list_other_files()?).iter()) {
         manifest.insert(py::str_of(py::get(row, "path")), py::str_of(py::get(row, "sha256")));
@@ -638,7 +767,7 @@ pub fn begin(ws: &dyn Workspace, fields: Value) -> Option<Arc<Journal>> {
     if let Err(error) = prune(Path::new(&root), KEEP_JOBS, KEEP_BYTES) {
         eprintln!("earendel journal: not pruned in {root}: {error}");
     }
-    let opened = manifest_of(ws).map_err(|e| io::Error::other(e.message().to_string())).and_then(|m| Journal::start(Path::new(&root), &new_job_id(), fields, &m));
+    let opened = manifest_of(ws).map_err(|e| io::Error::other(e.message().to_string())).and_then(|m| Journal::start_at(Path::new(&root), &new_job_id(), fields, &m, ws.terminal() == "open"));
     match opened {
         Ok(journal) => Some(Arc::new(journal)),
         Err(error) => {
@@ -835,6 +964,12 @@ impl Workspace for Journaled<'_> {
     }
     fn list_other_files(&self) -> JR<Value> {
         self.inner.list_other_files()
+    }
+    fn clone_into(&self, copy_root: &Path) -> JR<Option<Value>> {
+        self.inner.clone_into(copy_root)
+    }
+    fn manifest(&self) -> JR<Option<Manifest>> {
+        self.inner.manifest()
     }
     fn observe_app<'a>(&'a self, seconds: Value, keys: Value, cancel: Value, screen: Value, screen_after: Value) -> Fut<'a, JR<Value>> {
         self.inner.observe_app(seconds, keys, cancel, screen, screen_after)
@@ -1170,6 +1305,16 @@ fn blob(fs: &Root, digest: &str) -> Option<Vec<u8>> {
     (sha(&bytes) == digest).then_some(bytes)
 }
 
+/// The earlier version `digest` of `path` changed by job `job_id`: its blob, or else the file in the
+/// job's starting snapshot when that still holds the same bytes (a job stopped before its `end`,
+/// whose blobs are made at the end).
+fn before_blob(fs: &Root, job_id: &str, path: &str, digest: &str) -> Option<Vec<u8>> {
+    blob(fs, digest).or_else(|| {
+        let bytes = fs.bytes(&format!("{SNAPSHOTS}/{job_id}/{path}"), true, READ_LIMIT).ok()?;
+        (sha(&bytes) == digest).then_some(bytes)
+    })
+}
+
 /// `str.splitlines(keepends=True)` for `\n` line ends.
 fn lines(text: &str) -> Vec<String> {
     text.split_inclusive('\n').map(str::to_string).collect()
@@ -1197,7 +1342,7 @@ pub fn review(root: &Path) -> io::Result<Value> {
             outside.push(change.path.clone());
         }
         let before = match &change.before {
-            Some(digest) => blob(&fs, digest),
+            Some(digest) => before_blob(&fs, &job.id, &change.path, digest),
             None => Some(Vec::new()),
         };
         missing |= before.is_none();
@@ -1339,7 +1484,7 @@ pub fn restore_files(root: &Path, job_id: &str, ws: &mut earendel_sandbox::Works
     for change in job.changes.iter().filter(|c| !outside.contains(&c.path)) {
         match &change.before {
             None => plan.push((change, None)),
-            Some(digest) => match blob(&fs, digest) {
+            Some(digest) => match before_blob(&fs, &job.id, &change.path, digest) {
                 Some(bytes) => plan.push((change, Some(bytes))),
                 None => missing.push(change.path.clone()),
             },

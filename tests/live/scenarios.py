@@ -9,6 +9,7 @@ deleted before the scenario ends; nothing here opens, renames or deletes any oth
 from __future__ import annotations
 
 import json
+import os
 import random
 import subprocess
 import time
@@ -100,6 +101,13 @@ class Ctx:
         if not fresh and not self.d.dry:
             raise Blocked(f"⌘N did not show a new session (selected tab: {self.selected_tab()!r})")
         time.sleep(1.0)
+        level = os.environ.get("LIVE_THINKING", "")
+        if level and not self.d.dry:
+            # A fixed Ragionamento level for every new chat of the run, picked in the composer as a
+            # person would (to compare a held level with Automatico, which chooses per message).
+            from inventory_parts.common_cf import thinking_level
+            if not thinking_level(self, level):
+                raise Blocked(f"the Ragionamento menu did not take «{level}»")
 
     def composer_text(self) -> str:
         value = self.d.value("AXTextArea", "#chat-input", window=WORK, web=True)
@@ -283,13 +291,16 @@ class Ctx:
         posts = lambda: [l for l in uploads.lines() if '"POST /api/v1/files' in l]
         # The chip carries the file's name; while a large file is processed it may show only
         # «… KB Rimuovi il file», which counts once Open WebUI has logged the upload.
+        # A picture shows as a thumbnail without its name (0.4.0 b17, output/live/2026-12-05_031443):
+        # it counts once Open WebUI has logged its upload.
+        picture = path.suffix.lower() in {".png", ".jpg", ".jpeg", ".gif", ".webp", ".heic"}
         chip = lambda: self.d.find("*", "~" + name, window=WORK, web=True, limit=1) or \
-            (self.d.find("*", "~Rimuovi il file", window=WORK, web=True, limit=1) and posts())
+            ((picture or self.d.find("*", "~" + self.L("Rimuovi il file"), window=WORK, web=True, limit=1)) and posts())
         self.work_window()
         how = ""
         if self.d.foreground and self._attach_menu():
-            self.d.click_element("*", "~Allega un file", window=WORK, web=True) or \
-                self.d.press("*", "~Allega un file", window=WORK, web=True, required=False)
+            self.d.click_element("*", "~" + self.L("Allega un file"), window=WORK, web=True) or \
+                self.d.press("*", "~" + self.L("Allega un file"), window=WORK, web=True, required=False)
             if self.d.wait(lambda: self.d.find("*", "*", window=WORK, sheet=True, limit=1), 8):
                 how = self._open_in_panel(path, chip)
         if not how and not self.opts.no_pasteboard:
@@ -343,12 +354,12 @@ class Ctx:
         accessibility frame is a 10-pt strip spanning the whole toolbar (run of 2026-11-03: a click
         on its middle landed between «+» and Integrazioni and opened nothing), so it is pressed
         through accessibility, as the model selector is; a real click is the fallback."""
-        item = lambda: self.d.find("*", "~Allega un file", window=WORK, web=True, limit=1)
-        self.d.press("AXPopUpButton", "^Altro", window=WORK, web=True, required=False)
+        item = lambda: self.d.find("*", "~" + self.L("Allega un file"), window=WORK, web=True, limit=1)
+        self.d.press("AXPopUpButton", "^" + self.L("Altro"), window=WORK, web=True, required=False)
         if self.d.wait(item, 4):
             return True
         self.d.key(KEY_ESCAPE)
-        return bool(self.d.click_element("AXPopUpButton", "^Altro", window=WORK, web=True) and self.d.wait(item, 4))
+        return bool(self.d.click_element("AXPopUpButton", "^" + self.L("Altro"), window=WORK, web=True) and self.d.wait(item, 4))
 
     # readiness
 
@@ -463,22 +474,37 @@ def budget_left_usd() -> float:
     return min(budget, 20.0) - spent
 
 
+# The list's rows read «Scegli il modello X» in Italian and «Select X model» in English (loader.js).
+def _row_text(ctx: Ctx, item: str) -> str:
+    return f"Select {item} model" if ctx.d.language == "en" else "Scegli il modello " + item
+
+
+def _row_head(ctx: Ctx) -> str:
+    return "Select " if ctx.d.language == "en" else "Scegli il modello "
+
+
+def _row_item(ctx: Ctx, text: str) -> str:
+    head = _row_head(ctx)
+    item = text[len(head):] if text.startswith(head) else text
+    return item[:-len(" model")] if ctx.d.language == "en" and item.endswith(" model") else item
+
+
 def selector_choice(ctx: Ctx) -> str:
-    rows = ctx.d.find("AXPopUpButton", "^Modello scelto:", window=WORK, web=True, limit=1)
+    rows = ctx.d.find("AXPopUpButton", "^" + ctx.L("Modello scelto:"), window=WORK, web=True, limit=1)
     return rows[0]["desc"].split(":", 1)[1].strip() if rows else ""
 
 
 def selector_items(ctx: Ctx) -> list[str]:
-    ctx.d.press("AXPopUpButton", "^Modello scelto:", window=WORK, web=True)
-    rows = ctx.d.wait(lambda: ctx.d.find("*", "^Scegli il modello ", window=WORK, web=True), 6) or []
-    return [(r["desc"] or r["title"]).replace("Scegli il modello ", "", 1) for r in rows]
+    ctx.d.press("AXPopUpButton", "^" + ctx.L("Modello scelto:"), window=WORK, web=True)
+    rows = ctx.d.wait(lambda: ctx.d.find("*", "^" + _row_head(ctx), window=WORK, web=True), 6) or []
+    return [_row_item(ctx, r["desc"] or r["title"]) for r in rows if (r["desc"] or r["title"]).startswith(_row_head(ctx))]
 
 
 def choose(ctx: Ctx, item: str) -> bool:
-    """Picks a row of the open list (its text after «Scegli il modello »); True once it is the choice."""
-    if not ctx.d.find("*", "^Scegli il modello ", window=WORK, web=True, limit=1):
+    """Picks a row of the open list (its model's name); True once it is the choice."""
+    if not ctx.d.find("*", "^" + _row_head(ctx), window=WORK, web=True, limit=1):
         selector_items(ctx)
-    ctx.d.press("*", "=Scegli il modello " + item, window=WORK, web=True)
+    ctx.d.press("*", "=" + _row_text(ctx, item), window=WORK, web=True)
     chosen = lambda: (c := selector_choice(ctx)) and (item.startswith(c) or c.startswith(item))
     return bool(ctx.d.wait(chosen, 6))
 
@@ -497,7 +523,7 @@ def model_selector(ctx: Ctx) -> None:
         ctx.check("lists the cloud models turned on", listed, f"turned on {expected}; listed {listed}")
     else:
         ctx.note("cloud models", "none turned on in cloud.json: not checked")
-    ctx.check("no Ollama download row", not any("Scarica" in i or "Ollama" in i for i in items), "")
+    ctx.check("no Ollama download row", not any("Scarica" in i or "Download" in i or "Ollama" in i for i in items), "")
     wanted = "Arc Light" if not original.startswith("Arc Light") else "Arc Heavy"
     target = next((i for i in items if i.startswith(wanted)), wanted)
     ctx.check(f"switch {original or '—'} → {target}", choose(ctx, target), selector_choice(ctx))
@@ -556,12 +582,12 @@ def long_document(ctx: Ctx) -> None:
     q1 = f"Nel documento allegato {path.name}: " + " ".join(q for q, _ in first) + " Rispondi in tre righe."
     t1 = ctx.send(q1, timeout=480)
     for q, a in first:
-        ctx.check(f"«{q}» → {a}", fixtures.has_text(t1.answer, a), f"«{short(t1.answer)}»")
+        ctx.check(f"«{q}» → {a}", _says(t1.answer, a), f"«{short(t1.answer)}»")
     ctx.note("first question", t1.summary())
     engine_since = ctx.engine.mark()
     t2 = ctx.send(" ".join(q for q, _ in second) + " Rispondi in due righe.", timeout=300)
     for q, a in second:
-        ctx.check(f"follow-up «{q}» → {a}", fixtures.has_text(t2.answer, a), f"«{short(t2.answer)}»")
+        ctx.check(f"follow-up «{q}» → {a}", _says(t2.answer, a), f"«{short(t2.answer)}»")
     lines = ctx.engine.lines(engine_since)
     ctx.evidence("engine.log", "\n".join(lines))
     misses = [l for l in lines if "cache miss" in l and _read_again(l) >= 4096]
@@ -572,6 +598,11 @@ def long_document(ctx: Ctx) -> None:
     fast = t1.first_ms and t2.first_ms is not None and t2.first_ms <= t1.first_ms / 2
     ctx.check("follow-up first text at most half the first one", fast, f"{secs(t1.first_ms)} → {secs(t2.first_ms)}")
     ctx.finish_session(t1.question, "documento")
+
+
+def _says(answer: str, expected: str) -> bool:
+    """A planted fact in the answer: a name as written, a number in any grouping («3081», «3.081»)."""
+    return fixtures.has_text(answer, expected) or (expected.isdigit() and fixtures.has_number(answer, int(expected)))
 
 
 def _read_again(line: str) -> int:
@@ -614,7 +645,7 @@ def terminal(ctx: Ctx) -> None:
     stopped = d.wait(lambda: f"dopo-stop-{nonce}-{a + b}" in screen(), 8)
     ctx.check("Stop interrupts sleep 100", stopped, f"shell back in {time.monotonic() - t0:.1f} s")
     run("exit")
-    ended = d.wait(lambda: L("[Shell terminata.")[:16] in screen() and any("terminata" in t or "ended" in t for t in tabs()), 8)
+    ended = d.wait(lambda: L("[Shell terminata.") in screen() and any("terminata" in t or "ended" in t for t in tabs()), 8)
     ctx.check("exit ends the shell and marks the tab", ended, ", ".join(tabs()))
     closing = next((t for t in tabs() if t.startswith(tab)), tab)
     d.press("AXButton", "=" + L("Chiudi la tab"), window=WORK, within="=" + closing, required=False)

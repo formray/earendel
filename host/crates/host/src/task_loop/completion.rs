@@ -551,7 +551,7 @@ async fn route_entry_for_destination(host: &Arc<Host>, raw: &[u8], headers: &Hea
         if crate::routines::service::is_routine_text(current.trim_end()) {
             if let Some(user) = login_user(host, headers).await? {
                 let account = crate::routines::service::root_dir().join(crate::routines::service::owner_of(&user));
-                if let Some(note) = crate::routines::service::monitor_note(&account, current.trim_end()) {
+                if let Some(note) = crate::routines::service::monitor_note(&account, current.trim_end(), cloud.is_some()) {
                     crate::personal_memory::add_system_note(&mut body, &note);
                 }
             }

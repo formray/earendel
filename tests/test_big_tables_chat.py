@@ -449,6 +449,30 @@ class TableTurnIsNotACalculation(unittest.TestCase):
         self.assertEqual(wrong['messages'][1]['content'], '42')
 
 
+class DifferencesOfVerifiedFigures(unittest.TestCase):
+    """Live csv 2026-12-05 (build 4d7cc3505): 4 runs in 9 ended «I could not query the attached table» although
+    the three yearly totals were the exact ones; the answer also named how much one year differs from another
+    («−97,94 € dal 2023 al 2024»). A difference of two verified figures is verified."""
+
+    NOTE = ('- all rows: importo 6170,92 (120 rows)\n'
+            '- by year of data: 2023: importo 2062,49 (40 rows); 2024: importo 2078,05 (40 rows); 2025: importo 2030,38 (40 rows)')
+
+    def test_the_difference_of_two_listed_totals_passes(self):
+        tabular.table_turn('diff-note', True)
+        tabular.remember_figures('diff-note', self.NOTE)
+        answer = ('| 2023 | **2.062,49 €** |\n| 2024 | **2.078,05 €** |\n| 2025 | **2.030,38 €** |\n\n'
+                  'Nota: la spesa è rimasta quasi stabile tra 2023 e 2024 (+15,56 €), poi è scesa del 47,67 € nel 2025.')
+        self.assertEqual(tabular.guarded_answer('diff-note', answer), answer)
+        self.assertEqual(tabular.guarded_answer('diff-note', 'Il 2025 costa −32,11 € meno del 2023.'),
+                         'Il 2025 costa −32,11 € meno del 2023.')
+
+    def test_a_figure_no_two_totals_give_is_still_refused(self):
+        tabular.table_turn('diff-wrong', True)
+        tabular.remember_figures('diff-wrong', self.NOTE)
+        self.assertEqual(tabular.guarded_answer('diff-wrong', 'Tra 2023 e 2024 la spesa sale di 16,56 €.'), tabular.REFUSAL)
+        self.assertEqual(tabular.guarded_answer('diff-wrong', 'Nel 2024 hai speso 2.079,05 €.'), tabular.REFUSAL)
+
+
 class MeansFromVerifiedFigures(unittest.TestCase):
     """Live H-009: monthly means on a small CSV ended «Non sono riuscito a interrogare la tabella» with no
     query run. A mean is a verified sum over its verified row count; the figures note leads to query_table

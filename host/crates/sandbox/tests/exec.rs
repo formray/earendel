@@ -685,7 +685,8 @@ print(json.dumps(r,sort_keys=True))"#,
         o = outside.to_str().unwrap(),
         i = internal.to_str().unwrap(),
         u = unrelated.local_addr().unwrap().port(),
-        fd = lease.as_raw_fd(),
+        // The child has the passed listener as 3 (`ffi::INHERITED_BASE`).
+        fd = ffi::INHERITED_BASE,
         p = lease_port,
     );
     let mut request = project.request(
@@ -705,6 +706,63 @@ print(json.dumps(r,sort_keys=True))"#,
     );
     assert_eq!(std::fs::read_to_string(&outside).unwrap(), "owned");
     assert_eq!(std::fs::read_to_string(&internal).unwrap(), "host only");
+}
+
+/// A passed descriptor reaches the child below the child's descriptor limit (256): macOS refuses
+/// to watch a descriptor at or above the soft RLIMIT_NOFILE with kqueue (EINVAL), so a Node
+/// server handed its listener as, say, fd 300 listened but was never woken for a connection (the
+/// developer_api tests failed whenever the busy test process had more than 255 descriptors open).
+/// Passed descriptors arrive as 3, 4, … in the order given.
+#[test]
+fn a_passed_descriptor_numbered_above_the_child_limit_can_be_watched_with_kqueue() {
+    let mut project = Project::new();
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    project.sandbox.host.lease_ports = vec![listener.local_addr().unwrap().port()];
+    let high = rustix::io::fcntl_dupfd_cloexec(&listener, 400).unwrap();
+    assert!(high.as_raw_fd() >= 400);
+    // A connection waits in the listener's queue: the child must be woken for it and accept it.
+    let _client = std::net::TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+    let code = r#"import os,select,socket,stat
+def sock(fd):
+    try: return stat.S_ISSOCK(os.fstat(fd).st_mode)
+    except OSError: return False
+fd=[fd for fd in range(3,1024) if sock(fd)][0]
+kq=select.kqueue()
+try:
+    kq.control([select.kevent(fd,select.KQ_FILTER_READ,select.KQ_EV_ADD)],0)
+    woken=kq.control(None,1,5)
+    c,_=socket.socket(fileno=fd).accept()
+    print(fd,"accepted" if woken else "not woken")
+except OSError as e:
+    print(fd,"kqueue errno",e.errno)"#;
+    let mut request = project.request(code, &Options { loopback: true, ..Options::default() }, 20.0);
+    request.inherited_fds = vec![high.as_raw_fd()];
+    let result = project.sandbox.execute(request).unwrap();
+    assert!(result.ok, "{result:?}");
+    assert_eq!(result.stdout.trim(), "3 accepted");
+}
+
+/// Passed descriptors keep their order whatever their host numbers: each is copied above the
+/// child's range before the file actions place it, so placing one never overwrites another.
+#[test]
+fn passed_descriptors_arrive_as_three_four_in_the_order_given() {
+    let project = Project::new();
+    let low = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let high_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let high = rustix::io::fcntl_dupfd_cloexec(&high_listener, 400).unwrap();
+    let port = |l: &std::net::TcpListener| l.local_addr().unwrap().port();
+    let code = r#"import socket
+print(",".join(str(socket.socket(fileno=fd).getsockname()[1]) for fd in (3,4)))"#;
+    for (order, expected) in [
+        (vec![low.as_raw_fd(), high.as_raw_fd()], format!("{},{}", port(&low), port(&high_listener))),
+        (vec![high.as_raw_fd(), low.as_raw_fd()], format!("{},{}", port(&high_listener), port(&low))),
+    ] {
+        let mut request = project.request(code, &Options::default(), 20.0);
+        request.inherited_fds = order;
+        let result = project.sandbox.execute(request).unwrap();
+        assert!(result.ok, "{result:?}");
+        assert_eq!(result.stdout.trim(), expected);
+    }
 }
 
 /// test_spawn_callback_failure_kills_and_reaps_actual_noisy_process

@@ -1549,8 +1549,8 @@ def xlsx_number(text: str):
     if re.fullmatch(grouped + r'(?:[.,]\d+)?', digits) and len(re.findall(r'[.,\' \u00a0]', digits)) > 1:
         tail = re.search(r'([.,])\d{1,2}$', digits)
         decimal = tail.group(1) if tail else None
-    elif re.fullmatch(r'\d{1,3}[.,\' \u00a0]\d{3}', digits):
-        decimal = None  # «1.500» or «1,500»: thousands
+    elif re.fullmatch(r'[1-9]\d{0,2}[.,\' \u00a0]\d{3}', digits):
+        decimal = None  # «1.500» or «1,500»: thousands; «0.032» is a fraction (live c9f784142: a rate became 32)
     elif re.fullmatch(r'\d+(?:[.,]\d+)?', digits):
         decimal = re.search(r'[.,]', digits).group() if re.search(r'[.,]', digits) else None
     else:

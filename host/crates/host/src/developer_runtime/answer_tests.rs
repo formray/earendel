@@ -299,19 +299,17 @@ fn nothing_inside_the_line_can_end_it() {
     assert_eq!(earendel_i18n::in_english(|| answer::job_line(6, Some(52.0))), "What Arc did · 6 steps · 52 s");
 }
 
-/// Live 2026-11-30 (dist-alpha-ac85df72): «Fammi una pagina web con un conto alla rovescia per Capodanno.»
-/// was answered «Done. Open the file index.html…» in the English app. The job's texts follow the request's
-/// language for that turn (the brief's own `request_language`); a request that shows none keeps the app's.
+/// Founder 2026-12-05: «se l'interfaccia è inglese tutto in inglese e se in italiano tutto in italiano».
+/// A job's own texts follow the app's language, whatever the request's (this replaces the 2026-11-30
+/// rule that followed the request); the model still answers in the request's language.
 #[test]
-fn a_job_answers_in_the_language_of_its_request() {
+fn a_jobs_texts_follow_the_apps_language_not_the_requests() {
     let italian = "Fammi una pagina web con un conto alla rovescia per Capodanno.";
     let line = earendel_i18n::in_english(|| answer::in_request_language(italian, || answer::job_line(2, Some(162.0))));
-    assert_eq!(line, "Cosa ha fatto Arc · 2 passi · 2 min 42 s");
+    assert_eq!(line, "What Arc did · 2 steps · 2 min 42 s");
     let english = "Write a shell script that backs up my Documents folder to a dated zip on the Desktop.";
     let line = earendel_i18n::in_language(false, || answer::in_request_language(english, || answer::job_line(1, None)));
-    assert_eq!(line, "What Arc did · 1 step");
-    let neither = "ok";
-    assert_eq!(earendel_i18n::in_english(|| answer::in_request_language(neither, || answer::job_line(0, None))), "What Arc did", "the app's language");
+    assert_eq!(line, "Cosa ha fatto Arc · 1 passo");
 }
 
 /// Live 2026-11-30 (dist-alpha-ac85df72, «Write a Python script that prints the ten largest files in a folder

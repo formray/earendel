@@ -1,33 +1,66 @@
 use super::*;
 
 pub(super) fn render_state(t: &ToolState) -> Vec<Value> {
+    render_with(t, t.compacted, t.compact_note.as_deref())
+}
+
+/// The view with the first `folded` exchanges replaced by `note`.
+pub(super) fn render_with(t: &ToolState, folded: usize, note: Option<&str>) -> Vec<Value> {
     let mut view: Vec<Value> = t.opening.iter().take(2).cloned().collect();
-    if t.dropped > 0 {
-        let mut note = format!("[host] {} earlier steps were omitted to fit the context. Read files again for their current content.", t.dropped);
-        // Elision keeps a plan (its steps are a list, never shortened); dropping its exchange does
-        // not, so the plan moves here. Only then: this note changes only when it must, and the
-        // prefix after it stays cached.
-        if t.plan_exchange < t.dropped {
-            if let Some(lines) = plan_lines(&t.plan) {
-                note.push_str(&format!("\nYour current plan (keep it current with update_plan):\n{lines}"));
-            }
-        }
-        for (_, correction) in t.delivered_corrections.iter().take_while(|(exchange, _)| *exchange < t.dropped) {
-            note.push('\n');
-            note.push_str(correction);
-        }
+    if let Some(note) = note.filter(|_| folded > 0) {
         view.push(json!({"role": "user", "content": note}));
     }
-    for index in t.dropped..t.exchanges.len() {
-        for (full, elided) in &t.exchanges[index] {
-            if t.elided.contains(&index) {
-                view.push(elided.clone().unwrap_or_else(|| full.clone()));
-            } else {
-                view.push(full.clone());
-            }
+    view.extend(t.exchanges.iter().skip(folded).flatten().cloned());
+    view
+}
+
+/// Folded text is cut to this many characters in the compact state.
+const NOTE_CHARS: usize = 600;
+
+/// The compact state that stands for the first `folded` exchanges: built from what the host knows,
+/// without a model call. The files on disk stay authoritative.
+pub(super) fn compact_state(t: &ToolState, folded: usize) -> String {
+    let mut note = format!(
+        "[host] {folded} earlier steps were compacted to fit the context; this is their state. The files on disk are current: read again what you need."
+    );
+    if !t.written_files.is_empty() {
+        let files: Vec<&str> = t.written_files.iter().map(String::as_str).take(60).collect();
+        let more = t.written_files.len().saturating_sub(files.len());
+        note.push_str(&format!("\nFiles you wrote in this job: {}{}", files.join(", "), if more > 0 { format!(" and {more} more") } else { String::new() }));
+    }
+    if !t.ran.is_empty() {
+        note.push_str("\nThe last runs (newest last):");
+        for r in &t.ran {
+            let outcome = match (r["ok"].as_bool(), r["exit_code"].as_i64()) {
+                (Some(true), _) => "passed".to_string(),
+                (_, Some(code)) => format!("failed, exit code {code}"),
+                _ => "failed".to_string(),
+            };
+            let excerpt = text::head(&py::str_or_empty(&r["excerpt"]), 200).replace('\n', " ");
+            note.push_str(&format!("\n- {}: {outcome}{}", py::str_or_empty(&r["what"]), if excerpt.is_empty() { String::new() } else { format!(": {excerpt}") }));
         }
     }
-    view
+    if t.plan_exchange < folded {
+        if let Some(lines) = plan_lines(&t.plan) {
+            note.push_str(&format!("\nYour current plan (keep it current with update_plan):\n{lines}"));
+        }
+    }
+    let corrections: Vec<&String> = t.delivered_corrections.iter().take_while(|(exchange, _)| *exchange < folded).map(|(_, c)| c).collect();
+    if !corrections.is_empty() {
+        note.push_str("\nThe person's corrections, in order:");
+        for c in corrections {
+            note.push('\n');
+            note.push_str(c);
+        }
+    }
+    let last_words = t.exchanges[..folded.min(t.exchanges.len())].iter().rev().flatten()
+        .filter(|m| m["role"] == "assistant")
+        .map(|m| text::strip(&py::str_of(&m["content"])).to_string())
+        .find(|c| !c.is_empty());
+    if let Some(words) = last_words {
+        note.push_str(&format!("\nYour last note before this point: {}", text::head(&words, NOTE_CHARS)));
+    }
+    note
 }
 
 /// A step's diff in the chat is cut here; the whole one is in Rivedi o annulla.

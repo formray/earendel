@@ -112,6 +112,10 @@ pub struct Shape {
     /// of this kind repeats, and where llama-server keeps a checkpoint (the first user message).
     pub stable: usize,
     classifier: bool,
+    /// The tools' hash and the template variables (switches and efforts, no chat text) when they are part
+    /// of the start: what changed when the start itself did ([`miss_line`]).
+    pub tools: String,
+    pub vars: String,
 }
 
 impl Shape {
@@ -134,6 +138,12 @@ impl Shape {
             estimate: (json!(messages).to_string().len() / 3) as i64,
             classifier: request["response_format"]["json_schema"]["name"] == crate::translate::ROUTE_SCHEMA,
             stable: messages.iter().position(|m| m["role"] == "user").unwrap_or(messages.len()),
+            tools: {
+                let mut h = Sha256::new();
+                h.update(request["tools"].to_string().as_bytes());
+                hex(h)
+            },
+            vars: if variables && request["chat_template_kwargs"].is_object() { request["chat_template_kwargs"].to_string() } else { String::new() },
         }
     }
 }
@@ -153,13 +163,20 @@ pub fn variables_change_start(on: &str, off: &str, last_user: &str) -> bool {
 /// The probe chat for [`variables_change_start`]: a system, a question, an answer, a question.
 const PROBE_LAST: &str = "earendel-probe-question-2";
 
-fn probe_body(router_id: &str, kwargs: &Value, thinking: bool) -> Value {
+/// The efforts the «off» probe tries, in order: «none» (Inkling 2 Mini and the families that read it), then
+/// «off», for a template that raises on «none» (Qwen4-35B-A3B takes only off, low, high, xhigh: 2026-12-05).
+const OFF_EFFORTS: [&str; 2] = ["none", "off"];
+
+fn probe_body(router_id: &str, kwargs: &Value, off_effort: Option<&str>) -> Value {
     let mut vars = kwargs.as_object().cloned().unwrap_or_default();
-    vars.insert("enable_thinking".into(), json!(thinking));
-    if thinking {
-        vars.remove("reasoning_effort");
-    } else {
-        vars.insert("reasoning_effort".into(), json!("none"));
+    vars.insert("enable_thinking".into(), json!(off_effort.is_none()));
+    match off_effort {
+        None => {
+            vars.remove("reasoning_effort");
+        }
+        Some(effort) => {
+            vars.insert("reasoning_effort".into(), json!(effort));
+        }
     }
     json!({
         "model": router_id,
@@ -204,6 +221,16 @@ pub struct Held {
     pub tokens: i64,
     /// Read ahead by a prewarm (`crate::prewarm`): only the start, for the question to come.
     pub warm: bool,
+    /// [`Shape::tools`] and [`Shape::vars`] of that request; empty when not known (a file from disk).
+    pub tools: String,
+    pub vars: String,
+}
+
+impl Held {
+    /// What a slot holds after `shape`'s request read `tokens`.
+    pub fn of(shape: &Shape, tokens: i64) -> Held {
+        Held { marks: shape.marks.clone(), topic: shape.topic.clone(), tokens, warm: false, tools: shape.tools.clone(), vars: shape.vars.clone() }
+    }
 }
 
 /// An answer's prompt as llama-server reports it: all its tokens, and those taken from the slot.
@@ -259,7 +286,15 @@ pub fn miss_line(router_id: &str, slot: usize, shape: &Shape, held: Option<&Held
     let held_messages = h.marks.len() - 1;
     let common = depth.saturating_sub(1);
     let reason = if depth == 0 {
-        if h.topic == shape.topic { "tools changed".to_string() } else { "other chat".to_string() }
+        if !h.tools.is_empty() && h.tools != shape.tools {
+            "tools changed".to_string()
+        } else if !h.tools.is_empty() && h.vars != shape.vars {
+            format!("template variables changed: {} → {}", if h.vars.is_empty() { "none" } else { &h.vars }, if shape.vars.is_empty() { "none" } else { &shape.vars })
+        } else if h.topic == shape.topic {
+            "tools changed".to_string()
+        } else {
+            "other chat".to_string()
+        }
     } else if common >= held_messages {
         if cached + MISS_TOKENS >= h.tokens {
             return None;
@@ -333,11 +368,14 @@ struct Unsaved {
     tokens: i64,
     marks: Vec<String>,
     topic: String,
+    tools: String,
+    vars: String,
 }
 
 impl Unsaved {
     fn of(key: &str, tokens: i64, shape: &Shape) -> Unsaved {
-        Unsaved { key: key.into(), at: std::time::Instant::now(), tokens, marks: shape.marks.clone(), topic: shape.topic.clone() }
+        Unsaved { key: key.into(), at: std::time::Instant::now(), tokens, marks: shape.marks.clone(), topic: shape.topic.clone(),
+            tools: shape.tools.clone(), vars: shape.vars.clone() }
     }
 }
 
@@ -454,7 +492,7 @@ impl SlotCache {
 
     /// Saves `slot` of `router_id` when it holds an unsaved chat; the log line, if any.
     fn save_unsaved(&self, router_port: u16, router_id: &str, slot: usize, switching: bool) -> Option<String> {
-        let Unsaved { key, tokens, marks, topic, .. } = self.state().unsaved.get_mut(router_id)?.remove(&slot)?;
+        let Unsaved { key, tokens, marks, topic, tools, vars, .. } = self.state().unsaved.get_mut(router_id)?.remove(&slot)?;
         let name = Self::file_name(router_id, &key);
         let on_disk = if self.dir.join(&name).is_file() { self.state().on_disk.get(&name).copied() } else { None };
         // On a rapid return the previous snapshot already supplies the prefix. Refresh it at
@@ -475,7 +513,7 @@ impl SlotCache {
                 // Beside the file, its start: hashes only, for the longest-start lookup after a restart.
                 // and the slot count: llama-server keeps one KV stream per slot and refuses a file of
                 // another count («n_stream mismatch»).
-                let mut start = json!({"model": router_id, "marks": marks, "topic": topic, "tokens": saved, "slots": st.slots.get(router_id).copied().unwrap_or(1)});
+                let mut start = json!({"model": router_id, "marks": marks, "topic": topic, "tools": tools, "vars": vars, "tokens": saved, "slots": st.slots.get(router_id).copied().unwrap_or(1)});
                 if let Some(load) = st.loads.get(router_id) {
                     start["load"] = json!(load);
                 }
@@ -552,7 +590,17 @@ impl SlotCache {
             return *known;
         }
         let kwargs = &request["chat_template_kwargs"];
-        let early = match (render(router_port, &probe_body(router_id, kwargs, true)), render(router_port, &probe_body(router_id, kwargs, false))) {
+        let off = || {
+            let mut last = Err("no probe".to_string());
+            for effort in OFF_EFFORTS {
+                last = render(router_port, &probe_body(router_id, kwargs, Some(effort)));
+                if last.is_ok() {
+                    break;
+                }
+            }
+            last
+        };
+        let early = match (render(router_port, &probe_body(router_id, kwargs, None)), off()) {
             (Ok(on), Ok(off)) => variables_change_start(&on, &off, PROBE_LAST),
             (Err(e), _) | (_, Err(e)) => {
                 eprintln!("[earendel-engine] {router_id}: the template could not be probed ({e}); reasoning on and off share one chat cache");
@@ -819,7 +867,7 @@ impl SlotCache {
             return line;
         }
         st.holds.entry(router_id.into()).or_default().insert(slot, lease.key.clone());
-        let held = Held { marks: lease.shape.marks.clone(), topic: lease.shape.topic.clone(), tokens: prompt_tokens, warm: lease.warm };
+        let held = Held { warm: lease.warm, ..Held::of(&lease.shape, prompt_tokens) };
         st.held.entry(router_id.into()).or_default().insert(slot, held);
 
         let unsaved = st.unsaved.entry(router_id.into()).or_default();
@@ -848,7 +896,7 @@ impl SlotCache {
             return;
         }
         st.holds.entry(router_id.into()).or_default().insert(slot, lease.key.clone());
-        let held = Held { marks: lease.shape.marks.clone(), topic: lease.shape.topic.clone(), tokens: 0, warm: lease.warm };
+        let held = Held { warm: lease.warm, ..Held::of(&lease.shape, 0) };
         st.held.entry(router_id.into()).or_default().insert(slot, held);
         st.unsaved.entry(router_id.into()).or_default().insert(slot, Unsaved::of(&lease.key, UNKNOWN_TOKENS, &lease.shape));
     }
@@ -920,7 +968,8 @@ impl SlotCache {
                 }
                 let bytes = std::fs::metadata(self.dir.join(&name)).ok()?.len();
                 let marks = v["marks"].as_array()?.iter().filter_map(|m| m.as_str().map(str::to_string)).collect();
-                let held = Held { marks, topic: v["topic"].as_str().unwrap_or("").into(), tokens: v["tokens"].as_i64().unwrap_or(0), warm: false };
+                let held = Held { marks, topic: v["topic"].as_str().unwrap_or("").into(), tokens: v["tokens"].as_i64().unwrap_or(0),
+                    tools: v["tools"].as_str().unwrap_or("").into(), vars: v["vars"].as_str().unwrap_or("").into(), ..Held::default() };
                 Some(Saved { name, held, bytes, slots: v["slots"].as_u64().map(|n| n as usize), load: v["load"].as_str().map(str::to_string) })
             })
             .collect()

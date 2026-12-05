@@ -97,6 +97,16 @@ class Table(unittest.TestCase):
                 self.assertFalse(italian.intersection(re.findall(r'\w+', translated.lower())), translated)
                 self.assertLess(len(english.intersection(re.findall(r'\w+', source.lower()))), 3, source)
 
+    def test_the_settings_texts_found_italian_in_english_go_through_L(self):
+        # Live on b17 in English (2026-12-04): these showed in Italian; the detector missed them.
+        for name, text in (('SettingsSections.swift', 'Compatta stringe righe, barra laterale e schede.'),
+                           ('Palette.swift', 'Latte e Mocha: pastelli morbidi.'),
+                           ('Palette.swift', 'Dawn e Pine: rosa, viola e pino.'),
+                           ('AppearanceSettings.swift', 'Sistema (SF Pro)'),
+                           ('AppearanceSettings.swift', 'Arrotondato (SF Pro Rounded)')):
+            self.assertIn(f'L("{text}")', (PACKAGING / name).read_text(), text)
+            self.assertIn(text, self.table, text)
+
     def test_no_italian_text_outside_L(self):
         left = [f'{path.name}:{lit.line}: {lit.text}' for path in i18n_strings.app_sources()
                 for lit in i18n_strings.unwrapped(path)]

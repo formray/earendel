@@ -261,8 +261,9 @@ fn run_once(request: &Value, sandbox: &Sandbox) -> Result<Outcome, ExecError> {
     }
     call.path = optional(&request["path"]);
     call.cwd = optional(&request["cwd"]).map(Into::into);
-    // A listener passed at descriptor 100 (the Python side dup2s to 100 too) and a host
-    // descriptor above the child's RLIMIT_NOFILE (400) that is never passed.
+    // A listener passed from host descriptor 100 (the child has it as 3, `ffi::INHERITED_BASE`;
+    // the Python side kept 100) and a host descriptor above the child's RLIMIT_NOFILE (400) that
+    // is never passed.
     let listener = request["inherit_listener"]
         .as_bool()
         .unwrap_or(false)

@@ -82,6 +82,95 @@ fn header(r: &mut impl Read) -> std::io::Result<(u64, Map<String, Value>)> {
     Ok((tensors, out))
 }
 
+/// Bytes of a model on disk: its file, or every part of a split GGUF (`split.count` > 1 and a name ending in
+/// `-00001-of-0000N.gguf`; llama.cpp, given the first part, loads the others from the same folder). A missing
+/// part is an error naming it.
+pub fn model_bytes(path: &Path, meta: &Map<String, Value>) -> std::io::Result<u64> {
+    let first = std::fs::metadata(path)?.len();
+    let count = meta.get("split.count").and_then(Value::as_u64).unwrap_or(1);
+    let name = path.file_name().and_then(|n| n.to_str()).unwrap_or_default();
+    let suffix = format!("-00001-of-{count:05}.gguf");
+    let (true, Some(stem)) = (count > 1, name.strip_suffix(&suffix)) else { return Ok(first) };
+    let mut total = first;
+    for i in 2..=count {
+        let part = path.with_file_name(format!("{stem}-{i:05}-of-{count:05}.gguf"));
+        total += std::fs::metadata(&part)
+            .map_err(|e| std::io::Error::new(e.kind(), format!("{}: {e}", part.display())))?
+            .len();
+    }
+    Ok(total)
+}
+
+/// The tensors llama.cpp keeps on the host, mapped from the file and read a row at a time, never
+/// copied to the GPU: the per-layer embedding table of Qwen4 and Gemma 4 (`per_layer_token_embd`,
+/// «PLE»). Qwen4-35B-A3B Q8_0 at 256K, b12977's dry measure: 36.9 GB of weights on the GPU, 12.1 GB
+/// on the host, 41.8 GB loaded (2026-12-05).
+pub const HOST_TABLE_PREFIX: &str = "per_layer_token_embd.";
+
+/// Bytes of [`HOST_TABLE_PREFIX`] tensors in the model at `path`, every part of a split GGUF
+/// ([`model_bytes`]'s naming) included; 0 for a model without such a table. A tensor's size is the gap to
+/// the next tensor's offset (or to the end of the file), so it needs no table of quantisation types.
+pub fn host_table_bytes(path: &Path, meta: &Map<String, Value>) -> std::io::Result<u64> {
+    let count = meta.get("split.count").and_then(Value::as_u64).unwrap_or(1);
+    let name = path.file_name().and_then(|n| n.to_str()).unwrap_or_default();
+    let suffix = format!("-00001-of-{count:05}.gguf");
+    let parts: Vec<std::path::PathBuf> = match (count > 1, name.strip_suffix(&suffix)) {
+        (true, Some(stem)) => (1..=count).map(|i| path.with_file_name(format!("{stem}-{i:05}-of-{count:05}.gguf"))).collect(),
+        _ => vec![path.to_path_buf()],
+    };
+    let mut total = 0;
+    for part in parts {
+        // A part that does not read as GGUF leaves the estimate whole, as before; a missing one is
+        // [`model_bytes`]'s error.
+        total += part_table_bytes(&part).unwrap_or(0);
+    }
+    Ok(total)
+}
+
+/// Counts the bytes read, for the data section's start.
+struct Counted<R> {
+    inner: R,
+    n: u64,
+}
+
+impl<R: Read> Read for Counted<R> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let k = self.inner.read(buf)?;
+        self.n += k as u64;
+        Ok(k)
+    }
+}
+
+fn part_table_bytes(path: &Path) -> std::io::Result<u64> {
+    let len = std::fs::metadata(path)?.len();
+    let mut r = Counted { inner: BufReader::with_capacity(1 << 20, std::fs::File::open(path)?), n: 0 };
+    let (tensors, meta) = header(&mut r)?;
+    if tensors > 1 << 20 {
+        return Err(std::io::Error::other("GGUF tensor count implausible"));
+    }
+    let mut all: Vec<(u64, bool)> = Vec::with_capacity(tensors as usize);
+    for _ in 0..tensors {
+        let name = string(&mut r)?;
+        let dims = u32_(&mut r)?;
+        if dims > 8 {
+            return Err(std::io::Error::other("GGUF tensor with too many dimensions"));
+        }
+        for _ in 0..dims {
+            u64_(&mut r)?;
+        }
+        let _type = u32_(&mut r)?;
+        all.push((u64_(&mut r)?, name.starts_with(HOST_TABLE_PREFIX)));
+    }
+    if !all.iter().any(|t| t.1) {
+        return Ok(0);
+    }
+    let align = meta.get("general.alignment").and_then(Value::as_u64).filter(|&a| a > 0).unwrap_or(32);
+    let data = r.n.div_ceil(align) * align;
+    let end = len.saturating_sub(data);
+    all.sort_by_key(|t| t.0);
+    Ok(all.iter().enumerate().filter(|(_, t)| t.1).map(|(i, t)| all.get(i + 1).map_or(end, |n| n.0).saturating_sub(t.0)).sum())
+}
+
 /// Whether the GGUF is a separate MTP head (ggml-org's `mtp-<model>.gguf`, run beside its model
 /// with `spec-draft-model`), not a model: an `<arch>-assistant` architecture (Gemma 4's heads), or
 /// a file that declares MTP layers (`<arch>.nextn_predict_layers`) and holds only those last blocks

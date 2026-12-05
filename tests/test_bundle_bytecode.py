@@ -32,6 +32,7 @@ def fake_bundle(base):
         f'{LIB}/shlex.py': 'Y = 2\n',
         f'{LIB}/test/test_big.py': 'Z = 3\n',
         f'{LIB}/tkinter/__init__.py': 'W = 4\n',
+        f'{LIB}/ensurepip/__init__.py': 'U = 6\n',
         f'{LIB}/site-packages/pip/__init__.py': 'V = 5\n',
     }.items():
         path = resources / rel
@@ -66,10 +67,14 @@ class BundleBytecode(unittest.TestCase):
         for rel in ('developer_jobs.py', f'{LIB}/shlex.py'):
             flags = int.from_bytes(pyc(resources / rel).read_bytes()[4:8], 'little')
             self.assertEqual(flags, 0b01, rel)  # hash-based, check_source off
-        # Test suites, GUI kits, pip and seeded project helpers are neither compiled nor required.
-        for rel in (f'{LIB}/test/test_big.py', f'{LIB}/tkinter/__init__.py', f'{LIB}/site-packages/pip/__init__.py',
-                    'developer-support/leggi_dati.py'):
+        # Test suites, pip and seeded project helpers are neither compiled nor required.
+        for rel in (f'{LIB}/test/test_big.py', f'{LIB}/site-packages/pip/__init__.py', 'developer-support/leggi_dati.py'):
             self.assertFalse(pyc(resources / rel).exists(), rel)
+        # A chat command at the open level makes a venv with this Python (ensurepip) and runs the person's
+        # scripts with it (tkinter): their bytecode is shipped, or Python writes it into the signed app
+        # (live f36f87c2a, 2026-12-05: ensurepip/__pycache__ added, «a sealed resource is missing or invalid»).
+        for rel in (f'{LIB}/ensurepip/__init__.py', f'{LIB}/tkinter/__init__.py'):
+            self.assertTrue(pyc(resources / rel).exists(), rel)
 
     def test_a_source_changed_after_compiling_is_refused(self):
         # unchecked-hash bytecode would keep running the old code without a word.

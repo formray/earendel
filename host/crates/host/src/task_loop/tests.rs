@@ -922,6 +922,51 @@ fn the_router_learns_that_a_turn_goes_to_a_cloud_model() {
     });
 }
 
+/// A routine's monitor note on the Open WebUI path (coordinator, 2026-12-04): a cloud model gets it
+/// without the check's command and lines unless the routine's project has cloud consent; a local
+/// model always gets it whole. A subprocess gives this test its own projects folder.
+#[test]
+fn a_routine_note_for_a_cloud_model_keeps_a_project_without_consent_on_the_mac() {
+    const TEST: &str = "a_routine_note_for_a_cloud_model_keeps_a_project_without_consent_on_the_mac";
+    if std::env::var("EARENDEL_TEST_ROUTINE_NOTE").is_err() {
+        let dir = scratch("routine-note-cloud");
+        let run = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([TEST, "--nocapture"]).env("EARENDEL_TEST_ROUTINE_NOTE", "1")
+            .env("EARENDEL_PROJECTS_DIR", dir.join("Projects")).env("HOME", &dir).output().unwrap();
+        std::fs::remove_dir_all(dir).unwrap();
+        assert!(run.status.success(), "{}{}", String::from_utf8_lossy(&run.stdout), String::from_utf8_lossy(&run.stderr));
+        return;
+    }
+    let project = "progetto-0123456789ab";
+    let folder = super::services::projects_dir().join(crate::routines::service::owner_of("user-1")).join(project);
+    std::fs::create_dir_all(&folder).unwrap();
+    let mut routine = crate::routines::Routine::new("r1".into(), "Controllo cartella".into(), "dimmi cosa è cambiato".into(), project.into(),
+        crate::routines::schedule::Schedule::EveryHours { hours: 1 }, 0, &crate::routines::schedule::Rome);
+    routine.monitor = Some(crate::routines::Monitor { command: "ls -la segreti".into(), hash: Some("h".into()),
+        output: "piano-riservato.txt".into(), previous: "vecchio.txt".into() });
+    crate::routines::store::save(&folder, std::slice::from_ref(&routine)).unwrap();
+    let text = crate::routines::service::run_text(&routine);
+    let dir = scratch("routine-note-host");
+    let (host, _calls) = host_with(&dir, quiet_services(), Box::new(|call| {
+        if call.path == "/api/v1/auths/" { ok(200, br#"{"id":"user-1"}"#) } else { ok(404, b"{}") }
+    }));
+    let sent = |model: &str| {
+        let raw = super::view::dumps(&json!({"user_message": text, "model": model, "messages": [{"role": "user", "content": text}]}));
+        let host = host.clone();
+        async move { String::from_utf8(route_entry(&host, &raw, &headers(&[("authorization", "Bearer t")]), None).await.unwrap()).unwrap() }
+    };
+    run(&host, async {
+        let local = sent("qwen3.5:9b").await;
+        assert!(local.contains("<routine>") && local.contains("ls -la segreti") && local.contains("piano-riservato.txt"), "{local}");
+        let cloud = sent("cloud/anthropic/claude-haiku-5-5").await;
+        assert!(cloud.contains("<routine>") && cloud.contains("cloud consent"), "the note stays: {cloud}");
+        assert!(!cloud.contains("ls -la segreti") && !cloud.contains("piano-riservato.txt") && !cloud.contains("vecchio.txt"), "{cloud}");
+        crate::cloud_projects::set_consent(&folder, true, 0).unwrap();
+        let consented = sent("cloud/anthropic/claude-haiku-5-5").await;
+        assert!(consented.contains("ls -la segreti") && consented.contains("piano-riservato.txt"), "{consented}");
+    });
+}
+
 /// The composer's Ragionamento level (loader.js, X-Earendel-Thinking) reaches the chat filter in the
 /// body (context_budget.cap_chat_thinking turns it into the engine's budget); a client's own copy in
 /// the body never does, and a value that is not a plain word is dropped.
@@ -2716,9 +2761,10 @@ fn plain_chat_tool_reaches_the_compact_status_line_until_its_output_arrives() {
 
 #[test]
 fn plain_chat_request_language_reaches_its_own_page_message() {
+    // Founder 2026-12-05: the page's texts follow the app's language (Italian in a test), whatever the request's.
     let (host, _, _) = fixture(|_| ok(200, b"{}"));
     run(&host, async {
-        for (request, english) in [("Please search the web for a recipe", true), ("Cerca sul web una ricetta per me", false)] {
+        for (request, english) in [("Please search the web for a recipe", false), ("Cerca sul web una ricetta per me", false)] {
             let raw = super::view::dumps(&json!({"id":"asst", "chat_id":"chat", "messages":[{"role":"user","content":request}]}));
             single_forward(&host, &raw, || async {
                 let turn = host.active_get("asst").unwrap();
@@ -2799,9 +2845,10 @@ fn the_first_request_is_saved_listed_and_readable_again_while_its_route_waits() 
             assert_eq!(chat["chat"]["history"]["messages"]["user"]["content"], "Please build the app with a timer for my team");
             assert_eq!(chat["chat"]["history"]["currentId"], "reply");
             assert_eq!(stack["active"], true);
-            assert_eq!(stack["step"], "Deciding how to handle this…");
+            // The app's language (Italian in a test), not the English request's (founder 2026-12-05).
+            assert_eq!(stack["step"], "Decido come gestire la richiesta…");
             assert_eq!(stack["message_id"], "reply");
-            assert!(targets.iter().any(|(id, t)| id == "reply" && t.as_ref().is_some_and(|(chat, _, line)| chat == "saved-chat" && line.starts_with("Waiting for Arc to finish a step in another chat…"))));
+            assert!(targets.iter().any(|(id, t)| id == "reply" && t.as_ref().is_some_and(|(chat, _, line)| chat == "saved-chat" && line.starts_with("Attendo che Arc finisca un passo in un’altra chat…"))));
         };
         let (routed, _) = tokio::join!(route_entry(&host, &raw, &auth, None), inspect);
         assert_eq!(serde_json::from_slice::<Value>(&routed.unwrap()).unwrap()["chat_id"], "saved-chat");

@@ -339,6 +339,76 @@ fn a_jobs_turn_sends_the_chosen_level_and_none_without_a_choice() {
     }
 }
 
+/// The reasoning allowance of a job's turn (0.5.0 s3, a switch, off by default): read from
+/// `EARENDEL_ACTOR_THINK_TOKENS`; a value Inkling was measured not to answer under (0, 8, 16 on
+/// b12649, LEARNINGS 2026-11-24) or no number turns it off.
+#[test]
+fn the_turn_reasoning_allowance_is_off_unless_a_usable_number_is_set() {
+    use crate::developer_tools::actor_think_tokens;
+    for off in [None, Some(""), Some("0"), Some("16"), Some("many"), Some("-4096")] {
+        assert_eq!(actor_think_tokens(off), None, "{off:?}");
+    }
+    assert_eq!(actor_think_tokens(Some("64")), Some(64));
+    assert_eq!(actor_think_tokens(Some(" 8192 ")), Some(8192));
+    assert!(crate::developer_tools::ToolsConfig::default().actor_think_tokens.is_none() || std::env::var("EARENDEL_ACTOR_THINK_TOKENS").is_ok(), "off by default");
+}
+
+/// With the allowance on, every turn of the job's own rules carries it to the sampler, the act-now
+/// turn too (Inkling still reasons at «none»), and never as the host's byte stop, which dropped the
+/// turn and asked again (founder 2026-11-29). A level the person chose is left as they chose it.
+#[test]
+fn a_jobs_turn_carries_the_reasoning_allowance_to_the_sampler_and_never_as_a_stop() {
+    for (level, allowance) in [(None, Some(8192)), (Some("effort:high"), None)] {
+        let ws = MemWs::with(&[("main.sh", "echo ok\n")]);
+        let cancel = Flag::default();
+        let actor = Script::new(vec![turn(vec![]), turn(vec![]), turn(vec![])]);
+        let h = host(&ws, &cancel, Some(&actor), None, None);
+        let job = tool_job(contract("shell"));
+        block(job.init(&h, Value::Null)).unwrap();
+        job.init_tool_loop(3);
+        job.with_state(|st| {
+            st.tl.cfg.think_level = level.map(str::to_string);
+            st.tl.cfg.actor_think_tokens = Some(8192);
+        });
+        let _ = block(job.run_tool_loop(&h));
+        let sent = actor.options.lock().unwrap().clone();
+        assert!(sent.len() >= 2, "{sent:?}");
+        for options in &sent {
+            assert_eq!(options.get("thinking_budget_tokens").cloned(), allowance.map(|t| json!(t)), "{level:?}: {options:?}");
+            assert_eq!(options["think_budget"], json!(0), "no stop of the host's: {options:?}");
+        }
+        if level.is_none() {
+            assert!(sent.iter().any(|o| o["think"] == json!(false)), "an act-now turn was sent and kept the allowance: {sent:?}");
+        }
+    }
+}
+
+/// A bench job can run at a reasoning level the way the app sets it (0.5.0 s3, a measurement switch,
+/// off by default): `EARENDEL_JOB_THINK_LEVEL` holds the value the app's job level gives
+/// (`effort:low` …); the turn then sends that effort, not a cap.
+#[test]
+fn a_bench_job_runs_at_the_level_the_app_would_set_and_only_when_asked() {
+    use crate::developer_tools::job_think_level;
+    for off in [None, Some(""), Some("  ")] {
+        assert_eq!(job_think_level(off), None, "{off:?}");
+    }
+    assert_eq!(job_think_level(Some(" effort:low ")).as_deref(), Some("effort:low"));
+    assert!(crate::developer_tools::ToolsConfig::default().think_level.is_none() || std::env::var("EARENDEL_JOB_THINK_LEVEL").is_ok(), "off by default");
+
+    let ws = MemWs::with(&[("main.sh", "echo ok\n")]);
+    let cancel = Flag::default();
+    let actor = Script::new(vec![turn(vec![]), turn(vec![]), turn(vec![])]);
+    let h = host(&ws, &cancel, Some(&actor), None, None);
+    let job = tool_job(contract("shell"));
+    block(job.init(&h, Value::Null)).unwrap();
+    job.init_tool_loop(3);
+    job.with_state(|st| st.tl.cfg.think_level = job_think_level(Some("effort:low")));
+    let _ = block(job.run_tool_loop(&h));
+    let sent = actor.options.lock().unwrap().clone();
+    assert_eq!(sent.first().map(|o| o["think"].clone()), Some(json!("low")), "{sent:?}");
+    assert!(sent.iter().all(|o| o.get("thinking_budget_tokens").is_none()), "a level is never capped: {sent:?}");
+}
+
 
 // -- Audit 2026-11-29, group job-loop ------------------------------------------------------
 
@@ -422,7 +492,10 @@ fn a_call_the_host_asked_to_send_again_is_not_a_repeated_call() {
     let again = guarded(&job, &h, "write_file", rewrite, 6);
     assert_eq!(again["ok"], json!(true), "the same rewrite sent again is taken, as its rule says: {again}");
 
-    // A page is the delivery: a second program beside it is refused once, «call write_file again».
+    // A page is the delivery: a second program beside it is written at once (0.5.0 thin harness: the
+    // refusal came after the whole file was generated, and the host had guessed the page from the
+    // request's words, live 2026-11-26: a pandas chart script refused beside a guessed page); the
+    // delivery names both, so the person knows which one to open.
     let ws = MemWs::with(&[("index.html", "<!DOCTYPE html><html><body>ok</body></html>")]);
     let h = host(&ws, &cancel, None, None, None);
     let mut c = contract("javascript");
@@ -431,14 +504,14 @@ fn a_call_the_host_asked_to_send_again_is_not_a_repeated_call() {
     block(job.init(&h, Value::Null)).unwrap();
     job.init_tool_loop(20);
     let other = json!({"path": "tool.py", "content": "print(1)\n"});
-    assert_eq!(guarded(&job, &h, "write_file", other.clone(), 1).to_string(),
-        r#"{"ok":false,"reason":"second_implementation","detail":"The person opens index.html: the request is delivered there, as one page. Do not write a second version of it in another language; make the change in index.html (apply_edit). If this file is really a separate part the request asks for, call write_file again."}"#);
-    let written = guarded(&job, &h, "write_file", other, 2);
+    let written = guarded(&job, &h, "write_file", other, 1);
     assert_eq!(written["ok"], json!(true), "{written}");
+    let notes = job.with_state(|st| st.tl.delivery_notes.clone());
+    assert!(notes.iter().any(|n| n.contains("tool.py") && n.contains("index.html")), "{notes:?}");
 }
 
 /// Audit 2026-11-29: a read sent again on unchanged files was refused `repeated_call` with no content,
-/// although the view shortens earlier results («[earlier result shortened]») and the host itself says
+/// although the view could shorten earlier results (until 0.5.0; now a compaction folds them) and the host itself says
 /// «Read files again for their current content». The repeat gets the content back, marked unchanged,
 /// so it still counts as a turn that changed nothing (the bound in turns_that_change_nothing_…).
 #[test]
@@ -858,4 +931,74 @@ fn managed_python_preview_serves_project_and_releases_port_at_finish() {
     job.stop_background(&h);
     assert!(response.starts_with("HTTP/1.0 200") && response.ends_with("tracked-server-answer"), "{response}");
     assert!(TcpStream::connect(address).is_err(), "the job left its server running");
+}
+
+/// 0.5.0 thin harness, toolset experiment: with the small toolset (developer-settings.json
+/// `"toolset": "small"`, or EARENDEL_TOOLSET=small for the bench) the actor is offered only reading,
+/// searching, editing, writing, the terminal with background runs, the web, images, the person, the
+/// plan and finish; the rest stays reachable through find_tools and use_tool, and the instruction
+/// names no tool it was not given.
+#[test]
+fn the_small_toolset_offers_the_essentials_and_keeps_the_rest_on_request() {
+    assert!(crate::developer_tools::small_toolset_wanted(Some("small")) && !crate::developer_tools::small_toolset_wanted(Some("full")) && !crate::developer_tools::small_toolset_wanted(None));
+    let ws = MemWs::with(&[("main.py", "print(1)\n")]);
+    let cancel = Flag::default();
+    let h = host(&ws, &cancel, None, None, None);
+    let job = tool_job(contract("python"));
+    job.attrs.lock().unwrap().small_toolset = true;
+    block(job.init(&h, Value::Null)).unwrap();
+    job.init_tool_loop(10);
+    let names: Vec<String> = py::list(&crate::tool_loop::offered_tools(&job, &h)).iter().map(|t| py::str_of(&t["function"]["name"])).collect();
+    for wanted in ["read_file", "write_file", "apply_edit", "search_files", "run_command", "command_status", "update_plan", "finish", "find_tools", "use_tool"] {
+        assert!(names.iter().any(|n| n == wanted), "{wanted} offered: {names:?}");
+    }
+    for left_out in ["list_files", "delete_file", "run_check", "try_input_variants", "query_table", "notebook_edit"] {
+        assert!(!names.iter().any(|n| n == left_out), "{left_out} not offered: {names:?}");
+    }
+    // A tool left out is found and used on request.
+    let found = guarded(&job, &h, "find_tools", json!({"query": "run_check"}), 1);
+    assert!(found.to_string().contains("\"run_check\""), "{found}");
+    let listed = guarded(&job, &h, "use_tool", json!({"name": "list_files", "arguments": {}}), 2);
+    assert_eq!(listed["ok"], json!(true), "{listed}");
+    // The instruction does not send the model to a tool it was not given.
+    let system = py::str_of(&job.opening(&h).unwrap()[0]["content"]);
+    assert!(!system.contains("list_files") && !system.contains("run_check builds"), "{system}");
+    // The full table is unchanged without the setting.
+    let full = tool_job(contract("python"));
+    block(full.init(&h, Value::Null)).unwrap();
+    full.init_tool_loop(10);
+    let all: Vec<String> = py::list(&crate::tool_loop::offered_tools(&full, &h)).iter().map(|t| py::str_of(&t["function"]["name"])).collect();
+    assert!(all.iter().any(|n| n == "list_files") && all.iter().any(|n| n == "run_check"), "{all:?}");
+}
+
+#[test]
+fn the_instruction_states_the_actions_bound_the_job_runs_with() {
+    let ws = MemWs::with(&[("main.py", "print(1)\n")]);
+    let cancel = Flag::default();
+    let h = host(&ws, &cancel, None, None, None);
+    let job = tool_job(contract("python"));
+    block(job.init(&h, Value::Null)).unwrap();
+    job.init_tool_loop(10);
+    let system = py::str_of(&job.opening(&h).unwrap()[0]["content"]);
+    assert!(system.contains("Make at most 12 tool calls"), "{system}");
+    job.with_state(|st| st.tl.cfg.max_calls_per_turn = 4);
+    let system = py::str_of(&job.opening(&h).unwrap()[0]["content"]);
+    assert!(system.contains("Make at most 4 tool calls") && !system.contains("at most 12 tool calls"), "{system}");
+}
+
+#[test]
+fn the_small_toolset_leaves_a_job_without_a_shell_its_whole_table() {
+    let ws = MemWs::with(&[("main.py", "print(1)\n")]);
+    let cancel = Flag::default();
+    let h = host(&ws, &cancel, None, None, None);
+    let job = tool_job(contract("python"));
+    {
+        let mut attrs = job.attrs.lock().unwrap();
+        attrs.small_toolset = true;
+        attrs.shell = false;
+    }
+    block(job.init(&h, Value::Null)).unwrap();
+    job.init_tool_loop(10);
+    let names: Vec<String> = py::list(&crate::tool_loop::offered_tools(&job, &h)).iter().map(|t| py::str_of(&t["function"]["name"])).collect();
+    assert!(names.iter().any(|n| n == "run_check") && names.iter().any(|n| n == "list_files"), "{names:?}");
 }

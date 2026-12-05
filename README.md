@@ -6,18 +6,18 @@
   <a href="#quick-start">Quick start</a> ·
   <a href="docs/guide/en.md">English guide</a> ·
   <a href="docs/guide/italiano.md">Guida italiana</a> ·
-  <a href="docs/releases/0.4.0.md">0.4.0 candidate</a> ·
+  <a href="docs/releases/0.5.0.md">0.5.0 candidate</a> ·
   <a href="ROADMAP.md">Roadmap</a> ·
   <a href="docs/LEARNINGS.md">What we learned</a>
 </p>
 
 Earendel is a workshop for your Mac. Its assistant, **Arc**, runs open-weight models on the Mac
 itself: it answers in the chat, reads your documents, and builds or changes programs in your
-projects. Local chat is designed for offline use after the model download. The 0.3.1 alpha trials did not include running the whole app offline.
+projects. Local chat is meant to work offline after the model download; this alpha was not tried without a network.
 
 ## Release status
 
-The Apple Silicon release candidate is [0.4.0-rc.7](https://github.com/formray/earendel/releases/tag/v0.4.0-rc.7). [Qualification and known issues](docs/releases/0.4.0.md)
+The Apple Silicon release candidate is [0.5.0-rc.1](https://github.com/formray/earendel/releases/tag/v0.5.0-rc.1), the speed release: the features of 0.4.0, faster. [Measured speed and known limits](docs/releases/0.5.0.md) · [0.4.0 qualification](docs/releases/0.4.0.md)
 
 The 0.3.1 alpha was tried on one 64 GB MacBook Pro M2 Max. A previous candidate returned an existing file through Download, delivered playable video and audio, and answered with each selected local model. A generated HTML guide opened and worked but missed explicit content requirements. Earlier builds were used for the broader 29-case acceptance run and the clean first-start measurements. [Trial results and known limits](docs/releases/0.3.1-alpha.md)
 
@@ -48,7 +48,7 @@ You look at the result, and if something is off you say so in the same chat and 
 
 You need a Mac with Apple Silicon and macOS 14 or later. The alpha was tried on macOS 27.
 
-1. Download `Earendel-0.4.0-rc.7.zip` and `Earendel-0.4.0-rc.7.zip.sha256` from the [GitHub prerelease](https://github.com/formray/earendel/releases/tag/v0.4.0-rc.7). In the download folder, run `shasum -a 256 -c Earendel-0.4.0-rc.7.zip.sha256` and check for `OK` before extracting.
+1. Download `Earendel-0.5.0-rc.1.zip` and `Earendel-0.5.0-rc.1.zip.sha256` from the [GitHub prerelease](https://github.com/formray/earendel/releases/tag/v0.5.0-rc.1). In the download folder, run `shasum -a 256 -c Earendel-0.5.0-rc.1.zip.sha256` and check for `OK` before extracting.
 2. Unzip the archive, copy `Earendel.app` to Applications and open it.
 3. On a fresh installation, setup checks the Mac's memory and starts the bundled services. The engine downloads Arc Light first (about 8.1 GB); the chat is ready when it is in, and Arc Light answers until the working model arrives. Then come the working model and the document and image models. On the 64 GB test Mac that was 44.6 GB in about 16 minutes, so allow about 48 GB of free disk with the app. Other model levels download when you choose them; voice downloads only when you choose it, and the package copy only at a fenced terminal level.
 4. When the chat is ready, send a question or attach a file. Ask Arc to build a program to start a project.

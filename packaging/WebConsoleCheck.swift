@@ -95,6 +95,10 @@ enum WebConsoleCheck {
         refusing.send = { _, _, done in done(409, ["reason": "memory_unavailable"]) }
         refusing.start.performClick(nil)
         expect(refusing.statusText == "Verifica non avviata: memoria insufficiente." && !refusing.freeMemory.isHidden, "an engine that gives no reason: \(refusing.statusText)")
+        // Analizza staticamente: off on a project Arc made, with the reason beside it (0.4.0).
+        let made = DeveloperWindow.analysis(imported: false), imported = DeveloperWindow.analysis(imported: true)
+        expect(!made.enabled && made.help.contains("progetti importati"), "a project Arc made: \(made)")
+        expect(imported.enabled && imported.help == "Prepara una domanda sui sorgenti, senza avviare il progetto.", "imported: \(imported)")
         print("PASS")
     }
 }

@@ -4,6 +4,75 @@ One entry per session, the most recent at the top, at most ten lines: date, task
 measured result, next step. The log is in English from 2026-11-29; it keeps the ten most recent
 entries of the earlier Italian log, translated.
 
+## 2026-12-05 — 0.5.0 delivered: build 35c3caec8, used by hand (coordinator, ai/050-integration)
+- Founder: stop the long automated rounds; use the app like a person. 13 requests clicked on the real screen, each answer checked against the file or by hand.
+- Fixed from that use: the table guard refused a difference of two verified totals (f36f87c2a); «scrivimi uno script … provalo» went to a one-off command (c9f784142, routing 276/282 vs 264/278); ensurepip bytecode written into the signed app; an Excel 0.032 became 32 (969acd94e); Earendel's own texts followed the request's language instead of the app's (35c3caec8, founder rule).
+- 35c3caec8 notarized and verified; live: Italian script request on the English app, every app line English, script right, 1 min 58 s.
+- Known limit: a 240-row computed spreadsheet takes 7–18 min and the model writes wrong formulas (LEARNINGS).
+- Next: merge to main (blocked by an uncommitted AGENTS.md edit in the main checkout), restart 0.6.0 toward one usable signed build.
+
+## 2026-12-05 — The composer's reasoning menu follows the shown model (claude/050-thinking-menu-cf9f19)
+- Cause, read from the real page through a probe copy of 37050e03a: on a new chat, Open WebUI had removed `sessionStorage.selectedModels`, so the menu found no model and fell back to Automatico/On for every model.
+- Fix: `loader.js` reads the selector's shown name and looks it up in `/api/models`; the key is the fallback. New test `test_composer_thinking_selected.cjs` (failed before the fix).
+- Live inventory rows F-015…F-020 rewritten for today's menu (levels from /earendel/reasoning, switch, carry-over, applied effort, «Gestito dal modello»). Live on the fixed copy: 6/6 PASS, including F-019 with the engine's record level=effort=medium for Arc Heavy. On the original loader, F-015 and F-020 FAIL. A saved Medium survives quitting and relaunching the app (repair waits for the shown model).
+- Next: the same rows on the next candidate; the cloud-project draft's `selected()` still reads the key.
+
+## 2026-12-05 — Qwen4 35B-A3B Heavy, Inkling 2 Mini Medium in the 0.5.0 catalog (S1, ai/llama-v111-qwen4)
+
+- Founder decisions: raise the limits, no more proof runs. Heavy is Qwen4 Q8_0 + MTP, ranked first. Medium is Inkling 2 Mini
+  (same file, no download, jobs at «medium»). Qwen3.8 27B is an alternative. Caller names are unchanged; no migration needed.
+- Memory fixes (aab42c72c): the fallback formula leaves out the host-side PLE table, and the probe uses «off» when «none» is refused.
+- Catalog (1652ab79a): costs from llama-server's dry run, 41.38/40.29/39.21 GB at 256K/192K/128K. Reserve 34.5 → 32.5 %:
+  the 64 GB budget goes 45.0 → 46.4. Picks on 16–48 GB are unchanged; 64, 96 and 128 GB now pick Qwen4 at 256K; 36 GB keeps its documents model.
+- An offer counts as a level's own model only when the level runs it; a split file's quantization is now read.
+- Next: the coordinator merges, builds and clicks the picture and document cases. Multi-file offers in Settings stay a ROADMAP follow-up.
+
+## 2026-12-05 — Qwen4-35B-A3B Q8_0 quick test (S1, ai/llama-v111-qwen4)
+
+- Own llama-server b12977 and a separate engine; app closed. Three quick-bench jobs, hidden verifiers, one run each.
+- Default (high, no level sent): timesheet 1.2, hexdump 4.9, kmeans 4.6 min, all PASS. At «low»: 1.2, 4.6, 1.6 min, all PASS
+  (Inkling 2 Mini at low: 4.5, 7.1, 5.7). Decode 57–58 tok/s at 64K and 256K from the external SSD (lower bound).
+- Memory: 48.6 GB wired at 256K, no swap growth; the engine's 55.7 GB estimate refuses it on 64 GB (needed `memory_reserve_gb: 8`).
+- Found: the engine's template probe sends `reasoning_effort: "none"`, which Qwen4 rejects (HTTP 500). Details: docs/models/qwen4-m2/README.md.
+- Next: fix the memory estimate and the probe if Qwen4 goes into the catalog; defaults and catalog unchanged.
+
+## 2026-12-05 (night) — 0.5.0 pictures and documents in the real window (coordinator, ai/050-integration)
+- Candidate 4d74901b4 signed, notarized, stapled; Gatekeeper accepts it. Notes and checksum in docs/releases/0.5.0.md.
+- Live kit fixed (f73c7d0b3): it read every answer as empty because the window is titled «‹session› / Earendel».
+- Gate cases clicked in the real window: A1 shapes, A2 receipt, A4 PDF, A5 Word, A6 CSV passed.
+- Two real faults found and fixed (37050e03a): a follow-up after a photo got HTTP 500 «image input is not
+  supported» (Inkling has no projector; earlier turns came back with their photo), and a photo beside a CSV
+  had its answer replaced by the table guard's refusal (the order number came from the photo).
+- Next: the rebuilt candidate, A3 and A8 again, check.sh, merge to main, Qwen4 with S1. Speed lead: the chat
+  route takes 20–35 s on 64 GB because Inkling reasons even at «none» (classifier 300–765 tokens).
+
+## 2026-12-05 — 0.5.0 integration: reasoning default, fixes, gate cases (coordinator, ai/050-integration)
+
+- Jobs work at «medium» on models with reasoning levels (Inkling 2 Mini, Qwen3.8); Impostazioni › Modelli names it «Medio (consigliato)» (65148e3f6, 55cf7e7f2). Founder decision after Inkling at «low» passed 5/5 quick-bench jobs in 32.8 min vs 118.7.
+- S2's descriptor fix (passed fds arrive as 3, 4, … below the child's limit) merged and tested: sandbox and developer_api tests green; the old d10 failure does not recur with an isolated HOME.
+- «Annulla gli altri file» listed a file changed outside Arc as going back; it now says it stays (cd7429e03, found by 6c).
+- S3 merged: opt-in thinking budget (off by default; live checks on Gemma 4 E4B and Inkling pass), level results.
+- Gate: `docs/0.5.0/gate/gate_attach_live.py` runs the picture and document cases A1-A8 through the live kit, first on 0.4.0 b17, then on the candidate.
+- Next: final build, attachment cases on the candidate, check.sh, notarize, merge to main.
+
+## 2026-12-05 — 0.5.0 session 3: reasoning window and the opt-in thinking budget
+
+Inkling 2 Mini Q8_0, one run each, no job held for load (rows carry their load window): timesheet 18.1 min uncapped, 13.7 with a cap of 8192 thinking tokens, 4.5 at level «low»; at «low» hexdump 7.1 (19.7 uncapped), rate-limit 4.9, kmeans 5.7, page-replacement 10.7. All passed L3. The founder then set jobs to «medium» (integration 65148e3f6). The cap ships off by default: `EARENDEL_THINKING_BUDGET` or `"thinking_budget"` in developer settings (975ad4077). Live checks at a budget of 256: Gemma 4 E4B cut mid-thought, answered right, no hang (387 tokens against 700 uncapped). A short Inkling job delivered in 149 s, every generation request carried the budget. With the option off, no request carries it. Details: `docs/0.5.0/s3-thin-harness-progress.md`.
+
+## 2026-12-04 — 0.5.0 session 3: thin harness
+
+Branch `claude/050-thin-harness-b346f2`. The app's job plans in its first turn (separate brief only with `EARENDEL_BRIEF=1`); tolerant apply_edit (whitespace, indentation, quotes; never a similarity ratio) and a failed edit shows the current lines; 12 actions per turn (`EARENDEL_MAX_CALLS_PER_TURN`); a second program beside a page is noted, not refused; optional small toolset (`EARENDEL_TOOLSET=small`). Rejected: rewrite refusal at 1 (measured cases), reasoning by phase (actor reasoning is off: a budget caps nothing). `scripts/check.sh` green (Rust host 3024/3024). Not measured yet: quick-bench A/B per switch and five unseen chat requests, both waiting for the engine (sessions 1 and 4). Details: `docs/0.5.0/s3-thin-harness-progress.md`.
+
+## 2026-12-04 — APFS workspace: folder clones for job start and builder copies (0.5.0 session 5)
+- Branch claude/050-workspace-fed2d0. A job's start clones the project folder once (`.earendel/snapshots/<job>`) and keeps undo blobs only for changed files; file hashes persist between jobs (`.earendel/hashes-v1`); a builder's copy is one tree clone (open level only; fenced levels copy listed files); writers ask about one file; dispatch dedupe indexed.
+- Django 5.1.4 (6,823 files, load 22–33): job start 1832 → ~230 ms, write call 394–462 → 222–286 ms, undo 727 → 300–570 ms, builder copy 407.8 s → 1.8–2.1 s. Small project unchanged. Evidence: docs/0.5.0/s5-workspace-progress.md.
+- Live: real job (Inkling 2 Mini Q8_0) on a Django copy delivered, review 2 files, undo 202 ms, tree back to pristine. Its first run exposed a bug fixed here: the project archive read hidden sources with the fenced rule (`restricted_file`).
+- HFS+ image: copy paths pass every undo/review/builder test. Next: finish's mandatory checks on large real repositories (session 3), ACP staging cap of 2000 files.
+
+## 2026-12-04 — 0.5.0 measure: quick bench and Inkling Q8 baseline
+
+Built the quick bench (`bench/quick/`: relay, per-job breakdown, compare, A/B across worktrees); bench jobs now keep the app's action journal. Added pinned Q4 test options in Settings and fixed i-quant names reading as no quantisation. Baseline Inkling 2 Mini Q8_0 at 256K on the M2 Max: 12/12 valid, 8/12 L3 pass, 6.2 h; Arc's thinking is 63 % of the wall time, its answer 15 %, its prefill 11 %. One job failed on an engine HTTP 500 caused by a malformed tool call resent in the history. Next: the IQ4_NL run after S3/S4's A/B windows. [Progress](0.5.0/measure-progress.md)
+
 ## 2026-12-03 (night) — RC7: Registro delivered on both Macs
 
 Build 16 bounded Inkling's plan reasoning (31 minutes without an answer on builds 14–15); build 17 keeps stored
@@ -11,6 +80,10 @@ identifiers as text. Same Registro request, Inkling 2 Mini Q8, lowest reasoning,
 39 min 13 s, both 7/7 checks with IDs `01`…`05` kept. `check.sh` green (3,013 Rust tests). Published as
 0.4.0-rc.7. Next: the five 0.5.0 sessions (measure, chat protocol, thin harness, engine, workspace), then the web
 chat and the Tauri 2 shell. [Qualification](releases/qualification-0.4.0.md#rc7-for-apple-silicon)
+
+## 2026-12-03 — Multi-file delivery
+
+Reproduced the public RC6 Registro failure at routing and receipt reuse. The candidate corrects project dispatch, receipt conflicts, and presentation of the requested archive. The native download and extracted CLI are under qualification. [Evidence](releases/qualification-0.4.0.md#multi-file-delivery-reliability)
 
 ## 2026-12-03 — RC6 local model library and 128 GiB catalog
 
@@ -27,6 +100,10 @@ The untouched composer showed Arc Light on the clean 128 GiB profile while Arc H
 ## 2026-12-03 — RC5 first-run and Files fixes
 
 Integrated the native Files update, first-run model suggestion and write-receipt count. Seven Files checks and 16 chat progress tests passed. The two explicit model trials on the M4 Max ran on RC4 build 6. [Qualification](releases/qualification-0.4.0.md)
+
+## 2026-12-03 — RC4 candidate integration
+
+Unified local model management and cloud provider navigation. Fixed stale transfer phases, duplicate download actions and progress after the first visible cloud reply. Source attachments now use the Files editor and HTML has an explicit browser action. Seven project-panel and three browser checks passed. The original 7,162-byte Mechazilla HTML opened from a fixture chat, matched its source and ran in the embedded browser. Next, verify and identify the final ZIP. [Qualification](releases/qualification-0.4.0.md)
 
 ## 2026-12-03 — RC3 chat composer
 

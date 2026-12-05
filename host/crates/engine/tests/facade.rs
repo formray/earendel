@@ -1332,6 +1332,14 @@ fn download_status_lists_every_model_for_the_bar() {
     // A Hugging Face level's tag is its file name.
     assert_eq!(earendel_engine::facade::quantization("Qwen3.5-4B-Q8_0.gguf"), "Q8_0");
     assert_eq!(earendel_engine::facade::quantization("gemma-4-26B-A4B-it-Q8_0.gguf"), "Q8_0");
+    // 2026-12-03: an i-quant file (Inkling 2 Mini's Q4 test option) read as no quantisation at all.
+    assert_eq!(earendel_engine::facade::quantization("Inkling-2-Mini-IQ4_NL.gguf"), "IQ4_NL");
+    assert_eq!(earendel_engine::facade::quantization("Qwen3.8-27B-UD-IQ4_XS.gguf"), "IQ4_XS");
+    assert_eq!(earendel_engine::facade::quantization("Qwen3.8-27B-UD-Q4_K_M.gguf"), "Q4_K_M");
+    assert_eq!(earendel_engine::facade::quantization("model-Inkling"), "");
+    // A split GGUF's parts name the quantisation before `-00001-of-00003` (Qwen4 35B-A3B, 2026-12-05: «» in Settings).
+    assert_eq!(earendel_engine::facade::quantization("Qwen4-35B-A3B-Q8_0-00001-of-00003.gguf"), "Q8_0");
+    assert_eq!(earendel_engine::facade::quantization("Qwen4-35B-A3B-Q8_0-00001-of-00003"), "Q8_0");
 }
 
 /// A model larger than this Mac's budget is not in the background's order (a 32 GB Mac: Heavy and
@@ -2623,7 +2631,7 @@ fn the_engine_describes_this_mac_for_the_models_page() {
     assert_eq!(status, 200);
     let v: Value = serde_json::from_slice(&body).unwrap();
     assert!((v["memory_gb"].as_f64().unwrap() - 68.72).abs() < 0.01, "{v}");
-    assert!((v["budget_gb"].as_f64().unwrap() - 45.01).abs() < 0.01, "{v}");
+    assert!((v["budget_gb"].as_f64().unwrap() - 46.39).abs() < 0.01, "{v}");
     assert_eq!(v["available_gb"], json!(30.0));
     let roles: Vec<&str> = v["roles"].as_array().unwrap().iter().map(|r| r["role"].as_str().unwrap()).collect();
     assert_eq!(roles, ["light", "medium", "heavy"]);
@@ -2784,9 +2792,10 @@ fn the_catalog_of_equivalent_models_has_badges_for_this_mac() {
     let offers = v["offers"].as_array().unwrap();
     assert_eq!(offers.len(), earendel_engine::offers::OFFERS.len());
     let heavy = offers.iter().find(|o| o["name"] == "Qwen3.6 35B-A3B").unwrap();
-    // The fake world's Heavy file is a few bytes, so the margin is the whole measure: it does not fit here.
-    assert_eq!((heavy["role"].clone(), heavy["fits"].clone()), (json!("heavy"), json!(false)), "{heavy}");
-    assert!(heavy["need_gb"].as_f64().unwrap() > 21.0 && heavy["badges"][0] == "Troppo grande per questo Mac");
+    // The fake world's Heavy file is a few bytes, so the margin is the whole measure (40.3 GB): beside Light's
+    // 6.0 it fits the 46.4 GB budget of 64 GiB (since 2026-12-05; 45.0 before, where it did not).
+    assert_eq!((heavy["role"].clone(), heavy["fits"].clone()), (json!("heavy"), json!(true)), "{heavy}");
+    assert!(heavy["need_gb"].as_f64().unwrap() > 21.0 && heavy["badges"][0] == "Ci sta sul tuo Mac");
     assert!(heavy["source"].as_str().unwrap().starts_with("https://huggingface.co/ggml-org/Qwen3.6-35B-A3B-GGUF/blob/"));
     let medium = offers.iter().find(|o| o["name"] == "Qwen3.8 27B").unwrap();
     assert_eq!((medium["arc_level"].clone(), medium["in_use"].clone()), (Value::Null, json!(false)), "Arc Medium is not on this Mac: {medium}");
@@ -2815,8 +2824,8 @@ fn the_catalog_does_not_offer_the_model_an_arc_level_already_has() {
     assert_eq!((heavy["arc_level"].clone(), heavy["in_use"].clone()), (Value::Null, json!(false)), "{heavy}");
     // Settings › Models lists every catalog model, most capable first (catalog.rs `choices`).
     let choices: Vec<&str> = v["choices"].as_array().unwrap().iter().map(|c| c["title"].as_str().unwrap()).collect();
-    assert_eq!(choices.first().copied(), Some("Inkling 2 Mini"));
-    assert_eq!(choices.len(), 6);
+    assert_eq!(choices.first().copied(), Some("Qwen4 35B-A3B"));
+    assert_eq!(choices.len(), 7);
 }
 
 /// «Usa per» through the engine: admin only, the file checked and its fit said before anything is
@@ -4685,4 +4694,162 @@ fn local_job_calls_share_one_permit_across_cloud_fallback_and_release_it_on_disc
     queued.read_to_string(&mut reply).unwrap();
     assert!(reply.starts_with("HTTP/1.1 200"), "{reply}");
     assert!(w.seen.lock().unwrap().iter().any(|(_,p,b)| p == "/v1/chat/completions" && b["messages"].to_string().contains("second job")));
+}
+
+// ---- the job's direct wire: /v1/chat/completions (0.5.0, session 4) ----------------------------------
+
+/// One multi-turn job conversation in the tool loop's own shape (Ollama's messages: thinking, tool calls
+/// with object arguments, one with an id and one without, results named by tool).
+fn job_turn(wire: earendel_job::ollama::Wire) -> earendel_job::ollama::ChatTurn {
+    earendel_job::ollama::ChatTurn {
+        model: "qwen3.6:35b-coding".into(),
+        messages: json!([
+            {"role": "system", "content": "You are Arc."},
+            {"role": "user", "content": "Fix the failing test."},
+            {"role": "assistant", "content": "", "thinking": "Read it first.", "tool_calls": [
+                {"id": "c0", "function": {"name": "read_file", "arguments": {"path": "src/lib.rs"}}}]},
+            {"role": "tool", "tool_name": "read_file", "content": "fn add() {}", "tool_call_id": "c0"},
+            {"role": "assistant", "content": "Now the fix.", "tool_calls": [
+                {"function": {"index": 0, "name": "write_file", "arguments": {"path": "src/lib.rs", "content": "fn add() -> i32 { 1 }\n"}}},
+                {"function": {"index": 1, "name": "run_check", "arguments": {}}}]},
+            {"role": "tool", "tool_name": "write_file", "content": "written"},
+            {"role": "tool", "tool_name": "run_check", "content": "ok: 1 passed"},
+        ]),
+        tools: json!([{"type": "function", "function": {"name": "write_file", "parameters": {"type": "object"}}}]),
+        timeout: Some(20.0),
+        port: 0,
+        format_schema: None,
+        think: json!(true),
+        num_predict: json!(8192),
+        num_ctx: json!(65536),
+        model_sampling: false,
+        think_budget: None,
+        actor_num_ctx: json!(65536),
+        keep_alive: json!("30m"),
+        stream_limit: 1 << 26,
+        max_plan_bytes: 1 << 20,
+        silence_s: None,
+        wire,
+    }
+}
+
+fn sse_data(body: &[u8]) -> Vec<String> {
+    String::from_utf8_lossy(body).split("\n\n").filter_map(|e| e.lines().find_map(|l| l.strip_prefix("data: ")).map(str::to_string)).collect()
+}
+
+/// The request edge: a job turn on the direct wire reaches llama-server exactly as the same turn on the
+/// Ollama wire does (the prefix, the slot's match and the prewarm's match depend on it).
+#[test]
+fn a_job_turn_on_the_direct_wire_reaches_llama_server_as_on_the_ollama_wire() {
+    use earendel_job::ollama::Wire;
+    let w = world(vec![]);
+    let sent_for = |path: &str, wire: Wire| {
+        let before = w.seen.lock().unwrap().len();
+        let body: Value = serde_json::from_slice(&job_turn(wire).request()).unwrap();
+        let (status, _) = request(w.port, "POST", path, Some(body));
+        assert_eq!(status, 200, "{path}");
+        let seen = w.seen.lock().unwrap();
+        seen[before..].iter().find(|(_, p, _)| p == "/v1/chat/completions").unwrap().2.clone()
+    };
+    let ollama = sent_for("/api/chat", Wire::Ollama);
+    let direct = sent_for("/v1/chat/completions", Wire::Direct);
+    assert_eq!(direct, ollama);
+    assert_eq!(direct["messages"][2]["reasoning_content"], "Read it first.");
+    assert_eq!(direct["chat_template_kwargs"]["preserve_thinking"], true, "the family's controls are the facade's");
+}
+
+/// The response edge: llama-server's chunks reach the job as they are (the tool call's arguments as the
+/// model wrote them, in pieces), named for the model asked, with no reading progress; the facade closes
+/// the answer with its own chunk (why it ended, the level it ran at), then [DONE].
+#[test]
+fn a_job_turn_on_the_direct_wire_relays_llama_servers_chunks_and_closes_them() {
+    let w = world(vec![]);
+    let body: Value = serde_json::from_slice(&job_turn(earendel_job::ollama::Wire::Direct).request()).unwrap();
+    let (status, raw) = request(w.port, "POST", "/v1/chat/completions", Some(body));
+    assert_eq!(status, 200);
+    let data = sse_data(&raw);
+    assert_eq!(data.last().map(String::as_str), Some("[DONE]"), "{data:?}");
+    let chunks: Vec<Value> = data[..data.len() - 1].iter().map(|d| serde_json::from_str(d).unwrap()).collect();
+    assert!(chunks.iter().all(|c| c["model"] == "qwen3.6:35b-coding"), "{chunks:?}");
+    assert!(chunks.iter().all(|c| c.get("prompt_progress").is_none()), "{chunks:?}");
+    let text: String = chunks.iter().filter_map(|c| c["choices"][0]["delta"]["content"].as_str()).collect();
+    assert_eq!(text, "Hello");
+    assert!(chunks.iter().any(|c| c["choices"][0]["delta"]["reasoning_content"] == "think"));
+    let call = chunks.iter().find_map(|c| c["choices"][0]["delta"]["tool_calls"][0]["function"]["arguments"].as_str()).unwrap();
+    assert_eq!(call, "{\"ok\": true}", "the arguments as written");
+    let closing = &chunks.last().unwrap()["earendel"];
+    assert_eq!(closing["done_reason"], "stop", "{chunks:?}");
+    assert!(closing["reasoning"].is_object(), "{closing}");
+}
+
+/// A stream that ends with no finish_reason and no [DONE] (the model's server gone mid-answer) ends
+/// with an error and no closing chunk: the job never takes it, or a half tool call, as an answer.
+#[test]
+fn a_job_turn_on_the_direct_wire_that_ends_early_is_an_error() {
+    let w = world(vec![]);
+    for ask in ["fine anticipata", "chiamata tagliata"] {
+        let mut body: Value = serde_json::from_slice(&job_turn(earendel_job::ollama::Wire::Direct).request()).unwrap();
+        body["messages"] = json!([{"role": "user", "content": ask}]);
+        let (status, raw) = request(w.port, "POST", "/v1/chat/completions", Some(body));
+        assert_eq!(status, 200);
+        let data = sse_data(&raw);
+        let chunks: Vec<Value> = data.iter().filter(|d| *d != "[DONE]").map(|d| serde_json::from_str(d).unwrap()).collect();
+        assert!(chunks.iter().all(|c| c.get("earendel").is_none()), "{ask}: no closing chunk: {chunks:?}");
+        let last = chunks.last().unwrap();
+        assert!(last["error"].as_str().is_some_and(|e| e.contains("ended the answer early")), "{ask}: {last}");
+    }
+}
+
+/// While llama-server writes a long tool call it may send nothing; the relay's heartbeat on the direct
+/// wire is an SSE comment, sent only while the slot decodes (the job's dead-engine detection).
+#[test]
+fn a_silent_but_working_engine_sends_comments_on_the_direct_wire() {
+    let _one = SLOTS_SET.lock().unwrap_or_else(|e| e.into_inner());
+    let w = world_with(vec![], |c| c.heartbeat = Duration::from_millis(300));
+    let mut body: Value = serde_json::from_slice(&job_turn(earendel_job::ollama::Wire::Direct).request()).unwrap();
+    body["messages"] = json!([{"role": "user", "content": "chiamata silenziosa"}]);
+    SLOT_GROWS.store(true, std::sync::atomic::Ordering::SeqCst);
+    let (status, raw) = request(w.port, "POST", "/v1/chat/completions", Some(body));
+    assert_eq!(status, 200);
+    let text = String::from_utf8_lossy(&raw).to_string();
+    let beats = text.lines().filter(|l| l.starts_with(':')).count();
+    assert!(beats >= 2, "heartbeats while the slot decodes: {text}");
+    assert!(sse_data(&raw).iter().any(|d| d.contains("write_file")), "{text}");
+}
+
+/// Callers other than a job's tool loop keep llama-server's plain OpenAI path (passthrough).
+#[test]
+fn an_openai_request_without_the_job_mark_still_passes_through() {
+    let w = world(vec![]);
+    let (status, raw) = request(w.port, "POST", "/v1/chat/completions", Some(json!({"model": "qwen3.5:9b", "stream": true, "messages": [{"role": "user", "content": "x"}]})));
+    assert_eq!(status, 200);
+    let chunks: Vec<Value> = sse_data(&raw).iter().filter(|d| *d != "[DONE]").map(|d| serde_json::from_str(d).unwrap()).collect();
+    assert!(chunks.iter().all(|c| c.get("earendel").is_none()), "{chunks:?}");
+    let seen = w.seen.lock().unwrap();
+    let (_, _, sent) = seen.iter().rev().find(|(_, p, _)| p == "/v1/chat/completions").unwrap();
+    assert!(sent.get("chat_template_kwargs").is_none(), "passed through, not translated: {sent}");
+}
+
+/// The whole path: the job's own `chat_turn` against the facade, once on each wire, reads the same reply
+/// and the same counts (the tool loop cannot tell which wire it used).
+#[test]
+fn a_job_turn_reads_the_same_reply_on_both_wires_end_to_end() {
+    use earendel_job::ollama::{chat_turn, Wire};
+    let w = world(vec![]);
+    let run = |wire: Wire| {
+        let mut t = job_turn(wire);
+        t.port = w.port;
+        let (reply, mut metrics) = earendel_job::bridge::block_on(async { chat_turn(&t, &mut earendel_core::ollama_stream::NoSink, std::future::pending()).await }).unwrap();
+        for k in ["total_duration", "firstcontent_ms", "elapsed_ms", "outputbytes", "prompt_eval_duration", "eval_duration"] {
+            metrics.remove(k);
+        }
+        (reply, metrics)
+    };
+    let (ollama, om) = run(Wire::Ollama);
+    let (direct, dm) = run(Wire::Direct);
+    assert_eq!(direct, ollama);
+    assert_eq!(dm, om);
+    assert_eq!(direct["tool_calls"][0]["function"]["arguments"], json!({"ok": true}));
+    assert_eq!(direct["content"], "Hello");
+    assert_eq!(dm["eval_count"], 4);
 }

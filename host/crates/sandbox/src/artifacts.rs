@@ -560,7 +560,7 @@ impl Workspace {
             let all = rows.iter().chain(&others);
             let Some(copy) = all.clone().find(|row| row.path == path && row.sha256 == hash) else { return false };
             if copy.bytes > max_archive as u64 { return false; }
-            let Ok(bytes) = self.root.bytes(path, false, max_archive) else { return false };
+            let Ok(bytes) = self.root.bytes(path, self.named(path).unwrap_or(false), max_archive) else { return false };
             digest(&bytes) == hash && project_copy(&bytes, all.filter(|r| r.path != path), max_archive)
         });
         if let Some((path, _)) = declared.filter(|_| matched) {
@@ -583,9 +583,10 @@ impl Workspace {
         let mut archive = ZipWriter::default();
         let mut remaining = max_archive;
         for row in &rows {
-            let payload =
-                self.root
-                    .bytes(&row.path, row.kind == Kind::Artifact, MAX_ARCHIVE_BYTES)?;
+            // Each file read back by its level's rule ([`Workspace::named`]): at the open level the
+            // listing holds hidden names (`.util.py`) the fenced rule refuses.
+            let internal = row.kind == Kind::Artifact || self.named(&row.path)?;
+            let payload = self.root.bytes(&row.path, internal, MAX_ARCHIVE_BYTES)?;
             if digest(&payload) != row.sha256 {
                 return Err(WorkspaceError::ArtifactChanged.into());
             }

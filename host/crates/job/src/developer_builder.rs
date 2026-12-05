@@ -308,6 +308,21 @@ fn snapshot(ws: &dyn Workspace) -> JR<BTreeMap<String, Value>> {
     Ok(out)
 }
 
+/// The sources of a workspace: path to the SHA-256 of their content, as its listing gives it (a
+/// file is read again only when it changed). Two of them compare like two [`snapshot`]s.
+fn digests(ws: &dyn Workspace) -> JR<BTreeMap<String, Value>> {
+    let mut out = BTreeMap::new();
+    for row in py::list(&ws.list_files()?) {
+        out.insert(py::str_of(py::idx(row, "path")?), py::idx(row, "sha256")?.clone());
+    }
+    Ok(out)
+}
+
+/// The content of `paths` in `ws`.
+fn contents<'p>(ws: &dyn Workspace, paths: impl IntoIterator<Item = &'p String>) -> JR<BTreeMap<String, Value>> {
+    paths.into_iter().map(|path| Ok((path.clone(), ws.read_file(&s(path))?))).collect()
+}
+
 /// The same collaborators on another workspace.
 fn on<'b>(h: &'b Host<'b>, workspace: &'b dyn Workspace) -> Host<'b> {
     Host {
@@ -452,6 +467,7 @@ async fn build_once(job: &Job, h: &Host<'_>, task: String, part: Part, turn: i64
             return Err(error);
         }
     };
+    let copy = result.as_object_mut().and_then(|r| r.remove("copy"));
     agent.close(Ok(&result));
     let check_ok = get(get(&result, "check"), "ok").clone();
     agent.outcome(&part_outcome(&result));
@@ -477,6 +493,9 @@ async fn build_once(job: &Job, h: &Host<'_>, task: String, part: Part, turn: i64
     if retry {
         py::set(&mut row, "retry", json!(true));
     }
+    if let Some(copy) = copy {
+        py::set(&mut row, "copy", copy);
+    }
     job.history_push(row);
     py::set(&mut result, "kind", s("build"));
     py::set(&mut result, "turns", json!(turns));
@@ -492,26 +511,31 @@ async fn build_in_copy(
     agent: &crate::agent_board::Agent,
     copy_root: &Path,
 ) -> JR<(Value, i64)> {
-    let base = snapshot(h.workspace)?;
+    // The copy: the project's files cloned (APFS: instant, no disk used) or, where the workspace
+    // cannot, its sources written one by one. Its sources as they are now are the base the builder's
+    // changes are measured from.
+    let cloned = h.workspace.clone_into(copy_root)?;
+    let written = if cloned.is_none() { Some(snapshot(h.workspace)?) } else { None };
     let copy = match h.workspace.open_fresh(copy_root).await {
         Ok(copy) => copy,
         Err(error) => return Ok((unavailable(&error), 0)),
     };
-    for (path, content) in &base {
+    for (path, content) in written.iter().flatten() {
         copy.write_file(&s(path), content)?;
     }
+    let how = cloned.as_ref().map_or_else(|| s("written"), |c| get(c, "how").clone());
+    let base = digests(copy.as_ref())?;
     let child = on(h, copy.as_ref());
     let mut run = Subagent::new(job, &child, task.to_string(), "build", turn, agent.clone()).with_part(part.clone());
     let report = run.work().await?;
     let turns = run.turns;
     let reported = report.get("ok") == Some(&json!(true));
-    let now = snapshot(copy.as_ref())?;
-    let changes = sorted_changes(part, &base, &now, &snapshot(h.workspace)?);
+    let changes = sorted_changes(part, &base, &digests(copy.as_ref())?, &digests(h.workspace)?);
     // A part the person stopped stays as it was left, and a builder that changed nothing has nothing
     // to hand back.
     let stopped = report.get("reason").and_then(Value::as_str) == Some(crate::agent_board::STOPPED_REASON);
     if !reported && (stopped || changes.is_empty()) {
-        return Ok((report, turns));
+        return Ok((with_copy(report, &how), turns));
     }
     // The part's own check, in the copy, before anything reaches the project: as the subagent ran it
     // when the builder reported (and sent a failure back to it), or now for a report given as text
@@ -526,8 +550,8 @@ async fn build_in_copy(
     };
     // Taken again after the check, which may have waited on a run while another part merged: from
     // here to the writes nothing awaits, so no part's merged file is written over unseen.
-    let now = snapshot(copy.as_ref())?;
-    let changes = sorted_changes(part, &base, &now, &snapshot(h.workspace)?);
+    let changes = sorted_changes(part, &base, &digests(copy.as_ref())?, &digests(h.workspace)?);
+    let now = contents(copy.as_ref(), changes.clean.iter().chain(&changes.conflicts))?;
     let check_ok = checked.get("ok") == Some(&json!(true));
     let check = json!({"call": name, "arguments": arguments, "ok": check_ok, "exit_code": get(&checked, "exit_code")});
     // Merge: a reported part whose check passed, with nothing outside it and only files nobody changed
@@ -543,7 +567,7 @@ async fn build_in_copy(
         let mut out = report;
         py::set(&mut out, "merged", json!(changes.all()));
         py::set(&mut out, "check", check);
-        return Ok((out, turns));
+        return Ok((with_copy(out, &how), turns));
     }
     // Not merged, and not thrown away (revisione 2026-11-29: a helper's half hour of files was deleted
     // one failing test away): what the builder wrote inside its part goes into the project, never
@@ -589,7 +613,14 @@ async fn build_in_copy(
             py::set(&mut out, key, report[key].clone());
         }
     }
-    Ok((out, turns))
+    Ok((with_copy(out, &how), turns))
+}
+
+/// The result with how the builder's copy was made (`copy`: cloned, copied or written), which
+/// [`build_once`] moves to the job's history row.
+fn with_copy(mut result: Value, how: &Value) -> Value {
+    py::set(&mut result, "copy", how.clone());
+    result
 }
 
 /// The Agenti panel's line for a part: merged, or why not and whether its files were left in the

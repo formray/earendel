@@ -576,15 +576,20 @@ fn an_iteration_edits_the_existing_file_instead_of_rewriting_it() {
 
 /// Audit 2026-11-29: a turn ran at most four tool calls, reads included, so a turn that read six files
 /// got two «not_executed» and cost another slow model turn. Reads (read_file, list_files, search_files,
-/// read_skill, command_status, …) do not count against the four actions; up to 16 reads run per turn.
+/// read_skill, command_status, …) do not count against the actions; up to 16 reads run per turn.
+/// 0.5.0 thin harness: four actions was a bound for weaker models; each call beyond it cost a whole
+/// model turn to send again. A turn now runs up to 12 actions (EARENDEL_MAX_CALLS_PER_TURN=4 restores).
 #[test]
 fn reads_do_not_count_against_the_actions_of_a_turn() {
+    assert_eq!(crate::developer_tools::max_calls_per_turn(None), 12);
+    assert_eq!(crate::developer_tools::max_calls_per_turn(Some("4")), 4);
+    assert_eq!(crate::developer_tools::max_calls_per_turn(Some("x")), 12);
     let files: Vec<(String, String)> = (1..=7).map(|i| (format!("m{i}.py"), format!("X{i} = {i}\n"))).collect();
     let refs: Vec<(&str, &str)> = files.iter().map(|(p, c)| (p.as_str(), c.as_str())).collect();
     let ws = MemWs::with(&refs);
     let cancel = Flag::default();
     let mut calls: Vec<Value> = (1..=7).map(|i| call("read_file", json!({"path": format!("m{i}.py")}))).collect();
-    calls.extend((1..=5).map(|i| call("write_file", json!({"path": format!("n{i}.py"), "content": format!("Y = {i}\n")}))));
+    calls.extend((1..=13).map(|i| call("write_file", json!({"path": format!("n{i}.py"), "content": format!("Y = {i}\n")}))));
     let chat = Script::new(vec![turn(calls), turn(vec![])]);
     let h = host(&ws, &cancel, Some(&chat), None, None);
     let job = tool_job(contract("python"));
@@ -593,14 +598,14 @@ fn reads_do_not_count_against_the_actions_of_a_turn() {
     let _ = block(job.run_tool_loop(&h));
     let seen = chat.seen.lock().unwrap();
     let results = tool_results(&seen[1]);
-    assert_eq!(results.len(), 12);
+    assert_eq!(results.len(), 20);
     assert!(results[..7].iter().all(|r| r["ok"] == json!(true)), "all seven reads ran: {results:?}");
-    assert!(results[7..11].iter().all(|r| r["ok"] == json!(true)), "four actions ran: {results:?}");
-    assert_eq!(results[11]["reason"], json!("not_executed"), "the fifth action waits: {}", results[11]);
-    let detail = py::str_of(&results[11]["detail"]);
-    assert!(detail.contains("4") && detail.contains("16"), "{detail}");
+    assert!(results[7..19].iter().all(|r| r["ok"] == json!(true)), "twelve actions ran: {results:?}");
+    assert_eq!(results[19]["reason"], json!("not_executed"), "the thirteenth action waits: {}", results[19]);
+    let detail = py::str_of(&results[19]["detail"]);
+    assert!(detail.contains("12") && detail.contains("16"), "{detail}");
     let instruction = crate::developer_tools::TOOL_INSTRUCTION;
-    assert!(instruction.contains("at most 4 tool calls that change or run something") && instruction.contains("16 reads"), "the opening says the same");
+    assert!(instruction.contains("at most 12 tool calls that change or run something") && instruction.contains("16 reads"), "the opening says the same");
 }
 
 /// A chat whose first turn names a write_file of `path` before its content, as the embedded engine's
@@ -973,6 +978,38 @@ fn two_edits_that_miss_the_file_open_the_whole_rewrite() {
     assert!(ws.files.lock().unwrap()["game.js"].contains("const line5 = 55;"));
 }
 
+/// 0.5.0 thin harness: an `old` that differs from the file only in whitespace (trailing spaces, one
+/// indentation level less) or typographic quotes is placed, once, and the answer says where and by
+/// which rule; the file keeps its indentation. A miss always shows the current text with line
+/// numbers, also when nothing in the file looks like `old`.
+#[test]
+fn an_edit_off_by_whitespace_lands_and_a_miss_shows_the_current_lines() {
+    let source = "class Cart:\n    def total(self):  \n        s = 0\n        for p in self.items:\n            s += p\n        return s\n";
+    let ws = MemWs::with(&[("cart.py", source)]);
+    let cancel = Flag::default();
+    let h = host(&ws, &cancel, None, None, None);
+    let job = tool_job(contract("python"));
+    block(job.init(&h, Value::Null)).unwrap();
+    job.init_tool_loop(12);
+    let call = |name: &str, arguments: Value, turn: i64| {
+        let arguments = job.tool_arguments(name, &arguments).unwrap();
+        block(job.call_tool(&h, name, &arguments, turn)).unwrap().0.unwrap()
+    };
+    let edited = call("apply_edit", json!({"path": "cart.py",
+        "old": "def total(self):\n    s = 0\n    for p in self.items:\n        s += p",
+        "new": "def total(self):\n    s = 0\n    for p in self.items:\n        s += p.price"}), 1);
+    assert_eq!(edited["ok"], json!(true), "{edited}");
+    assert_eq!(edited["matched"], json!("indentation"), "{edited}");
+    assert_eq!(edited["line"], json!(2), "{edited}");
+    assert_eq!(ws.files.lock().unwrap()["cart.py"].as_str(),
+        "class Cart:\n    def total(self):\n        s = 0\n        for p in self.items:\n            s += p.price\n        return s\n");
+
+    let missed = call("apply_edit", json!({"path": "cart.py", "old": "def checkout(self, card):", "new": "def pay(self):"}), 2);
+    assert_eq!(missed["ok"], json!(false), "{missed}");
+    let current = missed["current"].as_str().unwrap_or_default();
+    assert!(current.contains("    1| class Cart:") && current.contains("    6|         return s"), "the file as it is now: {missed}");
+}
+
 /// collaudo b3c3e7b4 i2: the job ran `python3 -m pip install --target build/venv pandas matplotlib`,
 /// which leaves no Python in build/venv; the delivery then told the person `python3 main.py`, and
 /// their python3 has no pandas. Libraries are installed with install_package, which prepares the
@@ -1277,7 +1314,15 @@ fn an_open_technology_project_preserves_the_sources_of_an_existing_project() {
     job.init_tool_loop(4);
     job.note_start_files(&h).unwrap();
     ws.write_file(&s("dashboard.mjs"), &s("export const active=true")).unwrap();
+    // The project's suite passed when the job started (`existing_tests`): it is held at finish. The
+    // unchanged service.py is not compiled again: its syntax is its text (S5 live 2026-12-04).
+    job.with_state(|st| st.tl.existing_tests = Some((vec!["tests/test_service.py".into()], 1.0)));
     let checks = job.mandatory_checks(&h).unwrap();
     let profiles: Vec<_> = checks.iter().map(|c| c["profile"].as_str().unwrap()).collect();
-    assert_eq!(profiles, ["python_check", "python_test", "node_check"]);
+    assert_eq!(profiles, ["python_test", "node_check"]);
+    // A suite that did not pass at the start is not this job's to fix: only the new source is checked.
+    job.with_state(|st| st.tl.existing_tests = None);
+    let checks = job.mandatory_checks(&h).unwrap();
+    let profiles: Vec<_> = checks.iter().map(|c| c["profile"].as_str().unwrap()).collect();
+    assert_eq!(profiles, ["node_check"]);
 }

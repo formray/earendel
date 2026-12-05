@@ -9,8 +9,8 @@ enum InterfaceFont: String, CaseIterable {
 
     var title: String {
         switch self {
-        case .system: return "Sistema (SF Pro)"
-        case .rounded: return "Arrotondato (SF Pro Rounded)"
+        case .system: return L("Sistema (SF Pro)")
+        case .rounded: return L("Arrotondato (SF Pro Rounded)")
         case .serif: return "Serif (New York)"
         case .avenir: return "Avenir Next"
         case .charter: return "Charter"

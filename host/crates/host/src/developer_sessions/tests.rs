@@ -317,7 +317,51 @@ fn projects_arc_made_are_listed_next_to_imported_ones() {
     assert_eq!(arc["kind"], "rust");
     let imported = projects.iter().find(|p| p["project_id"] == f.project_id).unwrap();
     assert_eq!(imported["kind"], "web");
+    // Where each comes from (0.4.0, coordinator 2026-12-04): the window turns static analysis off on
+    // a project Arc made, which has no owner receipt to analyse.
+    let empty = projects.iter().find(|p| p["project_id"] == json!("progetto-ba9876543210")).unwrap();
+    assert_eq!((&imported["imported"], &arc["imported"], &empty["imported"]), (&json!(true), &json!(false), &json!(false)));
     assert!(f.controller.list_projects(&s("another")).unwrap()["projects"].as_array().unwrap().is_empty());
+}
+
+/// 0.4.0 (coordinator, 2026-12-04): Preview, Import data and Inspect data are on for every selected
+/// project, but a project Arc made has no `.earendel/import.json` and each answered
+/// `project_not_found`. They work on it as on an imported one; a made-up id is still not found.
+#[test]
+fn preview_and_data_work_on_a_project_arc_made() {
+    let f = fixture();
+    let user = s("account");
+    let owner = f.controller.owner(&user).unwrap();
+    let made = owner.join("progetto-0123456789ab");
+    std::fs::create_dir_all(&made).unwrap();
+    std::fs::write(made.join("index.html"), "<title>Arc page</title>").unwrap();
+    let id = s("progetto-0123456789ab");
+    let resources = Recorder::default();
+    let preview = f.controller.start_preview(&resources, &user, &s(WINDOW), &id);
+    assert!(preview.is_ok(), "preview: {:?}", preview.err().map(|e| e.message));
+    assert_eq!(f.controller.migration_binding(&user, &id).unwrap(), None, "inspect before any data");
+    let imported = f
+        .controller
+        .import_selected_data(&resources, &user, &s(WINDOW), &id, &s(&f.database.to_string_lossy()), &Value::Bool(true))
+        .unwrap();
+    assert!(imported["selected_data"].is_object(), "{imported}");
+    assert!(f.controller.inspect_selected_data(&user, &id).unwrap()["selected_data"].is_object());
+    // Rollback reaches the copied data and answers as on the imported project in the same state
+    // (a copy no migration changed has nothing to go back to).
+    selected(&f, &resources, &f.database).unwrap();
+    let arc = f.controller.rollback_selected_data(&resources, &user, &s(WINDOW), &id).unwrap_err().message;
+    let imported = f.controller.rollback_selected_data(&resources, &user, &s(WINDOW), &f.project_id).unwrap_err().message;
+    assert_eq!((arc.as_str(), imported.as_str()), ("previous_unavailable", "previous_unavailable"));
+    let missing = s("progetto-ffffffffffff");
+    for result in [
+        f.controller.start_preview(&resources, &user, &s(WINDOW), &missing).map(|_| ()),
+        f.controller.migration_binding(&user, &missing).map(|_| ()),
+        f.controller.rollback_selected_data(&resources, &user, &s(WINDOW), &missing).map(|_| ()),
+    ] {
+        assert!(result.unwrap_err().message == "project_not_found");
+    }
+    // Another account never reaches this folder.
+    assert!(f.controller.migration_binding(&s("another"), &id).unwrap_err().message == "project_not_found");
 }
 
 #[test]

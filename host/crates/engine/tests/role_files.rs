@@ -92,8 +92,8 @@ fn what_is_not_gguf_or_too_big_is_refused() {
     model(&real.gguf, 262_144);
     gguf(real.mmproj.as_ref().unwrap(), &[("general.architecture", json!("llama"))], 0);
     assert!(role_files::check(&real, "q8_0", 1, 262_144).unwrap_err().contains("proiettore"), "a projector must be one");
-    // 64 GiB: 45,0 GB for the models (34.5 % reserve); Heavy beside Light (Gemma 4 E4B at 32K, 6.0) has about 39.0.
-    assert!(role_files::fits(Role::Heavy, 38.9, 64 << 30) && !role_files::fits(Role::Heavy, 39.1, 64 << 30));
+    // 64 GiB: 46.4 GB for the models (32.5 % reserve); Heavy beside Light (Gemma 4 E4B at 32K, 6.0) has about 40.4.
+    assert!(role_files::fits(Role::Heavy, 40.3, 64 << 30) && !role_files::fits(Role::Heavy, 40.5, 64 << 30));
     assert!(role_files::fits(Role::Light, 40.0, 64 << 30), "Light has the whole budget");
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -365,8 +365,103 @@ fn each_catalog_model_runs_only_with_the_companions_it_has() {
             assert_eq!(e.source(), "qwen3.6:35b-a3b-mtp-q8_0", "{who}");
         }
     }
-    for (name, role) in [("qwen3.8:27b", Role::Medium), ("qwen3.6:35b-coding", Role::Heavy)] {
-        let e = catalog.entries.iter().find(|e| e.name == name && e.role == role).unwrap();
-        assert!(!e.mtp && e.draft.is_none() && !e.needs_projector, "{name}");
+    // Medium Inkling 2 Mini has no MTP head; Heavy Qwen4 35B-A3B has one in its own file (2026-12-05).
+    let level = |name: &str, role: Role| catalog.entries.iter().find(|e| e.name == name && e.role == role).unwrap();
+    let medium = level("qwen3.8:27b", Role::Medium);
+    assert!(!medium.mtp && medium.draft.is_none() && !medium.needs_projector, "Medium");
+    let heavy = level("qwen3.6:35b-coding", Role::Heavy);
+    assert!(heavy.draft.as_ref().is_some_and(|d| d.file.starts_with("mtp-")) && !heavy.needs_projector, "Heavy");
+}
+
+/// 2026-12-04: «Usa per» on the first part of a split GGUF (`m-00001-of-00003.gguf`, `split.count = 3`;
+/// ggml-org's Qwen4-35B-A3B Q8_0 is 10.9 MB + 42.6 GB + 6.4 GB) counts every part, or its memory would be
+/// taken for the first part's few megabytes; a missing part is refused by name before anything loads.
+#[test]
+fn a_split_gguf_is_checked_with_all_its_parts() {
+    let dir = scratch("split");
+    let file = RoleFile { gguf: dir.join("m-00001-of-00003.gguf"), mmproj: None, mtp: false, draft: None };
+    gguf(&file.gguf, &[("general.architecture", json!("llama")), ("llama.context_length", json!(131_072)), ("llama.block_count", json!(32)),
+                       ("llama.attention.head_count_kv", json!(8)), ("llama.attention.key_length", json!(128)),
+                       ("split.no", json!(0)), ("split.count", json!(3))], 64);
+    std::fs::write(dir.join("m-00002-of-00003.gguf"), vec![0u8; 5000]).unwrap();
+    let err = role_files::check(&file, "q8_0", 1, 262_144).unwrap_err();
+    assert!(err.contains("m-00003-of-00003.gguf"), "{err}");
+    std::fs::write(dir.join("m-00003-of-00003.gguf"), vec![0u8; 7000]).unwrap();
+    let checked = role_files::check(&file, "q8_0", 1, 262_144).unwrap();
+    assert_eq!(checked.bytes, std::fs::metadata(&file.gguf).unwrap().len() + 5000 + 7000);
+    let resolved = {
+        let mut catalog = Catalog::pinned();
+        let heavy = catalog.entries.iter_mut().find(|e| e.role == Role::Heavy).unwrap();
+        role_files::apply(heavy, &file, &checked);
+        Store::new(dir.join("own"), None).resolve(heavy).unwrap()
+    };
+    assert_eq!((resolved.model, resolved.size), (file.gguf.clone(), checked.bytes), "llama.cpp gets the first part; the size is all of them");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A GGUF v3 with these metadata and tensors of these byte sizes (one F32 dimension each), laid out
+/// one after another in a data section aligned at 32, as llama.cpp's writer does.
+fn gguf_sized(path: &Path, meta: &[(&str, Value)], tensors: &[(&str, u64)]) {
+    gguf(path, meta, 0);
+    let encoded = std::fs::read(path).unwrap();
+    let mut out = b"GGUF".to_vec();
+    out.extend(3u32.to_le_bytes());
+    out.extend((tensors.len() as u64).to_le_bytes());
+    out.extend(&encoded[16..]);
+    let mut offset = 0u64;
+    for (name, size) in tensors {
+        out.extend((name.len() as u64).to_le_bytes());
+        out.extend(name.as_bytes());
+        out.extend(1u32.to_le_bytes());
+        out.extend((size / 4).to_le_bytes());
+        out.extend(0u32.to_le_bytes());
+        out.extend(offset.to_le_bytes());
+        offset += size;
     }
+    while out.len() % 32 != 0 {
+        out.push(0);
+    }
+    out.extend(vec![0u8; offset as usize]);
+    std::fs::write(path, out).unwrap();
+}
+
+/// 2026-12-05: llama.cpp keeps a per-layer embedding table (`per_layer_token_embd`, Qwen4's and Gemma 4's PLE)
+/// on the host, mapped from the file and read row by row: Qwen4-35B-A3B Q8_0's dry measure at 256K puts
+/// 36.9 GB of weights on the GPU and 12.1 GB on the host, and the loaded model held 41.8 GB. The estimate
+/// without llama-server counted the whole file (55.7 GB, refused on 64 GB). It now leaves the table out;
+/// a model without one is estimated exactly as before.
+#[test]
+fn a_per_layer_embedding_table_is_not_counted_as_resident() {
+    let dir = scratch("ple");
+    let meta = [("general.architecture", json!("llama")), ("llama.context_length", json!(131_072)), ("llama.block_count", json!(32)),
+                ("llama.attention.head_count_kv", json!(8)), ("llama.attention.key_length", json!(128))];
+    let kv = 32.0 * 8.0 * 256.0 * 131_072.0 * 34.0 / 32.0 / 1e9;
+
+    let plain = RoleFile { gguf: dir.join("plain.gguf"), mmproj: None, mtp: false, draft: None };
+    gguf_sized(&plain.gguf, &meta, &[("token_embd.weight", 4096), ("blk.0.attn_q.weight", 8192), ("output.weight", 2048)]);
+    let c = role_files::check(&plain, "q8_0", 1, 262_144).unwrap();
+    assert!((c.gb - (c.bytes as f64 / 1e9 + kv + role_files::BUFFERS_GB)).abs() < 1e-9, "no table: the whole file, as before: {c:?}");
+
+    let ple = RoleFile { gguf: dir.join("ple.gguf"), mmproj: None, mtp: false, draft: None };
+    gguf_sized(&ple.gguf, &meta, &[("token_embd.weight", 4096), ("per_layer_token_embd.weight", 65_536), ("blk.0.attn_q.weight", 8192)]);
+    let c = role_files::check(&ple, "q8_0", 1, 262_144).unwrap();
+    assert_eq!(c.bytes, std::fs::metadata(&ple.gguf).unwrap().len(), "the disk size stays the file's");
+    assert!((c.gb - ((c.bytes - 65_536) as f64 / 1e9 + kv + role_files::BUFFERS_GB)).abs() < 1e-9, "the table stays on the host: {c:?}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The table may sit in any part of a split GGUF (ggml-org's Qwen4 Q8_0 has three).
+#[test]
+fn a_per_layer_embedding_table_in_a_later_part_is_left_out_too() {
+    let dir = scratch("ple-split");
+    let split = |no: u64| vec![("general.architecture", json!("llama")), ("llama.context_length", json!(131_072)), ("llama.block_count", json!(32)),
+                               ("llama.attention.head_count_kv", json!(8)), ("llama.attention.key_length", json!(128)),
+                               ("split.no", json!(no)), ("split.count", json!(2))];
+    let file = RoleFile { gguf: dir.join("m-00001-of-00002.gguf"), mmproj: None, mtp: false, draft: None };
+    gguf_sized(&file.gguf, &split(0), &[("token_embd.weight", 4096)]);
+    gguf_sized(&dir.join("m-00002-of-00002.gguf"), &split(1), &[("blk.0.attn_q.weight", 8192), ("per_layer_token_embd.weight", 32_768)]);
+    let c = role_files::check(&file, "q8_0", 1, 262_144).unwrap();
+    let kv = 32.0 * 8.0 * 256.0 * 131_072.0 * 34.0 / 32.0 / 1e9;
+    assert!((c.gb - ((c.bytes - 32_768) as f64 / 1e9 + kv + role_files::BUFFERS_GB)).abs() < 1e-9, "{c:?}");
+    let _ = std::fs::remove_dir_all(&dir);
 }

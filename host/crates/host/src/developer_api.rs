@@ -17,6 +17,7 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use earendel_sandbox::exec::{CallbackError, Event, Outcome, Request};
+use earendel_sandbox::ffi::INHERITED_BASE;
 use earendel_sandbox::leases::LoopbackLease;
 use earendel_sandbox::policy::{quote, Options, PyPath};
 use earendel_sandbox::sessions::{probe_unlocked, SourceIdentity};
@@ -441,12 +442,15 @@ impl OwnedApi {
         Err(ApiError::Api(static_reason(&reason)))
     }
 
-    /// `GET /_earendel/ready/<nonce>` must answer 200 with exactly the nonce.
+    /// `GET /_earendel/ready/<nonce>` must answer 200 with exactly the nonce. The probe may take what
+    /// is left of the startup limit: a server that wrote `READY` is listening, and on a loaded Mac a
+    /// sandboxed Node can take more than a second to answer (the Python port capped it at 1 s, so a
+    /// healthy server failed to start).
     fn check_readiness(&self, deadline: Instant) -> Result<(), ApiError> {
         let lease = guard(&self.run.lease).clone().ok_or(ApiError::Api("api_startup_failed"))?;
         let (host, port) = lease.endpoint();
         let remaining = deadline.saturating_duration_since(Instant::now()).as_secs_f64();
-        let timeout = Duration::from_secs_f64(remaining.clamp(0.01, 1.0));
+        let timeout = Duration::from_secs_f64(remaining.max(0.01));
         let nonce = guard(&self.run.nonce).clone();
         let failed = ApiError::Api("api_startup_failed");
         let socket = client::connect(&host, port, timeout).map_err(|_| failed.clone())?;
@@ -590,9 +594,10 @@ fn serve(workspace: &SharedWorkspace, run: &Arc<Run>, limits: Limits) -> Result<
             "-e".into(),
             RUNNER.into(),
             "--".into(),
-            listener_fd.to_string(),
+            // The child has the passed descriptors as 3 and 4 (`inherited_fds` order).
+            INHERITED_BASE.to_string(),
             root.join("server.mjs").as_string(),
-            writer_fd.to_string(),
+            (INHERITED_BASE + 1).to_string(),
             nonce.clone(),
         ];
         let mut request = Request::new(argv, policy.clone(), &private, limits.lifetime);

@@ -6,8 +6,9 @@ use std::cmp::Reverse;
 
 /// The native browser is the first capability omitted by an imperfect route.
 /// This allowlist only affects the gateway. Native tools retain their own paths.
-pub(super) fn gateway_allows(h: &Host<'_>, name: &str) -> bool {
-    name == "check_web" && h.workspace.has("check_web")
+/// With the small toolset, use_tool also runs the tools it leaves out of the offer.
+pub(super) fn gateway_allows(job: &Job, h: &Host<'_>, name: &str) -> bool {
+    (name == "check_web" && h.workspace.has("check_web")) || (job.a().small_toolset && job.a().shell && crate::developer_tools::SMALL_TOOLSET_DEFERRED.contains(&name))
 }
 
 pub(super) fn find(job: &Job, h: &Host<'_>, query: &str) -> Value {
@@ -26,9 +27,11 @@ pub(super) fn find(job: &Job, h: &Host<'_>, query: &str) -> Value {
         names.push(s(name));
         if score > 0 {
             let mut item = spec.clone();
-            if gateway_allows(h, name) && !job.web_job(h) {
+            if gateway_allows(job, h, name) && !(name == "check_web" && job.web_job(h)) {
                 item["via"] = s("use_tool");
-                item["usage"] = s("Supply the project-relative path of an HTML file that exists.");
+                if name == "check_web" {
+                    item["usage"] = s("Supply the project-relative path of an HTML file that exists.");
+                }
             }
             ranked.push((Reverse(score), extra, item));
         }

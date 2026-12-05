@@ -34,7 +34,7 @@ bundled	Three.js	r128	MIT	scripts/licenses	7dddf7c5b8fd10ee654db8857d75d104b5557
 bundled	Twemoji graphics	v17.0.2 and v15.1.0 (content matches)	CC-BY-4.0	https://raw.githubusercontent.com/jdecked/twemoji/v17.0.2/LICENSE-GRAPHICS	8ae9438818c26e4873b91d8c6ad620526c011e27e125677f13031eda903f007c.txt	-
 bundled	Vazirmatn	33.003	OFL-1.1	https://raw.githubusercontent.com/rastikerdar/vazirmatn/v33.003/OFL.txt	17e355067c8284f47743a1ee3b1ef7ff684ff0601eda357f9353b10b3016ab31.txt	-
 bundled	espeak-ng	1.52.0	GPL-3.0-or-later	scripts/bundle-voice.sh	8ceb4b9ee5adedde47b31e975c1d90c73ad27b6b165a1dcd80c7c545eb65b903.txt	licenses/espeak-ng-GPL-3.0.txt
-bundled	llama.cpp	b12649	MIT	scripts/bundle-llama-cpp.sh	94f29bbed6a22c35b992c5c6ebf0e7c92f13b836b90f36f461c9cf2f0f1d010d.txt	licenses/llama.cpp-MIT.txt
+bundled	llama.cpp	b12977	MIT	scripts/bundle-llama-cpp.sh	94f29bbed6a22c35b992c5c6ebf0e7c92f13b836b90f36f461c9cf2f0f1d010d.txt	licenses/llama.cpp-MIT.txt
 bundled	sherpa-onnx	v1.13.8	Apache-2.0	scripts/bundle-voice.sh	cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30.txt	licenses/sherpa-onnx-Apache-2.0.txt
 bundled	whisper.cpp	v1.9.5	MIT	scripts/bundle-voice.sh	94f29bbed6a22c35b992c5c6ebf0e7c92f13b836b90f36f461c9cf2f0f1d010d.txt	licenses/whisper.cpp-MIT.txt
 bundled	zlib-ng source dependency	2.2.4	Zlib	https://raw.githubusercontent.com/python/cpython-source-deps/zlib-ng-2.2.4/LICENSE.md	6c9f0d975b41afaa34d22f55bb8986ce69e5cb7ad327cb2b28820cd425edf5ee.txt	-

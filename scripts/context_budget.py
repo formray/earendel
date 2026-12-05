@@ -292,6 +292,18 @@ def fits_whole(content, model=None, count=1):
     return len(content) <= share and estimate_text(content) <= share
 
 
+# Room left for the conversation and the question when an attached text takes the rest of the prompt.
+CONVERSATION_ROOM = 32_768
+
+
+def fits_prompt(content, model=None, count=1):
+    """Whether the text fits the whole prompt less CONVERSATION_ROOM, its share of it with several files.
+    Gate 0.5.0 (2026-12-05, A7): beside Qwen4 at 256K the documents model indexes on the CPU, minutes
+    for a long text, so a text the long context holds goes whole rather than waiting for its index."""
+    room = prompt_budget(model) // count - CONVERSATION_ROOM
+    return room > 0 and len(content) <= room and estimate_text(content) <= room
+
+
 async def choose_file_context(body, lookup=None, question=None, tables=None, user=None, deferred_sizes=None, readers=None):
     """Each attached file as the answer should read it: {'reading': still being indexed, answered from
     its first pages; 'partial': a question about the whole document answered from its pieces}. The
@@ -376,7 +388,8 @@ async def choose_file_context(body, lookup=None, question=None, tables=None, use
             # Open WebUI stores the text before it indexes it (live final27y: 47 s to 14 minutes for
             # a 118.5 KB text), and a text that fits needs no index: whole whatever the status.
             fits = content is not None and fits_whole(content, model, count)
-            if content is None or (fits and (len(content) <= WHOLE_FILE_CHARS or whole or record.get("status") == "failed")):
+            if content is None or fits_prompt(content, model, count) \
+                    or (fits and (len(content) <= WHOLE_FILE_CHARS or whole or record.get("status") == "failed")):
                 item["context"] = "full"
                 if deferred_sizes is not None and content is not None:
                     deferred_sizes[file_id] = estimate_text(content)

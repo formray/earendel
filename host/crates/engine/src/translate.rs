@@ -14,6 +14,7 @@
 //! (Ollama emits a call only when it is complete); the last frame is `done: true` with Ollama's
 //! counts and durations (nanoseconds) from llama-server's `timings` and `usage`.
 
+use earendel_core::openai_stream::CallDeltas;
 use earendel_core::thinking::{self, Applied, Control};
 use serde_json::{json, Map, Value};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
@@ -57,16 +58,6 @@ pub fn rfc3339(secs: i64, nanos: u32) -> String {
     let m = if mp < 10 { mp + 3 } else { mp - 9 };
     let y = if m <= 2 { y + 1 } else { y };
     format!("{y:04}-{m:02}-{d:02}T{:02}:{:02}:{:02}.{nanos:09}Z", rem / 3600, rem % 3600 / 60, rem % 60)
-}
-
-fn mime_of(b64: &str) -> &'static str {
-    match b64.get(..4) {
-        Some("iVBO") => "image/png",
-        Some("/9j/") => "image/jpeg",
-        Some("R0lG") => "image/gif",
-        Some("UklG") => "image/webp",
-        _ => "image/png",
-    }
 }
 
 fn text_of(v: &Value) -> String {
@@ -214,62 +205,48 @@ fn common(out: &mut Map<String, Value>, body: &Value, defaults: &Map<String, Val
     Ok(applied)
 }
 
-/// One Ollama chat message as an OpenAI one. `pending` holds the ids of the last assistant's
-/// tool calls not answered yet.
-fn message(m: &Value, index: usize, pending: &mut Vec<String>) -> Result<Value, String> {
-    let role = m["role"].as_str().ok_or_else(|| format!("message {index} has no role"))?;
-    let content = text_of(&m["content"]);
-    let mut out = Map::new();
-    out.insert("role".into(), json!(role));
-    match m["images"].as_array() {
-        Some(images) if !images.is_empty() => {
-            let mut parts = vec![json!({"type": "text", "text": content})];
-            for img in images {
-                let b64 = img.as_str().ok_or("images must be base64 strings")?;
-                let url = if b64.starts_with("data:") { b64.to_string() } else { format!("data:{};base64,{b64}", mime_of(b64)) };
-                parts.push(json!({"type": "image_url", "image_url": {"url": url}}));
-            }
-            out.insert("content".into(), Value::Array(parts));
-        }
-        _ => {
-            out.insert("content".into(), json!(content));
+/// The mark [`envelope_of_openai`] leaves on a direct-wire request: the facade answers it with
+/// llama-server's own chunks ([`SseRelay`]) instead of Ollama's frames.
+pub const DIRECT_WIRE: &str = "earendel_wire";
+
+/// A job's direct-wire request (`/v1/chat/completions`: OpenAI's chat body, the job's marks and controls
+/// beside it) as the envelope the facade's admission reads, which [`chat_request_with`] turns into
+/// llama-server's request: the same one the Ollama wire's body gives. Messages and tools stay as they
+/// are (already OpenAI's); the bound, the sampling, the window and the schema go where Ollama keeps
+/// them (`options`, `format`).
+pub fn envelope_of_openai(body: &Value) -> Result<Value, String> {
+    let Value::Object(input) = body else { return Err("the request must be a JSON object".into()) };
+    let mut out = input.clone();
+    let mut options = match out.remove("options") {
+        Some(Value::Object(o)) => o,
+        None | Some(Value::Null) => Map::new(),
+        Some(_) => return Err("options must be an object".into()),
+    };
+    if let Some(ctx) = out.remove("num_ctx") {
+        options.insert("num_ctx".into(), ctx);
+    }
+    let bound = ["max_tokens", "max_completion_tokens"].iter().filter_map(|k| out.remove(*k)).find(|v| !v.is_null());
+    if let Some(n) = bound {
+        options.insert("num_predict".into(), n);
+    }
+    for key in SAMPLING {
+        if let Some(v) = out.remove(key) {
+            options.insert(key.into(), v);
         }
     }
-    if role == "assistant" {
-        if let Some(t) = m["thinking"].as_str().filter(|t| !t.is_empty()) {
-            out.insert("reasoning_content".into(), json!(t));
+    match out.remove("response_format") {
+        None | Some(Value::Null) => {}
+        Some(f) if f["type"] == "json_object" => {
+            out.insert("format".into(), json!("json"));
         }
-        if let Some(calls) = m["tool_calls"].as_array().filter(|c| !c.is_empty()) {
-            pending.clear();
-            let mut converted = vec![];
-            for (i, c) in calls.iter().enumerate() {
-                let f = &c["function"];
-                let id = c["id"].as_str().map(str::to_string).unwrap_or_else(|| format!("call_{index}_{i}"));
-                let args = match &f["arguments"] {
-                    Value::String(s) => s.clone(),
-                    Value::Null => "{}".into(),
-                    v => v.to_string(),
-                };
-                pending.push(id.clone());
-                converted.push(json!({"id": id, "type": "function", "function": {"name": f["name"], "arguments": args}}));
-            }
-            out.insert("tool_calls".into(), Value::Array(converted));
+        Some(f) if f["type"] == "json_schema" && f["json_schema"]["schema"].is_object() => {
+            out.insert("format".into(), f["json_schema"]["schema"].clone());
         }
+        Some(f) if f["type"] == "text" => {}
+        Some(f) => return Err(format!("invalid response_format: {f}")),
     }
-    if role == "tool" {
-        let id = match m["tool_call_id"].as_str() {
-            Some(id) => {
-                pending.retain(|p| p != id);
-                id.to_string()
-            }
-            None if !pending.is_empty() => pending.remove(0),
-            None => format!("call_{index}"),
-        };
-        out.insert("tool_call_id".into(), json!(id));
-        if let Some(name) = m["tool_name"].as_str().or_else(|| m["name"].as_str()) {
-            out.insert("name".into(), json!(name));
-        }
-    }
+    out.insert("options".into(), Value::Object(options));
+    out.insert(DIRECT_WIRE.into(), json!("direct"));
     Ok(Value::Object(out))
 }
 
@@ -293,8 +270,7 @@ pub fn chat_request_with(body: &Value, defaults: &Map<String, Value>, router_mod
             out.insert("thinking_budget_tokens".into(), json!(tokens));
         }
     }
-    let mut pending = vec![];
-    let mut converted = messages.iter().enumerate().map(|(i, m)| message(m, i, &mut pending)).collect::<Result<Vec<_>, _>>()?;
+    let mut converted = earendel_core::openai_stream::openai_messages(messages)?;
     // Inkling's b12649 schema grammar permits any number of thinking blocks before the
     // structured answer. Continuing in its content channel puts the grammar directly at the
     // JSON value. The empty prefix leaves the entire JSON object in the response.
@@ -363,31 +339,6 @@ pub fn embed_response(up: &Value, model: &str, legacy: bool) -> Value {
 pub enum Mode {
     Chat,
     Generate,
-}
-
-#[derive(Default, Debug)]
-struct Call {
-    id: Option<String>,
-    name: String,
-    arguments: String,
-    /// Named to the caller already ([`Stream::push`]'s `earendel_call` frame).
-    announced: bool,
-}
-
-/// The `"path"` of a tool call's arguments while they are still coming: the JSON string's value once
-/// it is complete, else None.
-fn path_so_far(arguments: &str) -> Option<String> {
-    let at = arguments.find("\"path\"")? + 6;
-    let rest = arguments[at..].trim_start().strip_prefix(':')?.trim_start().strip_prefix('"')?;
-    let mut escaped = false;
-    for (i, c) in rest.char_indices() {
-        match c {
-            '\\' if !escaped => escaped = true,
-            '"' if !escaped => return serde_json::from_str::<String>(&format!("\"{}\"", &rest[..i])).ok(),
-            _ => escaped = false,
-        }
-    }
-    None
 }
 
 /// An OpenAI-style stream (`/v1/chat/completions` or `/v1/completions`) gathered into the whole answer
@@ -516,7 +467,7 @@ pub struct Stream {
     started: Instant,
     content: String,
     thinking: String,
-    calls: Vec<Call>,
+    calls: Vec<CallDeltas>,
     finish: Option<String>,
     prompt_n: Option<i64>,
     /// Prompt tokens llama-server reused from the slot's cache (`timings.cache_n`).
@@ -559,6 +510,11 @@ impl Stream {
     pub fn with_call_progress(mut self, on: bool) -> Stream {
         self.call_progress = on;
         self
+    }
+
+    /// The model the frames name.
+    pub fn model(&self) -> &str {
+        &self.model
     }
 
     /// The level the request runs at, for the done frame (thinking::Applied::record).
@@ -612,20 +568,7 @@ impl Stream {
     }
 
     fn calls_value(&self) -> Value {
-        Value::Array(
-            self.calls
-                .iter()
-                .enumerate()
-                .map(|(i, c)| {
-                    let args = serde_json::from_str::<Value>(&c.arguments).unwrap_or_else(|_| json!(c.arguments));
-                    let mut call = json!({"function": {"index": i, "name": c.name, "arguments": args}});
-                    if let Some(id) = &c.id {
-                        call["id"] = json!(id);
-                    }
-                    call
-                })
-                .collect(),
-        )
+        CallDeltas::host_shape(&self.calls)
     }
 
     /// One parsed SSE `data:` object; returns the frames to send now.
@@ -642,28 +585,7 @@ impl Stream {
             out.push(self.frame(content, thinking, None, false));
         }
         if let Some(calls) = delta["tool_calls"].as_array() {
-            let mut piece = String::new();
-            for (n, c) in calls.iter().enumerate() {
-                let i = c["index"].as_u64().map(|i| i as usize).unwrap_or(n);
-                while self.calls.len() <= i {
-                    self.calls.push(Call::default());
-                }
-                let slot = &mut self.calls[i];
-                if let Some(id) = c["id"].as_str() {
-                    slot.id = Some(id.into());
-                }
-                if let Some(name) = c["function"]["name"].as_str() {
-                    slot.name.push_str(name);
-                    piece.push_str(name);
-                }
-                let args = match &c["function"]["arguments"] {
-                    Value::String(a) => a.clone(),
-                    Value::Null => String::new(),
-                    other => other.to_string(),
-                };
-                slot.arguments.push_str(&args);
-                piece.push_str(&args);
-            }
+            let piece = CallDeltas::add(&mut self.calls, calls);
             if self.call_progress && !piece.is_empty() && self.mode == Mode::Chat {
                 let mut f = self.frame("", "", None, false);
                 f["earendel_call"] = json!(piece);
@@ -674,16 +596,9 @@ impl Stream {
         // (audit 2026-11-29: the host can refuse a whole-file rewrite before the model writes it).
         if self.mode == Mode::Chat && !self.calls_sent {
             for i in 0..self.calls.len() {
-                let call = &self.calls[i];
-                if call.announced || call.name.is_empty() {
-                    continue;
-                }
-                let path = path_so_far(&call.arguments);
-                if path.is_none() && call.arguments.len() < 256 {
-                    continue;
-                }
+                let Some(path) = self.calls[i].ready_to_announce() else { continue };
                 let mut f = self.frame("", "", None, false);
-                f["earendel_call"] = json!({"index": i, "name": call.name, "path": path.unwrap_or_default()});
+                f["earendel_call"] = json!({"index": i, "name": self.calls[i].name, "path": path});
                 self.calls[i].announced = true;
                 out.push(f);
             }
@@ -767,5 +682,93 @@ impl Stream {
         let mut f = self.frame(&self.content.clone(), &self.thinking.clone(), calls, true);
         self.metrics(&mut f);
         f
+    }
+}
+
+/// llama-server's stream relayed on the job's direct wire (`/v1/chat/completions`): its own chunks, each
+/// named for the model asked (a stand-in names itself, as on the Ollama wire), an SSE comment as the
+/// heartbeat, the facade's notes as content deltas, and one closing chunk of the facade's own
+/// (`earendel_core::openai_stream::CLOSING`: why it ended, the level it ran at, whether the server was
+/// stopped for its silence) before `[DONE]`. Decoded by the host's `earendel_core::openai_stream::ChatSse`.
+pub struct SseRelay {
+    model: String,
+    started: Instant,
+    finish: Option<String>,
+    stalled: bool,
+    reasoning: Option<Value>,
+}
+
+impl SseRelay {
+    pub fn new(model: &str) -> SseRelay {
+        SseRelay { model: model.into(), started: Instant::now(), finish: None, stalled: false, reasoning: None }
+    }
+
+    /// The level the request runs at, for the closing chunk (thinking::Applied::record).
+    pub fn with_reasoning(mut self, record: Option<Value>) -> SseRelay {
+        self.reasoning = record;
+        self
+    }
+
+    fn data(v: &Value) -> String {
+        format!("data: {v}\n\n")
+    }
+
+    /// One parsed llama-server chunk (reading progress already taken out); the events to send now.
+    pub fn push(&mut self, v: &Value) -> Vec<String> {
+        let mut v = v.clone();
+        if let Some(reason) = v["choices"].as_array().and_then(|c| c.first()).and_then(|c| c["finish_reason"].as_str()) {
+            self.finish = Some(reason.into());
+        }
+        if v.is_object() {
+            v["model"] = json!(self.model);
+        }
+        vec![Self::data(&v)]
+    }
+
+    /// Nothing to send while llama-server works on it: a comment, which no reader takes for an answer.
+    pub fn heartbeat(&self) -> String {
+        ": earendel\n\n".into()
+    }
+
+    /// A note of the facade's own (a stand-in, a cut, a stop) as a piece of the answer's text.
+    pub fn note(&self, text: &str) -> String {
+        Self::data(&json!({"model": self.model, "object": "chat.completion.chunk", "choices": [{"index": 0, "delta": {"content": text}, "finish_reason": null}]}))
+    }
+
+    /// The answer cannot go on; no closing chunk follows.
+    pub fn error(message: &str) -> String {
+        Self::data(&json!({"error": message}))
+    }
+
+    /// The answer stopped at its bound (llama-server's "length").
+    pub fn cut(&self) -> bool {
+        self.finish.as_deref() == Some("length")
+    }
+
+    /// llama-server said why the answer ended (a `finish_reason`), or the facade cut it.
+    pub fn finished(&self) -> bool {
+        self.finish.is_some()
+    }
+
+    /// The model's server went silent mid-answer and was stopped: the answer reads as cut, and its
+    /// reader drops a tool call llama-server did not finish (its arguments may stop halfway).
+    pub fn stall(&mut self) {
+        if self.finish.is_none() {
+            self.stalled = true;
+        }
+        self.finish = Some("length".into());
+    }
+
+    /// The closing chunk, then `[DONE]`.
+    pub fn finish(&mut self) -> String {
+        let mut closing = json!({"done_reason": if self.cut() { "length" } else { "stop" }, "total_duration": self.started.elapsed().as_nanos() as i64});
+        if self.stalled {
+            closing["stalled"] = json!(true);
+        }
+        if let Some(r) = &self.reasoning {
+            closing["reasoning"] = r.clone();
+        }
+        let chunk = json!({"model": self.model, "object": "chat.completion.chunk", "choices": [], earendel_core::openai_stream::CLOSING: closing});
+        format!("{}data: [DONE]\n\n", Self::data(&chunk))
     }
 }

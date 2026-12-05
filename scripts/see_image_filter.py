@@ -1,63 +1,24 @@
 """
 title: Vede le foto
 author: Earendel
-version: 0.1.1
-description: Legge le foto allegate e le passa al modello della chat.
-"""
-
-import asyncio
-import json
-import os
-import urllib.error
-import urllib.request
-
-# The native chat host supplies OLLAMA_BASE_URL. pin-chat-models records the engine's
-# current port at startup. A zero override keeps the address supplied by the host.
-ENGINE_PORT = 0
-
-
-def _engine_url(given, port):
-    given = (given or "").rstrip("/")
-    if not port:
-        return given
-    if not given:
-        return f"http://{'host.docker.internal' if os.path.exists('/.dockerenv') else '127.0.0.1'}:{port}"
-    head, _, tail = given.rpartition(":")
-    return f"{head}:{port}" if head.count("/") == 2 and tail.isdigit() else given
-
-
-OLLAMA_URL = _engine_url(os.environ.get("OLLAMA_BASE_URL"), ENGINE_PORT)
-VISION_MODEL = "qwen3-vl:8b"
-MARKER = "Foto allegata, letta sul Mac:"
-FAILURES = {
-    "tempo": "La foto non si è potuta leggere: tempo scaduto.",
-    "ollama": "La foto non si è potuta leggere: il modello visivo non risponde.",
-    "risposta": "La foto non si è potuta leggere: risposta non valida.",
-    "vuota": "La foto non si è potuta leggere: il modello visivo non ha descritto nulla.",
-}
-
-
-class VisionError(Exception):
-    def __init__(self, kind):
-        super().__init__(kind)
-        self.kind = kind
-
-
-"""
-title: Vede le foto
-author: Earendel
 version: 0.2.0
 description: Legge le foto allegate e le passa al modello della chat.
 """
 
 import asyncio
 import base64
+import hashlib
 import json
 import os
 import struct
 import time
 import urllib.error
 import urllib.request
+
+try:  # next to Open WebUI in the chat bundle, shared with context_budget (scripts/earendel_tabular.py)
+    import earendel_tabular
+except ImportError:
+    earendel_tabular = None
 
 # The native chat host supplies OLLAMA_BASE_URL. pin-chat-models records the engine's
 # current port at startup. A zero override keeps the address supplied by the host.
@@ -152,10 +113,6 @@ class Filter:
             return body
         message = messages[index]
         images = collect_images(message)
-        if not images or read_already(message):
-            if images and read_already(message):
-                strip_images(message)
-            return body
         question = text_of(message).strip()
         meta = __metadata__ if isinstance(__metadata__, dict) else {}
         chat_id = __chat_id__ or meta.get("chat_id") or body.get("chat_id") or "-"
@@ -164,27 +121,58 @@ class Filter:
         started = time.monotonic()
         model = str(body.get("model") or "")
         continuation = bool(meta.get("assistant_message_id") or body.get("assistant_message_id"))
-        if model in VISION_CHAT and not continuation:
-            quiet_search(body, question)
-            trace(rid, "diretta", images, started)
+        if model in VISION_CHAT:
+            if images and not read_already(message):
+                quiet_search(body, question)
+                trace(rid, "gia" if continuation else "diretta", images, started)
             return body
-        if continuation:
-            quiet_search(body, question)
-            trace(rid, "gia", images, started)
-            return body
-        try:
-            description = await asyncio.to_thread(describe, images, question)
-            path = "fallback"
-        except VisionError as error:
-            description = say(FAILURES.get(error.kind, FAILURES["ollama"]))
-            path = "errore"
-        attach(message, description)
+        # Every user turn with a photo, not only the last: Open WebUI sends earlier turns again with
+        # their photo and without the reading, and a model without a projector refuses the request
+        # (HTTP 500, gate A3 2026-12-05). A turn read before reuses its reading (_READINGS).
+        path = "-"
+        for item in messages:
+            if not isinstance(item, dict) or item.get("role") != "user":
+                continue
+            found = collect_images(item)
+            if not found or read_already(item):
+                continue
+            description, how = await asyncio.to_thread(reading, found, text_of(item).strip())
+            attach(item, description)
+            if earendel_tabular is not None and earendel_tabular.is_table_turn(chat_id):
+                # A photo beside a table: the table guard lets the answer quote the reading's figures
+                # (gate A8 2026-12-05: the receipt's order number replaced the whole answer).
+                earendel_tabular.remember_figures(chat_id, description)
+            if item is message:
+                path = how
         for item in messages:
             if isinstance(item, dict):
                 strip_images(item)
-        quiet_search(body, question)
-        trace(rid, path, images, started)
+        if images:
+            quiet_search(body, question)
+            trace(rid, path, images, started)
         return body
+
+
+# Readings of photos already read in this chat process, by the photos and the question: a follow-up
+# question sends the earlier photo again, and reading it again took 12-23 s (gate 2026-12-05).
+_READINGS: dict = {}
+_READINGS_MAX = 64
+
+
+def reading(images: list[str], question: str) -> tuple[str, str]:
+    """The reading of `images` for `question` and how it was had: «fallback» read now, «memoria» reused,
+    «errore» when the vision model failed (the failure's sentence is the reading, never kept)."""
+    key = hashlib.sha256("\n".join([question, say(DESCRIBE), *images]).encode()).hexdigest()
+    if key in _READINGS:
+        return _READINGS[key], "memoria"
+    try:
+        description = describe(images, question)
+    except VisionError as error:
+        return say(FAILURES.get(error.kind, FAILURES["ollama"])), "errore"
+    if len(_READINGS) >= _READINGS_MAX:
+        _READINGS.pop(next(iter(_READINGS)))
+    _READINGS[key] = description
+    return description, "fallback"
 
 
 def wants_search(question: str) -> bool:
@@ -382,9 +370,12 @@ def _check():
 
     original = describe
     globals()["describe"] = blocked
+    # A model that sees images itself gets them as they are. No shipped chat model does today
+    # (VISION_CHAT is empty), so a stand-in tries the path.
+    VISION_CHAT.add("sees-itself")
     try:
         direct = {
-            "model": "qwen3.6:35b-coding",
+            "model": "sees-itself",
             "features": {"web_search": True},
             "messages": [
                 {
@@ -402,7 +393,7 @@ def _check():
         assert seen["features"]["web_search"] is False
 
         asked = {
-            "model": "qwen3.6:35b-coding",
+            "model": "sees-itself",
             "features": {"web_search": True},
             "messages": [
                 {
@@ -421,7 +412,7 @@ def _check():
         again = asyncio.run(
             Filter().inlet(
                 {
-                    "model": "qwen3.8:27b",
+                    "model": "sees-itself",
                     "messages": direct["messages"],
                 },
                 __metadata__={"assistant_message_id": "already"},
@@ -430,16 +421,20 @@ def _check():
         assert calls["n"] == 0
         assert isinstance(again["messages"][0]["content"], list)
 
-        # Light and Medium have no projector of their own (2026-11-25): the vision model reads the photo.
-        for model in ("qwen3.5:9b", "qwen3.8:27b"):
+        # No chat model has a projector of its own (Light and Medium 2026-11-25, Heavy Inkling 2 Mini
+        # 2026-11-29): the vision model reads the photo.
+        for model in ("qwen3.5:9b", "qwen3.8:27b", "qwen3.6:35b-coding"):
+            _READINGS.clear()
             read = asyncio.run(Filter().inlet({"model": model, "messages": [
                 {"role": "user", "content": [{"type": "text", "text": "che colore è?"},
                                              {"type": "image_url", "image_url": {"url": "data:image/png;base64,QUJD"}}]}]}))
             assert MARKER in text_of(read["messages"][0]), model
             assert not collect_images(read["messages"][0]), model
-        assert calls["n"] == 2
+        assert calls["n"] == 3
     finally:
         globals()["describe"] = original
+        VISION_CHAT.discard("sees-itself")
+        _READINGS.clear()
 
     async def heartbeat():
         seen = []

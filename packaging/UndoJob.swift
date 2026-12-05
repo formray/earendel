@@ -140,8 +140,10 @@ func undoThroughText(_ history: [UndoJobSummary], through jobID: String) -> Stri
         + L("\n\nSe uno non si può annullare mi fermo lì: quelli già annullati restano annullati.")
 }
 
-/// One file in the list: what Arc did and what undoing does.
-func undoFileLine(_ file: UndoFile) -> String {
+/// One file in the list: what Arc did and what undoing does; `kept`: «Annulla gli altri file» leaves
+/// this file, changed outside Arc, as it is.
+func undoFileLine(_ file: UndoFile, kept: Bool = false) -> String {
+    if kept { return L("\(file.path) · cambiato dopo il lavoro di Arc, resta com’è") }
     switch file.op {
     case "added": return L("\(file.path) · creato da Arc, verrà tolto")
     case "deleted": return L("\(file.path) · cancellato da Arc, verrà ricreato")
@@ -215,15 +217,18 @@ func undoRedone(_ value: [String: Any], jobID: String, projectID: String) -> Str
 let undoAddedColor = NSColor.systemGreen
 let undoRemovedColor = NSColor.systemRed
 
-/// The files and their differences, as the sheet shows them.
-func undoDetails(_ review: UndoReview) -> NSAttributedString {
+/// The files and their differences, as the sheet shows them; with `skip` the files changed outside
+/// Arc are listed as staying.
+func undoDetails(_ review: UndoReview, skip: Bool = false) -> NSAttributedString {
     let mono = NSFont.monospacedSystemFont(ofSize: 11.5, weight: .regular)
     let out = NSMutableAttributedString()
     func add(_ text: String, _ color: NSColor, bold: Bool = false) {
         let font = bold ? NSFont.systemFont(ofSize: 12.5, weight: .semibold) : mono
         out.append(NSAttributedString(string: text + "\n", attributes: [.font: font, .foregroundColor: color]))
     }
-    for file in review.files { add(undoFileLine(file), EarendelPalette.accent, bold: true) }
+    for file in review.files {
+        add(undoFileLine(file, kept: skip && review.changedOutside.contains(file.path)), EarendelPalette.accent, bold: true)
+    }
     for file in review.files {
         guard let diff = file.diff, !diff.isEmpty else { continue }
         add("", .labelColor)
@@ -243,11 +248,11 @@ func undoDetails(_ review: UndoReview) -> NSAttributedString {
     return out
 }
 
-func undoDetailsView(_ review: UndoReview) -> NSView {
+func undoDetailsView(_ review: UndoReview, skip: Bool = false) -> NSView {
     let frame = NSRect(x: 0, y: 0, width: 560, height: 300)
     let text = NSTextView(frame: frame)
     text.isEditable = false
-    text.textStorage?.setAttributedString(undoDetails(review))
+    text.textStorage?.setAttributedString(undoDetails(review, skip: skip))
     text.backgroundColor = EarendelPalette.page
     text.textContainerInset = NSSize(width: 8, height: 8)
     text.setAccessibilityLabel(L("File che cambieranno e differenze"))
@@ -340,7 +345,7 @@ final class UndoJobFlow {
         alert.alertStyle = .warning
         alert.messageText = title
         alert.informativeText = text
-        alert.accessoryView = undoDetailsView(review)
+        alert.accessoryView = undoDetailsView(review, skip: skip)
         let undo = alert.addButton(withTitle: skip ? L("Annulla gli altri file") : L("Annulla questo lavoro"))
         undo.hasDestructiveAction = true
         alert.addButton(withTitle: L("Lascia così"))

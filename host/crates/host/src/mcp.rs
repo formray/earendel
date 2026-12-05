@@ -802,6 +802,7 @@ impl JobRunner {
             trace: None,
             board_log: None,
             stop,
+            journal: false,
         };
         let out = jr::Out::to(Box::new(NotifySink { buffer: Vec::new(), progress }));
         match earendel_job::bridge::block_on(jr::run(&spec, &out)) {

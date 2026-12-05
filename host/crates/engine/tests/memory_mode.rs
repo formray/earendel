@@ -316,7 +316,7 @@ fn a_job_s_level_that_cannot_load_is_refused_not_answered_by_another_level() {
 }
 
 /// The RAM rule measured by classifica-modelli (output/classifica-modelli/RAPPORTO.md, «Regola della
-/// RAM»): need = Metal cost with MTP + 1.5 GB, budget = RAM − 34.5 % (at least 8 GB); two models only
+/// RAM»): need = Metal cost with MTP + 1.5 GB, budget = RAM − 32.5 % since 2026-12-05 (34.5 % before; at least 8 GB); two models only
 /// when Light and the largest level fit together. Measured on this Mac at 256K, q8_0 KV: Heavy Qwen3.6
 /// 35B-A3B Q8_0 + MTP 42.11 GB, Medium Gemma 4 26B-A4B Q8_0 + MTP 32.67; Light Qwen3.5 4B Q8_0 + MTP
 /// 6.5 at 32K (the context it is measured at).
@@ -333,14 +333,14 @@ fn auto_follows_the_measured_ram_rule_from_16_to_128_gb() {
     }
     // Since 2026-11-29 Light is weighed beside the level that works, not the largest (founder: if two fit,
     // two run): with this lineup 64 GB works on Medium, and Light fits beside it (6.5 + 32.67 + 2 × 1.5 =
-    // 42.2 in 45.0), so two; it was one while Heavy, which cannot work there, kept Light out.
-    for (gib_ram, budget, one) in [(16, 9.18, true), (32, 22.51, true), (64, 45.01, false), (128, 90.03, false)] {
+    // 42.2 in 46.4), so two; it was one while Heavy, which cannot work there, kept Light out.
+    for (gib_ram, budget, one) in [(16, 9.18, true), (32, 23.19, true), (64, 46.39, false), (128, 92.77, false)] {
         let b = budget_gb(gib(gib_ram), None);
         assert!((b - budget).abs() < 0.01, "{gib_ram} GB: budget {b}");
         assert_eq!(MemoryMode::Auto.one_model(b, &c.entries), one, "{gib_ram} GB");
     }
     // 64 GB: Heavy alone (43.6 with its margin) fits the budget, but not with the 5 GB every load needs
-    // beside the apps (47.1 > 45.0): the level kept is Medium (founder, 2026-11-26 15:40).
+    // beside the apps (47.1 > 46.4): the level kept is Medium (founder, 2026-11-26 15:40).
     let b = budget_gb(gib(64), None);
     let plan = Plan::with_mode(b, &c.entries, true);
     assert_eq!(plan.working_level(), Some(Role::Medium));

@@ -35,6 +35,7 @@ pub mod search_files;
 pub mod skill_sources;
 mod static_delivery;
 pub mod review_v2_job;
+pub mod tolerant_edit;
 pub mod tool_loop;
 pub mod write_diagnostics;
 #[cfg(test)]

@@ -287,3 +287,69 @@ fn symlinked_root_is_refused() {
         FsError::UnsafeRoot
     );
 }
+
+/// 0.5.0: the journal's undo copies are clones made through descriptors: never through a link
+/// (the source's or a parent swapped for one), never of a multiply linked file, each private (0600).
+#[test]
+fn a_clone_is_a_private_copy_made_without_following_links() {
+    let (_temp, root, outside) = setup();
+    std::fs::create_dir_all(root.path().join("src")).unwrap();
+    std::fs::write(root.path().join("src/a.py"), "one\n").unwrap();
+    let cloned = root.clone_file("src/a.py", false, ".earendel/blobs/x", true).unwrap();
+    #[cfg(target_os = "macos")]
+    assert_eq!(cloned, Some(4), "the temporary folder of this Mac is APFS");
+    if cloned.is_some() {
+        let blob = root.path().join(".earendel/blobs/x");
+        assert_eq!(std::fs::read_to_string(&blob).unwrap(), "one\n");
+        assert_eq!(blob.metadata().unwrap().permissions().mode() & 0o777, 0o600);
+        std::fs::write(root.path().join("src/a.py"), "two\n").unwrap();
+        assert_eq!(std::fs::read_to_string(&blob).unwrap(), "one\n", "the clone keeps the content it had");
+        // The name exists: refused, the existing copy unchanged.
+        assert!(root.clone_file("src/a.py", false, ".earendel/blobs/x", true).is_err());
+        assert_eq!(std::fs::read_to_string(&blob).unwrap(), "one\n");
+    }
+    // A link, a link in a parent, a hard-linked file: refused, nothing created.
+    std::os::unix::fs::symlink(&outside, root.path().join("src/link")).unwrap();
+    assert_eq!(root.clone_file("src/link", false, ".earendel/blobs/l", true), Err(UNSAFE));
+    std::os::unix::fs::symlink(outside.parent().unwrap(), root.path().join("up")).unwrap();
+    assert_eq!(root.clone_file("up/outside", false, ".earendel/blobs/u", true), Err(UNSAFE));
+    std::fs::hard_link(root.path().join("src/a.py"), root.path().join("src/b.py")).unwrap();
+    assert_eq!(root.clone_file("src/b.py", false, ".earendel/blobs/h", true), Err(UNSAFE));
+    for name in ["l", "u", "h"] {
+        assert!(!root.path().join(".earendel/blobs").join(name).exists());
+    }
+    assert_eq!(std::fs::read_to_string(&outside).unwrap(), "unchanged");
+}
+
+/// 0.5.0: a job's starting snapshot is one clone per entry at the top of the project: folders with
+/// everything below them, links (to a file or a folder outside) as links, the skipped names left out.
+#[test]
+fn a_tree_snapshot_clones_the_top_entries_and_never_follows_a_link() {
+    let (temp, root, outside) = setup();
+    let outside_dir = temp.0.join("outside-dir");
+    std::fs::create_dir_all(outside_dir.join("deep")).unwrap();
+    std::fs::write(outside_dir.join("deep/x"), "outside\n").unwrap();
+    std::fs::create_dir_all(root.path().join("src/deep")).unwrap();
+    std::fs::create_dir_all(root.path().join(".earendel")).unwrap();
+    std::fs::write(root.path().join("src/deep/a.py"), "one\n").unwrap();
+    std::fs::write(root.path().join("top.txt"), "top\n").unwrap();
+    std::os::unix::fs::symlink(&outside_dir, root.path().join("dirlink")).unwrap();
+    std::os::unix::fs::symlink(&outside, root.path().join("filelink")).unwrap();
+    let cloned = root.clone_tree(".earendel/snapshots/j1", |name| name == ".earendel").unwrap();
+    let snap = root.path().join(".earendel/snapshots/j1");
+    #[cfg(target_os = "macos")]
+    assert_eq!(cloned, Some(4), "the temporary folder of this Mac is APFS");
+    if cloned.is_none() {
+        return;
+    }
+    assert_eq!(std::fs::read_to_string(snap.join("src/deep/a.py")).unwrap(), "one\n");
+    assert_eq!(std::fs::read_to_string(snap.join("top.txt")).unwrap(), "top\n");
+    assert!(!snap.join(".earendel").exists());
+    for link in ["dirlink", "filelink"] {
+        assert!(snap.join(link).symlink_metadata().unwrap().file_type().is_symlink(), "{link} stays a link");
+    }
+    std::fs::write(root.path().join("src/deep/a.py"), "two\n").unwrap();
+    assert_eq!(std::fs::read_to_string(snap.join("src/deep/a.py")).unwrap(), "one\n");
+    assert_eq!(std::fs::read_to_string(outside_dir.join("deep/x")).unwrap(), "outside\n");
+    assert_eq!(std::fs::read_dir(&outside_dir).unwrap().count(), 1, "nothing written outside");
+}

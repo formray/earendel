@@ -27,4 +27,6 @@ serde_json.workspace = true
 # notebook_edit writes nbformat's 1-space indent (serde_json's PrettyFormatter).
 serde.workspace = true
 libc.workspace = true
+# The journal names a cloned blob through its folder's descriptor (renameat).
+rustix.workspace = true
 tokio = { version = "=1.54.1", features = ["rt", "time", "net", "io-util", "sync", "macros"] }

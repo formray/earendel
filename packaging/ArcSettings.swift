@@ -85,6 +85,7 @@ struct ArcHostSettings: Equatable {
         switch jobDefault {
         case "spento": return L("Automatico (predefinito: spento)")
         case "acceso": return L("Automatico (predefinito: acceso)")
+        case "medium": return L("Medio (consigliato)")
         default: return L("Automatico (predefinito)")
         }
     }

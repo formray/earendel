@@ -130,6 +130,7 @@ enum ArcSettingsCheck {
         // Automatico says what it means when the engine's table sets a measured default (Gemma 4 jobs: Off).
         expect(ArcHostSettings.autoTitle("spento") == L("Automatico (predefinito: spento)"), "Automatico names a measured Off")
         expect(ArcHostSettings.autoTitle("acceso") == L("Automatico (predefinito: acceso)"), "Automatico names a measured On")
+        expect(ArcHostSettings.autoTitle("medium") == L("Medio (consigliato)"), "the default level is named and recommended")
         expect(ArcHostSettings.autoTitle("auto") == L("Automatico (predefinito)") && ArcHostSettings.autoTitle(nil) == L("Automatico (predefinito)"), "no measured default: plain Automatico")
         thinking.jobThinking = [:]
         expect(thinking.save(to: file), "back to Automatico")

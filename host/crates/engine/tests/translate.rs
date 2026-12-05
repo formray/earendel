@@ -448,3 +448,66 @@ fn inkling_brief_keeps_the_jobs_reasoning_allowance_at_none() {
     assert_eq!(sent["thinking_budget_tokens"], BRIEF_THINK_TOKENS);
     assert_eq!(sent["continue_final_message"], "content");
 }
+
+#[test]
+fn a_job_turns_reasoning_allowance_reaches_the_sampler_and_leaves_the_template_alone() {
+    use earendel_core::thinking::{Control, INKLING_LEVELS};
+    use earendel_engine::translate::chat_request_with;
+    use earendel_job::ollama::JOB_MARK;
+
+    // The prompt cache holds only if the template renders the same start (LEARNINGS 2026-11-24): the
+    // allowance must live in the sampler, for a reasoning turn and for an act-now turn alike.
+    let inkling = Control::Effort { off: "none", off_floor: 768, values: &INKLING_LEVELS };
+    let tools = json!([{"type":"function","function":{"name":"run_command","parameters":{"type":"object","properties":{}}}}]);
+    for think in [json!(true), json!(false)] {
+        let plain = json!({JOB_MARK:true,"messages":[{"role":"user","content":"Go."}],"think":think,"tools":tools,"options":{"num_predict":262144}});
+        let mut capped = plain.clone();
+        capped["thinking_budget_tokens"] = json!(8192);
+        let without = chat_request_with(&plain, &Map::new(), "heavy", inkling).unwrap().0;
+        let with = chat_request_with(&capped, &Map::new(), "heavy", inkling).unwrap().0;
+        assert_eq!(with["thinking_budget_tokens"], json!(8192), "think {think}: {with}");
+        assert!(without.get("thinking_budget_tokens").is_none(), "think {think}: {without}");
+        for key in ["chat_template_kwargs", "reasoning_effort", "messages", "tools", "max_tokens"] {
+            assert_eq!(with.get(key), without.get(key), "think {think}: {key}");
+        }
+    }
+}
+
+/// A call whose arguments the model wrote with raw line breaks inside a string (`U+000A must be
+/// escaped`, S1's quick bench seq 216): llama-server rejects the whole request that carries it back,
+/// so every later turn of the job failed. The request carries arguments that parse; the repair keeps
+/// what the model meant, and text past repair goes back inside a valid object.
+#[test]
+fn a_tool_call_with_raw_line_breaks_in_its_arguments_goes_back_as_valid_json() {
+    let raw = "{\"path\": \"a.py\", \"content\": \"print(1)\nprint(2)\t# x\r\n\"}";
+    let body = json!({
+        "model": "qwen3.6:35b-coding",
+        "messages": [
+            {"role": "user", "content": "write it"},
+            {"role": "assistant", "content": "", "tool_calls": [
+                {"function": {"name": "write_file", "arguments": raw}},
+                {"function": {"name": "write_file", "arguments": "{\"path\": \"b.py\", \"content\": "}}
+            ]},
+            {"role": "tool", "content": "written", "tool_name": "write_file"},
+            {"role": "tool", "content": "error", "tool_name": "write_file"}
+        ]
+    });
+    let out = chat_request(&body, &defaults(), "qwen3.6:35b-coding").unwrap();
+    let calls = out["messages"][1]["tool_calls"].as_array().unwrap();
+    let first: Value = serde_json::from_str(calls[0]["function"]["arguments"].as_str().unwrap()).expect("repaired arguments parse");
+    assert_eq!(first, json!({"path": "a.py", "content": "print(1)\nprint(2)\t# x\r\n"}));
+    let second: Value = serde_json::from_str(calls[1]["function"]["arguments"].as_str().unwrap()).expect("arguments past repair still parse");
+    assert_eq!(second, json!({"arguments": "{\"path\": \"b.py\", \"content\": "}));
+}
+
+/// The same call as it arrives: the job gets the object the model meant, not a string.
+#[test]
+fn a_streamed_call_with_raw_line_breaks_reaches_the_job_as_an_object() {
+    let mut s = Stream::new("qwen3.6:35b-coding", Mode::Chat);
+    let mut frames = vec![];
+    frames.extend(s.push(&sse(json!({"choices": [{"index": 0, "delta": {"tool_calls": [{"index": 0, "id": "c1", "type": "function", "function": {"name": "write_file", "arguments": "{\"path\": \"a.py\", \"content\": \"x\ny\"}"}}]}}]}))));
+    frames.extend(s.push(&sse(json!({"choices": [{"index": 0, "delta": {}, "finish_reason": "tool_calls"}]}))));
+    frames.push(s.finish());
+    let call = frames.iter().find_map(|f| f["message"]["tool_calls"].as_array().filter(|c| !c.is_empty()).map(|c| c[0].clone())).unwrap();
+    assert_eq!(call["function"]["arguments"], json!({"path": "a.py", "content": "x\ny"}));
+}

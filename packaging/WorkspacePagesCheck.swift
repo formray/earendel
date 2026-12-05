@@ -91,8 +91,7 @@ enum WorkspacePagesCheck {
         pages.register(.routines) { w.routines.view }
         pages.register(.memory) { w.memory.view }
         pages.register(.terminal) { w.terminal.view }
-        var agents = 0
-        pages.connect(w.sidebar, show: w.show, agents: { agents += 1 })
+        pages.connect(w.sidebar, show: w.show)
         w.sidebar.onNew = { pages.reveal(nil) }
         let rows: [(SidebarActionRow, WorkspacePages.Page)] = [
             (w.sidebar.artifactsRow, .artifacts), (w.sidebar.capabilitiesRow, .capabilities), (w.sidebar.routinesRow, .routines),
@@ -112,7 +111,9 @@ enum WorkspacePagesCheck {
             expect(visible == [page], "one page at a time: \(visible)")
         }
         press(w.sidebar.agentsRow)
-        expect(agents == 1 && w.onTop() == .capabilities, "Agenti opens its panel and leaves the page")
+        expect(w.onTop() == .terminal && pages.shown == .terminal, "Agenti opens Attività di Arc over the page: \(String(describing: w.onTop()))")
+        press(w.sidebar.memoryRow)
+        expect(w.onTop() == .memory, "and the next row hides it again: \(String(describing: w.onTop()))")
         press(w.sidebar.newRow)
         expect(w.onTop() == nil && pages.shown == nil, "a conversation brings the chat back: \(String(describing: w.onTop()))")
         press(w.sidebar.capabilitiesRow)

@@ -34,6 +34,31 @@ The public release is **0.4.0-rc.6, build 10**. The ZIP is 869,934,668 bytes. SH
 
 The source gate passed with 2,990 Rust tests, zero retries, 913 Python tests reported (30 skipped), 39 Node groups and 14 SDK tests. The native settings checks exercised recommendation, name and size sorting. The two optional Heavy offers passed catalog tests against the 64 and 128 GiB budgets at 32K. Inference, speed, peak memory and tool use of those two downloads remain unmeasured.
 
+### Release handoff, 2026-12-03 evening
+
+Public RC6 is build 10. The next candidate is the signed internal build 14, source `4a9ce5d5402de2e5fcf3e5084cac6f9d798e0ab7` on local branch `ai/rc6-multifile-delivery`. The branch is available in the main repository even if the temporary checkout is removed. Build 14 was not promoted, published or submitted to Apple.
+
+| Registro b13, Inkling Heavy Q8 | Time to clickable ZIP | Independent CLI checks after download |
+| --- | --- | --- |
+| M2 Max, 64 GB | 26 min 52 s | 6/7. Export changed ID 01 to 1. Duplicate source ZIP inside. |
+| M4 Max, 128 GB | 33 min 19 s | 7/7, including ID 01. Duplicate source ZIP inside. |
+
+Build 14 carries requested preservation into the planner's checks and removes a redundant source archive when its content and provenance match. Its live qualification was stopped at the founder's request before a verified pair of downloads. No two-Mac result is recorded for build 14. The complete build 13 source gate passed. Consult the saved build 14 gate log for its own outcome.
+
+On the M2 the signed internal ZIP, prompt, verifier and local test evidence are under `/Volumes/M2 990 PRO/Earendel-builds/earendel-040-semantic-b14-qa/`. Internal ZIP SHA-256: `2671a57629bf4c12aa1856a488816cf05b0d9b8e979b96c4fb5bb40af2967de0`. The paired M4 chat ID is `01a23adf-c813-7663-86a3-97410310dc86`.
+
+Resume from build 14. Check prior terminal events before sending a fresh request. Use the same saved Registro prompt, selected Inkling, Auto, lowest reasoning and Web off on each Mac. Save each archive through Download in the native chat, extract into a fresh directory, run the common independent verifier and inspect archive membership. Only after both complete successfully and the full source gate passes, merge, notarize, staple and validate the final distribution ZIP, then publish the public-source export as a new RC.
+
+### Multi-file delivery reliability
+
+The public RC6 failed the long Registro task on the 128 GiB Mac. A project that consumed CSV was routed to the single-document writer. Distinct filenames returned the first README receipt. The tool rejected a placeholder ZIP, yet the turn reported success. Count this as one failed request, including the time spent on all attempts.
+
+On the M2 Max with the internal build 13, Inkling selected a project and delivered a clickable ZIP after 26 min 51.88 s. The ZIP saved through the native Download action was 21,244 bytes (SHA-256 `a2b69d7b4cd96bf11b05289c49bfc10a2fb812bcbec6988534105a8aa5168d60`). From a clean extraction the CLI passed six of seven checks. It preserved duplicate handling, atomic rollback and cent-accurate monthly totals, but exporting converted identifiers such as `01` to `1`. Its own tests passed. The source archive also contained a second archive of the same files. This is a failed first-attempt delivery.
+
+For the corrected candidate, replay Registro as a regression and download the attachment from the native chat. Extract it into an empty directory and exercise its documented commands with independent input. For the Rust trial, build and test using the manifest in the download, then check the CLI output and exit status. Record build, Mac, effective model, elapsed time, operator intervention, and the first failing stage. Keep retries with their original request.
+
+The 99% target applies to successful end-to-end deliveries on representative new requests. Track first-attempt successes over all attempted requests and report the sample size, with a breakdown by task and model. Keep tuned regressions and repeat runs on a second Mac separate from that rate. The current qualification has no measured 99% end-to-end result.
+
 ### Paired Inkling trial on build 10
 
 Both Macs ran the public RC6 with **Arc Heavy · Inkling 2 Mini Q8**, automatic routing and the minimum reasoning setting. Each received the same warm-up, then the same five-word sorting request and Python file request in fresh chats. The M2 Max used the copy in Applications. The M4 Max used the app extracted from the public ZIP, with its own build 10 host and engine.
@@ -86,9 +111,9 @@ The archive `Earendel-0.4.0-rc.4.zip` is 869,908,273 bytes. Its SHA-256 is `d40d
 
 | Area | Evidence on candidate source |
 | --- | --- |
-| Models and providers | Native Settings regressions cover provider navigation, the unified library, and download-to-verification at an unchanged byte count. The transfer guard prevents a second request. |
-| Chat attachments | Seven project-panel checks and three browser checks passed. They cover a pathless HTML source, the native browser button, and JavaScript execution in WebKit. A separate fixture chat opened the real 7,162-byte Mechazilla attachment, preserved its source bytes and started the game. |
-| Cloud progress | Rust regression checks distinguish waiting for first text, writing, tool execution, and an interrupted stream. |
+| Models and providers | Native Settings regressions cover provider navigation, the unified library, and download-to-verification at an unchanged byte count. The transfer guard prevents a second request. Commits `f2abe497e`, `243ee851e`, `924613df5`, `b84459a21`. |
+| Chat attachments | Seven project-panel checks and three browser checks passed for `aa41a8a0e`. They cover a pathless HTML source, the native browser button, and JavaScript execution in WebKit. A separate fixture chat opened the real 7,162-byte Mechazilla attachment, preserved its source bytes and started the game. |
+| Cloud progress | Rust regression checks distinguish waiting for first text, writing, tool execution, and an interrupted stream under `51fba1941`. The timing from the observed RC3 cloud turn is recorded in the [integration audit](rc3-integration-audit.md). |
 
 On the extracted RC4 build 4, five fresh requests in the native chat reached Arc Light (Gemma 4 E4B Q8) and received replies. Four answers were correct: a time difference, alphabetical sorting, a translation and a number sequence. For Python’s `len("brina")`, the model answered 4 instead of 5. This run measures those five requests on that model.
 

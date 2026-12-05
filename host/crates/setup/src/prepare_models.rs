@@ -75,16 +75,16 @@ pub fn download_line(model: &str, label: &str, done: f64, total: f64, percent: V
     format!("EARENDEL_MODEL {}", py::dumps(&body, false, None))
 }
 
-/// Rounded-up sizes of the current weights, plus a separate working-space reserve (2026-11-29: Light
-/// Gemma 4 E4B Q8_0 and its MTP head, Medium Qwen3.8 27B Q8_0, Heavy Inkling 2 Mini Q8_0; engine
-/// catalog.rs).
+/// Rounded-up sizes of the current weights, plus a separate working-space reserve (Light Gemma 4 E4B
+/// Q8_0 and its MTP head; since the founder decision of 2026-12-05 Medium Inkling 2 Mini Q8_0 and Heavy
+/// Qwen4 35B-A3B Q8_0 and its MTP head; engine catalog.rs).
 pub fn size(model: &str) -> Option<f64> {
     Some(match model {
         LIGHT => 8.2,
-        MEDIUM => 29.1,
+        MEDIUM => 27.9,
         "qwen3-embedding:4b" => 2.6,
         "qwen3-vl:8b" => 6.2,
-        HEAVY => 27.9,
+        HEAVY => 51.1,
         _ => return None,
     })
 }
@@ -152,8 +152,8 @@ pub fn too_big(name: &str, need_gb: f64, budget_gb: f64) -> String {
 pub fn default_title(model: &str) -> &'static str {
     match model {
         LIGHT => "Gemma 4 E4B",
-        MEDIUM => "Qwen3.8 27B",
-        HEAVY => "Inkling 2 Mini",
+        MEDIUM => "Inkling 2 Mini",
+        HEAVY => "Qwen4 35B-A3B",
         _ => "",
     }
 }
@@ -416,7 +416,7 @@ pub trait Prepare {
     }
 
     /// The level the engine keeps for work (`working` in `GET /earendel/downloads`): Heavy where it
-    /// fits beside the apps (Inkling 2 Mini from 64 GB, founder 2026-11-29), Light on smaller Macs. Heavy
+    /// fits beside the apps (Qwen4 35B-A3B from 64 GB, founder 2026-12-05), Light on smaller Macs. Heavy
     /// from an engine that does not say.
     fn working(&self) -> &'static str {
         let data = http::urlopen(&Request::get(format!("{}/earendel/downloads", self.config().ollama_url), 5.0))

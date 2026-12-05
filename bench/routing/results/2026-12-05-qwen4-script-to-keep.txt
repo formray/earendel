@@ -1,0 +1,33 @@
+Router: Qwen4 35B-A3B Q8 (qwen3.6:35b-coding), compact classifier, think off, temperature 0. Sets: requests, commands-c1, heldout-h1, heldout-h1-en, tuning (single-turn), plus live 2026-12-05 requests (x*, L*; tuning, not held-out). Attachments as the [File allegati: in/...] note only.
+
+== before (f36f87c2a prompt), 278 cases
+264/278
+('requests.json:d09', 'develop', 'command', 'Compila un progetto Rust e avvia il gioco, esporta sul desktop')
+('requests.json:f02', 'file', 'question', 'Esporta un PDF con il verbale di oggi.')
+('requests.json:a02', 'chat', 'develop', 'Crea qualcosa di bello')
+('heldout-h1.json:h23', 'file', 'question', 'Mi prepari un documento Word con il verbale dell’assemblea di condominio?')
+('heldout-h1-en.json:h02', 'develop', 'command', "I'd like a Python script that reads emails exported as mbox and counts the most frequent s")
+('heldout-h1-en.json:h23', 'file', 'question', "Can you put together a Word document with the minutes of the condo owners' meeting?")
+('heldout-h1-en.json:h26', 'chat', 'command', 'How long does the train trip from Milan to Rome take?')
+('tuning.json:t08', 'develop', 'chat', 'Scrivimi in Python un gioco dove indovini un numero da 1 a 100')
+('tuning.json:t22', 'develop', 'command', 'script python per fare il backup di una cartella in uno zip con la data nel nome')
+('tuning.json:t24', 'develop', 'command', 'Compila ed esegui il gioco Rust che abbiamo fatto e copialo sulla scrivania')
+('tuning.json:t31', 'chat', 'develop', 'Fammi un gioco')
+('x1', 'develop', 'command', 'Scrivimi uno script Python che prende una cartella e rinomina tutte le foto .jpg con la lo')
+('x2', 'develop', 'command', 'Fammi uno script bash che fa il backup della cartella Documenti in uno zip con la data nel')
+('x3', 'develop', 'command', 'Write a Python script that splits a big CSV into files of 1000 rows each, and try it on a ')
+
+== after (a script the person asks to write is develop), 282 cases (+ L1-L4)
+276/282
+('requests.json:d09', 'develop', 'command', 'Compila un progetto Rust e avvia il gioco, esporta sul desktop')
+('requests.json:f02', 'file', 'question', 'Esporta un PDF con il verbale di oggi.')
+('requests.json:a02', 'chat', 'develop', 'Crea qualcosa di bello')
+('commands-c1.json:k06', 'command', 'question', 'Quante righe ci sono in questo CSV?\n\n[File allegati: in/ordini.csv]')
+('heldout-h1-en.json:h23', 'file', 'question', "Can you put together a Word document with the minutes of the condo owners' meeting?")
+('tuning.json:t31', 'chat', 'develop', 'Fammi un gioco')
+
+== rejected variant 1 (develop: write, build or change software or a script...)
+267/278
+== rejected variant 2 (develop: such as a script...)
+267/278
+variant 2 also routed «Make me a short note with a title and three lines» to chat (file before).

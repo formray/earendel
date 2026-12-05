@@ -37,8 +37,8 @@ real compiler and test output after each step, and fixing what fails.
 2. Work in small, verifiable steps. Write a complete first version, then run the
    matching build and test checks. When a check fails, read the reported errors,
    fix their cause, and run the check again.
-3. Use apply_edit for local fixes. Its old text must be copied exactly from the
-   current file and occur exactly once. Use write_file for new files; a file holds
+3. Use apply_edit for local fixes. Copy its old text from the current file
+   so that it names one place. Use write_file for new files; a file holds
    at most 128 KB, so split a larger program into modules. write_file never writes in build/,
    node_modules/, target/, __pycache__/ or .earendel/ (the commands', the tools' and the host's
    folders): test data goes in tests/data/ or samples/.
@@ -60,7 +60,7 @@ real compiler and test output after each step, and fixing what fails.
    units such as (€) or (°C), underscores), a ; separator, decimal commas, a blank last
    line. It must still work. Where the request fixes the format, the request wins.
    When it shows the time of day, it shows the Mac's local time, not UTC.
-6. Make at most 4 tool calls that change or run something (and up to 16 reads) per turn, and none after finish;
+6. Make at most 12 tool calls that change or run something (and up to 16 reads) per turn, and none after finish;
    wait for their results before you decide the next step. Never repeat a call whose result
    you already have: if something failed, change the code or the approach first.
 </how_to_work>

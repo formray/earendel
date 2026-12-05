@@ -137,8 +137,10 @@ fn lines_beyond<'a>(now: &'a str, before: &str) -> Vec<&'a str> {
 /// For a routine's message ([`is_routine_text`]) whose monitor just saw a different output: what
 /// changed, for the model's context. The difference of the two outputs, and nothing about files the
 /// output does not show (final22: an `ls` monitor's run said "Modificati: main.py", which nobody
-/// could know from the new listing alone). `account` is the owner's folder of projects.
-pub fn monitor_note(account: &Path, text: &str) -> Option<String> {
+/// could know from the new listing alone). `account` is the owner's folder of projects; `cloud`: the
+/// turn's model is a cloud one, which gets the command and the lines only with the project's cloud
+/// consent. The person's choice of model is never changed here.
+pub fn monitor_note(account: &Path, text: &str, cloud: bool) -> Option<String> {
     if !is_routine_text(text) {
         return None;
     }
@@ -151,6 +153,11 @@ pub fn monitor_note(account: &Path, text: &str) -> Option<String> {
     }
     let routine = store::load(&account.join(project)).ok()?.into_iter().find(|r| r.name == name)?;
     let monitor = routine.monitor.filter(|m| !m.output.trim().is_empty() && m.hash.is_some())?;
+    // A cloud model reads the project's command and output only with its cloud consent
+    // (cloud-models.md §5 rule 3, as a job's files): without it, only that the output changed.
+    if cloud && crate::cloud_projects::consent(&account.join(project)).is_none() {
+        return Some(WITHHELD_NOTE.to_string());
+    }
     let cap = |lines: Vec<&str>| -> String {
         let shown: Vec<&str> = lines.iter().take(MONITOR_NOTE_LINES).copied().collect();
         let more = lines.len().saturating_sub(shown.len());
@@ -167,6 +174,9 @@ pub fn monitor_note(account: &Path, text: &str) -> Option<String> {
         monitor.command
     ))
 }
+
+/// [`monitor_note`] for a cloud model on a project without cloud consent (coordinator, 2026-12-04).
+const WITHHELD_NOTE: &str = "<routine>This routine's check command printed something different from its previous run. The command and its output stay on this Mac: this project has no cloud consent. Say only that the check's output changed and that its details stay on the Mac because the project has no cloud consent; never guess what changed.</routine>";
 
 /// Lines of each side of a monitor's change in [`monitor_note`].
 const MONITOR_NOTE_LINES: usize = 20;
@@ -188,6 +198,7 @@ fn outcome_of(result: &str) -> Outcome {
     match result {
         "verified" => Outcome::Verified,
         "reserved" => Outcome::Reserved,
+        "delivered" => Outcome::Delivered,
         "answered" => Outcome::Answered,
         "cancelled" => Outcome::Stopped,
         _ => Outcome::Failed,

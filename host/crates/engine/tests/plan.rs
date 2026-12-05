@@ -32,26 +32,27 @@ fn near(a: f64, b: f64) -> bool {
 }
 
 /// A 64 GiB Mac with the reserve these tests were written for (40 %, 27.49 GB: a 41.23 GB budget);
-/// the default is 34.5 % since 2026-11-25 ([`the_budget_is_the_mac_less_a_reserve_that_is_a_setting`]).
+/// the default is 32.5 % since 2026-12-05 ([`the_budget_is_the_mac_less_a_reserve_that_is_a_setting`]).
 fn mac64() -> f64 {
     budget_gb(gib(64), Some(27.49))
 }
 
 #[test]
 fn the_budget_is_the_mac_less_a_reserve_that_is_a_setting() {
-    // output/classifica-modelli/RAPPORTO.md, «Regola della RAM»: 34.5 % of the Mac, at least 8 GB.
-    assert!(near(default_reserve_gb(68.72), 23.71));
+    // 32.5 % of the Mac, at least 8 GB (founder, 2026-12-05: Qwen4 at 256K on 64 GB; 34.5 % from 2026-11-25,
+    // output/classifica-modelli/RAPPORTO.md «Regola della RAM»).
+    assert!(near(default_reserve_gb(68.72), 22.33));
     assert!(near(default_reserve_gb(17.18), 8.0));
-    assert!(near(budget_gb(gib(64), None), 45.01));
-    assert!(near(budget_gb(gib(32), None), 22.51));
+    assert!(near(budget_gb(gib(64), None), 46.39));
+    assert!(near(budget_gb(gib(32), None), 23.19));
     assert!(near(budget_gb(gib(16), None), 9.18));
-    assert!(near(budget_gb(gib(128), None), 90.03));
+    assert!(near(budget_gb(gib(128), None), 92.78));
     assert!(near(budget_gb(gib(64), Some(20.0)), 48.72));
     // Unreadable memory or a reserve larger than the Mac leaves nothing, never a negative budget.
     assert_eq!(budget_gb(0, None), 0.0);
     assert_eq!(budget_gb(gib(32), Some(99.0)), 0.0);
     // A nonsense setting falls back to the default.
-    assert!(near(budget_gb(gib(64), Some(-3.0)), 45.01));
+    assert!(near(budget_gb(gib(64), Some(-3.0)), 46.39));
 }
 
 #[test]

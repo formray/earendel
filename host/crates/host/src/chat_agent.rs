@@ -690,7 +690,7 @@ fn compact_payload(messages: &Value, model: &Value, project_mode: bool) -> Resul
         "Classify the latest user message in context. chat: answer, explain, search, discuss or read an attachment. ",
         "question: clarification needed. file: create or edit a downloadable document; give its format. ",
         "develop: build or change software to keep; give its runtime, graphical (native window) and desktop (save there). ",
-        "command: run a program once on data now. Classify the requested outcome, independently of the language of the request or formats consumed by the software. ",
+        "command: run a program once on data now; a script the person asks to write is develop, even if they ask to try it. Classify the requested outcome, independently of the language of the request or formats consumed by the software. ",
         "For develop, set delivery to project_zip if the person wants the project sources delivered as an archive. Omit irrelevant or unspecified fields."
     );
     let schema = json!({"type":"object","properties":{

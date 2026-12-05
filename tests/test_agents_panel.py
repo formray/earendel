@@ -43,8 +43,10 @@ class AgentsPanelWiring(unittest.TestCase):
         window = (PACKAGING / 'EarendelWindow.swift').read_text()
         self.assertIn('url?.path == "/earendel/open-agents"', window)
         # Agenti opens Attività di Arc over the chat: every chat's work (the panel's tab is the open chat's).
-        self.assertIn('agents: { [weak self] in if let self, let chat = self.webView { self.terminal.show(over: chat, token: self.client.token) } }', window)
-        self.assertIn('sidebar.onAgents = agents', (PACKAGING / 'WorkspacePages.swift').read_text())
+        # Since 8d9dd6143 it goes through WorkspacePages like its own row, so the other pages hide it.
+        self.assertIn('pages.register(.terminal) { [weak self] in self?.terminal.view }', window)
+        self.assertIn('.terminal: { [weak self] in if let self, let chat = self.webView { self.terminal.show(over: chat, token: self.client.token) } }', window)
+        self.assertIn('sidebar.onAgents = { open(.terminal) }', (PACKAGING / 'WorkspacePages.swift').read_text())
         loader = (PACKAGING / 'loader.js').read_text()
         self.assertIn('agents.href = "/earendel/open-agents"', loader)
         panel = (PACKAGING / 'AgentsPanel.swift').read_text()

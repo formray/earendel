@@ -405,6 +405,8 @@ pub struct Request<'a> {
     pub cancel: Vec<Event>,
     /// Python's task cancellation.
     pub abort: Option<Event>,
+    /// Host descriptors the child keeps; it has them as 3, 4, … in this order
+    /// ([`crate::ffi::INHERITED_BASE`]), below its descriptor limit.
     pub inherited_fds: Vec<RawFd>,
     pub on_spawn: Option<OnSpawn<'a>>,
     pub sweep: Sweep,

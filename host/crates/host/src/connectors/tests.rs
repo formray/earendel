@@ -213,6 +213,17 @@ fn nothing_is_offered_or_sent_until_the_person_connects_a_service() {
     assert!(!scratch.0.join("connectors-egress.jsonl").exists(), "nothing left the Mac");
 }
 
+/// Live on b17 (2026-12-04): the English Connectors page showed «Jira e Confluence».
+#[test]
+fn the_english_listing_names_every_service_in_english() {
+    let scratch = Scratch::new("english");
+    let (service, _) = service(&scratch.0, catalog(&scratch.0));
+    let listing = earendel_i18n::in_language(true, || service.listing());
+    let atlassian = listing["connectors"].as_array().unwrap().iter().find(|c| c["id"] == json!("atlassian")).unwrap();
+    assert_eq!(atlassian["title"], json!("Jira and Confluence"));
+    assert_eq!(service.listing()["connectors"][2]["title"], json!("Jira e Confluence"), "Italian keeps its name");
+}
+
 #[test]
 fn the_real_catalog_uses_https_and_github_runs_locally_with_its_token_in_the_environment() {
     let support = Path::new("/Users/x/Library/Application Support/Earendel");

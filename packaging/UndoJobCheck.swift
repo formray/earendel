@@ -102,6 +102,10 @@ enum UndoJobCheck {
         if let review = UndoReview(skipping, projectID: "progetto-10387a89a3cc"), case let .confirm(_, text, skip) = undoPlan(review) {
             expect(skip, "skip the changed file")
             expect(text.contains("Dopo il lavoro di Arc hai cambiato main.py: resta come è. Gli altri 2 file torneranno"), text)
+            // The sheet's list says the same: the file changed outside stays (it said it would go back).
+            let kept = undoDetails(review, skip: skip).string
+            expect(kept.contains("main.py · cambiato dopo il lavoro di Arc, resta com’è")
+                   && !kept.contains("main.py · modificato da Arc") && kept.contains("note.txt · creato da Arc, verrà tolto"), kept)
         } else { expect(false, "skipping: confirm") }
         let skipped: [String: Any] = ["project_id": "progetto-10387a89a3cc", "job_id": "j-1", "skipped": ["main.py"],
                                       "restored": [["path": "note.txt", "op": "removed"]]]

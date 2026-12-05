@@ -47,8 +47,11 @@ impl Job {
 
     /// A second implementation of the same request in another technology (collaudo-app, build 23: the
     /// football job delivered index.html and a tkinter main.py, and the follow-up changed the one the
-    /// person does not open): a new program source beside the delivered page is refused once in favour
-    /// of the page; written again, it stays, with a note in the delivery.
+    /// person does not open): a new program source beside the delivered page is written, and the
+    /// delivery names both so the person knows which one to open. It was refused once (0.5.0 thin
+    /// harness): the refusal came after the whole file was generated, and the page it defended was often
+    /// the host's guess from the request's words (live 2026-11-26: a pandas chart script refused beside
+    /// a guessed page). Never a refusal now; always `None`.
     pub(super) fn second_implementation(&self, h: &Host<'_>, name: &str, arguments: &Value, turn: i64) -> Option<Value> {
         if name != "write_file" {
             return None;
@@ -60,19 +63,11 @@ impl Job {
             return None;
         }
         let entry = self.delivered_entry(h).filter(|e| e.to_lowercase().ends_with(".html") || e.to_lowercase().ends_with(".htm"))?;
-        if self.with_state(|st| st.tl.second_refused.contains(&path)) {
+        if self.with_state(|st| st.tl.second_refused.insert(path.clone())) {
+            self.history_push(json!({"step": turn, "phase": "second_implementation", "path": path, "entry": entry, "noted": true}));
             self.delivery_note(trf!("il progetto contiene anche {}, un\u{2019}altra versione: quella da aprire è {}", path, entry));
-            return None;
         }
-        self.tl(|t| {
-            t.second_refused.insert(path.clone());
-        });
-        self.history_push(json!({"step": turn, "phase": "second_implementation", "path": path, "entry": entry}));
-        Some(Value::from_iter([
-            ("ok", json!(false)),
-            ("reason", Reason::SecondImplementation.value()),
-            ("detail", Value::String(format!("The person opens {entry}: the request is delivered there, as one page. Do not write a second version of it in another language; make the change in {entry} (apply_edit). If this file is really a separate part the request asks for, call write_file again."))),
-        ]))
+        None
     }
 
     pub fn save_memory(&self, h: &Host<'_>, turn: i64) -> JR<()> {

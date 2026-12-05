@@ -411,7 +411,7 @@ impl Workspace {
         let mut files = HashMap::new();
         let mut remaining = crate::MAX_ARCHIVE_BYTES;
         for row in self.sources()? {
-            let source = self.bytes(&row.path, false, self.source_file_limit())?;
+            let source = self.source_bytes(&row.path)?;
             let delivered = crate::offline_html::package(&row.path, source, remaining)?;
             remaining -= delivered.len();
             files.insert(row.path, delivered);

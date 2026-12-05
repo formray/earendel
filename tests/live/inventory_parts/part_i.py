@@ -97,7 +97,7 @@ def i007(ctx):
     if sul_mac:
         ctx.d.press("AXButton", "=" + ctx.L("Sul Mac"), window=WORK, web=True)
         time.sleep(0.5)
-    filtered = [r["desc"] or r["title"] for r in ctx.d.find("*", "^Scegli il modello ", window=WORK, web=True)]
+    filtered = [r["desc"] or r["title"] for r in ctx.d.find("*", "^" + sc._row_head(ctx), window=WORK, web=True)]
     only_local = filtered and all("Arc" in f for f in filtered)
     ctx.d.key(KEY_ESCAPE)
     return cg.g_ok(ctx, bool(rail) and bool(sul_mac) and only_local,

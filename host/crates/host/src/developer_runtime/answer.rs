@@ -31,47 +31,19 @@ pub fn how_to_use(note: &str) -> bool {
     [Some(italian), earendel_i18n::english_of(italian)].into_iter().flatten().any(|head| note.starts_with(head.trim_end_matches("{}")))
 }
 
-/// `f` in the language of the person's request for this turn (the brief's `request_language`, which
-/// names it to the model too); a request that shows neither keeps the app's (live 2026-11-30: an Italian
-/// request was answered in English because only the app's language was read).
-/// A continued request (the conversation's requests joined by the follow label) speaks its newest
-/// message's language when that message's words show one, else the conversation's (tester 2026-11-30:
-/// «Vai avanti e finiscilo.» after an English request was answered in English).
-pub fn request_english(request: &str) -> Option<bool> {
-    let english = |text: &str| earendel_job::developer_brief::request_language(&json!(text)).map(|language| language != "Italian");
-    newest_message_language(request).or_else(|| english(request))
+/// The language of the texts Earendel writes for this turn (status lines, a job's steps and its answer's
+/// fixed words): the app's, whatever the request's (founder, 2026-12-05: «se l'interfaccia è inglese
+/// tutto in inglese e se in italiano tutto in italiano»). The model still answers in the request's
+/// language: the brief names it (`developer_brief::request_language`). `request` is kept for callers.
+pub fn request_english(_request: &str) -> Option<bool> {
+    Some(earendel_i18n::english())
 }
 
-/// `f` in [`request_english`]'s language, else the app's.
+/// `f` in the app's language ([`request_english`]).
 pub fn in_request_language<T>(request: &str, f: impl FnOnce() -> T) -> T {
     match request_english(request) {
         Some(english) => earendel_i18n::in_language(english, f),
         None => f(),
-    }
-}
-
-/// The newest message of a continued request, if its own words show its language (true: English).
-/// A short message is read by the words people use to say «go on», «finish it», «thanks»: one of a
-/// language and none of the other is enough.
-fn newest_message_language(request: &str) -> Option<bool> {
-    use earendel_core::developer_intent::{FOLLOW_LABEL, FOLLOW_LABEL_EN};
-    let newest = [FOLLOW_LABEL, FOLLOW_LABEL_EN].iter().filter_map(|label| request.rsplit_once(label).map(|(_, m)| m)).min_by_key(|m| m.len())?;
-    if let Some(language) = earendel_job::developer_brief::request_language(&json!(newest)) {
-        return Some(language != "Italian");
-    }
-    // Only words that are not also words (or technical terms) of the other language: «per», «rest»,
-    // «e» (as in e.g.) or «complete» would turn «Add one test per function.» Italian.
-    const ITALIAN: [&str; 17] = ["vai", "avanti", "continua", "prosegui", "finisci", "finiscilo", "fallo", "falla", "completalo",
-                                 "ancora", "poi", "adesso", "grazie", "favore", "fai", "sì", "bene"];
-    const ENGLISH: [&str; 16] = ["go", "on", "and", "finish", "it", "please", "carry", "keep", "going", "thanks", "thank", "you",
-                                 "now", "then", "again", "ahead"];
-    let lowered = newest.to_lowercase();
-    let words: Vec<&str> = lowered.split(|c: char| !c.is_alphabetic()).filter(|w| !w.is_empty()).collect();
-    let (italian, english) = (words.iter().filter(|w| ITALIAN.contains(w)).count(), words.iter().filter(|w| ENGLISH.contains(w)).count());
-    match (italian, english) {
-        (i, 0) if i > 0 => Some(false),
-        (0, e) if e > 0 => Some(true),
-        _ => None,
     }
 }
 

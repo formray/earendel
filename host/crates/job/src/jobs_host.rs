@@ -240,6 +240,18 @@ pub trait Workspace {
     fn list_other_files(&self) -> JR<Value> {
         Ok(Value::Array(Vec::new()))
     }
+    /// The project's listed files copied into `copy_root`, a new folder under the project's host
+    /// folder (a builder's copy), the way the volume allows: clones on APFS, which cost no time and
+    /// no disk. `{"files": n, "how": "cloned"|"copied"}`; None when this workspace cannot, and the
+    /// caller writes the files into the copy itself.
+    fn clone_into(&self, _copy_root: &std::path::Path) -> JR<Option<Value>> {
+        Ok(None)
+    }
+    /// Every file the journal follows (sources and other files) as path → sha256, from one walk;
+    /// None when this workspace has no faster way than `list_files` and `list_other_files`.
+    fn manifest(&self) -> JR<Option<std::collections::BTreeMap<String, String>>> {
+        Ok(None)
+    }
     /// A shell line started in the background (docs/design/tool-parity.md G4): it runs in the
     /// same sandbox as `run_shell` while the job keeps working. None: this workspace cannot.
     fn start_shell(&self, _line: &str, _timeout: f64, _stdin: Option<Vec<u8>>) -> JR<Option<std::sync::Arc<dyn Background>>> {

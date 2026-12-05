@@ -39,6 +39,9 @@ pub enum Outcome {
     Verified,
     /// Delivered with reservations ("Consegnato con riserve").
     Reserved,
+    /// The job delivered ("Consegnato"): every delivery since the host stopped judging them
+    /// (founder decision 2026-11-25).
+    Delivered,
     /// Answered in the chat path (no project job).
     Answered,
     Failed,
@@ -54,6 +57,7 @@ impl Outcome {
             Outcome::Running => "running",
             Outcome::Verified => "verified",
             Outcome::Reserved => "reserved",
+            Outcome::Delivered => "delivered",
             Outcome::Answered => "answered",
             Outcome::Failed => "failed",
             Outcome::Stopped => "stopped",
@@ -63,7 +67,7 @@ impl Outcome {
     }
 
     pub fn parse(text: &str) -> Option<Outcome> {
-        [Outcome::Running, Outcome::Verified, Outcome::Reserved, Outcome::Answered, Outcome::Failed, Outcome::Stopped, Outcome::NotStarted, Outcome::Unchanged]
+        [Outcome::Running, Outcome::Verified, Outcome::Reserved, Outcome::Delivered, Outcome::Answered, Outcome::Failed, Outcome::Stopped, Outcome::NotStarted, Outcome::Unchanged]
             .into_iter()
             .find(|o| o.as_str() == text)
     }

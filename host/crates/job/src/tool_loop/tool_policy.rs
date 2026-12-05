@@ -15,6 +15,8 @@ pub const LONG_REWRITE_BYTES: usize = 6000;
 /// (collaudo-f72833bb 2026-11-26: twelve refusals in a row on a 2 KB script).
 pub const LONG_REWRITE_REFUSALS: usize = 3;
 pub const SHORT_REWRITE_REFUSALS: usize = 1;
+/// Lines of the current file a missed apply_edit shows when nothing in the file looks like its `old`.
+pub const EDIT_MISS_LINES: usize = 80;
 
 /// The person's latest message (the last follow-up of a continued request, else the request) asks
 /// for a whole rewrite: «riscrivi», «rewrite», «start over», «from scratch», or «da capo»/«da zero»

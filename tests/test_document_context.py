@@ -84,7 +84,7 @@ class DocumentContext(unittest.TestCase):
         self.assertEqual(self.choose(small, {"s": {"status": "completed", "content": "x" * 1000}}), NOTHING)
         self.assertEqual(small["files"][0]["context"], "full")
         large = body_with("l", "relazione.pdf")
-        self.assertEqual(self.choose(large, {"l": {"status": "completed", "content": "x" * (cb.WHOLE_FILE_CHARS + 1)}}),
+        self.assertEqual(self.choose(large, {"l": {"status": "completed", "content": "x" * (cb.prompt_budget("qwen3.6:35b-coding") + 1)}}),
                          {"reading": False, "partial": True}, "searched, and the answer says so")
         self.assertNotIn("context", large["files"][0], "searched, not sent whole")
         self.assertNotIn("context", large["messages"][1]["files"][0])
@@ -125,9 +125,26 @@ class DocumentContext(unittest.TestCase):
             self.assertEqual(body["files"][0], {"type": "file", "id": "t", "name": "cronaca-faro.txt", "context": "full"}, status)
             self.assertEqual(body["messages"][1]["files"][0]["context"], "full", status)
 
+    def test_a_text_that_fits_the_prompt_goes_whole_on_a_long_context_model_indexed_or_not(self):
+        """Gate 0.5.0 on Qwen4 (2026-12-05, A7): beside Qwen4 at 256K the documents model indexes on the CPU
+        (8 minutes for 121 KB), and a 199 KB archive asked 20 s after upload got its first pages and an answer
+        that called the whole file boilerplate. Half the prompt (the share) left it out; the whole prompt,
+        less room for the conversation, holds it. Whole whatever the status, so a follow-up finds the same
+        first message (its cache) after the index is done."""
+        text = "".join(f"Voce {i}: registro di bordo, carico e porto di consegna annotati a mano. " for i in range(2_800))
+        self.assertGreater(cb.estimate_text(text), cb.prompt_budget("qwen3.6:35b-coding") // 2, "past the share")
+        self.assertGreater(cb.estimate_text(text), 198_998, "the size of the gate's archive.txt")
+        for status in ("pending", "processing", None, "completed"):
+            body = body_with("a", "archive.txt")
+            self.assertEqual(self.choose(body, {"a": {"status": status, "content": text}}, "What was the cargo of the Marisol?"), NOTHING, status)
+            self.assertEqual(body["files"][0]["context"], "full", status)
+            self.assertEqual(body["messages"][1]["files"][0]["context"], "full", status)
+        light = body_with("a", "archive.txt", "qwen3.5:9b")
+        self.assertTrue(self.choose(light, {"a": {"status": "processing", "content": text}})["reading"], "Light's 32K still reads its first pages")
+
     def test_a_large_file_still_being_indexed_answers_from_its_first_pages(self):
-        text = "".join(f"Sezione {i}. " + "testo " * 40 for i in range(700))
-        self.assertGreater(len(text), cb.WHOLE_FILE_CHARS)
+        text = "".join(f"Sezione {i}. " + "testo " * 40 for i in range(1_400))
+        self.assertFalse(cb.fits_prompt(text, "qwen3.6:35b-coding"), "past what the whole prompt holds")
         for status in ("pending", "processing", None):
             body = body_with("l", "relazione.pdf")
             self.assertEqual(self.choose(body, {"l": {"status": status, "content": text}}), {"reading": True, "partial": False}, status)
@@ -172,7 +189,7 @@ class DocumentContext(unittest.TestCase):
             events.append(event)
 
         async def pending(file_id, user=None):
-            return {"status": "processing", "content": "pagina " * 30_000}
+            return {"status": "processing", "content": "pagina " * 60_000}
         original = cb.file_record
         cb.file_record = pending
         try:

@@ -11,10 +11,12 @@ use crate::catalog::{entry_memory_gb, Entry, Role, AVAILABLE_MARGIN_GB, LOAD_HEA
 /// The reserve is at least this many GB: the least macOS, Docker and the apps hold (this Mac idle,
 /// Docker on: 6.4-7.0 GB wired; output/classifica-modelli/RAPPORTO.md, «Regola della RAM»).
 pub const RESERVE_FLOOR_GB: f64 = 8.0;
-/// ...and at least this share of the Mac's memory: on 64 GiB 23.7 GB, a 45 GB budget (the founder's
-/// choice of 2026-11-24, `memory_reserve_gb` 23.719; before, 40 % and 16 GB: 41.2, where Heavy
-/// Qwen3.6 35B-A3B Q8_0 + MTP at 256K, 42.1 GB, did not fit even alone).
-pub const RESERVE_SHARE: f64 = 0.345;
+/// ...and at least this share of the Mac's memory: on 64 GiB 22.3 GB, a 46.4 GB budget, where Qwen4-35B-A3B
+/// Q8_0 at 256K (41.38 GB) is the working model with the 5 GB margin (founder, 2026-12-05: «Alziamo i limiti»;
+/// run there with no swap, docs/models/qwen4-m2/). Before: 34.5 % and 45.0 GB (founder, 2026-11-24,
+/// `memory_reserve_gb` 23.719), and before that 40 % and 16 GB: 41.2. The one other plan this moves: 36 GiB
+/// keeps the documents model loaded too.
+pub const RESERVE_SHARE: f64 = 0.325;
 /// GB a model needs beyond its Metal cost (weights, KV and compute of target and MTP head): the
 /// measured gap between the Mac's wired memory and that cost on six loads at 256K, 0.3-1.5 GB
 /// (RAPPORTO.md). Light and the level loaded together only when both fit with it.

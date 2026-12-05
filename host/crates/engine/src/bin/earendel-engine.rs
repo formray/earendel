@@ -167,6 +167,9 @@ fn verify_all_with(models: &[Resolved], store: &Store, cache_file: &std::path::P
         let mut files: Vec<(PathBuf, String, earendel_engine::store::Origin)> = vec![];
         if let (Some(h), None) = (&r.entry.hf, &r.entry.file) {
             files.push((r.model.clone(), h.sha256.clone(), earendel_engine::store::Origin::Own));
+            for part in &r.entry.parts {
+                files.push((part.path(&store.own), part.sha256.clone(), earendel_engine::store::Origin::Own));
+            }
             if let (Some(d), Some(p)) = (&r.entry.draft, &r.draft) {
                 files.push((p.clone(), d.sha256.clone(), earendel_engine::store::Origin::Own));
             }

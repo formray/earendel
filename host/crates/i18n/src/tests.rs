@@ -274,6 +274,7 @@ const TABLES: &[(&str, &str, usize)] = &[
     ("host/src/capabilities.rs", "GROUPS", 1),
     ("host/src/capabilities.rs", "ENTRIES", 0),
     ("host/src/connectors.rs", "DESCRIPTIONS", 2),
+    ("host/src/connectors.rs", "NAMES", 2),
     ("host/src/external/acp.rs", "STEPS", 1),
     ("setup/src/setup_runner.rs", "SETUP_LINES", 1),
 ];

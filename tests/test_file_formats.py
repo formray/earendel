@@ -587,6 +587,10 @@ class XlsxTests(unittest.TestCase):
         self.assertRegex(second, r'<c r="E2" [^>]*t="inlineStr"><is><t[^>]*>00123</t>', 'a code keeps its zeros')
         self.assertIsNone(writer.xlsx_number('4111111111111111'), 'sixteen digits stay text, not a rounded number')
         self.assertEqual(writer.xlsx_number('123456789012345'), (123456789012345, 'int'))
+        # Live c9f784142: a mortgage rate written 0.032 became 32 (read as «0.032» thousands).
+        self.assertEqual(writer.xlsx_number('0.032'), (0.032, 'int'))
+        self.assertEqual(writer.xlsx_number('0,125'), (0.125, 'int'))
+        self.assertEqual(writer.xlsx_number('1.500'), (1500, 'thousands'), 'a whole part of 1-999 still groups thousands')
         self.assertRegex(second, r'<c r="F2"[^>]*><f>C2\*B2</f><v>271.59</v></c>')
         self.assertRegex(second, r'<c r="F3"[^>]*><f>SUM\(C2:C3\)</f><v>1314.5</v></c>')
 

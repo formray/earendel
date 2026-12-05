@@ -91,7 +91,25 @@ may be re-based once, with the reason written here, after their first baseline r
 
 ## Now
 
+**0.5.0 delivered (2026-12-05, build 35c3caec8, notarized; notes in [docs/releases/0.5.0.md](docs/releases/0.5.0.md)).** Used by hand on the real screen; known limit: long computed spreadsheets. Next: 0.6.0, one usable signed build tried the same way, then parity row by row.
+
+**0.5.0 candidate (2026-12-05 night, build 37050e03a, signed, notarized, stapled).** All 0.5.0 branches merged on `ai/050-integration`; jobs think at «medium» by default; the basic chat cases clicked in the real window pass (picture, receipt, follow-up on the photo, PDF, Word, CSV, photo with CSV); two real faults found and fixed on the way (a follow-up after a photo got HTTP 500, a photo beside a table lost its answer). [Notes](docs/releases/0.5.0.md) Next: the founder tries one real job on it; Qwen4 measured by S1; then the 0.4.0 → 0.5.0 timing on a quiet Mac. Speed lead found: a chat message spends 20–35 s routing on 64 GB, because Inkling reasons even at «none» (classifier 300–765 output tokens): the largest chat latency left.
+
+**Qwen4 and Inkling in the 0.5.0 catalog (S1, `ai/llama-v111-qwen4`).** Light Gemma 4 E4B, Medium Inkling 2 Mini,
+Heavy Qwen4 35B-A3B. Qwen4 is the working model at 256K on 64 GB and above, and Qwen3.8 27B is a choice. Two engine fixes came with it: the memory formula no longer counts the
+host-side PLE table, and the template probe falls back to «off». Not measured: routing and chat with Qwen4 alone at «off» (every run entered the developer job). On an existing
+install, Heavy downloads Qwen4's 51 GB and Arc Light stands in with a note meanwhile (read in code and tests, not live).
+Next: the coordinator merges, builds and clicks the picture and document cases. Follow-up, not in 0.5.0: downloading a multi-file model (split parts and an MTP head,
+like Qwen4) as an offer from Settings. Today only the catalog's own download (`pull_hf`) handles split files. The
+work is in offers.rs, offer_downloads.rs and facade.rs, about six tests, an estimated 4–6 hours.
+
 0.4.0-rc.7 (build 17) delivered the same Registro request on both Macs and is the public candidate. 0.5.0 runs as five parallel sessions with briefs in [docs/prompts/0.5.0](docs/prompts/0.5.0/): measurement and Q4 test options, the host's own chat protocol and Open WebUI import, a thinner harness, the direct engine path and KV cache, APFS workspace snapshots. Then the web chat (after the protocol) and the Tauri 2 shell. [RC7 qualification](docs/releases/qualification-0.4.0.md#rc7-for-apple-silicon)
+
+The live walk of RC7 b17 for 0.6.0 parity (`docs/0.6.0/parity/today.md` on `ai/060-parity-reference`) found five 0.5.0 defects, fixed on `ai/050-activity-page-overlay`: pages opening under Arc Activity, Italian text in the English Settings and connector name, and three Settings pages off the page column. Open for 0.5.0: the engine translator resends malformed tool-call arguments, so llama.cpp answers HTTP 500 on every later turn (found by S1, fix asked of S4). For 0.5.x, not 0.5.0: project folders and ids are named `progetto-…` in the English interface; renaming them is a data migration (folders, receipts, search and routing recognise the prefix), to do with both prefixes read.
+
+**0.5.0 measure (session 1, branch `ai/050-measure`).** The quick bench (`bench/quick/`, one command, per-job time breakdown) measured Inkling 2 Mini Q8_0 at 256K on the M2 Max: 8/12 L3 pass, 6.2 h, with Arc's thinking 63 %, its answer 15 % and its prefill 11 % of the wall time; tools and host time are negligible. Q4 test options (Inkling IQ4_NL, Qwen3.8 27B and Gemma 4 E4B Q4_K_M) are in Settings, never chosen automatically. Next: the Inkling IQ4_NL run after S3 and S4's A/B windows, then Heavy back to Q8_0. Open bug: a malformed tool call in the history makes llama.cpp return HTTP 500 to every retry (LEARNINGS 2026-12-04). [Progress](docs/0.5.0/measure-progress.md)
+
+Multi-file delivery qualification is in progress. Repeat Registro and exercise a new Rust project from the downloaded archive before promoting the candidate. Track first-attempt delivery on unseen requests against the 99% target. [Method and failure evidence](docs/releases/qualification-0.4.0.md#multi-file-delivery-reliability)
 
 RC6 adds optional Ling 3.2 Air Q4_K_M and gpt-oss-120b MXFP4 downloads to the local model library. Next, measure Inkling on both Macs using the same build and prompt, then measure the large-model candidates on the 128 GiB Mac. [Qualification](docs/releases/qualification-0.4.0.md)
 
@@ -643,7 +661,35 @@ Switch = S1 ≥ 90 %, S2 and S3 passed, S4 5/5, S5 100 %.
 
 ## Founder decisions (newest first)
 
-- 2026-12-03: 0.5.0 replaces Open WebUI with Earendel's own web chat (TypeScript, React 19, Vite, Tailwind 4,
+- 2026-12-05: Qwen4 35B-A3B Q8_0 (with its MTP head) joins the catalog in 0.5.0 as Arc Heavy, ranked above Inkling
+  2 Mini. On 64 GB it is the working model at 256K, alone. On 96 GB and more it takes Inkling's place beside Gemma 4
+  E4B. Inkling 2 Mini becomes Arc Medium (Q8_0 at 256K, the same file and hashes, so an install that has it downloads
+  nothing), and its jobs keep «medium». Qwen3.8 27B becomes an alternative in Settings. Caller names do not move:
+  `qwen3.5:9b` = Gemma 4 E4B, `qwen3.8:27b` = Inkling 2 Mini, `qwen3.6:35b-coding` = Qwen4 35B-A3B. Evidence: 6 of 6 quick-bench jobs passed at 1.2–4.9 min, against Inkling's 4.5–25
+  (docs/models/qwen4-m2/). The limit was raised, not proven again: the models' reserve is 32.5 % of RAM (was 34.5 %).
+  That puts the 64 GB budget at 46.4 GB against Qwen4's measured 41.4 GB + 5 GB margin. The picks on 16–48 GB are
+  unchanged. Side effect: on 36 GB the documents model now stays resident. No more proof runs.
+- 2026-12-05: a job works at «medium» on every model that has reasoning levels (Inkling 2 Mini, Qwen3.8 27B);
+  a model without levels keeps its own default (Gemma 4 off, the others as their template). The person's choice in
+  the chat or in Impostazioni › Modelli still wins. Evidence: Inkling 2 Mini at «low» passed 5 of 5 quick-bench
+  jobs in 32.8 min against 118.7 at its default (S3, one run each). The thinking budget ships as an option, off
+  by default. No more level trials before release: the person judges on real tasks.
+- 2026-12-05: the thinking cap (S3's `think-8192` / `think-4096` option) stays off in 0.5.0 unless the three
+  timesheet jobs of that night (no cap, 8192, 4096; one run each) show a clear win. Earendel keeps the market's
+  way of trading speed for depth: the named reasoning levels each model's template really reads. The speed lever
+  is the model (Qwen4 35B A3B against Inkling 2 Mini next), not a hidden cap.
+  Later the same night: shipped as an opt-in option, off by default (`EARENDEL_THINKING_BUDGET` or
+  `"thinking_budget"` in developer settings, like Claude Code's MAX_THINKING_TOKENS); unset, nothing changes.
+- 2026-12-05: the 0.4.0 → 0.5.0 speed comparison runs on the 64 GB development Mac, on a quiet Mac; the 128 GB Mac
+  is not needed for it. Every release gate runs the basic chat cases with pictures and documents
+  (`docs/0.5.0/gate/attachments/CASES.md`) on the previous build and on the candidate.
+- 2026-12-04: the interface scale defaults to 110% for a person who has not chosen one.
+- 2026-12-04: releases split. 0.5.0 ships the speed work (quick bench, thinner harness, direct engine path and
+  compaction, APFS workspace) inside today's Swift app with Open WebUI. Earendel's own web chat and the Tauri 2
+  shell move to 0.6.0, which ships only when it has every feature a person uses today (every keep/replace row of
+  `docs/0.5.0/open-webui-inventory.md` and of the native-app inventory of `packaging/*.swift`), each tried live,
+  with visuals at the level of today's best agent chat apps. Until then the Swift app stays the shipped app.
+- 2026-12-03 (release moved to 0.6.0 on 2026-12-04): Earendel's own web chat replaces Open WebUI (TypeScript, React 19, Vite, Tailwind 4,
   Radix), whose contract is generated from the Rust host's types; the shell is Tauri 2, macOS now and Windows
   later. Technology is chosen on merit, current and not heavy, not by a house standard.
 - 2026-12-03: defaults stay GGUF Q8_0. Q4 builds may be offered only as opt-in test options in Settings, measured.

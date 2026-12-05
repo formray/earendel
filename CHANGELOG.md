@@ -2,12 +2,48 @@
 
 ## Unreleased
 
+## 0.5.0-rc.1 — 2026-12-05
+
+- Everything Earendel writes itself (status lines, a job's steps and its answer's fixed words, the panel's test counts) is in the app's language, whatever the language of the request: an English app no longer shows «Decido come gestire la richiesta» or «7 passati» after an Italian request. Arc's own answer still follows the language you write in.
+- An Excel file made in the chat keeps a number like 0.032 as 0.032; it used to become 32, read as thousands (a 3.2 % mortgage rate turned into 32).
+- «Write me a script … and try it» now builds the script as a project you keep, instead of running a one-off program and delivering nothing. The app also ships the bytecode of Python's ensurepip, so making a venv from the chat no longer writes into the signed app.
+- A question on an attached table no longer ends in «I could not query the attached table» when the answer's totals are exact and it also says how much one figure differs from another (2023 against 2024): that difference is now counted as verified. On the yearly-totals case this refusal came 4 times in 9.
+- A follow-up question in a chat with a long document no longer reads the whole document again. Qwen4, Inkling 2 Mini and Qwen3.8 write their reasoning level at the top of the prompt, and Automatico switched it between a lookup and a question; the chat now keeps one level unless you choose: «High» on Qwen4 (its own default), «Medium» on Inkling 2 Mini and Qwen3.8. Measured on Qwen4 with a 35K-token text: first word of the follow-up after 4.6 s instead of 75 s.
+- A text attached in the chat that fits the model's prompt with room for the conversation goes in whole, indexed or not: a 199 KB text on Qwen4 is answered from its whole content instead of its first pages while the index is still being built.
+- With Qwen4 35B-A3B as the only model, setup no longer stops at «Arc Light did not load» (a Jinja error about conflicting thinking settings). The routing call that asks for no thinking now turns Qwen4's thinking off the way llama.cpp b12977 and its template accept; chats and jobs keep their own reasoning level.
+- The reasoning menu beside the model offers the selected model's own levels on a new chat too (Inkling 2 Mini's Low to Max, «Managed by the model» for a ChatGPT model), and follows a model picked after the chat's last message. Before, it showed only Automatic and On. The cloud-project notice reads the same shown model, so it also appears on a new chat.
+- Arc Heavy is Qwen4 35B-A3B (Q8_0, with its MTP head) and the working model on Macs with 64 GB or more, at a 256K context. Its jobs passed the same quick-bench tasks in 1.2–4.9 min, against Inkling 2 Mini's 4.5–25. Arc Medium is now Inkling 2 Mini, from the file a Mac already has, so nothing new is downloaded for it. Qwen3.8 27B stays available in Settings. Models may use 67.5 % of the Mac's memory (was 65.5 %). Macs with 16–48 GB keep their models, and a 36 GB Mac now also keeps the documents model loaded.
+- The engine's memory estimate no longer counts the per-layer embedding table, which llama.cpp keeps outside the GPU. A model whose template says «off» instead of «none» gets its reasoning caches probed correctly. A model split into several files shows its quantization.
+- Jobs think at «medium» by default on the models that have reasoning levels (Inkling 2 Mini, Qwen3.8 27B), instead of the model's own default (high): the same quick-bench jobs finished several times faster with the same results. Settings › Models names the recommended level; the chat and Settings can still choose another.
+- «Undo the other files» now lists a file you changed after Arc's job as staying as it is, as the text above it says.
+- A project's own API (the developer preview's `server.mjs`) no longer fails to start on a busy Mac: once it is listening, its first answer may take what is left of the 10 s startup limit instead of one second.
+- A project's own API also answers when Earendel has many files and connections open: the listener handed to the sandboxed server used to keep its own number, above the server's 256-descriptor limit, where macOS cannot watch it, so the server started and then never answered.
+- After Arc Activity or Agents, the sidebar's Memory, Connectors and Capabilities rows open their page on top instead of under Arc Activity.
+- Settings › Connections › Apps that can use Arc sits in the page column like every other page, instead of starting left of it with its text on one long line.
+- In Settings, the Connectors, Memory and Appearance › Window pages use the same column as every other page.
+- In the English interface, Settings shows the density detail, the Catppuccin and Rosé Pine theme details and the interface font names in English, and the Atlassian connector is called «Jira and Confluence» on the Connectors page and in its messages.
+- Quick bench (`bench/quick/run.py`): one command runs 12 L3 tasks for a named model through a measuring relay and records each job's time breakdown (brief, prefill, decode, thinking, cache hit, tools, refusals, first write); `bench/quick/compare.py` sets two runs side by side. Bench jobs now keep the same action journal as the app.
+- Settings offers Q4 test options for the three shipped models (Inkling 2 Mini IQ4_NL, Qwen3.8 27B Q4_K_M, Gemma 4 E4B Q4_K_M), marked «Prova Q4», never chosen automatically. I-quant files show their quantisation.
+- Jobs on large projects start and record their changes faster: a job's starting copy and a builder's isolated copy are one APFS clone of the project folder, file digests are kept between jobs, and undo copies are made only for the files a job changes. On a project of 6,823 files a job's start went from 1.8 s to about 0.2 s and a builder's copy from 6.8 minutes to about 2 s. Undo, review and redo work as before. Protected, Ask and Strict keep their per-file copies.
+- A project whose files include hidden names (for example `.util.py`) is delivered at the open level: the project archive, the offline page packaging and the web check no longer refuse it with «restricted file».
+- Arc in editors (ACP) copies every text file of a large project for its job; a project past 512 MB of text is refused with a message instead of being copied in part.
+- Arc plans a project in its first turn instead of waiting for a separate reading of the request; `EARENDEL_BRIEF=1` restores the old step.
+- An edit whose quoted text differs from the file only in spaces, indentation or quote style is applied where it fits; a failed edit shows the file's current lines.
+- In an existing project the checks at delivery look at what the job changed: unchanged files are not compiled again, and the project's own test suite is held only when it passed before the job started (a large repository with a deliberately broken file or its own test runner no longer fails every delivery); the delivery notes on CJK text and ASCII-only word patterns name only files the job wrote or changed.
+- `EARENDEL_ACTOR_THINK_TOKENS=N` (off by default, for measurement) gives each job turn a reasoning allowance in the local sampler: the model closes its reasoning at N tokens and answers in the same call; a level the person chose is never capped.
+- A request the engine refuses for its own content (a 4xx, or a 500 saying it could not parse the request) is not sent again unchanged; the turn fails at once and Arc continues, instead of the same refusal coming back.
+- A turn may run up to 12 actions (was 4). A second program beside a page is mentioned in the delivery instead of being refused.
+- An optional thinking budget, off by default like Claude Code's MAX_THINKING_TOKENS: `EARENDEL_THINKING_BUDGET=<tokens>` or `"thinking_budget": <tokens>` in developer settings caps the reasoning of job and chat turns that think. The model still answers in the same call.
+- An optional smaller set of tools (`EARENDEL_TOOLSET=small`, or `"toolset": "small"` in developer settings) keeps the rest available on request.
+- A routine whose job delivers is recorded as delivered, not as failed, and no longer suggests pausing the routine after three runs.
+- Long project jobs keep working past about two thirds of the model's context: the older steps are folded once into a summary of the job's state (files written, last runs, plan, the person's corrections) instead of being replaced by "[N bytes elided]" placeholders, which a model could copy into a file.
+- Explicit multi-file project requests can use the project workspace even when their input is a document. Requested project ZIPs appear first in chat. Conflicting writes in a single-document turn report which file was actually saved.
+
+## 0.4.0-rc.4 to 0.4.0-rc.7 — 2026-12-03 to 2026-12-04
+
 ### 0.4.0 RC7 candidate
 
-- Auto asks the selected model to distinguish an answer, a downloadable file, a command and a project. A model routing error is visible in the chat.
-- If the local file writer cannot fulfil the request, the model can continue the same turn in a project. Project delivery preserves a request for a ZIP throughout admission and publication.
-- A project-created ZIP named at finish can supply the download name. The host checks its contents against the source files and publishes one project archive. An existing ZIP used by the project stays in the source tree.
-- The planner carries data-preservation requirements into its proposed checks.
+- A request for a multi-file project with a ZIP is routed to the project worker and delivers the requested archive once, at the top of the answer. Files written by another turn are reported as a conflict instead of being replayed.
 - Project planning on Inkling 2 Mini starts in the answer channel and has a bounded reasoning allowance, so a structured plan no longer runs for half an hour before the first file.
 - Generated programs keep stored identifiers and codes as text, so values such as `01` keep their leading zeros when they are written back.
 

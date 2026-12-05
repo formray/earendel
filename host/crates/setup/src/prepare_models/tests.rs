@@ -990,8 +990,8 @@ fn test_embedded_engine_starts_on_medium_when_heavy_does_not_fit_now() {
     assert_eq!(*fake.sleeps.borrow(), 2, "it waited for the engine, briefly");
     let reports = fake.reports.borrow();
     let last = reports.last().unwrap();
-    assert_eq!((last.0.as_str(), last.1.as_str()), ("ready", "Arc Medium (Qwen3.8 27B) pronto."), "{last:?}");
-    assert!(last.2.contains("Arc Heavy (Inkling 2 Mini) non entra adesso") && last.2.contains("prende il suo posto da solo"), "{last:?}");
+    assert_eq!((last.0.as_str(), last.1.as_str()), ("ready", "Arc Medium (Inkling 2 Mini) pronto."), "{last:?}");
+    assert!(last.2.contains("Arc Heavy (Qwen4 35B-A3B) non entra adesso") && last.2.contains("prende il suo posto da solo"), "{last:?}");
     assert!(reports.iter().any(|r| r.0 == "loading" && r.1.contains("livello più grande")), "the wait is said: {reports:?}");
 }
 
@@ -1002,7 +1002,7 @@ fn test_embedded_engine_starts_on_light_when_only_light_fits() {
     let reports = fake.reports.borrow();
     let last = reports.last().unwrap();
     assert_eq!((last.0.as_str(), last.1.as_str()), ("ready", "Arc Light (Gemma 4 E4B) pronto."), "{last:?}");
-    assert!(last.2.contains("Arc Heavy (Inkling 2 Mini) non entra adesso") && last.2.contains("rispondo con Arc Light (Gemma 4 E4B)"), "{last:?}");
+    assert!(last.2.contains("Arc Heavy (Qwen4 35B-A3B) non entra adesso") && last.2.contains("rispondo con Arc Light (Gemma 4 E4B)"), "{last:?}");
     assert!(reports.iter().any(|r| r.0 == "loading" && r.2.contains("45.2 GB")), "the engine's numbers are said while it waits: {reports:?}");
 }
 
@@ -1035,7 +1035,7 @@ fn test_embedded_engine_first_start_on_a_mac_too_small_for_heavy_does_not_promis
     fake.prepare().unwrap();
     let reports = fake.reports.borrow();
     let last = reports.last().unwrap();
-    assert_eq!(last.2, "Arc Heavy (Inkling 2 Mini) non entra nella memoria di questo Mac e non lo scarico: rispondo con Arc Light (Gemma 4 E4B).", "{last:?}");
+    assert_eq!(last.2, "Arc Heavy (Qwen4 35B-A3B) non entra nella memoria di questo Mac e non lo scarico: rispondo con Arc Light (Gemma 4 E4B).", "{last:?}");
 }
 
 /// Founder, 2026-11-26 15:40: on a 64 GB Mac the app works on Medium (Gemma 4 26B-A4B Q8_0), Heavy is for
@@ -1059,7 +1059,7 @@ fn test_64_gb_first_start_answers_on_light_while_medium_downloads() {
     assert_eq!(*fake.warm_calls.borrow(), vec![LIGHT]);
     let last = fake.reports.borrow().last().cloned().unwrap();
     assert_eq!((last.1.as_str(), last.2.as_str()), ("Arc Light (Gemma 4 E4B) pronto.",
-        "Arc Medium (Qwen3.8 27B) si scarica in background: intanto rispondo con Arc Light (Gemma 4 E4B), poi Arc Medium prende il suo posto da solo."), "{last:?}");
+        "Arc Medium (Inkling 2 Mini) si scarica in background: intanto rispondo con Arc Light (Gemma 4 E4B), poi Arc Medium prende il suo posto da solo."), "{last:?}");
 }
 
 #[test]
@@ -1068,8 +1068,8 @@ fn test_64_gb_start_with_every_level_on_disk_keeps_medium_and_never_warms_heavy(
     result.unwrap();
     assert_eq!(*fake.warm_calls.borrow(), vec![MEDIUM, LIGHT], "Heavy is the person's pick, not warmed");
     let last = fake.reports.borrow().last().cloned().unwrap();
-    assert_eq!((last.1.as_str(), last.2.as_str()), ("Arc Medium (Qwen3.8 27B) pronto.",
-        "Rispondo con Arc Medium (Qwen3.8 27B), il livello che entra nella memoria di questo Mac. Arc Heavy (Inkling 2 Mini) è per i Mac con più memoria: lo uso quando lo scegli."), "{last:?}");
+    assert_eq!((last.1.as_str(), last.2.as_str()), ("Arc Medium (Inkling 2 Mini) pronto.",
+        "Rispondo con Arc Medium (Inkling 2 Mini), il livello che entra nella memoria di questo Mac. Arc Heavy (Qwen4 35B-A3B) è per i Mac con più memoria: lo uso quando lo scegli."), "{last:?}");
 }
 
 #[test]
@@ -1092,7 +1092,7 @@ fn test_medium_not_ready_this_time_says_why_and_who_answers() {
     fake.loaded = Some(vec![Val::Str(LIGHT.into())]);
     fake.prepare().unwrap();
     let last = fake.reports.borrow().last().cloned().unwrap();
-    assert_eq!(last.2, "Arc Medium (Qwen3.8 27B) non è pronto in questo avvio: llama-server could not load qwen3.8-27b: bad file. Intanto rispondo con Arc Light (Gemma 4 E4B).", "{last:?}");
+    assert_eq!(last.2, "Arc Medium (Inkling 2 Mini) non è pronto in questo avvio: llama-server could not load qwen3.8-27b: bad file. Intanto rispondo con Arc Light (Gemma 4 E4B).", "{last:?}");
 }
 
 
@@ -1115,7 +1115,7 @@ fn test_a_level_the_engine_is_still_loading_is_waited_for_without_a_clock() {
     fake.prepare().unwrap();
     assert!(*fake.sleeps.borrow() >= 300, "it waited while the engine loaded: {}", fake.sleeps.borrow());
     let reports = fake.reports.borrow();
-    assert_eq!(reports.last().unwrap().1, "Arc Medium (Qwen3.8 27B) pronto.", "{:?}", reports.last());
+    assert_eq!(reports.last().unwrap().1, "Arc Medium (Inkling 2 Mini) pronto.", "{:?}", reports.last());
 }
 
 /// While warm or touch waits for the engine, the window hears how long it has been and what the
@@ -1172,7 +1172,7 @@ fn test_looks_the_engine_cannot_answer_are_not_idle() {
     *fake.unknown_looks.borrow_mut() = 200;
     fake.loaded = Some(vec![]);
     fake.prepare().unwrap();
-    assert_eq!(fake.reports.borrow().last().unwrap().1, "Arc Medium (Qwen3.8 27B) pronto.");
+    assert_eq!(fake.reports.borrow().last().unwrap().1, "Arc Medium (Inkling 2 Mini) pronto.");
 }
 
 #[test]

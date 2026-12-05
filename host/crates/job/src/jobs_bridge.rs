@@ -134,6 +134,7 @@ async fn native_chat(model: &Value, messages: Value, tools: Value, call: &ChatCa
         stream_limit: crate::developer_tools::STREAM_LIMIT_BYTES,
         max_plan_bytes: crate::developer_jobs::MAX_PLAN_BYTES,
         silence_s: None,
+        wire: crate::ollama::Wire::Ollama,
     };
     let mut sink = earendel_core::ollama_stream::NoSink;
     match ollama::chat_turn_with_budget(&turn, &mut sink, std::future::pending::<()>(), reasoning, None, None, None).await {

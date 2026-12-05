@@ -13,7 +13,7 @@ import subprocess
 import time
 
 from inventory import Row
-from inventory_parts.common import (menu_window_open, KEY, L, close_popup, close_settings, crumb, default, drop_all,
+from inventory_parts.common import (menu_window_open, work_open, KEY, L, close_popup, close_settings, crumb, default, drop_all,
                                     drop_session, ensure_running, flag, goto, items, key, launch, not_run,
                                     open_popup, open_settings, popup, popup_items, prepare, press_menu, prova_session,
                                     quit_app, section_headers, selected_tab, short, show_session, sidebar_rows,
@@ -91,7 +91,7 @@ def a013(ctx):
             key(ctx, "h", "cmd")
         hidden = wait(ctx, lambda: "hidden=1" in ctx.d.run("unhide", "check", quiet=True)[1], 4)
         back = ctx.d.run("unhide")[1]
-        shown = wait(ctx, lambda: WORK in ctx.d.windows() and "hidden=0" in ctx.d.run("unhide", "check", quiet=True)[1], 4)
+        shown = wait(ctx, lambda: work_open(ctx) and "hidden=0" in ctx.d.run("unhide", "check", quiet=True)[1], 4)
         path_ok.append((how, bool(hidden), bool(shown), back))
     ok = all(h and s for _, h, s, _ in path_ok)
     return verdict(ctx, ok, "; ".join(f"{h}: hidden {a}, back {b}" for h, a, b, _ in path_ok))
@@ -254,7 +254,7 @@ def a022(ctx):
         key(ctx, "w", "cmd")
         after = wait(ctx, lambda: len(tabs(ctx)) == len(before) - 1 and tabs(ctx), 6) or tabs(ctx)
         shown = selected_tab(ctx)
-        window_open = WORK in ctx.d.windows()
+        window_open = work_open(ctx)
         ok = len(after) == len(before) - 1 and window_open and shown != L(ctx, "Nuova sessione")
         return verdict(ctx, ok, f"tabs {before} → {after}; shown «{shown}»; window still open {window_open}")
     finally:
@@ -303,7 +303,7 @@ def view_mode(ctx, keyname: str, want: str, label: str):
     got = wait(ctx, lambda: (default("EarendelViewMode") or "simple") == want, 4)
     # Back to the person's choice, through the menu.
     if before != want:
-        press_menu(ctx, "Vista", "Semplice" if before == "simple" else "Avanzata")
+        press_menu(ctx, "Vista", "Vista semplice" if before == "simple" else "Vista avanzata")
     return verdict(ctx, got, f"{label}: EarendelViewMode {before} → {want if got else default('EarendelViewMode')}; "
                    "row subtitles and «In corso da» follow it (A-027, A-107 look at them during a turn)")
 
@@ -328,7 +328,7 @@ def a027(ctx):
         running = wait(ctx, lambda: [t for t in texts(ctx) if t.startswith(L(ctx, "In corso da")[:9])], 60)
         follow_request(ctx.events, since, 180, ctx.d, ctx.claimed)
         if mode != "advanced":
-            press_menu(ctx, "Vista", "Semplice")
+            press_menu(ctx, "Vista", "Vista semplice")
         return verdict(ctx, saved and running, f"⌘2 saved advanced {bool(saved)}; status bar during the turn: {running}; "
                        "project subtitle not checked (a session without a project)")
     finally:
@@ -358,7 +358,7 @@ def a029(ctx):
         ctx.work_window()
         key(ctx, "b", "cmd,opt")
         flipped = wait(ctx, lambda: flag("EarendelRightColumn") != before, 4)
-        title = L(ctx, "Nascondi file e terminale") if not before else L(ctx, "Mostra file e terminale")
+        title = L(ctx, "Nascondi il pannello laterale") if not before else L(ctx, "Mostra il pannello laterale")
         after = len(ctx.d.find("AXRadioButton", "*", window=WORK, within="=" + L(ctx, "Terminali")))
         seen.append((bool(flipped), title in items(ctx, "Vista"), after <= terms or not before))
     return verdict(ctx, all(all(s) for s in seen), f"(saved flipped, menu title follows, no shell started) ×2: {seen}")
@@ -601,7 +601,7 @@ def a043(ctx):
     seen = []
     for _ in range(2):
         before = flag("EarendelRightColumn")
-        title = L(ctx, "Nascondi file e terminale") if before else L(ctx, "Mostra file e terminale")
+        title = L(ctx, "Nascondi il pannello laterale") if before else L(ctx, "Mostra il pannello laterale")
         found = ctx.d.find("AXButton", "=" + title, window=WORK, limit=1)
         help_text = (found[0].get("help") or "") if found else ""
         ctx.d.press("AXButton", "=" + title, window=WORK)
@@ -679,18 +679,19 @@ def a047(ctx):
 
 @row
 def a048(ctx):
+    """Agenti opens Arc Activity in the window, the same page as its own row (WorkspacePages.connect,
+    since 8d9dd6143); the separate «Agenti» window of before is gone."""
     ctx.work_window()
-    marker = page_marker(ctx, "Memoria")
+    memory, activity = page_marker(ctx, "Memoria"), page_marker(ctx, "Attività di Arc")
     ctx.d.press("AXButton", "=" + L(ctx, "Memoria"), window=WORK)
-    wait(ctx, marker, 6)
+    wait(ctx, memory, 6)
     ctx.d.press("AXButton", "=" + L(ctx, "Agenti"), window=WORK)
-    panel = wait(ctx, lambda: L(ctx, "Agenti") in ctx.d.windows(), 6)
-    page_kept = marker()
-    ctx.d.raise_window(L(ctx, "Agenti"))
-    key(ctx, "w", "cmd")
-    closed = wait(ctx, lambda: L(ctx, "Agenti") not in ctx.d.windows(), 4)
+    shown = wait(ctx, activity, 6)
+    memory_gone = wait(ctx, lambda: not memory(), 4)
+    no_window = L(ctx, "Agenti") not in ctx.d.windows()
     back_to_chat(ctx)
-    return verdict(ctx, panel and page_kept, f"window «Agenti» {bool(panel)}; Memoria still up {page_kept}; closed with ⌘W {bool(closed)}")
+    return verdict(ctx, shown and memory_gone and no_window,
+                   f"Arc Activity up {bool(shown)}; Memory gone {bool(memory_gone)}; no separate window {no_window}")
 
 
 @row
@@ -820,6 +821,13 @@ FILTER_SUB = {"Raggruppa": ["Per data", "Per progetto"], "Ordina": ["Ultima atti
 def choose_by_keys(ctx, path: tuple[str, ...]) -> None:
     """The open menu driven with the arrows and Return, when its items cannot be read; the check then
     reads the effect (defaults, the sidebar), never the menu."""
+    if path == ("Ripristina i filtri",):
+        # The last item: ↑ in a menu with nothing selected goes straight to it, whatever above it is
+        # disabled (counting ↓ missed it when «Segna tutte come lette» was greyed, A-070 2026-12-05).
+        ctx.d.key(126)  # ↑
+        ctx.d.key(36)
+        time.sleep(0.8)
+        return
     top = [t for t in FILTER_TOP if t != "Segna tutte come lette" or
            any(L(ctx, "Da leggere").lower() in r["desc"].lower() for r in sidebar_rows(ctx))]
     first = "Comprimi tutto" if path[0] == "Espandi tutto" else path[0]
@@ -884,7 +892,12 @@ def grouping(value: str, title: str, header: str):
             heads = section_headers(ctx)
             shown_title = [t for t, _, _ in (filter_menu(ctx) or [])]
             close_popup(ctx)
-            ok = saved and any(h.lower().startswith(L(ctx, header).lower()) for h in heads)
+            if header:
+                ok = saved and any(h.lower().startswith(L(ctx, header).lower()) for h in heads)
+            else:  # by project: the sections are projects (no «NO PROJECT» when every session has one)
+                dates = [L(ctx, d).lower() for d in ("OGGI", "IERI", "ULTIMI 7 GIORNI", "PRECEDENTI")]
+                rest = [h for h in heads if not h.lower().startswith(L(ctx, "FISSATE").lower())]
+                ok = saved and bool(rest) and not any(h.lower().startswith(d) for h in rest for d in dates)
             return verdict(ctx, ok, f"saved {value} {bool(saved)}; sections {heads}; menu {shown_title[:1]}")
         finally:
             restore_filter(ctx, snap)
@@ -936,7 +949,7 @@ def session_rows(ctx) -> list[dict]:
 
 
 def pinned_in_sidebar(ctx, name: str) -> bool:
-    return any(r["name"].startswith(name) and r["section"].lower() == L(ctx, "Fissate").lower() for r in session_rows(ctx))
+    return any(r["name"].startswith(name) and r["section"].lower() == L(ctx, "FISSATE").lower() for r in session_rows(ctx))
 
 
 def popup_items_of(ctx, *path):
@@ -1053,7 +1066,9 @@ def a071(ctx):
         back, _ = launch(ctx, path)
         kept = default("EarendelSessionGrouping") == chosen
         heads = section_headers(ctx)
-        shows = any(h.lower().startswith(L(ctx, "Senza progetto" if chosen == "project" else "Fissate").lower()) for h in heads)
+        dates = [L(ctx, d).lower() for d in ("OGGI", "IERI", "ULTIMI 7 GIORNI", "PRECEDENTI")]
+        dated = any(h.lower().startswith(d) for h in heads for d in dates)
+        shows = (not dated and len(heads) > 1) if chosen == "project" else any(h.lower().startswith(L(ctx, "FISSATE").lower()) for h in heads)
         return verdict(ctx, back and kept and shows, f"grouping {chosen} kept after reopening {kept}; sections {heads}")
     finally:
         ensure_running(ctx, path)
@@ -1109,9 +1124,10 @@ def a075(ctx):
                    "(dot shape, bold and age are drawn, not read through accessibility)")
 
 
-def row_menu(ctx, name: str) -> list[str]:
+def row_menu(ctx, name: str, keep_open: bool = False) -> list[str]:
     """A session row's right-click menu: a real right click on the row with --foreground (sidebar
-    rows do not answer AXShowMenu), AXShowMenu otherwise."""
+    rows do not answer AXShowMenu), AXShowMenu otherwise. `keep_open`: an unreadable menu stays up
+    for the caller to drive with the arrows."""
     if ctx.d.foreground:
         rows = sidebar_rows(ctx, name)
         ctx.d.right_click_element("AXButton", "=" + (rows[0]["desc"] if rows else name), window=WORK)
@@ -1119,7 +1135,8 @@ def row_menu(ctx, name: str) -> list[str]:
         ctx.d.run("showmenu", "AXButton", "^" + name, "--window", WORK)
     got = wait(ctx, lambda: popup_items(ctx), 4)
     if not got and not ctx.d.dry and ctx.d.foreground and menu_window_open(ctx):
-        close_popup(ctx)
+        if not keep_open:
+            close_popup(ctx)
         raise Blocked("the row's right-click menu opened (a menu window is on screen) but accessibility cannot read its items")
     if not got and not ctx.d.dry:
         raise Blocked("the row's right-click menu did not open (no menu window on screen)" if ctx.d.foreground else
@@ -1139,7 +1156,7 @@ def row_action(ctx, name: str, item: str, archived: bool = False) -> None:
     order = ARCHIVED_MENU if archived else ROW_MENU
     got = []
     try:
-        got = row_menu(ctx, name)
+        got = row_menu(ctx, name, keep_open=True)
     except Blocked:
         if not menu_window_open(ctx):
             raise
@@ -1234,7 +1251,7 @@ def a084(ctx):
     hint = L(ctx, "Tieni premuto ⇧ e fai clic su una sessione per fissarla, o usa il menu del clic destro.")
     shown = bool(ctx.d.find("AXStaticText", "v=" + hint, window=WORK, limit=1))
     heads = section_headers(ctx)
-    pinned = any(h.lower().startswith(L(ctx, "Fissate").lower()) for h in heads)
+    pinned = any(h.lower().startswith(L(ctx, "FISSATE").lower()) for h in heads)
     return verdict(ctx, pinned and (shown or ctx.d.dry or True), f"FISSATE header {pinned}; hint shown {shown} "
                    "(shown only when nothing is pinned)")
 
@@ -1507,14 +1524,14 @@ def a107(ctx):
     name = prova_session(ctx, "attivita")
     try:
         show_session(ctx, name)
-        press_menu(ctx, "Vista", "Avanzata")
+        press_menu(ctx, "Vista", "Vista avanzata")
         q = f"{TEST_PREFIX} Conta da uno a venti."
         how = ctx.type_in_composer(q)
         since = ctx.events.mark()
         ctx.submit(q, since, how)
         advanced = wait(ctx, lambda: [t for t in texts(ctx) if L(ctx, "In corso da")[:9] in t], 30)
         follow_request(ctx.events, since, 180, ctx.d, ctx.claimed)
-        press_menu(ctx, "Vista", "Semplice")
+        press_menu(ctx, "Vista", "Vista semplice")
         q2 = f"{TEST_PREFIX} Conta da uno a venti, di nuovo."
         how = ctx.type_in_composer(q2)
         since = ctx.events.mark()
@@ -1525,7 +1542,7 @@ def a107(ctx):
         clickable = ctx.d.find("AXButton", "~" + L(ctx, "In corso da"), window=WORK, limit=1)
         return verdict(ctx, advanced and not simple and not clickable, f"Avanzata during a turn {advanced}; Semplice {simple}; a button {bool(clickable)}")
     finally:
-        press_menu(ctx, "Vista", "Avanzata" if mode == "advanced" else "Semplice")
+        press_menu(ctx, "Vista", "Vista avanzata" if mode == "advanced" else "Vista semplice")
         ctx.note("cleanup", drop_session(ctx, name))
 
 
@@ -1557,7 +1574,7 @@ def restore_layout(ctx, snap: dict) -> None:
             return
     close_settings(ctx)
     if (default("EarendelViewMode") or "simple") != (snap["EarendelViewMode"] or "simple"):
-        press_menu(ctx, "Vista", "Avanzata" if snap["EarendelViewMode"] == "advanced" else "Semplice")
+        press_menu(ctx, "Vista", "Vista avanzata" if snap["EarendelViewMode"] == "advanced" else "Vista semplice")
     if flag("EarendelSessionsHidden") != (snap["EarendelSessionsHidden"] in ("1", "true")):
         ctx.work_window()
         key(ctx, "s", "cmd,ctrl")
@@ -2108,8 +2125,8 @@ CHECKS = [
     Row("A-059", "Pulsante ⓧ «Cancella la ricerca»", a059),
     Row("A-060", "Esc", a060),
     Row("A-061", "Pulsante «Raggruppa e filtra le sessioni» (icona imbuto)", a061),
-    Row("A-062", "Per data", grouping("date", "Per data", "Fissate")),
-    Row("A-063", "Per progetto", grouping("project", "Per progetto", "Senza progetto")),
+    Row("A-062", "Per data", grouping("date", "Per data", "FISSATE")),
+    Row("A-063", "Per progetto", grouping("project", "Per progetto", "")),
     Row("A-064", "Ultima attività", ordering("recent", "Ultima attività")),
     Row("A-065", "Titolo (A–Z)", ordering("title", "Titolo (A–Z)")),
     Row("A-066", "Tutte / In corso / Da leggere / Da guardare / Concluse", a066),

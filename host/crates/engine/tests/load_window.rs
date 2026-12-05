@@ -197,17 +197,18 @@ fn the_rule_is_the_same_for_every_level_and_model() {
     assert!(p.window("medium").is_none());
 }
 
-/// The numbers above are the pinned catalog's: on a 64 GB Mac the working model is Inkling 2 Mini at 256K
-/// (38.82 GB) with a measured 128K (33.2 GB) below it and no 64K measure, so 128K is its smallest window.
+/// The numbers above are the pinned catalog's: on a 64 GB Mac the working model is Qwen4 35B-A3B at 256K
+/// (41.38 GB) with measured 192K (40.29) and 128K (39.21 GB) below it and no 64K measure, so 128K is its
+/// smallest window (founder, 2026-12-05; Inkling 2 Mini before, 38.82 and 33.2).
 #[test]
-fn the_pinned_catalog_gives_inkling_a_measured_smaller_window_on_64_gb() {
+fn the_pinned_catalog_gives_the_working_model_a_measured_smaller_window_on_64_gb() {
     let budget = earendel_engine::plan::budget_gb(64 * 1024 * 1024 * 1024, None);
     let c = earendel_engine::catalog::Catalog::pinned().for_budget(budget);
     let heavy = c.entries.iter().find(|e| e.role == Role::Heavy).unwrap();
-    assert_eq!(heavy.title(), "Inkling 2 Mini");
+    assert_eq!(heavy.title(), "Qwen4 35B-A3B");
     assert_eq!(heavy.ctx, K256);
-    assert!((earendel_engine::catalog::entry_memory_gb(heavy, 1) - 38.82).abs() < 1e-9);
-    assert!(heavy.costs.iter().any(|(ctx, gb, _)| *ctx == K128 && (*gb - 33.2).abs() < 1e-9), "{:?}", heavy.costs);
+    assert!((earendel_engine::catalog::entry_memory_gb(heavy, 1) - 41.38).abs() < 1e-9);
+    assert!(heavy.costs.iter().any(|(ctx, gb, _)| *ctx == K128 && (*gb - 39.21).abs() < 1e-9), "{:?}", heavy.costs);
     assert!(!heavy.costs.iter().any(|(ctx, _, _)| *ctx < K128), "{:?}", heavy.costs);
 }
 

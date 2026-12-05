@@ -646,3 +646,40 @@ fn a_web_job_can_open_its_page_and_other_jobs_never_see_the_tool() {
     assert_eq!(refused.to_string(),
         r#"{"ok":false,"reason":"not_a_web_page","detail":"When no page was known when the job started, give the explicit project HTML path once written. Its default can also be used from the next request."}"#);
 }
+
+/// Compaction (0.5.0 session 4) is triggered by the turn's own metrics: a turn that read 7,200 of the
+/// model's 10,000 tokens, most of them from the cache, folds the older exchanges at the next request.
+/// Before, the context-full check counted only newly read tokens and the cached ones were invisible.
+#[test]
+fn a_turn_past_the_high_water_mark_compacts_the_next_request() {
+    let ws = MemWs::with(&[]);
+    let cancel = Flag::default();
+    let checks = Fixed { value: json!([{"profile": "python_check", "path": "a.py"}]) };
+    let passing = Fixed { value: json!({"ok": true, "exit_code": 0, "stdout": "", "stderr": ""}) };
+    let write = |i: usize| turn(vec![call("write_file", json!({"path": format!("m{i}.py"), "content": format!("N = {i}\n")}))]);
+    let mut high = write(4);
+    // Counts as the engine sends them; one written as a float must count too.
+    high["_metrics"] = json!({"prompt_eval_count": 300, "prompt_cached_count": 6700.0, "eval_count": 200});
+    let chat = Script::new(vec![write(0), write(1), write(2), write(3), high, turn(vec![])]);
+    let mut h = host(&ws, &cancel, Some(&chat), None, None);
+    h.overrides.insert("mandatory_checks".into(), &checks);
+    h.overrides.insert("check".into(), &passing);
+    let job = tool_job(contract("python"));
+    block(job.init(&h, Value::Null)).unwrap();
+    job.init_tool_loop(20);
+    job.with_state(|st| {
+        st.tl.cfg.actor_num_ctx = 10_000;
+        st.tl.cfg.model_num_ctx = vec![];
+    });
+    block(job.run_tool_loop(&h)).unwrap();
+    // Tokens, not bytes, decided it: the fold goes on until the view is well under the mark, here all
+    // but the newest exchange, so the next turn does not compact again.
+    job.with_state(|st| assert_eq!((st.tl.compactions, st.tl.compacted), (1, 4)));
+    let seen = chat.seen.lock().unwrap();
+    let text = |i: usize| serde_json::to_string(&seen[i]).unwrap();
+    assert!(seen.len() >= 6, "{}", seen.len());
+    assert!(!text(4).contains("earlier steps were compacted"), "under the mark nothing is folded");
+    let after = text(5);
+    assert!(after.contains("earlier steps were compacted") && after.contains("m0.py"), "{after}");
+    assert!(!after.contains("bytes elided") && !after.contains("[earlier result shortened]"), "{after}");
+}

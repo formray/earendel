@@ -117,7 +117,7 @@ impl Job {
         let expanded;
         let (name, arguments) = if name == "use_tool" {
             let target = arguments["name"].as_str().unwrap_or("");
-            if !discovery::gateway_allows(h, target) {
+            if !discovery::gateway_allows(self, h, target) {
                 return Ok((Reason::UnknownTool.with_detail("Use find_tools to see the tools available in this job."), None));
             }
             expanded = match self.tool_arguments(target, &arguments["arguments"]) {

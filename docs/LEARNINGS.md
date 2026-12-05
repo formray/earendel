@@ -5,6 +5,25 @@ and evidence. Correct an entry that turns out wrong instead of adding a contradi
 
 ## Engine and models
 
+- **2026-12-05 — Qwen4 writes its reasoning level as the prompt's first line, so a level change re-reads the whole chat.** `/apply-template` on Qwen4-35B-A3B renders `<|im_start|>system\nReasoning effort is set to high.` (or `off.`) before every other message. Automatico chooses per message (`reasoning::choose`: a lookup off, a question on), so on candidate 7b26d9fb8 a 35K-token document chat read its whole prompt again on the follow-up (`.marks` of the two turns: same `tools`, `vars` `enable_thinking` false → true; engine.log «0 of 34722 prompt tokens reused»), ≈ 75 s instead of a few. The miss line's «tools changed» compared with the small request that held the slot in between, not with the chat's saved file: read the two `.marks` files. Inkling and Qwen3.8 also render the switch first, so 0.4.0 likely paid the same; a regression is not established.
+
+- **2026-12-05 — The chat's file indexing is one queue, and beside Qwen4 it runs on the CPU.** On 7b26d9fb8 a 199 KB text (160 chunks) took ≈ 7 min to embed (qwen3-embedding-4b, `n-gpu-layers 0`, 4 threads, placed on the CPU because Qwen4 leaves no GPU margin), and every file uploaded meanwhile waited behind it: A5's one-chunk Word file went from upload to «processed» in 38 s instead of 2 s. A timing case run after a long file measures the queue, not the case: wait until every «generating embeddings» in open-webui.log has its «added … to collection» (gate/pending_index.py of that day). Answers no longer wait for the index when the text fits the prompt (7b26d9fb8).
+
+- **2026-12-05 — Read a template's thinking rules through the server, not from the template alone.** Qwen4-35B-A3B's template raises on `enable_thinking` true with `reasoning_effort` off, so «off» was written as the effort alone. llama-server b12977 passes `enable_thinking` true when the caller does not, so every request asking for no thinking (the routing call, Light's setup check) raised, and setup stopped at «Arc Light did not load» on candidate 3b85678da, the first build where Qwen4 also routes. Unit tests and S1's jobs (all with thinking on) could not see it. Check a new family's off, on and every level with llama-server's own `/apply-template`, then launch the app and watch setup to the chat before handing a build over. Fix: 35df7a16f (Qwen4 off is `enable_thinking` false).
+
+- **2026-12-04 — A request the engine refused for itself must not go out again unchanged.** S1's quick bench (sys-wordfreq-threads-rust, Inkling 2 Mini Q8_0): a write_file with raw line breaks in its arguments was kept in the history, and llama-server refused every later request (HTTP 500, «Failed to parse tool call arguments as JSON»). `generation()` waited for the engine and resent the identical request once per turn; three failed turns ended the job: six refusals, half exact repeats. The arguments are now repaired in the translator (S4, 225657117); the job no longer retries a 4xx (but 408/429) or a 500 whose words say it could not read the request (`refused_for_the_request`). Regression: `a_request_the_engine_refused_for_itself_is_not_sent_again_unchanged`.
+
+- **2026-12-04 — A malformed tool call in the history fails every later request.** In the Inkling Q8 quick-bench baseline, llama.cpp returned HTTP 500 («Failed to parse tool call arguments as JSON … U+000A must be escaped») for a history holding an earlier `write_file` whose arguments had raw line breaks; the job resent it six times and ended `local_model_failed`. Retrying an unchanged request cannot help; the arguments must be stored or resent as valid JSON. Evidence: quick-bench run 20261204T0157-inkling-q8, calls.jsonl seq 216. [Progress](0.5.0/measure-progress.md)
+
+- **2026-12-03 — Inkling 2 Mini has no Metal-runnable Q4_K_M.** unsloth's UD-Q4_K_M (rev 8078d149) keeps the 40 expert tensors (78 % of parameters) in NVFP4, read from its GGUF header; b12649 runs NVFP4 on the CPU (0.24 tok/s, docs/research/inkling-2-mini.md). Its Q4 test option is ggml-org's IQ4_NL (experts IQ4_NL, rest Q8_0). Read a quant's tensor types before downloading it. `facade::quantization` read `IQ4_NL` as empty; regression in `download_status_lists_every_model_for_the_bar`.
+
+- **2026-12-03 — The bench runner is not the app.** Before 0.5.0 the runner opened no action journal (tool and write times invisible); helpers (`delegate`) are on in the app and off in the runner unless `--delegate`; the app calls `EngineJob::open` and offers `view_image` with the vision model. Limits, Inkling's thinking level and slots are the same. A speed measure states which differences it kept (`bench/quick/run.py` passes `--delegate`). [Progress](0.5.0/measure-progress.md)
+
+- **2026-12-03 — Inkling's job time is decode, mostly thinking.** Quick-bench smoke (sys-hexdump-rust, Q8_0, 256K): 40 min wall, 88 % decode at 17.8 tok/s, ≈74 % of the output thinking; prefill 12 % with a 96 % cache hit; tools 8 s. Speed work targets output length before prefill. [Progress](0.5.0/measure-progress.md)
+
+- **2026-12-04 — Finish checks must look at what the job changed, not the whole repository.** Two live jobs on a Django 5.1.4 copy (6,829 files, S5): the change was right and its own test command passed, but finish compiled every .py (Django keeps `tests/test_runner_apps/tagged/tests_syntax_error.py` on purpose) and ran unittest discover over tests/ (Django runs its tests through `tests/runtests.py`); both ended as rework_declined. A file's syntax is its text, so an unchanged file reads as before; the suite is held only when it passed at the start (`existing_tests`). Regression: `finish_checks_on_an_existing_project_look_at_what_the_job_changed`. The delivery notes (foreign_script, ascii_words) had the same fault, listing hundreds of Django files: they now read `changed_sources` (`delivery_notes_on_an_existing_project_name_only_what_the_job_changed`). Still open: `measure_existing_tests` runs every test_*.py of such a repository at the start (up to 300 s).
+- **2026-12-03 — A successful receipt can belong to the wrong file.** The Registro request mentioned a CSV input and was routed to a document tool. Distinct writes then returned the first attachment. Exercise routing, receipt identity, archive membership and extracted behavior together. [Qualification](releases/qualification-0.4.0.md#multi-file-delivery-reliability)
+
 - **2026-12-03 — Exercise Apple’s Python inside project admission.** Running the launcher in Terminal succeeded on the M4 Max. Under the first project profile it tried to spawn xcodebuild and returned 71. Resolving the selected interpreter before admission passed all four profiles on both Macs. Regression: `open_admission_with_apple_developer_python`.
 
 - **2026-12-03 — First-run role and file receipts.** On RC4 build 6 the M4 Max listed Heavy while setup was still downloading it. The ready-role check must use the model status as well as its presence in the list. In a separate Heavy chat both write attempts had completed tool calls, but only one output carried a successful file receipt. Count the resulting attachments from those receipts and keep all attempts in the trace. [Qualification](releases/qualification-0.4.0.md)
@@ -648,6 +667,18 @@ and evidence. Correct an entry that turns out wrong instead of adding a contradi
   fall back to an answer from the files.
 
 ## Harness and agent loop
+
+- **2026-12-03 — Removing a host rule: list what it protected, and put each switch on its own (0.5.0 s3).**
+  The separate brief had five consumers (the request's reading, blocking questions, host builders, the
+  `understood` line, the plan card); each has a replacement or never fired on the 64 GB Mac, so the app
+  turns it off and `EARENDEL_BRIEF=1` brings it back. Rules for weaker models (4 actions per turn, the
+  refused second program) were relaxed behind `EARENDEL_MAX_CALLS_PER_TURN` and a delivery note. The early
+  rewrite refusal was NOT lowered to 1: tests encode the measured football build (82 min of whole-file
+  rewrites). A tolerant apply_edit matches only whole lines differing in whitespace, indentation or
+  typographic quotes, found once; never a similarity ratio. A per-turn reasoning budget is the only
+  cache-safe reasoning knob, but it caps nothing while actor turns run with reasoning off: not pursued.
+  None of these is claimed faster until the quick bench A/Bs each switch. See
+  `docs/0.5.0/s3-thin-harness-progress.md`.
 
 - **2026-12-02 — A null runtime from the router can still force a language and interface.** In job 20261202T132040148Z-2bbd411e the next two host stages supplied a Python launcher and CLI-only verification before the actor wrote anything. Compare the rendered brief, actor opening and checks on an empty workspace, then repeat after the actor writes its own files. [Trace and replay](research/technology-choice-2026-12-02.md).
 
@@ -1454,6 +1485,19 @@ and evidence. Correct an entry that turns out wrong instead of adding a contradi
 
 ## Product behavior
 
+- **2026-12-05 — A long computed spreadsheet is the wrong job for the file tool.** «Excel con il piano di ammortamento … 240 mesi» on Qwen4: the model writes every row's formulas as tokens (≈ 9,000 per attempt at ≈ 45 tokens/s). On f36f87c2a: 6 min 40 s, the rate turned into 32 by the tool (fixed, 969acd94e), wrong row references by the model. On 969acd94e: 18 min, three columns without «=», months skipping, then three more full rewrites, each refused as «the second write was not performed» after it had been generated. The develop path made a correct script in 41 s–1 min 33 s the same day. Candidate fix (not done): a file whose rows follow a rule goes to a job that writes and runs a program making it; or the xlsx format accepts one formula row filled down.
+
+- **2026-12-05 — One apostrophe moved a script request to «command» on Qwen4.** Live on candidate f36f87c2a, «Scrivimi uno script Python che … Provalo» routed to command: Arc ran a one-off program and no script was delivered. On the routing set Qwen4 is on a knife-edge for «write a script and try it»: the same request with the typed ’ instead of ' flipped between develop and command at temperature 0. The router prompt now says a script the person asks to write is develop, even if they ask to try it (c9f784142): 276/282 against 264/278 before, `bench/routing/results/2026-12-05-qwen4-script-to-keep.txt`. When a request family sits on an edge, test its variants (apostrophes, Italian/English, «try it»), not one wording.
+
+- **2026-12-05 — The table guard refused right answers for one derived figure; read the saved slot, not the chat.** On candidate 4d7cc3505 the live «Attached CSV: exact yearly totals» case failed 4 times in 9, at High and at Automatic alike, with «I could not query the attached table». The kit deletes its chats, and Open WebUI keeps only the guarded text. The model's own answer was still on disk: a slot file in `engine/slots/*.bin` holds the prompt and answer tokens (magic `ggsq`, version 4, then `-1, 1, n` and n int32 tokens), and llama-server's `/detokenize` turns them back into text. In every failed run the three yearly totals were exact. The answer then added how much one year differed from another («−97,94 € dal 2023 al 2024»), a figure no query or note listed, and with no query run `guarded_answer` replaces the whole answer with the refusal. A difference of two verified figures now counts as verified (`_difference`, f36f87c2a). Replayed on the three saved answers: refused before, unchanged after. Test: `DifferencesOfVerifiedFigures` in `tests/test_big_tables_chat.py`.
+
+- **2026-12-05 — Open WebUI's `sessionStorage.selectedModels` is not the selected model.** On candidate 37050e03a the composer's reasoning menu offered only Automatico and On for Arc Heavy (Inkling 2 Mini) and for GPT-6-Sol, and re-picking the model changed nothing. The engine's table was right and loaded (10 models), and `ensure()` threw nothing. A probe copy of the bundle's `loader.js` reported from the real page, on a new chat: `selectedModels` null, `selectedModel()` "", rows auto/acceso, selector button «Arc Heavy · Inkling 2 Mini Q8». Open WebUI 0.11.4's Chat.svelte reads that key when a chat opens and removes it, and writes it back only on a send: its reactive save needs `chatIdProp !== ''`, which is never true on the home page or in a chat started there. So on a new chat the key is absent, and after a switch it names the model of the last send. The loader now reads the name on the selector's button (`button[id^=model-selector-]`), finds it in `/api/models` (Earendel's names included), and falls back to the key only when the name is unknown. With that change the same probe showed `low, medium, high, max` one second after load. The table can arrive before the names, so the loader must not repair a saved level while the shown model is unknown: against the fallback rows, a saved Medium became On, then Automatico. Test: `tests/test_composer_thinking_selected.cjs`. Still reading the key: the cloud-project draft's `selected()` in `loader.js`. Nothing caught the bug because the live inventory rows F-015…F-020 still looked for the token levels (Rapido…Profondo) removed on 2026-11-29. They now read the model's own levels from the engine's table, and on the original loader F-015 and F-020 FAIL with «fallback row On shown». Rewriting them showed three kit traps:
+  - the reasoning menu's own aria-label is «Ragionamento», so «=Ragionamento» matched the AXMenu before the switch row and the press chose a level;
+  - webui.db keeps chats as JSON with «è» escaped, so `webui_chat()` finds only ASCII markers;
+  - the kit refuses to run while any other process named Earendel is up, including a Tauri dev shell from another worktree.
+
+- **2026-12-03 — Chat attachment identity and model transfer state.** Two replies can carry files with the same name but different bytes. Open an editable project file only when the current chat, project-relative path and contents match. Otherwise display the original attachment in the same editor as a read-only document. Download progress has a similar identity trap: byte count can stay constant when verification starts. Compare the whole transfer state before deciding to skip a UI refresh. The editor and transfer regressions are in `ProjectPanelCheck.swift` and `SettingsCheck.swift` under `packaging/`. [RC4 evidence](releases/qualification-0.4.0.md)
+
 - **2026-12-01 — Identical download bytes can hide a second developer job.** On private build `5dafd579d`, “Just give me the file again.” returned the same 821,181 bytes after 139 seconds, under a new file ID. Its job journal recorded four model turns and two browser checks. The receipt and original card were present. The hand-over vocabulary rejected the repeat modifier. A regression must check the attachment ID, calls to the classifier, job dispatch and the project journal alongside the bytes.
 
 - **2026-12-01 — An existing attachment and its visible Download control have different lifetimes.** Multiple answers may reference the same uploaded file. Bind Download to the current rendered attachment. On `981d533bd` the host finished at 422 ms and the button became visible between 0.665 and 3.128 s. Verify the newest message, open the downloaded bytes and compare project and journal snapshots.
@@ -2035,6 +2079,10 @@ within ten minutes from heat.
   `Workspace.copy_app_to` copies the sealed bundle to the Desktop under a free name.
 
 ## Process
+
+- **2026-12-05 — Notarize a build before you launch it; the running app writes into its own bundle.** Candidate f36f87c2a was launched from its dist folder for live tests, then notarized: Apple accepted it, but the script's local `codesign --verify --deep --strict` failed, because a chat command at the open level had made a venv with the bundled Python, and ensurepip wrote `__pycache__` into the signed app. Fix: the build now compiles ensurepip and the rest of the stdlib (`scripts/bundle_bytecode.py` skips only tests and site-packages, c9f784142). Order for every candidate: build, notarize, verify, then launch a copy or the notarized bundle.
+
+- **2026-12-05 — For speed, measure the model's own settings before engineering the harness.** Jobs never sent a reasoning level, so Inkling 2 Mini ran at its template default (high). At «low» it passed 5 of 5 quick-bench jobs in 32.8 min against 118.7 at the default (timesheet 4.5 vs 22.1, hexdump 7.1 vs 19.3, rate-limit 4.9 vs 23.2, kmeans 5.7 vs 25.4, page-replacement 10.7 vs 28.7; one run each, S3 `docs/0.5.0/s3-ab`). Three months of speed work (harness, engine path, APFS copies, thinking caps) never tried the level. Before a speed project, list what each request sends to the model (level, thinking on/off, context, sampling) and measure each knob on three real jobs. Jobs now default to «medium» on models with levels (founder decision, `host/crates/core/src/thinking.rs`).
 
 - **2026-12-01 — Run the acceptance pass on the build that ships.** The runner and the hand checks ran on `18812dee`; the shipping `20024a37` changed the first start, and only its first start was tried. There a fix meant to label a stand-in's answer with its own model (`4b253bf2`) still showed «Arc Heavy» on an answer Arc Light wrote, and the slide fix gave five slides. A pass on the previous build says nothing about the code that changed after it. Evidence: `output/prova-dal-vivo-2026-11-30/RISULTATI.md`, rows R188 and Y3, Y8.
 
@@ -3840,3 +3888,169 @@ or restore them right after the merge, and count the files before and after.
   with the same fetch wrapper, only `page.evaluate` (an SSH-launched Chrome cannot render: CVDisplayLink fails), and
   the delivered file fetched from the chat's file address when the page stops answering.
 
+## 2026-12-04 — APFS: clone the folder, not the files (0.5.0 session 5)
+
+- **One `clonefile` of a directory is the instant snapshot; a clone per file is not.** On Django 5.1.4
+  (6,848 files, M2 Max): `cp -c -R` (a clone per file) 0.90 s, `cp -R` 1.89 s, one `clonefile(2)` of the
+  folder 0.074 s, `rm -rf` of either copy 0.52–0.58 s. Cloning every file into the journal's blob store made a
+  job's start slower than copying (1.8 → 3.0 s). The job start and a builder's copy now clone the project's top
+  entries (`Root::clone_tree`, `clonefileat`, no link followed) and make undo blobs only for changed files.
+  Remove a snapshot in the background: deleting a clone of thousands of files costs half a second.
+  Evidence: docs/0.5.0/s5-workspace-progress.md, `host/crates/job/tests/workspace_overhead.rs`.
+- **The per-call cost on a large project is the tree walk, not hashing.** One walk of 1,000 folders /
+  6,823 files is ~70 ms (opendir ~23 ms, lstat ~17 ms, getdirentries ~13 ms); a write call took four. The
+  workspace's hash cache lived one job, so each job start re-read every file (0.6 s, 2 s cold); it is now kept in
+  `.earendel/hashes-v1` by stamp, without entries hashed within 2 s of their change (same-tick writes).
+- **Two background removals of the same folder race.** `remove_dir_all` returns ENOENT when another thread
+  removes a child first: retention's snapshot cleanup is best effort. Inferred from the code: the full job
+  suite failed once on that test (message not captured) and passed on four reruns after the change.
+- **Every reader of listed sources must use the level's rule.** The open level lists hidden names
+  (`.util.py`, founder decision 2026-11-30); `export_project_zip`, the offline HTML packaging and the web
+  check still read them with `bytes(path, false)` (the fenced rule), so a real repository (Django) failed
+  finish with `restricted_file` after a correct, tested change. Read through `Workspace::named` /
+  `source_bytes`. Found only by a live job on a real repository: fixtures had no hidden sources.
+
+
+## 2026-12-03 — Inkling re-reads a whole turn when the re-sent turn parts from its cached tokens (cause inferred)
+
+Today's real jobs on b17 (Inkling 2 Mini Q8_0, llama.cpp b12649) re-read the entire previous output on 6 of 70
+follow-up turns (1,244–5,842 tokens, ≈ 175 s). Cause, inferred from the engine's own records (one of the six localized; the sampled tokens were not seen): on job dd582b36 the turn
+after a 5,087-token turn was selected with `f_keep = 0.756` of 18,317 cached tokens, i.e. the cached and new
+prompts agreed up to ≈ 13,848 tokens, 617 tokens inside the previous generation. The job's saved slot
+(`qwen3.6-35b-coding-f66436e47f56c3daa99fb7f2.bin`: magic `ggsq`, version 4, then `n_seq`/stream fields, the token
+count and the int32 tokens) shows the re-sent text near there (`f_keep` has three decimals: ±9 tokens) as `datetime.date.from|isof|ormat`.
+The likeliest reading is the same text tokenized differently from how the model sampled it (non-canonical
+tokenization); thinking blocks the parser merged would look the same in the slot, so this is to be confirmed
+with a probe that compares the sampled token ids with `/tokenize` of the raw text. llama-server
+(`server_tokens::get_common_prefix`) compares token ids only, and Inkling's hybrid SWA memory cannot drop a tail
+inside the generation: it rolls back to the last context checkpoint, which llama-server makes only while reading
+a prompt (near its end), never while generating. So one odd split anywhere in an answer costs the whole answer.
+- Not the template in short turns: five probes re-rendered Inkling's parsed turn byte-identical to the raw generation (one
+  thinking block, sorted tool-call keys).
+- Not a slot restore: no `load_slot` line between the two tasks.
+- No configuration fixes it in b12649: checkpoints are made only during prompt processing
+  (`server-context.cpp` ~4500), and `/v1/chat/completions` cannot take token ids. A fix needs llama-server to
+  reuse its cached tokens when their text matches the new prompt's text (or to checkpoint during generation).
+- To diagnose a miss: read the `select:` line's `f_keep` × the slot's previous `n_tokens`, then decode the saved
+  slot file's tokens around that position with `/detokenize`.
+
+## 2026-12-04 — A compaction's stop must be in the unit of its trigger
+
+The job's view compacts past 68 % of the context in tokens or past the byte budget. The first version folded
+until the view was at 40 % of the byte budget only. A view dense in tokens per byte can be past the token mark
+and already under that byte target: one exchange folded, the next turn was still past the mark, and it would
+have compacted again every turn, each time re-reading the job from the end of the opening. The view-level tests
+missed it (they set the token count by hand once); a scripted job through `run_tool_loop`, whose turn reports
+`prompt_cached_count`, caught it. Fix (23e57bad7): past the token mark the fold also stops at 40 % of the
+context, the view's bytes scaled by the tokens just measured. Rule: stop where the trigger is well clear, in the
+trigger's own unit, and test the trigger through the loop that produces the measure.
+
+## 2026-12-04 — Inkling's ubatch trades prefill speed for memory almost linearly; Light beside it is not worth it
+
+Measured in an engine window (s4 progress file): Inkling 2 Mini Q8_0 at 256K reads a 16K real prompt at 161 tok/s
+with ubatch 128, 124 with 64, 90 with 32. The compute buffer is linear in ubatch × context (6.8 / 3.4 / 1.7 GB), so
+memory and prefill speed move together. Keeping Light resident beside Inkling on the 64 GB Mac needs ubatch 32:
+44 % slower prompt reading on every job turn, to save a model swap that Inkling alone does not need. Keep
+ubatch 128 and Inkling alone. A raw `/completion` prompt to Gemma 4 without its template ends at once: test a
+chat model through its template (`/v1/chat/completions`) when measuring its generation.
+
+## 2026-12-04 — llama-server's `usage.prompt_tokens` already holds the cached prompt; read `timings`
+
+On llama.cpp b12649 (`tools/server/server-task.cpp`, `server-common.cpp` `server_slot_stats::to_json`) a
+chat stream's last chunk carries `usage.prompt_tokens` = every prompt token, cached ones included
+(`prompt_tokens_details.cached_tokens` repeats them), and `timings.prompt_n` = only the tokens read now,
+`timings.cache_n` = the ones reused. The job's context size (`turn_context_tokens`) adds read + cached +
+written, so a reader that takes `usage.prompt_tokens` as "read now" counts the cached prompt twice and
+compacts far too early. Both the facade's Ollama frames and the direct wire's decoder (`ChatSse`) read
+`timings` first and fall back to `usage` only without it; a test pins it
+(`the_counts_come_from_timings_so_the_cached_prompt_is_counted_once`).
+
+Also from building the direct wire: the Ollama wire's `outputbytes` adds 2 bytes (`[]`, Python's
+`json.dumps(tool_calls or [])`) for every frame sent, heartbeats included, so it depends on how often the
+facade beat. The direct wire counts what the model wrote; compare the two wires without it.
+
+## 2026-12-04 — One raw line break in a tool call's arguments fails every later turn of the job
+
+Inkling 2 Mini Q8_0 wrote a 14 KB `write_file` call whose arguments were escaped JSON except for two raw line
+feeds inside one Rust string literal (quick bench 20261204T0157-inkling-q8, sys-wordfreq-threads-rust,
+`transcript.json` message 7, char 11557). The engine kept the unparseable arguments as a string and sent them
+back on every later turn; llama-server b12649 refuses such a request whole, at parse time, before reading the
+prompt (HTTP 500 «Failed to parse tool call arguments as JSON … U+000A (LF) must be escaped», 0.02 s). The job
+retried six times and ended `local_model_failed`. Reproduced on the live server with the stored arguments
+(500) and with them repaired (200, 6,172 prompt tokens read).
+Fix (225657117): `openai_stream::{arguments_value, arguments_text}` escape raw control characters inside JSON
+strings; the job receives the object the model meant, and arguments past repair go back as
+`{"arguments": text}`. Retrying an unchanged request that the server refused at parse time cannot succeed.
+
+## 2026-12-04 — developer_api tests fail only in the full parallel lib run: a passed descriptor above the child's limit (session 2, fixed 2026-12-05)
+
+- `test_allocation_failure_cleanup_and_first_recovery`, `d10_m2_sandboxed_api_cannot_bind_its_port_on_other_addresses`
+  and the slow-probe test passed alone and failed in the full `cargo test --lib` run (7 of 7 runs): the
+  sandboxed Node listened, wrote `READY`, then idled in `kevent` with the connection queued.
+- Measured: with a 60 s startup limit the probe still got nothing after 59.8 s (stuck, not slow); in
+  another run the probe was answered and the next request timed out (one accept, never woken again).
+- Cause: `ffi::spawn` passed inherited descriptors with their host numbers, and the child's
+  RLIMIT_NOFILE is 256. macOS refuses kqueue registration (EINVAL) for a descriptor at or above the
+  soft RLIMIT_NOFILE. In the busy test process the lease's listener was numbered above 255. A sandboxed
+  Python child given a listener at 400 reports `kqueue errno 22` (test
+  `a_passed_descriptor_numbered_above_the_child_limit_can_be_watched_with_kqueue`, red 3/3 before).
+- Fix: passed descriptors arrive in the child as 3, 4, … (`ffi::INHERITED_BASE`), copied in the
+  parent above that range first so the dup2s never overwrite each other; `developer_api` passes "3"
+  and "4" to the runner. `a_host_with_many_descriptors_open_still_serves` (holds 300 descriptors,
+  real Node) failed `api_startup_failed` before and passes now. A product bug, not a test one: a host
+  with more than 255 descriptors open had the same dead API server.
+- Not the cause, ruled out on the way: the 1 s readiness-probe cap (fixed separately, 9bd01954f), nice,
+  CPU starvation, sandbox denials, a scratch HOME (passes 3/3 alone with check.sh's isolated HOME).
+- Lesson: when a child must use a descriptor with kqueue/poll, give it a low number; a limit you set
+  in the child applies to the numbers you hand it.
+- Running `cargo test --lib` by hand without check.sh's isolated HOME makes four `task_loop` tests
+  panic at `guard_support` (the real support folder refused): the guard working; use the isolated
+  HOME (scripts/check.sh lines 41-56) for any full run.
+
+## 2026-12-05 — The live kit read every answer as empty: the window had been renamed
+
+- **What happened.** The gate's picture and document cases on 0.4.0 b17 reported each answer as «» and
+  the ready check failed on the 0.5.0 candidate, while the screenshots showed right answers.
+- **Cause.** The work window is titled «‹session› / Earendel» once a session has a name; the kit's tool
+  matches `--window` titles exactly, so «Earendel» found no window and every read returned nothing. A
+  picture also shows as a thumbnail without its file name, so the kit's chip check never saw it although
+  Open WebUI logged the upload.
+- **Fix.** The driver resolves the real title (`livekit.Driver._title`); a picture counts as attached once its
+  upload is logged (f73c7d0b3).
+- **Also learned.** Heavy (Inkling 2 Mini) has no projector: a picture sent straight to it gets HTTP 500
+  «image input is not supported». The chat's photo filter must keep sending every picture to `qwen3-vl:8b`
+  (`VISION_CHAT` empty); checked on the candidate, 28–43 s per question with right answers.
+- **Rule.** When a kit result contradicts its own screenshots, the kit is the first suspect: read what it
+  looked up (`*-lookups.txt`, `*-chat-ax.txt`) before calling the product wrong.
+
+## 2026-12-05 — Qwen4 «did not fit» 64 GB: the 55.7 GB came from the fallback formula, not the model
+
+- **What happened.** The engine refused Qwen4 35B-A3B Q8_0 on 64 GB with «needs 55.7 GB». The first test ran
+  with a raised reserve, and the premise «Qwen4 needs 55.7 GB» went into the decision notes.
+- **Cause.** 55.7 GB came from `role_files::check`, the formula used when no llama-server is found. It counted
+  the whole file as resident, including Qwen4's `per_layer_token_embd` (PLE) table: 11.5 GB that llama.cpp keeps
+  mmapped on the host and reads lazily. Gemma 4 E4B has one too (3.0 GB). llama-server's own dry run
+  (`check_measured`, router `/models` memory, device rows) gives 41.38 GB at 256K: 36.93 model, 3.64 context,
+  0.80 compute.
+- **Also.** `size_vram` in `/api/ps` is the engine's estimate (41.8), not a measurement. Wired memory is measured,
+  but only from a clean baseline: the 48.6 GB at 256K did not start from one. Qwen4's template raises on
+  `reasoning_effort: "none"` (it says «off»), so the slot probe failed until it tried «off». A split GGUF's
+  file name ends in `-00001-of-00003`, so the quantization read from it came back empty.
+- **Fix.** aab42c72c: the formula subtracts the PLE table (`gguf::host_table_bytes`), and the probe tries «none»
+  then «off». 1652ab79a: catalog costs come from the dry run, and the split suffix is stripped before the
+  quantization is read.
+- **Rule.** Take a model's cost from llama-server's dry run, never from the fallback formula, `size_vram` or a
+  wired figure without a clean baseline. When the engine refuses a model, first check which path computed the
+  refusal.
+
+## 2026-12-05 — A model can change level without a download or a migration
+
+- **Fact.** A Hugging Face model's file sits at `models/offers/<repo>/<file>` with its SHA-256 marker
+  (`HfFile::path`, `present`). Neither the caller name nor the level is part of that path. Setting choices are
+  kept per level (`roles`).
+- **So.** Moving Inkling 2 Mini from Heavy (`qwen3.6:35b-coding`) to Medium (`qwen3.8:27b`) finds the file that is
+  already on disk, with no migration (test `the_levels_are_the_decided_models_under_the_names_callers_use`).
+  Before the move, the plan picks per memory size were printed (working model, resident set, downloads) and
+  compared with the picks after it: identical on 16–128 GB. Only the models that are not in use changed.
+- **Watch.** A per-name override (`ctx` in model-engine.json, the `qwen3.8:27b` key) now applies to Inkling, not
+  to Qwen3.8 27B. A stored chat that named Medium is answered by Inkling.

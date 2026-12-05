@@ -1,7 +1,7 @@
-/// The plan survives the view's shortening (Hermes study, 2026-11-01): elision keeps the plan call
-/// whole, and once its exchange is dropped the drop note carries the latest plan.
+/// The plan survives compaction (Hermes study, 2026-11-01): once the exchange holding the plan is
+/// folded, the compact state carries the latest plan; a newer plan still in the view is not repeated.
 #[test]
-fn the_plan_stays_in_the_view_after_elision_and_dropping() {
+fn the_plan_stays_in_the_view_after_compaction() {
     let job = tool_job(json!({}));
     job.init_tool_loop(80);
     let steps = r#"[{"step": "scrivi il lettore dei dati", "status": "done"}, {"step": "aggiungi i test del totale", "status": "doing"}, {"step": "esegui sul file vero", "status": "todo"}]"#;
@@ -11,30 +11,103 @@ fn the_plan_stays_in_the_view_after_elision_and_dropping() {
         st.tl.cfg.actor_num_ctx = 0;
         st.tl.opening = vec![json!({"role": "system", "content": "sys"}), json!({"role": "user", "content": "req"})];
         let call = json!({"function": {"name": "update_plan", "arguments": {"steps": steps}}});
-        let assistant = json!({"role": "assistant", "content": "", "tool_calls": [call.clone()]});
-        let elided = json!({"role": "assistant", "content": "", "tool_calls": [crate::developer_tools::elided_call(&call).unwrap()]});
-        st.tl.exchanges.push(vec![(assistant, Some(elided)), (json!({"role": "tool", "content": "{\"ok\": true}"}), None)]);
+        st.tl.exchanges.push(vec![json!({"role": "assistant", "content": "", "tool_calls": [call]}), json!({"role": "tool", "content": "{\"ok\": true}"})]);
         st.tl.plan = plan;
         st.tl.plan_exchange = 0;
         for i in 0..12 {
-            let big = format!("{i} {}", "x".repeat(4000));
-            st.tl.exchanges.push(vec![(json!({"role": "tool", "content": big}), Some(json!({"role": "tool", "content": format!("{i} {}", "y".repeat(1500))})))]);
+            st.tl.exchanges.push(vec![json!({"role": "tool", "content": format!("{i} {}", "x".repeat(4000))})]);
         }
     });
     let shown = |job: &Job| serde_json::to_string(&job.view().unwrap()).unwrap();
-    // Elision alone fits: the plan call is never shortened.
-    job.with_state(|st| st.tl.cfg.tool_context_bytes = 40_000);
-    let view = shown(&job);
-    job.with_state(|st| assert!(st.tl.elided.contains(&0) && st.tl.dropped == 0));
-    assert!(view.contains("aggiungi i test del totale") && !view.contains("bytes elided"), "{view}");
-    // Over the hard budget the plan's exchange is dropped: the note carries the plan.
+    // Under the budget nothing changes.
+    job.with_state(|st| st.tl.cfg.tool_context_bytes = 80_000);
+    assert!(shown(&job).contains("aggiungi i test del totale"));
+    job.with_state(|st| assert_eq!(st.tl.compacted, 0));
+    // Over it the plan's exchange is folded: the compact state carries the plan.
     job.with_state(|st| st.tl.cfg.tool_context_bytes = 30_000);
     let view = shown(&job);
-    job.with_state(|st| assert!(st.tl.dropped > 0, "the test needs a drop"));
-    assert!(view.contains("earlier steps were omitted") && view.contains("- [doing] aggiungi i test del totale") && view.contains("- [todo] esegui sul file vero"), "{view}");
-    // A newer plan still in the view: the note does not repeat an old one.
-    job.with_state(|st| st.tl.plan_exchange = 12);
-    assert!(!shown(&job).contains("Your current plan"));
+    job.with_state(|st| assert!(st.tl.compacted > 0, "the test needs a compaction"));
+    assert!(view.contains("- [doing] aggiungi i test del totale") && view.contains("- [todo] esegui sul file vero"), "{view}");
+    assert!(view.len() <= 30_000, "{}", view.len());
+}
+
+/// The compaction that replaced sticky elision (0.5.0 session 4): a long job folds its older steps
+/// once, into one host message built from what the host knows (files written, the last runs, the
+/// plan, the person's corrections, the model's last note), and between compactions every view is the
+/// previous one plus the new turn, so the engine's cache keeps the whole prefix. No placeholder of a
+/// shortened call or result ever reaches the model.
+#[test]
+fn a_long_job_compacts_once_and_keeps_its_prefix() {
+    let job = tool_job(json!({}));
+    job.init_tool_loop(80);
+    let (plan, _) = crate::tool_loop::checked_plan(&json!([{"step": "importa il CSV", "status": "done"}, {"step": "report mensile", "status": "doing"}])).unwrap();
+    job.with_state(|st| {
+        st.tl.cfg.actor_num_ctx = 0;
+        st.tl.cfg.tool_context_bytes = 80_000;
+        st.tl.opening = vec![json!({"role": "system", "content": "sys"}), json!({"role": "user", "content": "req"})];
+        st.tl.written_files.insert("registro.py".into());
+        st.tl.ran.push(json!({"what": "run_check python", "by": "model", "ok": false, "exit_code": 1, "excerpt": "FAILED test_totale_mensile", "key": "check"}));
+        st.tl.plan = plan;
+        st.tl.plan_exchange = 0;
+    });
+    let mut previous: Option<Vec<Value>> = None;
+    let mut compactions = 0;
+    for turn in 0..40 {
+        let call = json!({"function": {"name": "write_file", "arguments": {"path": format!("m{turn}.py"), "content": "y".repeat(400)}}});
+        job.add_exchange(vec![
+            json!({"role": "assistant", "content": format!("Passo {turn}: scrivo il modulo."), "tool_calls": [call]}),
+            json!({"role": "tool", "tool_name": "write_file", "content": format!("{turn} {}", "x".repeat(2200))}),
+        ]);
+        let view = job.view().unwrap();
+        let rows = view.as_array().unwrap().clone();
+        let text = serde_json::to_string(&view).unwrap();
+        assert!(!text.contains("elided") && !text.contains("shortened"), "turn {turn}: a placeholder reached the model");
+        assert!(text.len() <= 80_000, "turn {turn}: {}", text.len());
+        assert!(text.contains(&format!("{turn} {}", "x".repeat(2200))), "turn {turn}: the newest result is whole");
+        if let Some(prev) = &previous {
+            if rows.len() < prev.len() || rows[..prev.len()] != prev[..] {
+                compactions += 1;
+                assert!(text.contains("registro.py") && text.contains("FAILED test_totale_mensile"), "{text}");
+                assert!(text.contains("- [doing] report mensile"), "{text}");
+                assert!(text.contains("Passo"), "the model's last note before the fold: {text}");
+            }
+        }
+        previous = Some(rows);
+    }
+    assert_eq!(compactions, 1, "one compaction in 40 turns");
+    job.with_state(|st| assert_eq!(st.tl.compactions, 1));
+}
+
+/// The high-water mark is read in tokens too: the last turn's prompt past 68 % of the model's context
+/// compacts at the next view even while the bytes are under the budget.
+#[test]
+fn a_prompt_past_the_high_water_mark_compacts() {
+    let job = tool_job(json!({}));
+    job.init_tool_loop(80);
+    job.with_state(|st| {
+        st.tl.cfg.actor_num_ctx = 10_000;
+        st.tl.cfg.model_num_ctx = vec![];
+        st.tl.cfg.tool_context_bytes = 500_000;
+        st.tl.opening = vec![json!({"role": "system", "content": "sys"}), json!({"role": "user", "content": "req"})];
+        for i in 0..20 {
+            st.tl.exchanges.push(vec![json!({"role": "tool", "content": format!("{i} {}", "x".repeat(1000))})]);
+        }
+        st.tl.last_context_tokens = 6_000;
+    });
+    let before = crate::developer_tools::size(&job.view().unwrap()).unwrap();
+    job.with_state(|st| assert_eq!(st.tl.compacted, 0, "60 % is under the mark"));
+    job.with_state(|st| st.tl.last_context_tokens = 7_000);
+    let after = crate::developer_tools::size(&job.view().unwrap()).unwrap();
+    // The fold reaches 40 % of the context in tokens (scaled by the bytes per token just read), so the
+    // next turn is under the mark and does not compact again.
+    assert!((after as f64) <= before as f64 * 4_000.0 / 7_000.0, "{after} of {before}");
+    job.with_state(|st| {
+        assert!(st.tl.compacted > 0, "70 % is over the mark");
+        assert_eq!(st.tl.last_context_tokens, 0, "a compaction is not counted twice");
+    });
+    let compacted = job.with_state(|st| st.tl.compacted);
+    job.view().unwrap();
+    job.with_state(|st| assert_eq!(st.tl.compacted, compacted));
 }
 
 /// A connector can return more than the global cap. Its excerpt still has a valid frame.
@@ -65,8 +138,8 @@ fn a_tool_result_over_128_kib_keeps_head_and_tail() {
     assert!(cut.contains("bytes omitted") && cut.contains("smaller parts"), "{}", &cut[..200]);
 }
 
-/// ds4 study, idea 5 (hard compaction): when the newest exchanges alone exceed the budget, they are
-/// elided and then dropped too, oldest first, before the job ends; the newest stays whole.
+/// ds4 study, idea 5 (hard compaction): when the newest exchanges alone exceed the budget they are
+/// folded too, oldest first, before the job ends; the newest stays whole.
 #[test]
 fn the_newer_exchanges_give_way_before_the_context_is_too_large() {
     let job = tool_job(json!({}));
@@ -75,16 +148,14 @@ fn the_newer_exchanges_give_way_before_the_context_is_too_large() {
         st.tl.cfg.actor_num_ctx = 0;
         st.tl.opening = vec![json!({"role": "system", "content": "sys"}), json!({"role": "user", "content": "req"})];
         for i in 0..8 {
-            let big = format!("result {i} {}", "x".repeat(20_000));
-            st.tl.exchanges.push(vec![(json!({"role": "tool", "content": big}), Some(json!({"role": "tool", "content": format!("short {i}")})))]);
+            st.tl.exchanges.push(vec![json!({"role": "tool", "content": format!("result {i} {}", "x".repeat(20_000))})]);
         }
-        // The 6 newest alone are 120 KB: today's soft pass and drop cannot fit them in 60,000.
         st.tl.cfg.tool_context_bytes = 60_000;
     });
     let view = serde_json::to_string(&job.view().unwrap()).unwrap();
     assert!(view.len() <= 60_000, "{}", view.len());
     assert!(view.contains(&format!("result 7 {}", "x".repeat(20_000))), "the newest exchange is whole");
-    assert!(view.contains("short 6") || view.contains("earlier steps were omitted"));
+    assert!(view.contains("earlier steps were compacted"));
     // The newest exchange alone does not fit: the job still ends.
     job.with_state(|st| st.tl.cfg.tool_context_bytes = 15_000);
     assert_eq!(job.view().unwrap_err().message(), "project_context_too_large");
@@ -293,6 +364,38 @@ fn the_served_window_is_read_again_when_the_engine_comes_back() {
     assert_eq!(options[1]["num_ctx"], json!(65536), "the turn after the engine came back asks for the served window");
 }
 
+/// S1's quick bench 2026-12-04 (sys-wordfreq-threads-rust): llama-server refused the request itself
+/// (HTTP 500, «Failed to parse tool call arguments as JSON»), and the job sent the very same request
+/// again after checking the engine answered: six refusals, three of them exact repeats. A refusal
+/// about the request is not cured by sending it again; the turn fails at once and the loop goes on.
+/// An engine that was cut or restarted (no status, or 502/504) is still retried.
+#[test]
+fn a_request_the_engine_refused_for_itself_is_not_sent_again_unchanged() {
+    let refused = |status: i64, error: &str| json!({"raise": "local_model_failed", "metrics": {"upstream_status": status, "upstream_error": error}});
+    let parse = r#"{"error":"Failed to parse tool call arguments as JSON: [json.exception.parse_error.101] parse error at line 2, column 0"}"#;
+    for (reply, resent) in [
+        (refused(500, parse), false),
+        (refused(400, r#"{"error":"invalid request"}"#), false),
+        (refused(502, "Bad Gateway"), true),
+        (json!({"raise": "local_model_failed"}), true),
+    ] {
+        let ws = MemWs::with(&[("main.py", "print(1)\n")]);
+        let cancel = Flag::default();
+        let chat = Script::new(vec![reply.clone(), turn(vec![]), turn(vec![])]);
+        let mut h = host(&ws, &cancel, Some(&chat), None, None);
+        let served = ServedLater::default();
+        h.transport = &served;
+        let job = tool_job(contract("python"));
+        block(job.init(&h, Value::Null)).unwrap();
+        job.init_tool_loop(2);
+        let _ = block(job.run_tool_loop(&h));
+        let seen = chat.seen.lock().unwrap().clone();
+        assert!(seen.len() >= 2, "{reply}: {seen:?}");
+        assert_eq!(seen[0] == seen[1], resent, "{reply}: the second request {} the first", if resent { "repeats" } else { "differs from" });
+        assert_eq!(job.history().iter().any(|r| r["phase"] == "engine_retry"), resent, "{reply}: {:?}", job.history());
+    }
+}
+
 /// Live 2026-11-29: during an npm install the person saw 14 minutes of nothing: the model was not
 /// writing and the status did not say what ran. The job now keeps the tool call in flight, readable
 /// from another thread while the call blocks, with its subject and a clock that moves; it is gone once
@@ -432,5 +535,19 @@ fn a_write_the_sandbox_refused_says_where_commands_write_and_how_to_copy_a_binar
         // to-do list's default into build/, and in a fresh folder the program crashed. The note says
         // where a program's own data stays and how to try it here.
         assert!(note.contains("never under build/") && note.contains("cd build/try"), "{note}");
+    }
+}
+
+/// The live check of compaction (a 30+ turn job on Inkling at 256K) lowers only the view's byte budget:
+/// a valid setting replaces it, anything else leaves the one the window gives.
+#[test]
+fn the_view_budget_setting_replaces_the_budget_only_when_valid() {
+    use crate::developer_tools::{tool_context_bytes_with, TOOL_CONTEXT_BYTES};
+    let shipped = TOOL_CONTEXT_BYTES * 4;
+    assert_eq!(tool_context_bytes_with(None, 262144), shipped);
+    assert_eq!(tool_context_bytes_with(Some("122880"), 262144), 122880);
+    assert_eq!(tool_context_bytes_with(Some(" 122880 "), 262144), 122880);
+    for bad in ["", "abc", "-5", "1024"] {
+        assert_eq!(tool_context_bytes_with(Some(bad), 262144), shipped, "{bad:?}");
     }
 }

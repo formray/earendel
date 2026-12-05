@@ -2051,7 +2051,7 @@ def g113(ctx):
 
 
 def _plus_shown(ctx) -> bool:
-    return bool(ctx.d.find("*", "~Allega un file", window=WORK, web=True, limit=1))
+    return bool(ctx.d.find("*", "~" + ctx.L("Allega un file"), window=WORK, web=True, limit=1))
 
 
 def _plus_items(ctx) -> str:
@@ -2060,12 +2060,12 @@ def _plus_items(ctx) -> str:
     ctx.work_window()
     g_composer_ready(ctx)
     if not _plus_shown(ctx):
-        ctx.d.press("AXPopUpButton", "^Altro", window=WORK, web=True, required=False)
+        ctx.d.press("AXPopUpButton", "^" + ctx.L("Altro"), window=WORK, web=True, required=False)
     ctx.d.wait(lambda: _plus_shown(ctx), 4)
     blob = g_blob(ctx, WORK, web=True)
     ctx.d.key(KEY_ESCAPE)
     if not ctx.d.dry and not ctx.d.wait(lambda: not _plus_shown(ctx), 2):
-        ctx.d.press("AXPopUpButton", "^Altro", window=WORK, web=True, required=False)
+        ctx.d.press("AXPopUpButton", "^" + ctx.L("Altro"), window=WORK, web=True, required=False)
         ctx.d.wait(lambda: not _plus_shown(ctx), 2)
     return blob
 
@@ -2104,7 +2104,7 @@ def _selector(ctx, tries: int = 2) -> list[str]:
     page (G-121 read an empty list on 2026-11-04); an empty read is tried again."""
     items = []
     for _ in range(tries):
-        ctx.d.wait(lambda: ctx.d.find("AXPopUpButton", "^Modello scelto:", window=WORK, web=True, limit=1), 10)
+        ctx.d.wait(lambda: ctx.d.find("AXPopUpButton", "^" + ctx.L("Modello scelto:"), window=WORK, web=True, limit=1), 10)
         items = sc.selector_items(ctx)
         if items or ctx.d.dry:
             break
@@ -2115,8 +2115,8 @@ def _selector(ctx, tries: int = 2) -> list[str]:
 
 def _selector_close(ctx) -> None:
     ctx.d.key(KEY_ESCAPE)
-    if not ctx.d.dry and not ctx.d.wait(lambda: not ctx.d.find("*", "^Scegli il modello ", window=WORK, web=True, limit=1), 2):
-        ctx.d.press("AXPopUpButton", "^Modello scelto:", window=WORK, web=True, required=False)
+    if not ctx.d.dry and not ctx.d.wait(lambda: not ctx.d.find("*", "^" + sc._row_head(ctx), window=WORK, web=True, limit=1), 2):
+        ctx.d.press("AXPopUpButton", "^" + ctx.L("Modello scelto:"), window=WORK, web=True, required=False)
 
 
 @row("G-118", "Chat e progetto: instradamento dopo un cambio di sessione")

@@ -131,6 +131,9 @@ pub struct Spec {
     /// cancellation event, which every workspace call and tool watches and the app's stop sets for
     /// its own jobs. `None`: the job makes its own, as before.
     pub stop: Option<Event>,
+    /// Journal the job as the app does (`.earendel/journal`, its starting snapshot, every command),
+    /// so it can be reviewed and undone afterwards. Off for the bench.
+    pub journal: bool,
 }
 
 impl Spec {
@@ -161,6 +164,7 @@ impl Spec {
             max_turns: v["max_turns"].as_i64().unwrap_or(crate::developer_tools::MAX_TURNS),
             trace: v["trace"].as_str().map(PathBuf::from),
             stop: None,
+            journal: v.get("journal").map(py::truthy).unwrap_or(false),
         })
     }
 }
@@ -677,6 +681,15 @@ impl Workspace for RustWs {
     fn list_other_files(&self) -> JR<Value> {
         self.with(|ws| ws.other_files()).map(|rows| Value::Array(rows.iter().map(|r| r.to_json()).collect()))
     }
+    fn manifest(&self) -> JR<Option<std::collections::BTreeMap<String, String>>> {
+        self.with(|ws| ws.listing()).map(|(sources, others)| Some(sources.into_iter().chain(others).map(|row| (row.path, row.sha256)).collect()))
+    }
+    fn clone_into(&self, copy_root: &Path) -> JR<Option<Value>> {
+        // Only a folder of this project's own host folder: the clone goes through its descriptors.
+        let Ok(relative) = copy_root.strip_prefix(&self.root) else { return Ok(None) };
+        let Some(relative) = relative.to_str().filter(|r| r.starts_with(".earendel/")) else { return Ok(None) };
+        self.with(|ws| ws.clone_listed_into(relative)).map(|(files, how)| Some(json!({"files": files, "how": how.as_str()})))
+    }
     fn observe_app<'a>(&'a self, seconds: Value, keys: Value, cancel: Value, screen: Value, screen_after: Value) -> Fut<'a, JR<Value>> {
         let event = self.event(&cancel);
         let seconds = match &seconds {
@@ -952,6 +965,7 @@ impl Callable for ChatFn<'_> {
                 stream_limit: crate::developer_tools::STREAM_LIMIT_BYTES,
                 max_plan_bytes: crate::developer_tools::TURN_STREAM_BYTES,
                 silence_s: None,
+                wire: crate::ollama::Wire::for_job(&py::str_of(&model)),
             };
             let observers = *self.observers.lock().unwrap_or_else(|e| e.into_inner());
             let mut sink = StreamSink { observers, stream: scope.stream, live: scope.live };
@@ -1096,9 +1110,7 @@ impl Outcome {
 fn transcript(job: &Job) -> Option<Value> {
     job.with_state(|st| {
         let mut out = st.tl.opening.clone();
-        for exchange in &st.tl.exchanges {
-            out.extend(exchange.iter().map(|(full, _)| full.clone()));
-        }
+        out.extend(st.tl.exchanges.iter().flatten().cloned());
         (!out.is_empty()).then_some(Value::Array(out))
     })
 }
@@ -1109,6 +1121,15 @@ fn transcript(job: &Job) -> Option<Value> {
 /// was protected). A fenced level is measured by naming it.
 pub fn bench_level(named: Option<&str>) -> String {
     named.filter(|n| !n.is_empty()).unwrap_or(earendel_sandbox::terminal::DEFAULT_LEVEL).to_string()
+}
+
+/// The job's action journal, opened as the app opens it when a job runs (runtime_env `run_job`): the
+/// bench's time breakdown reads its tool calls, file writes and model turns (bench/quick), and a job
+/// with a journal behaves as the app's does (a declared archive is exported from it). Until
+/// 2026-12-03 bench jobs ran without one. `EARENDEL_JOURNAL=0` still turns it off.
+pub fn open_bench_journal(job: &Job, engine: &str, model: &str, runtime: &str, request: &str, ws: &dyn Workspace) {
+    job.defer_journal(json!({"route": "developer", "engine": engine, "model": model, "runtime": runtime, "request": request, "source": "bench"}));
+    job.open_journal(ws);
 }
 
 pub async fn run(spec: &Spec, out: &Out) -> Outcome {
@@ -1185,7 +1206,18 @@ pub async fn run(spec: &Spec, out: &Out) -> Outcome {
     let _board = spec.board_log.clone().map(|path| BoardLog::start(job.board(), path));
     job.with_state(|st| st.tl.cfg = tools_cfg);
     out.send(&json!({"event": "log", "text": format!("job class {}, runtime {}, review model {}", class.name, runtime, review_name.clone().unwrap_or_else(|| spec.model.clone()))}));
+    open_bench_journal(&job, class.name, &spec.model, &runtime, &spec.request, workspace);
 
+    if spec.journal {
+        job.defer_journal(json!({"model": spec.model, "request": spec.request, "route": "developer"}));
+        job.open_journal(workspace);
+    }
+    let journal = job.journal();
+    let journaled = journal.clone().map(|j| crate::journal::Journaled::new(workspace, j));
+    let workspace: &dyn Workspace = match &journaled {
+        Some(journaled) => journaled,
+        None => workspace,
+    };
     let cancel = RunnerCancel(cancel_event);
     let transport = PortTransport::new(spec.endpoint.port);
     let chat = ChatFn::new(spec.endpoint.port);
@@ -1223,7 +1255,11 @@ pub async fn run(spec: &Spec, out: &Out) -> Outcome {
         if job.kind.tool_loop {
             job.init_tool_loop(spec.max_turns);
         }
-        let mut result = if job.kind.tool_loop { job.run_tool_loop(&host).await? } else { job.run_plan(&host).await? };
+        let ran = if job.kind.tool_loop { job.run_tool_loop(&host).await } else { job.run_plan(&host).await };
+        if let Some(journal) = &journal {
+            crate::journal::finish_job(journal, &ran, workspace);
+        }
+        let mut result = ran?;
         // Python's result holds `self.history` itself (rows appended after the result was built).
         if py::has(&result, "history") {
             result["history"] = Value::Array(job.history());
@@ -1231,6 +1267,9 @@ pub async fn run(spec: &Spec, out: &Out) -> Outcome {
         Ok(result)
     }
     .await;
+    if let Some(journal) = job.journal() {
+        crate::journal::finish_job(&journal, &outcome, workspace);
+    }
     let transcript = transcript(&job);
     match outcome {
         Ok(mut result) => {

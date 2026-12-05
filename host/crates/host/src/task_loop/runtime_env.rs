@@ -1708,10 +1708,14 @@ fn apply_limits(cfg: &mut earendel_job::developer_tools::ToolsConfig, arc: &crat
 }
 
 /// Settings of developer-settings.json that the native host applies to a new job: subagents for
-/// the tool loop, on unless the Capacità page turned them off.
+/// the tool loop, on unless the Capacità page turned them off; the toolset (`small` or `full`).
 fn configure_job(job: &Job, settings: &std::path::Path) {
     if job.kind.tool_loop {
-        job.attrs.lock().unwrap_or_else(|e| e.into_inner()).delegate = crate::developer_settings::delegate_at(settings);
+        let mut attrs = job.attrs.lock().unwrap_or_else(|e| e.into_inner());
+        attrs.delegate = crate::developer_settings::delegate_at(settings);
+        if let Some(small) = crate::developer_settings::small_toolset_at(settings) {
+            attrs.small_toolset = small;
+        }
     }
 }
 

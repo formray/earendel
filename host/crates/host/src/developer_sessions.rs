@@ -566,6 +566,12 @@ impl ProjectSessions {
         Ok(workspace)
     }
 
+    /// The workspace of any project of the account, imported or made by Arc (no import metadata):
+    /// for the actions that never read the metadata (preview, the copied data).
+    fn project_workspace(&self, user: &Value, project_id: &Value) -> Res<Workspace> {
+        self.workspace(&self.project_root(user, project_id)?)
+    }
+
     /// `_project(user, project_id)`: the workspace and its import metadata.
     pub fn project(&self, user: &Value, project_id: &Value) -> Res<(Workspace, Value)> {
         if !fullmatch(project_re(), project_id) {
@@ -655,6 +661,8 @@ impl ProjectSessions {
             project.insert("file_count".into(), json!(rows.len()));
             project.insert("excluded_count".into(), item("excluded_count")?);
             project.insert("kind".into(), json!(project_kind(rows.iter().map(|row| row.path.as_str()))));
+            // Where it comes from: static analysis reads an imported project's owner receipt.
+            project.insert("imported".into(), json!(true));
             if let Some(binding) = selected_data_binding(&workspace)? {
                 project.insert("selected_data".into(), binding);
             }
@@ -678,7 +686,7 @@ impl ProjectSessions {
             Err(e) => return Err(e),
         };
         if rows.is_empty() {
-            return Ok(Some(json!({"project_id": name, "name": "Arc", "file_count": 0, "excluded_count": 0, "kind": "other"})));
+            return Ok(Some(json!({"project_id": name, "name": "Arc", "file_count": 0, "excluded_count": 0, "kind": "other", "imported": false})));
         }
         let newest = rows
             .iter()
@@ -699,13 +707,14 @@ impl ProjectSessions {
             "file_count": rows.len(),
             "excluded_count": 0,
             "kind": project_kind(rows.iter().map(|row| row.path.as_str())),
+            "imported": false,
         })))
     }
 
     /// Host-only frozen job input: metadata only, no binary path capability.
     pub fn migration_binding(&self, user: &Value, project_id: &Value) -> Res<Option<Value>> {
         let _state = self.lock();
-        let (workspace, _) = self.project(user, project_id)?;
+        let workspace = self.project_workspace(user, project_id)?;
         selected_data_binding(&workspace)
     }
 
@@ -715,7 +724,7 @@ impl ProjectSessions {
         }
         let path = valid_selection(path, "invalid_selected_data")?;
         let mut state = self.lock();
-        let (mut workspace, _) = self.project(user, project_id)?;
+        let mut workspace = self.project_workspace(user, project_id)?;
         self.stop_project_locked(&mut state, resources, &workspace.root().to_string_lossy())?;
         #[cfg(test)]
         if let Some(check) = self.hooks.lock().unwrap().before_import.as_ref() {
@@ -739,7 +748,7 @@ impl ProjectSessions {
 
     pub fn rollback_selected_data(&self, resources: &dyn Resources, user: &Value, _window: &Value, project_id: &Value) -> Res<Value> {
         let mut state = self.lock();
-        let (mut workspace, _) = self.project(user, project_id)?;
+        let mut workspace = self.project_workspace(user, project_id)?;
         self.stop_project_locked(&mut state, resources, &workspace.root().to_string_lossy())?;
         let binding = selected_data_binding(&workspace)?.ok_or_else(|| SessError::session("selected_data_required"))?;
         let data_id = binding["data_id"].as_str().unwrap_or("").to_string();
@@ -925,7 +934,7 @@ impl ProjectSessions {
     pub fn start_preview(&self, resources: &dyn Resources, user: &Value, window: &Value, project_id: &Value) -> Res<Value> {
         let mut state = self.lock();
         self.stop_window_locked(&mut state, resources, window, Some(user))?;
-        let (workspace, _) = self.project(user, project_id)?;
+        let workspace = self.project_workspace(user, project_id)?;
         let root = workspace.root().to_string_lossy().into_owned();
         // Editing/checking the same copy must stop its preview first.
         self.stop_project_locked(&mut state, resources, &root)?;

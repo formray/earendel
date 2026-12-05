@@ -6,9 +6,9 @@
 set -euo pipefail
 destination="$1"
 identity="$2"
-release="b12649"
-commit="1f8baae28d096624bd47d33d2d179ec479d47720"
-expected="04db8281b11189b91b159c7890688b7dc3bc62a95fe81ec5c8078067be5bb4ad"
+release="b12977"
+commit="1579b02545274244eb159d204218d8dfab37baf0"
+expected="3eca6041c3a4e1a42c56136c34b88c55f5dc52028b8947f3e688548de1d7b1c9"
 url="https://github.com/ggml-org/llama.cpp/releases/download/${release}/llama-${release}-bin-macos-arm64.tar.gz"
 archive="${HOME}/Library/Caches/Earendel/build/llama-${release}-bin-macos-arm64.tar.gz"
 mkdir -p "$(dirname "$archive")"

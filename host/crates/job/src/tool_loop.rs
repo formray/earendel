@@ -4,7 +4,7 @@
 //! The actor works through Ollama /api/chat tool calls; every call goes through the guarded
 //! writer and the sandboxed check profiles; finish requests the mandatory checks, the static
 //! review, packaging and export. The conversation keeps a stable prefix (system prompt and
-//! opening never change) and is shortened by sticky elision of whole old exchanges.
+//! opening never change) and grows by whole exchanges; past a high-water mark one compaction folds the older ones.
 
 use earendel_sandbox::check_profile::CheckProfile;
 use earendel_core::developer_contract::{Field, Runtime};
@@ -130,10 +130,18 @@ pub struct ToolState {
     /// The opening (system prompt and first user message); `messages` is this plus every
     /// exchange's full messages.
     pub opening: Vec<Value>,
-    /// One entry per actor turn: (full, elided) message pairs; `None` = the same object.
-    pub exchanges: Vec<Vec<(Value, Option<Value>)>>,
-    pub elided: BTreeSet<usize>,
-    pub dropped: usize,
+    /// One entry per actor turn: its messages, never shortened.
+    pub exchanges: Vec<Vec<Value>>,
+    /// The leading exchanges folded into [`compact_note`](Self::compact_note) by the last compaction.
+    pub compacted: usize,
+    /// The host's compact state that stands for the folded exchanges, fixed at that compaction so the
+    /// prefix after it stays cached until the next one.
+    pub compact_note: Option<String>,
+    /// Compactions so far in this job.
+    pub compactions: usize,
+    /// The last turn's prompt and output tokens as the engine counted them: past the high-water mark
+    /// ([`dt::COMPACT_AT`] of the context) the next view compacts.
+    pub last_context_tokens: i64,
     pub finish_attempts: i64,
     pub tool_counts: Map<String, Value>,
     pub plan: Value,
@@ -479,6 +487,12 @@ fn catalog_tools(job: &Job, h: &Host<'_>, include_deferred: bool) -> Value {
             list.push(crate::person_questions::tool().clone());
         }
     }
+    // Without a shell, run_check is the only build and test tool: the small set does not apply.
+    if attrs.small_toolset && attrs.shell && !include_deferred {
+        if let Some(list) = tools.as_array_mut() {
+            list.retain(|t| !dt::SMALL_TOOLSET_DEFERRED.iter().any(|n| t["function"]["name"] == *n));
+        }
+    }
     tools
 }
 
@@ -496,6 +510,10 @@ impl Generator for ActorGenerator<'_> {
             kwargs.insert("timeout".into(), timeout);
             if self.direct_content {
                 kwargs.insert("thinking_budget_tokens".into(), json!(0));
+            } else if let Some(tokens) = cfg.actor_think_tokens.filter(|_| cfg.think_level.as_deref().and_then(crate::developer_tools::chosen_thinking).is_none()) {
+                // The sampler's allowance (off unless set): the model answers in this same call.
+                // A level the person chose is theirs, uncapped.
+                kwargs.insert("thinking_budget_tokens".into(), json!(tokens));
             }
             let think = chosen.unwrap_or(think);
             let think_bytes = cfg.actor_think_budget_bytes;
@@ -620,6 +638,7 @@ impl crate::developer_checker::Vision for CheckerVision<'_> {
                         stream_limit: dt::STREAM_LIMIT_BYTES,
                         max_plan_bytes: dj::MAX_PLAN_BYTES,
                         silence_s: None,
+                        wire: crate::ollama::Wire::Ollama,
                     };
                     let mut sink = earendel_core::ollama_stream::NoSink;
                     match crate::ollama::chat_turn(&turn, &mut sink, crate::job_runner::on_cancel(Some(self.h.cancel))).await {
@@ -748,7 +767,7 @@ impl Job {
         self.with_state(|st| st.tl.cfg.no_tool_streak_limit)
     }
 
-    fn tcfg(&self) -> ToolsConfig {
+    pub(crate) fn tcfg(&self) -> ToolsConfig {
         self.with_state(|st| st.tl.cfg.clone())
     }
 
@@ -989,8 +1008,9 @@ impl Job {
             t.opening = py::list(&opening).to_vec();
             t.exchanges.clear();
             t.delivered_corrections.clear();
-            t.elided.clear();
-            t.dropped = 0;
+            t.compacted = 0;
+            t.compact_note = None;
+            t.last_context_tokens = 0;
         });
         if run_only {
             self.host_note(dt::RUN_ONLY_NOTE);
@@ -1096,8 +1116,8 @@ impl Job {
                             py::set(&mut shown, "refused_before_content", json!(true));
                             let text_value = dt::model_tool_result("write_file", &shown)?;
                             self.add_exchange(vec![
-                                (assistant.clone(), Some(assistant)),
-                                (json!({"role": "tool", "tool_name": "write_file", "content": text_value}), None),
+                                assistant,
+                                json!({"role": "tool", "tool_name": "write_file", "content": text_value}),
                             ]);
                             self.history_push(json!({"step": turn, "phase": "tool", "tool": "write_file", "ok": false, "reason": Reason::EditRequired.as_str(), "path": path}));
                             continue;
@@ -1193,6 +1213,8 @@ impl Job {
             if let Some(journal) = self.journal() {
                 journal.model_call(turn, "actor", &metrics);
             }
+            let context_tokens = dt::turn_context_tokens(&metrics);
+            self.tl(|t| t.last_context_tokens = context_tokens);
             // An «act now» or direct-page turn runs without thinking by the job's own rule: it never
             // replaces the level the job's other turns thought at.
             if let Some(r) = get(&metrics, "earendel_reasoning").as_object() {
@@ -1252,7 +1274,7 @@ impl Job {
                 let model = self.with_state(|st| py::str_of(&st.model));
                 let cfg = self.tcfg();
                 let num_ctx = cfg.num_ctx_for(&model) as f64;
-                let used = py::num(get(&metrics, "prompt_eval_count")).unwrap_or(0.0) + py::num(get(&metrics, "eval_count")).unwrap_or(0.0);
+                let used = context_tokens as f64;
                 let context_full = used >= num_ctx * 0.97;
                 if context_full {
                     // The next view is shorter: earlier steps give way first.
@@ -1275,7 +1297,7 @@ impl Job {
                 }
                 if calls.is_empty() {
                     let t = dt::excerpt(&content, 2048);
-                    self.add_exchange(vec![(json!({"role": "assistant", "content": t}), Some(json!({"role": "assistant", "content": text::head(&t, 160)})))]);
+                    self.add_exchange(vec![json!({"role": "assistant", "content": t})]);
                     if text::strip(&content).is_empty() {
                         // Reasoning ran to the end without acting: the next turn acts without thinking,
                         // and a missing page is written directly (what the old thinking stop triggered).
@@ -1295,7 +1317,7 @@ impl Job {
             if calls.is_empty() {
                 no_tool_streak += 1;
                 let t = dt::excerpt(&content, 2048);
-                self.add_exchange(vec![(json!({"role": "assistant", "content": t}), Some(json!({"role": "assistant", "content": text::head(&t, 160)})))]);
+                self.add_exchange(vec![json!({"role": "assistant", "content": t})]);
                 let said = text::strip(&content).to_string();
                 if !said.is_empty() {
                     // The model's own words for the person, kept for a delivery made at the streak limit.
@@ -1339,12 +1361,6 @@ impl Job {
             no_tool_streak = 0;
             self.tl(|t| t.last_prose = None);
             self.assistant_note(h, turn, get(&reply, "content"));
-            let elided_calls = calls.iter().map(dt::elided_call).collect::<JR<Vec<_>>>()?;
-            let elided = Value::from_iter([
-                ("role", Value::from("assistant")),
-                ("content", Value::from(text::head(&content, 160))),
-                ("tool_calls", Value::Array(elided_calls)),
-            ]);
             let mut full = Value::from_iter([
                 ("role", Value::from("assistant")),
                 ("content", Value::String(content)),
@@ -1355,7 +1371,7 @@ impl Job {
             if py::truthy(thought) {
                 full["thinking"] = thought.clone();
             }
-            let mut pairs = vec![(full, Some(elided))];
+            let mut pairs = vec![full];
             let mut final_: Option<Value> = None;
             let cfg = self.tcfg();
             // Two or more build parts in one turn work at the same time (developer_builder.rs).
@@ -1409,17 +1425,7 @@ impl Job {
                 }
                 self.history_push(row);
                 let text_value = dt::model_tool_result(&name, &result)?;
-                let mut short = Map::new();
-                for key in ["ok", "reason", "path", "stage", "profile", "exit_code", "sha256"] {
-                    if py::has(&result, key) {
-                        short.insert(key.into(), result[key].clone());
-                    }
-                }
-                let short = py::dumps_utf8(&Value::Object(short))?;
-                pairs.push((
-                    json!({"role": "tool", "tool_name": name, "content": text_value}),
-                    Some(Value::from_iter([("role", s("tool")), ("tool_name", s(&name)), ("content", Value::String(format!("{short} [earlier result shortened]")))])),
-                ));
+                pairs.push(json!({"role": "tool", "tool_name": name, "content": text_value}));
             }
             self.add_exchange(pairs);
             if let Some(note) = cut_note {

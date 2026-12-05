@@ -30,10 +30,12 @@ use std::time::Duration;
 use earendel_sandbox::exec::Event;
 
 pub const PROTOCOL_VERSION: u64 = 1;
-/// Files copied into the staging folder: at most this many, each at most 1 MB, 50 MB in all.
-pub const MAX_FILES: usize = 2000;
+/// Text files copied into the staging folder: every one, each at most 1 MB (a larger one is not a
+/// source the job edits). They are held in memory to compare with the job's result: past
+/// `MAX_TOTAL` the job is refused, never started on part of the project (0.5.0: a project of
+/// thousands of files was cut at 2,000 files without a word).
 pub const MAX_FILE: u64 = 1024 * 1024;
-pub const MAX_TOTAL: u64 = 50 * 1024 * 1024;
+pub const MAX_TOTAL: u64 = 512 * 1024 * 1024;
 /// Folders never copied (build output, dependencies, version control).
 pub const SKIP_DIRS: [&str; 8] = ["target", "node_modules", "build", "dist", "__pycache__", ".git", ".venv", "venv"];
 /// How long the agent waits for the editor to answer a request (a person deciding a permission).
@@ -106,16 +108,25 @@ impl Peer {
 // ---------------------------------------------------------------------------------------------
 // Staging: the editor's folder copied for the job, and what changed
 
-/// Text files of `root` the job may read and change, relative path → content.
-pub fn snapshot(root: &Path) -> BTreeMap<String, Vec<u8>> {
-    fn walk(dir: &Path, rel: &str, out: &mut BTreeMap<String, Vec<u8>>, total: &mut u64) {
-        let Ok(entries) = std::fs::read_dir(dir) else { return };
+/// A project whose text files pass [`MAX_TOTAL`]: its size so far, in bytes.
+#[derive(Debug, Clone, PartialEq)]
+pub struct TooLarge {
+    pub bytes: u64,
+}
+
+/// Text files of `root` the job may read and change, relative path → content: all of them, or
+/// [`TooLarge`].
+pub fn snapshot(root: &Path) -> Result<BTreeMap<String, Vec<u8>>, TooLarge> {
+    snapshot_within(root, MAX_TOTAL)
+}
+
+/// [`snapshot`] with its memory bound.
+pub fn snapshot_within(root: &Path, max_total: u64) -> Result<BTreeMap<String, Vec<u8>>, TooLarge> {
+    fn walk(dir: &Path, rel: &str, out: &mut BTreeMap<String, Vec<u8>>, total: &mut u64, max_total: u64) -> Result<(), TooLarge> {
+        let Ok(entries) = std::fs::read_dir(dir) else { return Ok(()) };
         let mut entries: Vec<_> = entries.flatten().collect();
         entries.sort_by_key(|e| e.file_name());
         for entry in entries {
-            if out.len() >= MAX_FILES {
-                return;
-            }
             let name = entry.file_name().to_string_lossy().into_owned();
             if name.starts_with('.') || SKIP_DIRS.contains(&name.as_str()) {
                 continue;
@@ -123,11 +134,14 @@ pub fn snapshot(root: &Path) -> BTreeMap<String, Vec<u8>> {
             let relative = if rel.is_empty() { name.clone() } else { format!("{rel}/{name}") };
             let Ok(kind) = entry.file_type() else { continue };
             if kind.is_dir() {
-                walk(&entry.path(), &relative, out, total);
+                walk(&entry.path(), &relative, out, total, max_total)?;
             } else if kind.is_file() {
                 let Ok(meta) = entry.metadata() else { continue };
-                if meta.len() > MAX_FILE || *total + meta.len() > MAX_TOTAL {
+                if meta.len() > MAX_FILE {
                     continue;
+                }
+                if *total + meta.len() > max_total {
+                    return Err(TooLarge { bytes: *total + meta.len() });
                 }
                 if let Ok(bytes) = std::fs::read(entry.path()) {
                     if std::str::from_utf8(&bytes).is_ok() {
@@ -137,10 +151,11 @@ pub fn snapshot(root: &Path) -> BTreeMap<String, Vec<u8>> {
                 }
             }
         }
+        Ok(())
     }
     let mut out = BTreeMap::new();
-    walk(root, "", &mut out, &mut 0);
-    out
+    walk(root, "", &mut out, &mut 0, max_total)?;
+    Ok(out)
 }
 
 /// Writes `files` under `dir` (a fresh staging folder).
@@ -379,7 +394,16 @@ impl Agent {
 
     fn job(&self, session: &str, cwd: &Path, cancelled: &AtomicBool, stop: &Event, request: &str) -> Result<&'static str, (i64, String)> {
         let internal = |e: std::io::Error| (-32603, format!("staging failed: {e}"));
-        let before = snapshot(cwd);
+        let before = match snapshot(cwd) {
+            Ok(files) => files,
+            Err(TooLarge { bytes }) => {
+                self.peer.update(session, text_update(&trf!(
+                    "Il progetto ha più di {} MB di file di testo: Arc non lo copia a metà, quindi non parte. Apri una cartella più piccola del progetto.",
+                    bytes / (1024 * 1024)
+                )));
+                return Ok("refusal");
+            }
+        };
         let folder = cwd.file_name().map(|n| crate::mcp::slug(&n.to_string_lossy())).unwrap_or_else(|| "project".into());
         let staging = self.root.join(format!("{folder}-{}", &crate::resident_model::io::uuid4_hex()[..12]));
         if crate::resident_model::io::test_isolation() && crate::resident_model::io::in_real_support(&staging) {
@@ -429,7 +453,12 @@ impl Agent {
             return Ok("end_turn");
         }
         self.peer.update(session, steps(2, Some(2)));
-        let proposed = changes(&before, &snapshot(&staging));
+        // The job's result has the same text files, unless it wrote past the bound itself.
+        let Ok(after) = snapshot(&staging) else {
+            self.peer.update(session, text_update(tr("Il lavoro ha scritto più file di testo di quanti Arc ne possa confrontare: non propongo modifiche.")));
+            return Ok("end_turn");
+        };
+        let proposed = changes(&before, &after);
         let outcome = self.propose(session, cwd, cancelled, &proposed);
         self.peer.update(session, steps(3, None));
         outcome
@@ -791,7 +820,7 @@ mod tests {
     #[test]
     fn staging_skips_hidden_build_and_binary_files() {
         let (_editor, cwd, base) = setup(true, "allow_once");
-        let files = snapshot(&cwd);
+        let files = snapshot(&cwd).unwrap();
         assert_eq!(files.keys().collect::<Vec<_>>(), ["main.py"]);
         let mut after = files.clone();
         after.insert("main.py".into(), b"print(2)\n".to_vec());
@@ -806,6 +835,25 @@ mod tests {
         assert!(target(&cwd, "../x.py").is_err() && target(&cwd, "/etc/x").is_err());
         assert_eq!(target(&cwd, "src/new.py").unwrap(), cwd.join("src/new.py"));
         assert_eq!(prompt_text(&[json!({"type": "text", "text": "fix"}), json!({"type": "resource", "resource": {"uri": "file:///a.py", "text": "x=1"}})]), "fix\n\nContenuto di file:///a.py:\nx=1");
+        std::fs::remove_dir_all(base).unwrap();
+    }
+
+    /// 0.5.0 session 5: the staging copy stopped at 2,000 files without a word, so on a project of
+    /// thousands of files the job saw part of it, and a file past the cut that it wrote was proposed
+    /// as new over the editor's own. Every text file is staged; past the memory bound the job is
+    /// refused, never started on part of the project.
+    #[test]
+    fn staging_holds_every_text_file_of_a_large_project_or_refuses() {
+        let base = std::env::temp_dir().join(format!("earendel-acp-large-{}", &crate::resident_model::io::uuid4_hex()[..12]));
+        for i in 0..2_500 {
+            let dir = base.join(format!("pkg{:02}", i / 100));
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join(format!("m{i:04}.py")), format!("X = {i}\n")).unwrap();
+        }
+        let files = snapshot(&base).expect("within the bound");
+        assert_eq!(files.len(), 2_500);
+        assert!(files.contains_key("pkg24/m2499.py"));
+        assert!(matches!(snapshot_within(&base, 1_000), Err(TooLarge { .. })), "past the bound: refused, not cut");
         std::fs::remove_dir_all(base).unwrap();
     }
 }

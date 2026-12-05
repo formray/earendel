@@ -559,7 +559,12 @@ fn the_engine_choice_builds_the_classes_python_builds() {
     assert!(!plan.kind.tool_loop && !plan.kind.review_v2 && !plan.attrs.brief_first);
     let tools = JobChoice::ToolLoop { review_model: json!("qwen3.6:35b-coding") }.class();
     assert_eq!(tools.name, "ToolLoopJobReviewV2");
-    assert!(tools.kind.tool_loop && tools.kind.review_v2 && tools.attrs.brief_first && tools.attrs.shell);
+    assert!(tools.kind.tool_loop && tools.kind.review_v2 && tools.attrs.shell);
+    // 0.5.0 thin harness: the actor plans in its own first turn (update_plan), in the conversation
+    // whose cache it then reuses; the separate brief call comes back only with EARENDEL_BRIEF=1.
+    assert!(!tools.attrs.brief_first, "no brief call before the loop by default");
+    assert!(super::jobs::brief_wanted(Some("1")) && super::jobs::brief_wanted(Some(" true ")));
+    assert!(!super::jobs::brief_wanted(None) && !super::jobs::brief_wanted(Some("0")) && !super::jobs::brief_wanted(Some("")));
     assert_eq!(tools.attrs.review_v2_model, json!("qwen3.6:35b-coding"));
     assert_eq!(tools.attrs.review_v2_thinking, json!(true));
     let job = JobChoice::Plan.construct(Default::default(), json!({"runtime": "rust"}), json!("m"), Value::Null);
@@ -2596,37 +2601,6 @@ fn file_names_with_underscores_stay_literal_in_the_answer() {
     assert_eq!(bold, "**Done.** It is `ok`.");
 }
 
-/// Tester 2026-11-30 (B1): «Vai avanti e finiscilo.» after an English request was answered in English. A
-/// continued request speaks the newest message's language when its words show one, else the conversation's.
-#[test]
-fn a_continuation_answers_in_its_own_language_or_the_conversations() {
-    use earendel_core::developer_intent::{FOLLOW_LABEL, FOLLOW_LABEL_EN};
-    let english = "Write a small Python command-line tool that renames photos by the date they were taken, with pytest tests.";
-    let italian = "Scrivimi un piccolo programma Python da riga di comando che unisce più file PDF in uno solo, con i test pytest.";
-    let said = |request: &str| answer::in_request_language(request, || earendel_i18n::pick("Hai fermato il lavoro.", "You stopped the work.").to_string());
-    for label in [FOLLOW_LABEL, FOLLOW_LABEL_EN] {
-        for (first, next, expected) in [
-            (english, "Vai avanti e finiscilo.", "Hai fermato il lavoro."),
-            (english, "Continua pure, grazie.", "Hai fermato il lavoro."),
-            (italian, "Go on and finish it, please.", "You stopped the work."),
-            (english, "Ok!", "You stopped the work."),
-            (italian, "Ok!", "Hai fermato il lavoro."),
-            (english, "Please carry on and finish it.", "You stopped the work."),
-            // Unseen follow-ups whose words are shared or technical: the conversation's language.
-            (english, "Add one test per function.", "You stopped the work."),
-            (italian, "Aggiungi un endpoint REST.", "Hai fermato il lavoro."),
-            (english, "Use pure functions, e.g. a parser.", "You stopped the work."),
-            (italian, "Rendilo più veloce, grazie.", "Hai fermato il lavoro."),
-        ] {
-            for app_english in [false, true] {
-                let got = earendel_i18n::in_language(app_english, || said(&format!("{first}{label}{next}")));
-                assert_eq!(got, expected, "«{next}» after «{first}» (app English: {app_english})");
-            }
-        }
-    }
-    // A request with no continuation keeps its own reading.
-    assert_eq!(earendel_i18n::in_language(true, || said(italian)), "Hai fermato il lavoro.");
-}
 
 /// Tester 2026-11-30 (B1, B2): a Stop before any file was written had no «what to do next», and quitting
 /// Earendel mid-job left only «Request cancelled.». Both close like a Stop, in both languages: why it ended

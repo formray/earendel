@@ -4,8 +4,8 @@
 //!
 //! 1,000 spawns through `Sandbox::execute` from 4 threads, with 4 more threads opening TCP, UDP
 //! and Unix sockets and pipes in a loop; each child lists its open descriptors (fstat over
-//! 0..1024) and must report exactly 0, 1, 2 and the passed listener. A host descriptor above
-//! the child's RLIMIT_NOFILE (fd ≥ 400) must not reach it either.
+//! 0..1024) and must report exactly 0, 1, 2 and the passed listener (as 3, `ffi::INHERITED_BASE`).
+//! A host descriptor above the child's RLIMIT_NOFILE (fd ≥ 400) must not reach it either.
 use std::os::fd::AsRawFd;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
@@ -71,7 +71,7 @@ fn no_child_inherits_a_descriptor_outside_pass_fds() {
             std::thread::spawn(move || churn(stop, made))
         })
         .collect();
-    let expected = format!("0,1,2,{passed}");
+    let expected = format!("0,1,2,{}", earendel_sandbox::ffi::INHERITED_BASE);
     let code = "import os\nopen_fds=[]\nfor fd in range(1024):\n try: os.fstat(fd)\n except OSError: continue\n open_fds.append(str(fd))\nprint(','.join(open_fds))";
     let leaks = Arc::new(AtomicUsize::new(0));
     let spawners: Vec<_> = (0..SPAWNERS)

@@ -149,6 +149,42 @@ enum SettingsCheck {
         settings.show(.connections, pane: 0)
         settings.subClicked(settings.subRows[1])
         expect(settings.sub == 1 && !settings.connectors.isShown && !settings.pages[.connections]![1].isHidden, "a subsection click: App collegate")
+        // Live on b17 (2026-12-04) this page left the page column: it started left of the breadcrumb and
+        // its long line did not wrap. Like every page, it sits in the column the breadcrumb starts.
+        // A window as wide as the one on the M2 (1445 pt): narrower ones hide it.
+        let (anchorFrame, screenFrame) = (settings.anchorFrame, settings.screenFrame)
+        settings.close()
+        settings.anchorFrame = { NSRect(x: 0, y: 0, width: 1525, height: 870) }
+        settings.screenFrame = { NSRect(x: 0, y: 0, width: 1800, height: 1100) }
+        settings.show(.connections, pane: 1)
+        let appsPage = settings.pages[.connections]![1]
+        appsPage.window?.contentView?.layoutSubtreeIfNeeded()
+        let column = settings.breadcrumb.convert(settings.breadcrumb.bounds, to: nil).minX
+        func labels(_ node: NSView) -> [NSTextField] {
+            node.subviews.flatMap { ($0 as? NSTextField).map { [$0] } ?? [] + labels($0) }
+        }
+        for label in labels(appsPage) where !label.isHidden && !label.stringValue.isEmpty {
+            let box = label.convert(label.alignmentRect(forFrame: label.bounds), to: nil)
+            expect(abs(box.minX - column) < 1.5 && box.maxX <= column + SettingsStyle.contentWidth + 1.5,
+                   "App collegate in the page column: \(label.stringValue.prefix(20)) \(Int(box.minX))...\(Int(box.maxX)), column from \(Int(column))")
+        }
+        // Every page's title starts in that column (live: Aspetto › Finestra shrank to its cards).
+        for section in SettingsSection.allCases {
+            for sub in section.paged ? Array(section.subsections.indices) : [0] {
+                settings.select(section, pane: sub)
+                settings.window?.contentView?.layoutSubtreeIfNeeded()
+                // Connettori and Memoria sit beside their slot, not inside it.
+                let titles = (settings.pages[section]! + [settings.connectors.view, settings.memory.view]).flatMap(labels).filter { !$0.isHiddenOrHasHiddenAncestor && ($0.font?.pointSize ?? 0) >= 20 }
+                expect(!titles.isEmpty, "\(section) \(sub): a page title")
+                for title in titles {
+                    let at = title.convert(title.alignmentRect(forFrame: title.bounds), to: nil).minX
+                    expect(abs(at - column) < 1.5, "\(section) \(sub): «\(title.stringValue)» at \(Int(at)), column from \(Int(column))")
+                }
+            }
+        }
+        settings.close()
+        (settings.anchorFrame, settings.screenFrame) = (anchorFrame, screenFrame)
+        settings.show(.connections, pane: 1)
         settings.subClicked(settings.subRows[0])
         expect(settings.connectors.isShown && settings.connectors.view.superview != nil && settings.connectors.view.close.isHidden,
                "Connettori embedded, without its back button")

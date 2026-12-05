@@ -186,17 +186,15 @@ impl Job {
 /// discard earlier reasoning blocks and reread the entire prompt (M1.15).
 fn append_host_note(state: &mut ToolState, note: &str) -> usize {
     let count = state.exchanges.len();
-    if let Some((full, elided)) = state.exchanges.last_mut().and_then(|last| last.last_mut()) {
-        if get(full, "role").as_str() == Some("tool") {
-            for message in std::iter::once(full).chain(elided.iter_mut()) {
-                let content = py::str_of(get(message, "content"));
-                message["content"] = Value::String(format!("{content}\n[host] {note}"));
-            }
+    if let Some(message) = state.exchanges.last_mut().and_then(|last| last.last_mut()) {
+        if get(message, "role").as_str() == Some("tool") {
+            let content = py::str_of(get(message, "content"));
+            message["content"] = Value::String(format!("{content}\n[host] {note}"));
             return count - 1;
         }
     }
     let message = Value::from_iter([("role", s("user")), ("content", Value::String(format!("[host] {note}")))]);
-    state.exchanges.push(vec![(message, None)]);
+    state.exchanges.push(vec![message]);
     count
 }
 
@@ -207,7 +205,7 @@ mod tests {
     use crate::developer_jobs::JobsConfig;
 
     #[test]
-    fn corrections_survive_dropped_exchanges_in_order() {
+    fn corrections_survive_compaction_in_order() {
         let job = Job::new(Kind { tool_loop: true, review_v2: false }, ClassAttrs::default(), JobsConfig::default(), json!({}), json!("model"), Value::Null);
         job.init_tool_loop(80);
         job.with_state(|st| {
@@ -219,7 +217,7 @@ mod tests {
         let second = "Use verde for the footer";
         for (i, correction) in [first, second].iter().enumerate() {
             if i > 0 {
-                job.add_exchange(vec![(json!({"role":"tool","content":"ok"}), Some(json!({"role":"tool","content":"short"})))]);
+                job.add_exchange(vec![json!({"role":"tool","content":"ok"})]);
             }
             job.add_correction(correction);
             job.take_corrections();
@@ -232,10 +230,10 @@ mod tests {
         };
         check(job.view().unwrap());
         for i in 0..15 {
-            job.add_exchange(vec![(json!({"role":"tool","content":format!("{i}:{}", "x".repeat(900))}), None)]);
+            job.add_exchange(vec![json!({"role":"tool","content":format!("{i}:{}", "x".repeat(900))})]);
         }
         check(job.view().unwrap());
-        job.with_state(|st| assert!(st.tl.dropped >= 2));
+        job.with_state(|st| assert!(st.tl.compacted >= 2));
         job.with_state(|st| st.tl.cfg.tool_context_bytes = 120);
         assert!(job.view().is_err());
     }

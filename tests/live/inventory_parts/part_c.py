@@ -71,10 +71,10 @@ def c001(ctx):
 @keeps_panel
 def c002(ctx):
     cm.set_panel(ctx, False)
-    closed_title = [t for t in ctx.d.menu_items(ctx.L("Vista")) if "file e terminale" in t or "files and terminal" in t]
+    closed_title = [t for t in ctx.d.menu_items(ctx.L("Vista")) if "pannello laterale" in t or "side panel" in t]
     ctx.d.menu(ctx.L(cm.PANEL_SHOW), bar=ctx.L("Vista"))
     by_menu = ctx.d.wait(lambda: cm.panel_shown(ctx), 5)
-    open_title = [t for t in ctx.d.menu_items(ctx.L("Vista")) if "file e terminale" in t or "files and terminal" in t]
+    open_title = [t for t in ctx.d.menu_items(ctx.L("Vista")) if "pannello laterale" in t or "side panel" in t]
     ctx.work_window()
     ctx.d.key(KEY_B, "cmd,opt")
     by_key = ctx.d.wait(lambda: not cm.panel_shown(ctx), 5)
@@ -158,7 +158,7 @@ def c005(ctx):
                             f"Concentrato {focus}; put back «{before or 'Semplice'}»")
 
 
-EDGE = ("AXSplitter", "=Bordo del pannello file e terminale")
+EDGE = ("AXSplitter", "Bordo del pannello file e terminale")
 OUTLINE = ("AXOutline", "=File del progetto")
 
 
@@ -167,7 +167,7 @@ def _panel_width(ctx) -> float:
 
 
 def _drag_edge(ctx, dx: float) -> float:
-    ctx.d.drag_element(EDGE[0], ctx.L(EDGE[1]), dx, 0, window=WORK)
+    ctx.d.drag_element(EDGE[0], "=" + ctx.L(EDGE[1]), dx, 0, window=WORK)
     time.sleep(0.6)
     return _panel_width(ctx)
 
@@ -206,7 +206,7 @@ def c007(ctx):
     cm.set_panel(ctx, True)
     w0 = _panel_width(ctx)
     _drag_edge(ctx, -100)
-    ctx.d.double_click_element(EDGE[0], ctx.L(EDGE[1]), window=WORK)
+    ctx.d.double_click_element(EDGE[0], "=" + ctx.L(EDGE[1]), window=WORK)
     time.sleep(0.8)
     saved = defaults_read("EarendelPanelWidth")
     reset = _panel_width(ctx)

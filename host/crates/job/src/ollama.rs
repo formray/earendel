@@ -268,6 +268,15 @@ trait Lines {
     fn finish(&mut self, elapsed_ms: f64, sink: &mut dyn Sink) -> Result<(), Fail>;
 }
 
+impl Lines for earendel_core::openai_stream::ChatSse {
+    fn feed(&mut self, piece: &[u8], elapsed_ms: f64, sink: &mut dyn Sink) -> Result<(), Fail> {
+        earendel_core::openai_stream::ChatSse::feed(self, piece, elapsed_ms, sink)
+    }
+    fn finish(&mut self, elapsed_ms: f64, sink: &mut dyn Sink) -> Result<(), Fail> {
+        earendel_core::openai_stream::ChatSse::finish(self, elapsed_ms, sink)
+    }
+}
+
 impl Lines for ChatStream {
     fn feed(&mut self, piece: &[u8], elapsed_ms: f64, sink: &mut dyn Sink) -> Result<(), Fail> {
         ChatStream::feed(self, piece, elapsed_ms, sink)
@@ -293,12 +302,18 @@ fn ms(started: Instant) -> f64 {
 /// The head of a POST `/api/chat` to the engine on `port`. A cloud model (`cloud/…`) answers only
 /// Earendel's own callers, so its request carries the engine's cloud pass when one is given; a local
 /// model's request never does.
+#[cfg(test)]
 fn request_head(port: u16, len: usize, model: &str, pass: Option<&str>) -> String {
+    request_head_to("/api/chat", port, len, model, pass)
+}
+
+/// The head of a POST to `path` on the engine on `port` (see [`request_head`]).
+fn request_head_to(path: &str, port: u16, len: usize, model: &str, pass: Option<&str>) -> String {
     let pass = match pass.filter(|_| model.starts_with("cloud/")) {
         Some(p) => format!("{}: {p}\r\n", earendel_address::CLOUD_PASS_HEADER),
         None => String::new(),
     };
-    format!("POST /api/chat HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nContent-Type: application/json\r\nContent-Length: {len}\r\n{pass}Connection: close\r\n\r\n")
+    format!("POST {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nContent-Type: application/json\r\nContent-Length: {len}\r\n{pass}Connection: close\r\n\r\n")
 }
 
 /// The engine's cloud pass for a request on `model`: read only for a cloud model.
@@ -306,9 +321,11 @@ fn pass_for(model: &str) -> Option<String> {
     model.starts_with("cloud/").then(earendel_address::cloud_pass).flatten()
 }
 
-/// POST `/api/chat`, read the head and stream the body through `lines`.
+/// POST `path` (`/api/chat`, or `/v1/chat/completions` on the direct wire), read the head and stream
+/// the body through `lines`.
 #[allow(clippy::too_many_arguments)]
 async fn exchange(
+    path: &str,
     port: u16,
     model: &str,
     request: &[u8],
@@ -321,7 +338,7 @@ async fn exchange(
     silence: Option<Duration>,
 ) -> Result<(), Stop> {
     let mut conn = Conn::open(port).await?;
-    let mut wire = request_head(port, request.len(), model, pass_for(model).as_deref()).into_bytes();
+    let mut wire = request_head_to(path, port, request.len(), model, pass_for(model).as_deref()).into_bytes();
     wire.extend_from_slice(request);
     let opening = async {
         conn.send(&wire).await?;
@@ -407,7 +424,12 @@ async fn refused(head: &[u8], conn: &mut Conn, silence: Duration) -> Stop {
     body.truncate(limit);
     let text = String::from_utf8_lossy(&body).to_string();
     let error = match serde_json::from_str::<Value>(text.trim()) {
-        Ok(Value::Object(m)) => m.get("error").and_then(Value::as_str).map(str::to_string).unwrap_or_default(),
+        // The engine's `{"error": "…"}`, or OpenAI's `{"error": {"message": "…"}}`.
+        Ok(Value::Object(m)) => match m.get("error") {
+            Some(Value::String(e)) => e.clone(),
+            Some(Value::Object(e)) => e.get("message").and_then(Value::as_str).map(str::to_string).unwrap_or_default(),
+            _ => String::new(),
+        },
         _ => text.trim().chars().take(300).collect(),
     };
     Stop::Refused { status, error }
@@ -463,6 +485,38 @@ pub struct ChatTurn {
     /// How long the stream may send nothing at all before the engine is taken for dead
     /// ([`ENGINE_SILENCE_S`] when None; tests shorten it).
     pub silence_s: Option<f64>,
+    /// How the turn speaks to the engine.
+    pub wire: Wire,
+}
+
+/// The two ways a turn speaks to Earendel's engine.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Wire {
+    /// Ollama's `/api/chat`: the facade translates llama-server's stream into NDJSON frames.
+    Ollama,
+    /// `/v1/chat/completions`: OpenAI's chat body, llama-server's own chunks relayed by the facade.
+    Direct,
+}
+
+/// The setting that puts a job's turns on the direct wire: `direct`. Off by default until the direct
+/// wire has run real jobs in an engine window (cache hits and L3 not lower than the Ollama wire's).
+pub const WIRE_SETTING: &str = "EARENDEL_ENGINE_WIRE";
+
+impl Wire {
+    /// The wire a job's turns on `model` use, with `setting` the value of [`WIRE_SETTING`]: the direct
+    /// one only when asked for and the model is local (a cloud model's bridge reads `/api/chat`).
+    pub fn chosen(model: &str, setting: Option<&str>) -> Wire {
+        if setting.map(str::trim) == Some("direct") && !model.starts_with("cloud/") {
+            Wire::Direct
+        } else {
+            Wire::Ollama
+        }
+    }
+
+    /// [`Wire::chosen`] with this process's setting.
+    pub fn for_job(model: &str) -> Wire {
+        Wire::chosen(model, std::env::var(WIRE_SETTING).ok().as_deref())
+    }
 }
 
 /// The embedded engine sends at least an empty frame every few seconds while it works on a turn
@@ -472,20 +526,77 @@ pub struct ChatTurn {
 pub const ENGINE_SILENCE_S: f64 = 600.0;
 
 impl ChatTurn {
-    /// The request body, byte for byte `json.dumps(body, ensure_ascii=False).encode()`.
-    pub fn request(&self) -> Vec<u8> {
-        self.request_with_budget(None, None, None, None)
-    }
-
-    fn request_with_budget(&self, budget: Option<u32>, chat: Option<&str>, job_id: Option<&str>, answer: Option<&str>) -> Vec<u8> {
-        let mut options = Map::new();
-        let context = if py::truthy(&self.num_ctx) {
+    /// The window the turn asks for: its own, else the configured one for its model.
+    fn context(&self) -> Value {
+        if py::truthy(&self.num_ctx) {
             self.num_ctx.clone()
         } else if let Some(configured) = self.actor_num_ctx.as_i64() {
             json!(crate::developer_tools::fallback_context(&self.model, configured))
         } else {
             self.actor_num_ctx.clone()
+        }
+    }
+
+    /// The path the turn is sent to.
+    fn path(&self) -> &'static str {
+        match self.wire {
+            Wire::Ollama => "/api/chat",
+            Wire::Direct => "/v1/chat/completions",
+        }
+    }
+
+    /// The direct wire's body: OpenAI's chat request (the messages as llama-server reads them, the bound,
+    /// the sampling, the schema), and beside it what the engine facade applies for the job: its marks,
+    /// `think`, the thinking budget, the window and how long the model stays loaded.
+    fn direct_request(&self, budget: Option<u32>, chat: Option<&str>, job_id: Option<&str>, answer: Option<&str>) -> Vec<u8> {
+        let messages = match self.messages.as_array().map(|m| earendel_core::openai_stream::openai_messages(m)) {
+            Some(Ok(converted)) => Value::Array(converted),
+            // Not a list of messages with roles: sent as it is, for the engine to refuse.
+            _ => self.messages.clone(),
         };
+        let mut body = Map::new();
+        body.insert("model".into(), Value::String(self.model.clone()));
+        body.insert("messages".into(), messages);
+        body.insert("tools".into(), self.tools.clone());
+        body.insert("stream".into(), json!(true));
+        body.insert("max_tokens".into(), self.num_predict.clone());
+        if !self.model_sampling {
+            body.insert("temperature".into(), json!(0));
+        }
+        if let Some(f) = &self.format_schema {
+            body.insert("response_format".into(), json!({"type": "json_schema", "json_schema": {"name": "response", "schema": f, "strict": true}}));
+        }
+        body.insert(JOB_MARK.into(), json!(true));
+        if let Some(id) = job_id {
+            body.insert("earendel_job_id".into(), json!(id));
+        }
+        if let Some(id) = answer.filter(|s| !s.is_empty()) {
+            body.insert(JOB_ANSWER.into(), json!(id));
+        }
+        if let Some(chat) = chat.filter(|id| !id.is_empty()) {
+            body.insert("earendel_job_chat".into(), json!(chat));
+        }
+        body.insert("think".into(), self.think.clone());
+        if let Some(tokens) = budget {
+            body.insert("thinking_budget_tokens".into(), json!(tokens));
+        }
+        body.insert("num_ctx".into(), self.context());
+        body.insert("keep_alive".into(), self.keep_alive.clone());
+        Dumps::new().ascii(false).dumps(&Value::Object(body)).into_bytes()
+    }
+
+    /// The request body, byte for byte `json.dumps(body, ensure_ascii=False).encode()`.
+    pub fn request(&self) -> Vec<u8> {
+        self.request_with_budget(None, None, None, None)
+    }
+
+    /// The body with the job's per-turn thinking budget, chat, job and answer ids.
+    pub fn request_with_budget(&self, budget: Option<u32>, chat: Option<&str>, job_id: Option<&str>, answer: Option<&str>) -> Vec<u8> {
+        if self.wire == Wire::Direct {
+            return self.direct_request(budget, chat, job_id, answer);
+        }
+        let mut options = Map::new();
+        let context = self.context();
         options.insert("num_ctx".into(), context);
         options.insert("num_predict".into(), self.num_predict.clone());
         if !self.model_sampling {
@@ -532,18 +643,29 @@ pub(crate) async fn chat_turn_with_budget(
 ) -> Result<(Value, Map<String, Value>), Raised> {
     let request = t.request_with_budget(budget, chat, job_id, answer);
     let started = Instant::now();
-    let mut lines = ChatStream::new(&t.model, t.think_budget, t.max_plan_bytes);
     // A turn offered no tool writes its delivery as text (a direct page, a brief's JSON): only its
     // reasoning is watched for repetition.
-    if !t.tools.as_array().is_some_and(|tools| !tools.is_empty()) {
-        lines = lines.without_content_check();
-    }
-    let outcome = bounded(
-        t.timeout,
-        cancel,
-        exchange(t.port, &t.model, &request, 2 * t.max_plan_bytes, t.stream_limit, false, &mut lines, sink, started, Some(Duration::from_secs_f64(t.silence_s.unwrap_or(ENGINE_SILENCE_S).max(0.001)))),
-    )
-    .await;
+    let offered_tools = t.tools.as_array().is_some_and(|tools| !tools.is_empty());
+    let silence = Some(Duration::from_secs_f64(t.silence_s.unwrap_or(ENGINE_SILENCE_S).max(0.001)));
+    let (outcome, base) = match t.wire {
+        Wire::Ollama => {
+            let mut lines = ChatStream::new(&t.model, t.think_budget, t.max_plan_bytes);
+            if !offered_tools {
+                lines = lines.without_content_check();
+            }
+            let outcome = bounded(t.timeout, cancel, exchange(t.path(), t.port, &t.model, &request, 2 * t.max_plan_bytes, t.stream_limit, false, &mut lines, sink, started, silence)).await;
+            (outcome, lines)
+        }
+        Wire::Direct => {
+            let mut lines = earendel_core::openai_stream::ChatSse::new(&t.model, t.think_budget, t.max_plan_bytes);
+            if !offered_tools {
+                lines = lines.without_content_check();
+            }
+            let outcome = bounded(t.timeout, cancel, exchange(t.path(), t.port, &t.model, &request, 2 * t.max_plan_bytes, t.stream_limit, false, &mut lines, sink, started, silence)).await;
+            (outcome, lines.base)
+        }
+    };
+    let lines = base;
     let mut metrics = lines.metrics();
     if let Err(stop) = outcome {
         return Err(raise_for(stop, metrics, false));
@@ -689,7 +811,7 @@ pub async fn generate_plan(
     let outcome = bounded(
         c.timeout,
         cancel,
-        exchange(c.port, &c.model, &request, 2 * c.max_plan_bytes, READER_LIMIT, true, &mut lines, sink, started, None),
+        exchange("/api/chat", c.port, &c.model, &request, 2 * c.max_plan_bytes, READER_LIMIT, true, &mut lines, sink, started, None),
     )
     .await;
     if let Err(stop) = outcome {
@@ -1095,6 +1217,7 @@ mod tests {
             stream_limit: stream::STREAM_LIMIT_BYTES,
             max_plan_bytes: MAX_PLAN_BYTES,
             silence_s: None,
+            wire: Wire::Ollama,
         }
     }
 
@@ -1171,6 +1294,97 @@ mod tests {
         }
         assert!(!request_head(11434, 7, "cloud/anthropic/claude-sonnet-5-5", None).contains("X-Earendel-Cloud"));
         assert_eq!(pass_for("qwen3.6:35b-coding"), None, "the pass is not even read for a local model");
+    }
+
+    #[test]
+    fn the_direct_wire_is_used_only_when_set_and_only_for_a_local_model() {
+        assert_eq!(Wire::chosen("inkling-2-mini:q8_0", None), Wire::Ollama, "off by default");
+        assert_eq!(Wire::chosen("inkling-2-mini:q8_0", Some("direct")), Wire::Direct);
+        assert_eq!(Wire::chosen("inkling-2-mini:q8_0", Some("ollama")), Wire::Ollama);
+        assert_eq!(Wire::chosen("cloud/anthropic/claude-sonnet-5-5", Some("direct")), Wire::Ollama);
+    }
+
+    /// The direct wire's request: OpenAI's chat body (messages as llama-server reads them: reasoning as
+    /// `reasoning_content`, tool calls with ids and their arguments as text, results paired by id), the
+    /// job's own marks and controls beside it (the facade applies them), no Ollama `options`.
+    #[test]
+    fn a_direct_turn_sends_openai_messages_and_the_jobs_controls() {
+        let mut t = turn(0, 1.0);
+        t.wire = Wire::Direct;
+        t.num_ctx = json!(65536);
+        t.think = json!("high");
+        t.messages = json!([
+            {"role": "user", "content": "go"},
+            {"role": "assistant", "content": "", "thinking": "plan", "tool_calls": [{"function": {"name": "read_file", "arguments": {"path": "a.rs"}}}]},
+            {"role": "tool", "tool_name": "read_file", "content": "x"},
+        ]);
+        let body: Value = serde_json::from_slice(&t.request_with_budget(Some(64), Some("chat-1"), Some("job-1"), Some("m-1"))).unwrap();
+        assert_eq!(body["messages"][1], json!({"role": "assistant", "content": "", "reasoning_content": "plan",
+            "tool_calls": [{"id": "call_1_0", "type": "function", "function": {"name": "read_file", "arguments": "{\"path\":\"a.rs\"}"}}]}));
+        assert_eq!(body["messages"][2], json!({"role": "tool", "content": "x", "tool_call_id": "call_1_0", "name": "read_file"}));
+        assert_eq!(body["stream"], true);
+        assert_eq!(body["max_tokens"], 8192);
+        assert_eq!(body["temperature"], 0);
+        assert_eq!(body["num_ctx"], 65536);
+        assert_eq!(body["think"], "high");
+        assert_eq!(body["keep_alive"], KEEP_ALIVE);
+        assert_eq!(body["thinking_budget_tokens"], 64);
+        assert_eq!((body[JOB_MARK].clone(), body["earendel_job_id"].clone(), body["earendel_job_chat"].clone(), body[JOB_ANSWER].clone()),
+                   (json!(true), json!("job-1"), json!("chat-1"), json!("m-1")));
+        assert!(body.get("options").is_none(), "{body}");
+        t.format_schema = Some(json!({"type": "object"}));
+        let body: Value = serde_json::from_slice(&t.request()).unwrap();
+        assert_eq!(body["response_format"], json!({"type": "json_schema", "json_schema": {"name": "response", "schema": {"type": "object"}, "strict": true}}));
+    }
+
+    /// One whole turn on the direct wire: POST /v1/chat/completions, llama-server's chunks as the facade
+    /// relays them (a heartbeat comment, the call in pieces, the closing chunk), the same reply as the
+    /// Ollama wire's, and the counts with the cached prompt once.
+    #[test]
+    fn a_direct_turn_reads_the_facades_sse_into_the_same_reply() {
+        crate::bridge::block_on(async {
+            let chunks = [
+                json!({"model": "m", "choices": [{"index": 0, "delta": {"role": "assistant", "content": null}}]}),
+                json!({"model": "m", "choices": [{"index": 0, "delta": {"content": "ok "}}]}),
+                json!({"model": "m", "choices": [{"index": 0, "delta": {"tool_calls": [{"index": 0, "id": "c9", "type": "function", "function": {"name": "list_files"}}]}}]}),
+                json!({"model": "m", "choices": [{"index": 0, "delta": {"tool_calls": [{"index": 0, "function": {"arguments": "{}"}}]}}]}),
+                json!({"model": "m", "choices": [{"index": 0, "delta": {}, "finish_reason": "tool_calls"}]}),
+                json!({"model": "m", "choices": [], "usage": {"prompt_tokens": 50, "completion_tokens": 9}, "timings": {"prompt_n": 10, "cache_n": 40, "predicted_n": 9}}),
+                json!({"model": "m", "choices": [], "earendel": {"done_reason": "stop"}}),
+            ];
+            let mut sse = String::from(": earendel\n\n");
+            for c in chunks {
+                sse.push_str(&format!("data: {c}\n\n"));
+            }
+            sse.push_str("data: [DONE]\n\n");
+            let reply = chunked(sse.as_bytes());
+            let (port, server) = serve(reply, false).await;
+            let mut t = turn(port, 5.0);
+            t.wire = Wire::Direct;
+            let (reply, metrics) = chat_turn(&t, &mut NoSink, never()).await.unwrap();
+            assert_eq!(reply["content"], "ok ");
+            assert_eq!(reply["tool_calls"], json!([{"id": "c9", "function": {"index": 0, "name": "list_files", "arguments": {}}}]));
+            assert_eq!(reply["done_reason"], "stop");
+            assert_eq!((metrics["prompt_eval_count"].clone(), metrics["prompt_cached_count"].clone(), metrics["eval_count"].clone()), (json!(10), json!(40), json!(9)));
+            let (request, _) = server.await.unwrap();
+            let request = String::from_utf8(request).unwrap();
+            assert!(request.starts_with("POST /v1/chat/completions HTTP/1.1\r\n"), "{request}");
+        });
+    }
+
+    /// An OpenAI-style refusal (`{"error": {"message": …}}`) keeps the engine's words too (final27t).
+    #[test]
+    fn a_refusal_with_an_error_object_keeps_its_message() {
+        crate::bridge::block_on(async {
+            let body = r#"{"error":{"message":"the context is full","type":"exceed_context_size_error"}}"#.as_bytes();
+            let mut reply = format!("HTTP/1.1 400 Bad Request\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n", body.len()).into_bytes();
+            reply.extend_from_slice(body);
+            let (port, _) = serve(reply, false).await;
+            let mut t = turn(port, 5.0);
+            t.wire = Wire::Direct;
+            let Raised(e) = chat_turn(&t, &mut NoSink, never()).await.unwrap_err();
+            assert_eq!(e["metrics"]["upstream_error"], "the context is full", "{e:?}");
+        });
     }
 
     /// test_developer_tools.ChatTransportTests.test_stream_accumulates_tool_calls_and_metrics,

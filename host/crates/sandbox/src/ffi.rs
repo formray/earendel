@@ -6,7 +6,7 @@
 
 use std::ffi::{c_char, c_int, c_void, CStr, CString};
 use std::io;
-use std::os::fd::{AsRawFd, BorrowedFd, RawFd};
+use std::os::fd::{AsRawFd, BorrowedFd, OwnedFd, RawFd};
 
 /// One `struct ifaddrs` entry with an address: its `sa_family` and the first `sa_len` bytes of
 /// its `sockaddr` (macOS embeds a link-local IPv6 scope in bytes 2-3 of the address, KAME).
@@ -254,7 +254,7 @@ pub enum Stdin<'a> {
 }
 
 /// One spawn. Every descriptor of the host is closed in the child except 0, 1, 2 (from the file
-/// actions) and `inherit` (same numbers): `POSIX_SPAWN_CLOEXEC_DEFAULT`, so a descriptor another
+/// actions) and `inherit` (as 3, 4, …, [`INHERITED_BASE`]): `POSIX_SPAWN_CLOEXEC_DEFAULT`, so a descriptor another
 /// thread creates concurrently, before it can set `FD_CLOEXEC`, never reaches the child.
 pub struct Spawn<'a> {
     pub path: &'a CStr,
@@ -298,16 +298,30 @@ impl Drop for Actions {
     }
 }
 
-extern "C" {
-    /// spawn.h (macOS 10.7+): keep `fd` open, same number, under POSIX_SPAWN_CLOEXEC_DEFAULT.
-    fn posix_spawn_file_actions_addinherit_np(
-        actions: *mut libc::posix_spawn_file_actions_t,
-        fd: c_int,
-    ) -> c_int;
+/// The number the first of `Spawn::inherit` has in the child; the next ones follow (3, 4, …).
+/// A child's descriptor limit is 256 (`exec`): macOS refuses to watch a descriptor at or above
+/// the soft RLIMIT_NOFILE with kqueue (EINVAL), so a descriptor passed with its host number, which
+/// in a busy host is easily above 255, could be listened on but never woke the child's event loop.
+pub const INHERITED_BASE: RawFd = 3;
+
+/// Copies of the descriptors to pass, numbered at or above `INHERITED_BASE + count` so that no
+/// copy is a dup2 target of the file actions (0, 1, 2 and the inherited range): the actions can
+/// then place them in any order without one overwriting another's source. Close-on-exec, like
+/// every host descriptor; they close when the spawn returns.
+fn stage_inherited(inherit: &[RawFd]) -> io::Result<Vec<OwnedFd>> {
+    let above = INHERITED_BASE + inherit.len() as RawFd;
+    inherit
+        .iter()
+        .map(|fd| {
+            // SAFETY: the caller passes descriptors it keeps open for the whole spawn.
+            let fd = unsafe { BorrowedFd::borrow_raw(*fd) };
+            Ok(rustix::io::fcntl_dupfd_cloexec(fd, above)?)
+        })
+        .collect()
 }
 
 /// Attributes and file actions, all allocated in the parent before any fork.
-fn prepare(spec: &Spawn<'_>, exec_in_place: bool) -> io::Result<(Attributes, Actions)> {
+fn prepare(spec: &Spawn<'_>, staged: &[OwnedFd], exec_in_place: bool) -> io::Result<(Attributes, Actions)> {
     let mut attributes = Attributes(std::ptr::null_mut());
     // SAFETY: `attributes.0` is a valid out-pointer; on success it owns an allocation freed by Drop.
     check(unsafe { libc::posix_spawnattr_init(&mut attributes.0) })?;
@@ -371,8 +385,13 @@ fn prepare(spec: &Spawn<'_>, exec_in_place: bool) -> io::Result<(Attributes, Act
             spec.stderr.as_raw_fd(),
             2,
         ))?;
-        for fd in spec.inherit {
-            check(posix_spawn_file_actions_addinherit_np(&mut actions.0, *fd))?;
+        // After 0, 1 and 2: a standard stream's source may sit in the inherited range.
+        for (index, fd) in staged.iter().enumerate() {
+            check(libc::posix_spawn_file_actions_adddup2(
+                &mut actions.0,
+                fd.as_raw_fd(),
+                INHERITED_BASE + index as RawFd,
+            ))?;
         }
         if let Some(cwd) = spec.cwd {
             check(libc::posix_spawn_file_actions_addchdir_np(
@@ -398,7 +417,8 @@ pub fn spawn(spec: &Spawn<'_>) -> io::Result<i32> {
     let argv = pointers(spec.argv);
     let envp = pointers(spec.envp);
     let Some(limits) = spec.limits else {
-        let (attributes, actions) = prepare(spec, false)?;
+        let staged = stage_inherited(spec.inherit)?;
+        let (attributes, actions) = prepare(spec, &staged, false)?;
         let mut pid: libc::pid_t = 0;
         // SAFETY: path, argv and envp are NUL-terminated and NULL-terminated arrays that live for
         // the call; attributes and actions are initialised.
@@ -414,10 +434,14 @@ pub fn spawn(spec: &Spawn<'_>) -> io::Result<i32> {
         })?;
         return Ok(pid);
     };
-    let (attributes, actions) = prepare(spec, true)?;
-    let (reader, writer) = rustix::pipe::pipe()?;
+    let staged = stage_inherited(spec.inherit)?;
+    let (attributes, actions) = prepare(spec, &staged, true)?;
+    let (reader, pipe_writer) = rustix::pipe::pipe()?;
     rustix::io::fcntl_setfd(&reader, rustix::io::FdFlags::CLOEXEC)?;
-    rustix::io::fcntl_setfd(&writer, rustix::io::FdFlags::CLOEXEC)?;
+    // Above the inherited range too: the file actions run in the child before the exec, and a
+    // failed exec still reports through this descriptor.
+    let writer = rustix::io::fcntl_dupfd_cloexec(&pipe_writer, INHERITED_BASE + staged.len() as RawFd)?;
+    drop(pipe_writer);
     let resources = [
         (libc::RLIMIT_CORE, limits.core),
         (libc::RLIMIT_FSIZE, limits.file_size),
@@ -433,7 +457,7 @@ pub fn spawn(spec: &Spawn<'_>) -> io::Result<i32> {
     if let Stdin::Fd(fd) = spec.stdin {
         sources.push(fd.as_raw_fd());
     }
-    sources.extend_from_slice(spec.inherit);
+    sources.extend(staged.iter().map(|fd| fd.as_raw_fd()));
     // SAFETY: fork in a multithreaded process. Between fork and exec the child calls only
     // async-signal-safe functions on memory prepared before the fork: fcntl, setrlimit, posix_spawn with
     // POSIX_SPAWN_SETEXEC (a direct __posix_spawn system call on prepared attributes, no
@@ -664,4 +688,76 @@ pub fn raw_deflate(data: &[u8]) -> io::Result<Vec<u8>> {
     // SAFETY: the stream was initialised by deflateInit2_ and is ended exactly once.
     unsafe { deflateEnd(&mut stream) };
     result.map(|()| output)
+}
+
+/// `clonefile(2)`: a copy-on-write clone of `src` at `dst` (a new name), sharing its data blocks
+/// until either side is written; a directory is cloned with everything below it. Links are never
+/// followed (`CLONE_NOFOLLOW`: a link is cloned as a link) and the clone belongs to the caller
+/// (`CLONE_NOOWNERCOPY`). `ENOTSUP` where the volume cannot clone (not APFS) and off macOS,
+/// `EXDEV` across volumes: the caller copies instead ([`crate::snapshot`]).
+pub fn clonefile(src: &std::path::Path, dst: &std::path::Path) -> io::Result<()> {
+    #[cfg(target_os = "macos")]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        const CLONE_NOFOLLOW: u32 = 0x0001;
+        const CLONE_NOOWNERCOPY: u32 = 0x0002;
+        let src = CString::new(src.as_os_str().as_bytes()).map_err(|_| io::Error::from_raw_os_error(libc::EINVAL))?;
+        let dst = CString::new(dst.as_os_str().as_bytes()).map_err(|_| io::Error::from_raw_os_error(libc::EINVAL))?;
+        // SAFETY: both are NUL-terminated strings that outlive the call; clonefile reads them only.
+        if unsafe { libc::clonefile(src.as_ptr(), dst.as_ptr(), CLONE_NOFOLLOW | CLONE_NOOWNERCOPY) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(())
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = (src, dst);
+        Err(io::Error::from_raw_os_error(libc::ENOTSUP))
+    }
+}
+
+/// `fclonefileat(2)`: a copy-on-write clone of the open file `src` as `name` in the directory
+/// `dir`, both reached by descriptor (no path is resolved again: the D10 rule of [`crate::fsops`]).
+/// The same flags and errors as [`clonefile`]; `EEXIST` when `name` exists.
+pub fn fclonefileat(src: BorrowedFd<'_>, dir: BorrowedFd<'_>, name: &str) -> io::Result<()> {
+    #[cfg(target_os = "macos")]
+    {
+        const CLONE_NOFOLLOW: u32 = 0x0001;
+        const CLONE_NOOWNERCOPY: u32 = 0x0002;
+        let name = CString::new(name).map_err(|_| io::Error::from_raw_os_error(libc::EINVAL))?;
+        // SAFETY: both descriptors are open for the call's duration (borrowed); `name` is a
+        // NUL-terminated string that outlives it.
+        if unsafe { libc::fclonefileat(src.as_raw_fd(), dir.as_raw_fd(), name.as_ptr(), CLONE_NOFOLLOW | CLONE_NOOWNERCOPY) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(())
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = (src, dir, name);
+        Err(io::Error::from_raw_os_error(libc::ENOTSUP))
+    }
+}
+
+/// `clonefileat(2)`: [`clonefile`] of `name` in the directory `src_dir` as `name` in `dst_dir`,
+/// both directories reached by descriptor. A directory is cloned with everything below it, a link
+/// as a link.
+pub fn clonefileat(src_dir: BorrowedFd<'_>, name: &str, dst_dir: BorrowedFd<'_>) -> io::Result<()> {
+    #[cfg(target_os = "macos")]
+    {
+        const CLONE_NOFOLLOW: u32 = 0x0001;
+        const CLONE_NOOWNERCOPY: u32 = 0x0002;
+        let name = CString::new(name).map_err(|_| io::Error::from_raw_os_error(libc::EINVAL))?;
+        // SAFETY: both descriptors are open for the call's duration (borrowed); `name` is a
+        // NUL-terminated string that outlives it.
+        if unsafe { libc::clonefileat(src_dir.as_raw_fd(), name.as_ptr(), dst_dir.as_raw_fd(), name.as_ptr(), CLONE_NOFOLLOW | CLONE_NOOWNERCOPY) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(())
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = (src_dir, name, dst_dir);
+        Err(io::Error::from_raw_os_error(libc::ENOTSUP))
+    }
 }

@@ -47,13 +47,14 @@ pub mod slots;
 pub mod store;
 pub mod supervisor;
 pub mod translate;
+pub mod thinking_budget;
 pub mod tts;
 pub mod voice;
 
 /// The bundled llama.cpp release (MIT). `scripts/bundle-llama-cpp.sh` pins the same archive.
-pub const LLAMA_CPP_RELEASE: &str = "b12649";
-pub const LLAMA_CPP_COMMIT: &str = "1f8baae28d096624bd47d33d2d179ec479d47720";
-pub const LLAMA_CPP_ARCHIVE_SHA256: &str = "04db8281b11189b91b159c7890688b7dc3bc62a95fe81ec5c8078067be5bb4ad";
+pub const LLAMA_CPP_RELEASE: &str = "b12977";
+pub const LLAMA_CPP_COMMIT: &str = "1579b02545274244eb159d204218d8dfab37baf0";
+pub const LLAMA_CPP_ARCHIVE_SHA256: &str = "3eca6041c3a4e1a42c56136c34b88c55f5dc52028b8947f3e688548de1d7b1c9";
 
 /// The router's own loopback port (callers never use it directly).
 pub const ROUTER_PORT: u16 = 47323;

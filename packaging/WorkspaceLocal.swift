@@ -367,8 +367,9 @@ func activityText(_ command: TerminalCommand, output: (URL) -> String) -> (text:
     if command.cancelled { return (verb.done + L(": interrotto"), false) }
     if let counts {
         let total = counts.passed + counts.failed
-        if counts.failed == 0 { return (verb.done + ": \(counts.passed) " + (counts.passed == 1 ? "passato" : "passati"), true) }
-        return (verb.done + ": \(counts.failed) " + (counts.failed == 1 ? "fallito" : "falliti") + " su \(total)", false)
+        // In the app's language (live 2026-12-05: «Ran the tests: 7 passati» on the English app).
+        if counts.failed == 0 { return (verb.done + (counts.passed == 1 ? L(": \(counts.passed) passato") : L(": \(counts.passed) passati")), true) }
+        return (verb.done + (counts.failed == 1 ? L(": \(counts.failed) fallito su \(total)") : L(": \(counts.failed) falliti su \(total)")), false)
     }
     guard let code = command.exitCode else { return (verb.done, nil) }
     return code == 0 ? (verb.done, true) : (verb.done + L(": non riuscito"), false)

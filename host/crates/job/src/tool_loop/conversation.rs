@@ -239,6 +239,13 @@ impl Job {
         }
         let system = if self.a().shell { dt::TOOL_INSTRUCTION } else { dt::NO_SHELL_INSTRUCTION };
         let mut system = dt::instruction_with(system, &h.workspace.terminal(), h.web.is_some());
+        if self.a().small_toolset && self.a().shell {
+            system = dt::small_toolset_instruction(&system);
+        }
+        let bound = self.tcfg().max_calls_per_turn;
+        if bound != dt::MAX_CALLS_PER_TURN {
+            system = system.replace(&format!("Make at most {} tool calls", dt::MAX_CALLS_PER_TURN), &format!("Make at most {bound} tool calls"));
+        }
         if py::truthy(&brief) {
             system = system.replace("Plan first: call update_plan with the steps you will take, and keep it current.",
                 "Start with the next action in the supplied brief. Call update_plan only when the steps change.");
@@ -265,18 +272,16 @@ impl Job {
         }).collect()
     }
 
-    /// pairs: [(full_message, elided_message)] appended as one sticky unit.
-    pub fn add_exchange(&self, pairs: Vec<(Value, Option<Value>)>) {
-        self.tl(|t| t.exchanges.push(pairs));
+    /// One turn's messages, appended as one unit.
+    pub fn add_exchange(&self, messages: Vec<Value>) {
+        self.tl(|t| t.exchanges.push(messages));
     }
 
     /// `self.messages`: the complete transcript, never shortened.
     pub fn messages(&self) -> Vec<Value> {
         self.with_state(|st| {
             let mut out = st.tl.opening.clone();
-            for exchange in &st.tl.exchanges {
-                out.extend(exchange.iter().map(|(full, _)| full.clone()));
-            }
+            out.extend(st.tl.exchanges.iter().flatten().cloned());
             out
         })
     }
@@ -285,48 +290,44 @@ impl Job {
         self.with_state(|st| render_state(&st.tl))
     }
 
-    /// Sticky elision: shorten the oldest exchanges in one batch so the prefix stays stable.
+    /// The model's view: the opening, the compact state of the folded steps, and every later exchange
+    /// whole. It only grows between compactions, so the engine reuses the whole prefix. A compaction
+    /// happens once the last turn filled [`dt::COMPACT_AT`] of the model's context, or the view passed
+    /// its byte budget: the oldest exchanges are folded until the view is within
+    /// [`dt::COMPACT_TO`] of the budget, the newest always whole.
     pub fn view(&self) -> JR<Value> {
         self.with_state(|st| {
-            // The view grows with this model's context (MODEL_NUM_CTX), the rest of the config as set.
-            let mut cfg = st.tl.cfg.clone();
-            let squeeze = if st.tl.squeeze > 0.0 { st.tl.squeeze.min(1.0) } else { 1.0 };
-            cfg.tool_context_bytes = (cfg.view_bytes_for(st.model.as_str().unwrap_or("")) as f64 * squeeze) as usize;
+            let model = st.model.as_str().unwrap_or("").to_string();
             let t = &mut st.tl;
+            let squeeze = if t.squeeze > 0.0 { t.squeeze.min(1.0) } else { 1.0 };
+            let budget = (t.cfg.view_bytes_for(&model) as f64 * squeeze) as usize;
+            let num_ctx = t.cfg.num_ctx_for(&model);
+            let high_water = num_ctx > 0 && t.last_context_tokens as f64 > num_ctx as f64 * t.cfg.compact_at;
             let view = Value::Array(render_state(t));
-            if dt::size(&view)? <= cfg.tool_context_bytes {
-                return Ok(view);
-            }
-            let target = (cfg.tool_context_bytes as f64 * cfg.elide_target).trunc() as usize;
-            let upper = t.exchanges.len().saturating_sub(cfg.keep_recent_exchanges).max(t.dropped);
-            for index in t.dropped..upper {
-                if !t.elided.contains(&index) {
-                    t.elided.insert(index);
-                    if dt::size(&Value::Array(render_state(t)))? <= target {
-                        break;
-                    }
-                }
-            }
-            // Dropping shifts the prefix, so it is only a last resort over the hard budget.
-            while dt::size(&Value::Array(render_state(t)))? > cfg.tool_context_bytes
-                && (t.dropped as i64) < t.exchanges.len() as i64 - cfg.keep_recent_exchanges as i64
-            {
-                t.dropped += 1;
-            }
-            // Hard pass (ds4-agent compacts when a tool result does not fit; here without a model call):
-            // the newer exchanges give way too, oldest first, elided and then dropped; the newest stays whole.
             let newest = t.exchanges.len().saturating_sub(1);
-            for index in t.dropped..newest {
-                if dt::size(&Value::Array(render_state(t)))? <= cfg.tool_context_bytes {
-                    break;
-                }
-                t.elided.insert(index);
+            if (!high_water && dt::size(&view)? <= budget) || t.compacted >= newest {
+                return if dt::size(&view)? <= budget { Ok(view) } else { Err(JobError::value("project_context_too_large")) };
             }
-            while dt::size(&Value::Array(render_state(t)))? > cfg.tool_context_bytes && t.dropped < newest {
-                t.dropped += 1;
+            // In bytes, at most COMPACT_TO of the budget; past the mark in tokens, also COMPACT_TO of the
+            // context, read through the bytes per token of the request just measured. Folding less would
+            // leave the next turn over the mark and compact again, re-reading the job each time.
+            let mut target = (budget as f64 * t.cfg.compact_to) as usize;
+            if high_water {
+                let by_tokens = dt::size(&view)? as f64 * num_ctx as f64 * t.cfg.compact_to / t.last_context_tokens as f64;
+                target = target.min(by_tokens as usize);
             }
+            let mut folded = t.compacted + 1;
+            let mut note = compact_state(t, folded);
+            while folded < newest && dt::size(&Value::Array(render_with(t, folded, Some(&note))))? > target {
+                folded += 1;
+                note = compact_state(t, folded);
+            }
+            t.compacted = folded;
+            t.compact_note = Some(note);
+            t.compactions += 1;
+            t.last_context_tokens = 0;
             let view = Value::Array(render_state(t));
-            if dt::size(&view)? > cfg.tool_context_bytes {
+            if dt::size(&view)? > budget {
                 return Err(JobError::value("project_context_too_large"));
             }
             Ok(view)

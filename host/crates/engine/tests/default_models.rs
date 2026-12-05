@@ -1,8 +1,9 @@
 //! The default models per memory size (founder, 2026-11-29; output/ragionamento-2026-11-29/TABELLA.md):
 //! Light Gemma 4 E4B, Medium Qwen3.8 27B, Heavy Inkling 2 Mini; Qwen3.6 35B-A3B, Gemma 4 26B-A4B and
-//! Gemma 4 12B are alternatives. Capability first, speed never decides: the working model is the most
-//! capable in the catalog's rank (Inkling 2 Mini, Qwen3.8 27B, Qwen3.6 35B-A3B, Gemma 4 26B-A4B, Gemma 4
-//! 12B, Gemma 4 E4B) whose cost at a job window of at least 64K, plus 5 GB, fits the budget; Gemma 4 E4B
+//! Gemma 4 12B are alternatives. Since 2026-12-05 (founder) Qwen4 35B-A3B ranks first and is Heavy (the
+//! working model from 64 GB up), Inkling 2 Mini is Medium and Qwen3.8 27B an alternative. Capability first, speed never decides: the working model is the most
+//! capable in the catalog's rank (Qwen4 35B-A3B, Inkling 2 Mini, Qwen3.8 27B, Qwen3.6 35B-A3B, Gemma 4
+//! 26B-A4B, Gemma 4 12B, Gemma 4 E4B) whose cost at a job window of at least 64K, plus 5 GB, fits the budget; Gemma 4 E4B
 //! runs beside it where both fit. These tests read the engine's own plan ([`Catalog::for_budget`],
 //! [`Plan::with_mode`], [`MemoryMode::Auto`], [`download_order`]): no table of sizes sits on top of it.
 
@@ -48,30 +49,40 @@ fn the_levels_are_the_decided_models_under_the_names_callers_use() {
     }).collect();
     assert_eq!(names, [
         ("qwen3.5:9b", "Gemma 4 E4B".to_string()),
-        ("qwen3.8:27b", "Qwen3.8 27B".to_string()),
-        ("qwen3.6:35b-coding", "Inkling 2 Mini".to_string()),
+        ("qwen3.8:27b", "Inkling 2 Mini".to_string()),
+        ("qwen3.6:35b-coding", "Qwen4 35B-A3B".to_string()),
     ]);
     // Each pinned to a Hugging Face repository, revision and SHA-256 (output/ragionamento-2026-11-29/downloads.log).
     let hf = |r: Role| c.entries.iter().find(|e| e.role == r).and_then(|e| e.hf.clone()).expect("a Hugging Face file");
     let light = hf(Role::Light);
     assert_eq!((light.repo.as_str(), light.revision.as_str(), light.file.as_str(), light.size), ("ggml-org/gemma-4-E4B-it-GGUF", "8903cb408c7df39cde2ed15fac397e6d7be92951", "gemma-4-E4B-it-Q8_0.gguf", 8_031_237_344));
     assert_eq!(light.sha256, "49008e7cc7edadf154c8748904a89ee86eb6905d220aac568f6b7b92ca6aa0c6");
-    let heavy = hf(Role::Heavy);
-    assert_eq!((heavy.repo.as_str(), heavy.revision.as_str(), heavy.file.as_str(), heavy.size), ("ggml-org/Inkling-2-Mini-GGUF", "0bdc580634ceac4c4d921f452777bf44228de9af", "Inkling-2-Mini-Q8_0.gguf", 27_820_099_264));
-    assert_eq!(heavy.sha256, "d57542f8aea5d7639beba5fc4ae7f584754916f63ac5d5a69328c27f652f45da");
+    // Medium since 2026-12-05 (founder): Inkling 2 Mini, the very file it had as Heavy, so an install that has
+    // it downloads nothing (files are found by repository and file name, not by the level's name).
+    let medium = hf(Role::Medium);
+    assert_eq!((medium.repo.as_str(), medium.revision.as_str(), medium.file.as_str(), medium.size), ("ggml-org/Inkling-2-Mini-GGUF", "0bdc580634ceac4c4d921f452777bf44228de9af", "Inkling-2-Mini-Q8_0.gguf", 27_820_099_264));
+    assert_eq!(medium.sha256, "d57542f8aea5d7639beba5fc4ae7f584754916f63ac5d5a69328c27f652f45da");
+    let dir = std::path::Path::new("/m");
+    let before = earendel_engine::catalog::HfFile::new("ggml-org/Inkling-2-Mini-GGUF", "0bdc580634ceac4c4d921f452777bf44228de9af", "Inkling-2-Mini-Q8_0.gguf", 27_820_099_264, "d57542f8aea5d7639beba5fc4ae7f584754916f63ac5d5a69328c27f652f45da");
+    assert_eq!(medium.path(dir), before.path(dir), "the same path on disk as when it was Heavy");
+    // Heavy since 2026-12-05: Qwen4 35B-A3B (its files: qwen4_is_in_the_catalog_with_its_files_sampling_and_measured_cost).
+    assert_eq!(hf(Role::Heavy).repo, "ggml-org/Qwen4-35B-A3B-GGUF");
     // E4B with its own MTP head; Inkling 2 Mini has none.
     let e4b = c.entries.iter().find(|e| e.role == Role::Light).unwrap();
     assert_eq!(e4b.draft.as_ref().map(|d| (d.file.as_str(), d.sha256.as_str())), Some(("mtp-gemma-4-E4B-it-Q8_0.gguf", "f38ae62962657c7a6303c49bbb147e9ae23634e911cfa532fac0818c2e18b665")));
-    let ink = c.entries.iter().find(|e| e.role == Role::Heavy).unwrap();
+    let ink = c.entries.iter().find(|e| e.role == Role::Medium).unwrap();
     assert!(ink.draft.is_none() && !ink.mtp);
-    let q38 = hf(Role::Medium);
+    // Qwen3.8 27B, Medium until 2026-12-05, stays an alternative under Medium's name.
+    let q38e = c.alternatives.iter().find(|e| e.title() == "Qwen3.8 27B").unwrap();
+    assert_eq!((q38e.name.as_str(), q38e.role), ("qwen3.8:27b", Role::Medium));
+    let q38 = q38e.hf.clone().unwrap();
     assert_eq!((q38.repo.as_str(), q38.revision.as_str(), q38.file.as_str(), q38.size), ("unsloth/Qwen3.8-27B-GGUF", "4af51b3542f775b0a8e4b310bfb3f17e01c306c9", "Qwen3.8-27B-Q8_0.gguf", 29_047_086_048));
     assert_eq!(q38.sha256, "a680f44a06920e5d689774823782006aa3acc8db95750323373b24139b67e348");
     // The capability rank is data on each model, most capable first.
     let mut all: Vec<&earendel_engine::catalog::Entry> = c.entries.iter().chain(c.alternatives.iter()).filter(|e| e.rank > 0).collect();
     all.sort_by_key(|e| std::cmp::Reverse(e.rank));
     let order: Vec<String> = all.iter().map(|e| e.title()).collect();
-    assert_eq!(order, ["Inkling 2 Mini", "Qwen3.8 27B", "Qwen3.6 35B-A3B MTP", "Gemma 4 26B-A4B", "Gemma 4 12B", "Gemma 4 E4B"]);
+    assert_eq!(order, ["Qwen4 35B-A3B", "Inkling 2 Mini", "Qwen3.8 27B", "Qwen3.6 35B-A3B MTP", "Gemma 4 26B-A4B", "Gemma 4 12B", "Gemma 4 E4B"]);
     // The sampling the measurements used: Gemma temperature 1, top-k 64, top-p 0.95; Inkling temperature 1,
     // top-k off, top-p 1 (results.jsonl rows 90, 112-114).
     let get = |e: &earendel_engine::catalog::Entry, k: &str| e.defaults.iter().find(|(n, _)| n == k).map(|(_, v)| *v);
@@ -89,7 +100,6 @@ fn the_levels_are_the_decided_models_under_the_names_callers_use() {
 /// 256K) does. On 48 GB Gemma 4 E4B fits beside it (6.0 + 16.1 + their margins in 33.8).
 #[test]
 fn the_working_model_and_its_window_per_memory_size() {
-    let c = catalog();
     let expected: [(u64, &str, u32, bool, bool); 9] = [
         // (GiB, working model, its window, one model, Light resident beside it)
         (16, "Gemma 4 E4B", 32_768, true, false),
@@ -98,9 +108,10 @@ fn the_working_model_and_its_window_per_memory_size() {
         (32, "Gemma 4 12B", 262_144, true, false),
         (36, "Gemma 4 12B", 262_144, false, true),
         (48, "Gemma 4 12B", 262_144, false, true),
-        (64, "Inkling 2 Mini", 262_144, true, false),
-        (96, "Inkling 2 Mini", 262_144, false, true),
-        (128, "Inkling 2 Mini", 262_144, false, true),
+        // Qwen4 35B-A3B since 2026-12-05 (41.38 GB at 256K + 5 in the 46.4 GB budget of 64 GiB); Inkling 2 Mini before.
+        (64, "Qwen4 35B-A3B", 262_144, true, false),
+        (96, "Qwen4 35B-A3B", 262_144, false, true),
+        (128, "Qwen4 35B-A3B", 262_144, false, true),
     ];
     for (ram, model, window, one, light_beside) in expected {
         let c = catalog_for(ram);
@@ -112,16 +123,23 @@ fn the_working_model_and_its_window_per_memory_size() {
         assert_eq!((e.title().as_str(), e.ctx, one_model), (model, window, one), "{ram} GB (budget {b:.1}): {:?}", plan.resident);
         let light = working != Role::Light && plan.resident.iter().any(|r| r.role == Role::Light);
         assert_eq!(light, light_beside, "{ram} GB: Light beside the working model: {:?}", plan.resident);
-        // Inkling 2 Mini gets three slots where Gemma 4 E4B fits beside them (6.0 + 38.82 + 2 × 4.7 = 54.2).
+        // Heavy gets three slots where Gemma 4 E4B fits beside them (6.0 + 41.38 + 2 × 3.64 = 54.7).
         let slots = plan.slots_for(working).unwrap_or(0);
         assert_eq!(slots, if ram >= 96 { 3 } else { 1 }, "{ram} GB: slots of {model}");
-        // The documents model stays loaded beside it from 24 GB (on 16 GB, 6.0 + 3.8 > 9.2).
-        assert_eq!(plan.resident.iter().any(|r| r.role == Role::Embedding), ram >= 18 && ram != 36, "{ram} GB: {:?}", plan.resident);
+        // The documents model stays loaded beside it from 18 GB (on 16 GB, 6.0 + 3.8 > 9.2); on 36 GB too since the
+        // 32.5 % reserve of 2026-12-05 (26.1 GB; with 34.5 %, 25.3, it did not).
+        assert_eq!(plan.resident.iter().any(|r| r.role == Role::Embedding), ram >= 18, "{ram} GB: {:?}", plan.resident);
         // A working Medium or Heavy fits with the margin every load needs beside the apps; Light is the
         // working model where none does (plan.rs).
         assert!(working == Role::Light || entry_memory_gb(e, 1) + earendel_engine::catalog::AVAILABLE_MARGIN_GB <= b + 1e-9, "{ram} GB: {model}");
     }
-    assert_eq!(title(&catalog_for(64), Role::Medium), "Qwen3.8 27B", "Medium where it is not the working model");
+    // Medium where it is not the working model: Inkling 2 Mini since 2026-12-05 (Qwen3.8 27B before).
+    for ram in [16, 24, 64, 96, 128] {
+        assert_eq!(title(&catalog_for(ram), Role::Medium), "Inkling 2 Mini", "{ram} GB");
+    }
+    for ram in [32, 36, 48] {
+        assert_eq!(title(&catalog_for(ram), Role::Medium), "Gemma 4 12B", "{ram} GB: the working Medium");
+    }
 }
 
 /// The background downloads Light, the working model, the documents and images models, and another level
@@ -165,12 +183,14 @@ fn the_choices_for_a_mac_list_every_model_most_capable_first() {
     let row = |rows: &[serde_json::Value], title: &str| rows.iter().find(|r| r["title"] == title).cloned().unwrap();
     let at64 = c.choices(Some(budget_gb(gib(64), None)));
     let titles: Vec<&str> = at64.iter().map(|r| r["title"].as_str().unwrap()).collect();
-    assert_eq!(titles, ["Inkling 2 Mini", "Qwen3.8 27B", "Qwen3.6 35B-A3B MTP", "Gemma 4 26B-A4B", "Gemma 4 12B", "Gemma 4 E4B"]);
-    let ink = row(&at64, "Inkling 2 Mini");
-    assert_eq!((ink["fits"].clone(), ink["default"].clone(), ink["window"].clone(), ink["light_beside"].clone(), ink["quant"].clone()),
+    assert_eq!(titles, ["Qwen4 35B-A3B", "Inkling 2 Mini", "Qwen3.8 27B", "Qwen3.6 35B-A3B MTP", "Gemma 4 26B-A4B", "Gemma 4 12B", "Gemma 4 E4B"]);
+    let q4 = row(&at64, "Qwen4 35B-A3B");
+    assert_eq!((q4["fits"].clone(), q4["default"].clone(), q4["window"].clone(), q4["light_beside"].clone(), q4["quant"].clone()),
                (serde_json::json!(true), serde_json::json!(true), serde_json::json!(262_144), serde_json::json!(false), serde_json::json!("Q8_0")));
+    let ink = row(&at64, "Inkling 2 Mini");
+    assert_eq!((ink["fits"].clone(), ink["default"].clone(), ink["window"].clone()), (serde_json::json!(true), serde_json::json!(false), serde_json::json!(262_144)), "a choice");
     assert_eq!(ink["disk_bytes"], 27_820_099_264u64);
-    assert_eq!(row(&at64, "Qwen3.6 35B-A3B MTP")["fits"], false, "42.11 + 5 > 45.0: needs a larger Mac");
+    assert_eq!(row(&at64, "Qwen3.6 35B-A3B MTP")["fits"], false, "42.11 + 5 > 46.4: needs a larger Mac");
     assert_eq!(row(&at64, "Qwen3.8 27B")["default"], false);
     assert_eq!(row(&at64, "Gemma 4 E4B")["window"], 32_768);
     let at48 = c.choices(Some(budget_gb(gib(48), None)));
@@ -182,20 +202,50 @@ fn the_choices_for_a_mac_list_every_model_most_capable_first() {
 /// Live test 2026-11-29: Qwen3.6 35B-A3B, on disk and Heavy here for weeks, was «Needs a larger Mac» on 64 GB.
 /// The rule: a model that fits at a measured window of 64K or more is offered at the largest such window,
 /// shown; «needs a larger Mac» only when no window of 64K or more fits. Qwen3.6 has only its 256K measure
-/// (42.11 + 5 > 45.0), so with today's data it stays unfit; given a measured 64K cost that fits, it is offered.
+/// (42.11 + 5 > 46.4), so with today's data it stays unfit; given a measured smaller cost that fits, it is offered.
 #[test]
 fn a_model_is_offered_at_the_largest_measured_window_of_64k_or_more_that_fits() {
     let mut c = Catalog::pinned();
     let row = |rows: &[serde_json::Value], title: &str| rows.iter().find(|r| r["title"] == title).cloned().unwrap();
     let q36 = c.alternatives.iter_mut().find(|e| e.title() == "Qwen3.6 35B-A3B MTP").unwrap();
-    q36.costs = vec![(262_144, 42.11, Some(128)), (131_072, 40.3, Some(128)), (65_536, 39.4, Some(128)), (32_768, 38.9, Some(128))];
+    q36.costs = vec![(262_144, 42.11, Some(128)), (131_072, 41.8, Some(128)), (65_536, 40.8, Some(128)), (32_768, 38.9, Some(128))];
     let at64 = c.choices(Some(budget_gb(gib(64), None)));
     let r = row(&at64, "Qwen3.6 35B-A3B MTP");
-    assert_eq!((r["fits"].clone(), r["window"].clone(), r["gb"].clone()), (serde_json::json!(true), serde_json::json!(65_536), serde_json::json!(39.4)));
+    assert_eq!((r["fits"].clone(), r["window"].clone(), r["gb"].clone()), (serde_json::json!(true), serde_json::json!(65_536), serde_json::json!(40.8)));
     // Only a window under 64K fits: a larger Mac.
     let q36 = c.alternatives.iter_mut().find(|e| e.title() == "Qwen3.6 35B-A3B MTP").unwrap();
-    q36.costs = vec![(262_144, 42.11, Some(128)), (65_536, 40.5, Some(128)), (32_768, 38.9, Some(128))];
+    q36.costs = vec![(262_144, 42.11, Some(128)), (65_536, 41.8, Some(128)), (32_768, 38.9, Some(128))];
     assert_eq!(row(&c.choices(Some(budget_gb(gib(64), None))), "Qwen3.6 35B-A3B MTP")["fits"], false);
+}
+
+/// Qwen4-35B-A3B Q8_0 (2026-12-05, founder: «qwen4 si aggiunge al catalogo già dalla 0.5»): ggml-org's three
+/// parts and MTP head at 06c1bf24, the sampling its file declares (temperature 1, top-k 20, top-p 0.95), and
+/// llama-server b12977's dry measure with ubatch 128 and its head: 41.38 GB at 256K (36.93 weights, 3.64 cache,
+/// 0.80 compute; the per-layer table's 12.06 GB stay on the host), 40.29 at 192K, 39.21 at 128K, 3.64 per more
+/// slot. On 64 GB 41.38 + 5 fits the 46.4 GB budget of the 32.5 % reserve (founder, 2026-12-05).
+#[test]
+fn qwen4_is_in_the_catalog_with_its_files_sampling_and_measured_cost() {
+    let c = Catalog::pinned();
+    let q4 = c.entries.iter().find(|e| e.title() == "Qwen4 35B-A3B").expect("Qwen4 is a level");
+    assert_eq!((q4.name.as_str(), q4.role), ("qwen3.6:35b-coding", Role::Heavy), "Heavy, under Heavy's name");
+    let files: Vec<(&str, u64, &str)> = q4.hf_files().iter().map(|f| (f.file.as_str(), f.size, f.sha256.as_str())).collect();
+    assert_eq!(files, [
+        ("Qwen4-35B-A3B-Q8_0-00001-of-00003.gguf", 10_948_032, "b03df4acf9c15005f646f0fe5800e08f6612d8e91542037c5efec740752afe97"),
+        ("Qwen4-35B-A3B-Q8_0-00002-of-00003.gguf", 42_619_392_576, "3c4409015f3c39342f41797094ba5d0789c4001c8cf5ad0162292f9737146ff7"),
+        ("Qwen4-35B-A3B-Q8_0-00003-of-00003.gguf", 6_373_625_248, "1711040e2f336c3772a028c25efd184327278ee07461ae4f2e913da883f15a8d"),
+        ("mtp-Qwen4-35B-A3B-Q8_0.gguf", 2_006_806_176, "665a2bdff3350c3fece326cb27c93d181ef1a24eeaf7490cc07b9127714ab0e4"),
+    ]);
+    assert!(q4.hf_files().iter().all(|f| f.repo == "ggml-org/Qwen4-35B-A3B-GGUF" && f.revision == "06c1bf24df22f0045948928730f4ac8169a81f30"));
+    assert!(q4.mtp && q4.draft.is_some());
+    let get = |k: &str| q4.defaults.iter().find(|(n, _)| n == k).map(|(_, v)| *v);
+    assert_eq!((get("temperature"), get("top_k"), get("top_p"), get("min_p")), (Some(1.0), Some(20.0), Some(0.95), Some(0.0)));
+    assert_eq!(q4.costs, vec![(262_144, 41.38, Some(128)), (196_608, 40.29, Some(128)), (131_072, 39.21, Some(128))], "only measured windows");
+    assert_eq!(q4.memory_gb, Some((41.38, 3.64)));
+    let row = |rows: Vec<serde_json::Value>| rows.into_iter().find(|r| r["title"] == "Qwen4 35B-A3B").unwrap();
+    assert_eq!(row(c.choices(Some(budget_gb(gib(64), None))))["window"], 262_144, "41.38 + 5 <= 46.4");
+    assert_eq!(row(c.choices(Some(budget_gb(gib(48), None))))["fits"], false, "39.21 + 5 > 34.8");
+    assert_eq!(row(c.choices(Some(budget_gb(gib(96), None))))["fits"], true);
+    assert_eq!(row(c.choices(Some(budget_gb(gib(96), None))))["disk_bytes"], 51_010_772_032u64);
 }
 
 /// What `/api/tags` reports for the shipped levels (audit 2026-11-29: it said Q4_K_M for all):

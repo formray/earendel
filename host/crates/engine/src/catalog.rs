@@ -183,6 +183,9 @@ pub struct Entry {
     pub hf: Option<HfFile>,
     /// The separate MTP head (`spec-draft-model`) of [`Self::hf`], from the same repository.
     pub draft: Option<HfFile>,
+    /// The further parts of a split GGUF whose first part is [`Self::hf`] (`-00002-of-00003.gguf`, …), kept
+    /// beside it: llama.cpp, given the first part, loads the others. Empty for a single file.
+    pub parts: Vec<HfFile>,
     /// The name a person reads, when the source names it otherwise («Gemma 4 26B-A4B»).
     pub display: Option<String>,
     /// Sampling defaults for a [`Self::hf`] level (a registry model has its Modelfile's params).
@@ -215,6 +218,11 @@ pub struct HfFile {
 impl HfFile {
     pub fn new(repo: &str, revision: &str, file: &str, size: u64, sha256: &str) -> HfFile {
         HfFile { repo: repo.into(), revision: revision.into(), file: file.into(), size, sha256: sha256.to_ascii_lowercase() }
+    }
+
+    /// The parts of a split GGUF (`(file, size, sha256)` in order, first part first), each pinned on its own.
+    pub fn parts(repo: &str, revision: &str, parts: &[(&str, u64, &str)]) -> Vec<HfFile> {
+        parts.iter().map(|(file, size, sha256)| HfFile::new(repo, revision, file, *size, sha256)).collect()
     }
 
     /// `<base>/<repo>/resolve/<revision>/<file>`.
@@ -258,6 +266,7 @@ impl Entry {
             ubatch: None,
             hf: None,
             draft: None,
+            parts: Vec::new(),
             display: None,
             defaults: Vec::new(),
             rank: 0,
@@ -279,6 +288,9 @@ impl Entry {
         // temperature 1, top-k 64, top-p 0.95; Inkling temperature 1, top-k off, top-p 1; min-p 0.
         let (t, k, p) = if display.starts_with("Gemma") {
             (1.0, 64.0, 0.95)
+        } else if display.starts_with("Qwen4") {
+            // The defaults Qwen4-35B-A3B's own GGUF declares (ggml-org 06c1bf24, read 2026-12-04).
+            (1.0, 20.0, 0.95)
         } else if display.starts_with("Inkling") {
             (1.0, 0.0, 1.0)
         } else {
@@ -288,6 +300,22 @@ impl Entry {
         // Memory measured at ubatch 128 (32.67, 38.82 GB): at 512 the compute buffers grow with the context.
         e.ubatch = Some(128);
         e
+    }
+
+    /// A level whose model is a split GGUF ([`HfFile::parts`], first part first): [`Self::hugging_face`] on the
+    /// first part, the others in [`Entry::parts`].
+    pub fn hugging_face_split(name: &str, role: Role, display: &str, mut parts: Vec<HfFile>, draft: Option<HfFile>) -> Entry {
+        assert!(!parts.is_empty(), "a split GGUF has at least one part");
+        let rest = parts.split_off(1);
+        let mut e = Entry::hugging_face(name, role, display, parts.remove(0), draft);
+        e.parts = rest;
+        e
+    }
+
+    /// Every pinned file of a Hugging Face level, in download order: the model (each part of a split
+    /// GGUF), then its MTP head.
+    pub fn hf_files(&self) -> Vec<&HfFile> {
+        self.hf.iter().chain(self.parts.iter()).chain(self.draft.iter()).collect()
     }
 
     /// `repo:tag`, the name `prepare_models` pulls before copying it to [`Entry::name`].
@@ -397,7 +425,7 @@ impl Catalog {
             let registry_offer = crate::offers::OFFERS.iter().find(|o| matches!(o.origin,
                 crate::offers::Origin::Ollama { manifest, .. } if manifest == e.manifest_digest));
             let file = e.hf.as_ref().map(|f| f.file.clone()).or_else(|| registry_offer.map(|o| o.file.to_owned()));
-            let disk = e.hf.as_ref().map(|f| f.size + e.draft.as_ref().map_or(0, |d| d.size)).or_else(|| registry_offer.map(|o| o.total_bytes()));
+            let disk = e.hf.as_ref().map(|_| e.hf_files().iter().map(|f| f.size).sum::<u64>()).or_else(|| registry_offer.map(|o| o.total_bytes()));
             serde_json::json!({
                 "title": e.title(), "role": e.role.as_str(), "rank": e.rank, "quant": crate::facade::quantization(&e.tag),
                 "window": window, "gb": (gb * 10.0).round() / 10.0, "disk_bytes": disk, "file": file,
@@ -411,7 +439,8 @@ impl Catalog {
     /// names callers use stay the levels' (`qwen3.5:9b` is Light, `qwen3.8:27b` Medium, `qwen3.6:35b-coding`
     /// Heavy), so every caller, stored chat and setting keeps working; titles name the models. Sources
     /// pinned by commit and SHA-256 (the files measured that day, output/ragionamento-2026-11-29/
-    /// downloads.log and candidati/); costs are llama-server's measure there (tiers/).
+    /// downloads.log and candidati/); costs are llama-server's measure there (tiers/). Since 2026-12-05
+    /// (founder) Medium is Inkling 2 Mini and Heavy Qwen4 35B-A3B; Qwen3.8 27B is an alternative.
     pub fn pinned() -> Catalog {
         let gemma26 = |name: &str| Entry::hugging_face(name, Role::Medium, "Gemma 4 26B-A4B",
             HfFile::new("ggml-org/gemma-4-26B-A4B-it-GGUF", "1ca99aae748b4b01f609fa51eb23682ee5f00b85", "gemma-4-26B-A4B-it-Q8_0.gguf", 26_859_860_992, "b5108fd13147d1c866bb595295bc9d56f5fe744d7209f18421031d0cc47009c6"),
@@ -424,25 +453,40 @@ impl Catalog {
                 HfFile::new("ggml-org/gemma-4-E4B-it-GGUF", "8903cb408c7df39cde2ed15fac397e6d7be92951", "gemma-4-E4B-it-Q8_0.gguf", 8_031_237_344, "49008e7cc7edadf154c8748904a89ee86eb6905d220aac568f6b7b92ca6aa0c6"),
                 Some(HfFile::new("ggml-org/gemma-4-E4B-it-GGUF", "8903cb408c7df39cde2ed15fac397e6d7be92951", "mtp-gemma-4-E4B-it-Q8_0.gguf", 98_653_280, "f38ae62962657c7a6303c49bbb147e9ae23634e911cfa532fac0818c2e18b665"))),
                 1, &[(LIGHT_CTX, 6.0, None)], 0.0),
-            // Qwen3.8 27B Q8_0 (dense 27B, Apache-2.0; unsloth's file, no maker GGUF, its MTP head only in Q4):
-            // levels low/medium/xhigh. 38.0 GB at 256K, 32.7 at 128K; 10-12 tok/s here.
-            ranked(Entry::hugging_face("qwen3.8:27b", Role::Medium, "Qwen3.8 27B",
-                HfFile::new("unsloth/Qwen3.8-27B-GGUF", "4af51b3542f775b0a8e4b310bfb3f17e01c306c9", "Qwen3.8-27B-Q8_0.gguf", 29_047_086_048, "a680f44a06920e5d689774823782006aa3acc8db95750323373b24139b67e348"),
-                None),
-                5, &[(262_144, 38.0, None), (131_072, 32.7, None)], 0.0),
-            // Inkling 2 Mini Q8_0 (MoE 26B, 5.4B active; Apache-2.0, thinkingmachines; ggml-org's GGUF, no MTP
-            // head): one-shot 3/3 at its default effort and 7/8 on 2026-11-24, about 24 tok/s here. 38.82 GB at
+            // Medium since 2026-12-05 (founder), Heavy from 2026-11-29 to then, under the Medium caller name: its file
+            // (offers/ggml-org--Inkling-2-Mini-GGUF/…) is found by repository and file, so an install that has it
+            // downloads nothing. Inkling 2 Mini Q8_0 (MoE 26B, 5.4B active; Apache-2.0, thinkingmachines; ggml-org's
+            // GGUF, no MTP head): one-shot 3/3 at its default effort and 7/8 on 2026-11-24, about 24 tok/s here. 38.82 GB at
             // 256K with ubatch 128, 4.7 per more slot; 33.2 at 128K (the 48 GB plan, at most ubatch 128's).
-            ranked(Entry::hugging_face("qwen3.6:35b-coding", Role::Heavy, "Inkling 2 Mini",
+            ranked(Entry::hugging_face("qwen3.8:27b", Role::Medium, "Inkling 2 Mini",
                 HfFile::new("ggml-org/Inkling-2-Mini-GGUF", "0bdc580634ceac4c4d921f452777bf44228de9af", "Inkling-2-Mini-Q8_0.gguf", 27_820_099_264, "d57542f8aea5d7639beba5fc4ae7f584754916f63ac5d5a69328c27f652f45da"),
                 None),
                 6, &[(262_144, 38.82, Some(128)), (131_072, 33.2, Some(128))], 4.7),
+            // Qwen4-35B-A3B Q8_0 (MoE 35B, 3B active; Apache-2.0; ggml-org's GGUF in three parts, its MTP head apart;
+            // founder 2026-12-05). llama-server b12977's dry measure, ubatch 128, with the head: 41.38 GB at 256K,
+            // 40.29 at 192K, 39.21 at 128K (its 12.06 GB per-layer table stays on the host, read by row), 3.64 per
+            // more slot; 57-58 tok/s from the external SSD. Quick test 2026-12-05: 6/6 at its default and at «low»
+            // in 1.2-4.9 min (Inkling 2 Mini 4.5-25), so it ranks above Inkling and is
+            // Arc's Heavy (founder, 2026-12-05).
+            ranked(Entry::hugging_face_split("qwen3.6:35b-coding", Role::Heavy, "Qwen4 35B-A3B",
+                HfFile::parts("ggml-org/Qwen4-35B-A3B-GGUF", "06c1bf24df22f0045948928730f4ac8169a81f30", &[
+                    ("Qwen4-35B-A3B-Q8_0-00001-of-00003.gguf", 10_948_032, "b03df4acf9c15005f646f0fe5800e08f6612d8e91542037c5efec740752afe97"),
+                    ("Qwen4-35B-A3B-Q8_0-00002-of-00003.gguf", 42_619_392_576, "3c4409015f3c39342f41797094ba5d0789c4001c8cf5ad0162292f9737146ff7"),
+                    ("Qwen4-35B-A3B-Q8_0-00003-of-00003.gguf", 6_373_625_248, "1711040e2f336c3772a028c25efd184327278ee07461ae4f2e913da883f15a8d")]),
+                Some(HfFile::new("ggml-org/Qwen4-35B-A3B-GGUF", "06c1bf24df22f0045948928730f4ac8169a81f30", "mtp-Qwen4-35B-A3B-Q8_0.gguf", 2_006_806_176, "665a2bdff3350c3fece326cb27c93d181ef1a24eeaf7490cc07b9127714ab0e4"))),
+                7, &[(262_144, 41.38, Some(128)), (196_608, 40.29, Some(128)), (131_072, 39.21, Some(128))], 3.64),
             // The registry's current qwen3-vl:8b keeps the projector apart (llama.cpp needs it as
             // a file); the older local tag (901cae73…) has vision tensors inside the weights.
             Entry::new("qwen3-vl:8b", Role::Vision, "qwen3-vl", "8b", "9cf69da2b16d097f7def535917c4b55a95d6c7ee5700eb69ab86b01b3cfca487"),
             Entry::new("qwen3-embedding:4b", Role::Embedding, "qwen3-embedding", "4b", "df5bd2e3c74cd8d069d21dc038f1b359fcdc9458fce1c99bd43c9eb1518ff907"),
         ]);
         c.alternatives = vec![
+            // Medium from 2026-11-29 to 2026-12-05, then an alternative (founder). Qwen3.8 27B Q8_0 (dense 27B,
+            // Apache-2.0; unsloth's file, no maker GGUF, its MTP head only in Q4): levels low/medium/xhigh. 38.0 GB at 256K, 32.7 at 128K; 10-12 tok/s here.
+            ranked(Entry::hugging_face("qwen3.8:27b", Role::Medium, "Qwen3.8 27B",
+                HfFile::new("unsloth/Qwen3.8-27B-GGUF", "4af51b3542f775b0a8e4b310bfb3f17e01c306c9", "Qwen3.8-27B-Q8_0.gguf", 29_047_086_048, "a680f44a06920e5d689774823782006aa3acc8db95750323373b24139b67e348"),
+                None),
+                5, &[(262_144, 38.0, None), (131_072, 32.7, None)], 0.0),
             // Qwen3.6 35B-A3B Q8_0 with its MTP layer (the registry's manifest, model layer e143bcc4…), Heavy
             // until 2026-11-29: 42.11 GB at 256K with ubatch 128, 2.85 per more slot; about 55 tok/s, the fast choice.
             {
@@ -489,6 +533,6 @@ mod tests {
     #[test]
     fn titles_name_the_model_not_its_file() {
         let titles: Vec<String> = Catalog::pinned().entries.iter().map(Entry::title).collect();
-        assert_eq!(titles, ["Gemma 4 E4B", "Qwen3.8 27B", "Inkling 2 Mini", "Qwen3-vl 8B", "Qwen3-embedding 4B"]);
+        assert_eq!(titles, ["Gemma 4 E4B", "Inkling 2 Mini", "Qwen4 35B-A3B", "Qwen3-vl 8B", "Qwen3-embedding 4B"]);
     }
 }

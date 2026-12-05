@@ -1,34 +1,12 @@
 # Usare Earendel sul Mac
 
-Guida rapida per la candidata Earendel 0.4.0. [Guida estesa in inglese](en.md) · [Stato del collaudo 0.4.0](../releases/0.4.0.md)
+Guida rapida per la candidata Earendel 0.4.0. [Guida estesa in inglese](en.md) · [Note e risultati delle prove](../releases/0.4.0.md)
 
 ## Installazione
+
+Serve un Mac con Apple Silicon e macOS 14 o successivo. Il collaudo dell’alpha è stato effettuato su macOS 27 con un M2 Max da 64 GB. Su questa configurazione il primo avvio ha scaricato 44,6 GB di modelli. Con l’app servono circa 48 GB liberi. Su altri Mac il totale dipende dai modelli scelti.
 
 1. Scarica lo ZIP e il relativo file `.sha256` dalla [pagina della RC5](https://github.com/formray/earendel/releases/tag/v0.4.0-rc.5). Nella cartella del download esegui `shasum -a 256 -c Earendel-0.4.0-rc.5.zip.sha256` e verifica che compaia `OK`.
-2. Estrai lo ZIP, trascina Earendel in Applicazioni e aprila.
-
-## Collaudo del gioco Bevy sulla 0.4.0
-
-Il 2 dicembre la prova è partita alle 15:19:42 dall’app estratta dallo ZIP, con Inkling 2 Mini. Il primo ZIP del progetto è arrivato dopo 40 min 56 s. Il gioco compilava e tutti gli otto test passavano, ma all’avvio si interrompeva con il panic Bevy `B0001`.
-
-Dopo un secondo messaggio nella stessa chat, lo ZIP corretto è arrivato in 10 min 52 s. Il collaudatore lo ha scaricato e ha giocato sul Mac. Ha raccolto due batterie, ha raggiunto la vittoria e ha verificato che il reset funzionasse.
-
-## Signal Memory sulla build firmata
-
-Nella chat con Inkling 2 Mini il primo sorgente Python utile è comparso dopo 509,09 secondi (8 min 29 s). Il primo ZIP è arrivato dopo 644,01 secondi (10 min 44 s). Il collaudatore ha scaricato quello ZIP, lo ha estratto e ha avviato il gioco con `python3 main.py`. Durante il lavoro Inkling ha installato `python-tk@3.15` tramite Homebrew sul Mac di prova. L’avvio su un Mac pulito resta da verificare.
-
-| Lampi osservati | Tasti premuti | Esito | Reset |
-| --- | --- | --- | --- |
-| 1, 1, 3 | 1, 1, 3 | WIN | R riuscito |
-| 3, 2, 1 | 1, 1, 1 | MISS | R riuscito |
-
-Il primo tentativo con un modello cloud selezionato ha usato il fallback. Il secondo invio è stato accodato. In quel momento mancava una misura cloud confrontabile. In una prova successiva ChatGPT ha consegnato in 493 secondi, con Tk già installato e un percorso progetto esplicito. Le condizioni delle due prove sono diverse. Questi risultati riguardano la precedente build firmata. La candidata sostitutiva ha un [collaudo separato](../releases/qualification-0.4.0.md).
-
-## Installazione
-
-Serve un Mac con Apple Silicon e macOS 14 o successivo. Il collaudo dell’alpha 0.3.1 è stato effettuato su macOS 27 con un M2 Max da 64 GB. Su questa configurazione il primo avvio ha scaricato 44,6 GB di modelli. Con l’app servono circa 48 GB liberi. Su altri Mac il totale dipende dai modelli scelti.
-
-1. Verifica lo SHA-256 dello ZIP rispetto al checksum della stessa build. Le [note 0.4.0](../releases/0.4.0.md) identificano l’archivio firmato precedente.
 2. Apri lo ZIP, trascina `Earendel.app` in Applicazioni e aprila. Se macOS segnala un problema, conserva il messaggio esatto.
 3. Al primo avvio collega il Mac a internet. Earendel avvia il motore llama.cpp incluso nell’app e scarica Gemma 4 E4B (circa 8,1 GB). Puoi iniziare a scrivere in chat appena è pronto. Seguono il modello di lavoro e quelli per documenti e immagini. Se interrompi il setup, riapri Earendel per riprendere.
 
@@ -70,17 +48,11 @@ La riga da 64 GB è stata provata sul Mac fisico. Le altre descrivono le scelte 
 
 - Scrivi la richiesta e premi Invio. Per lavorare su un documento trascinalo in chat e specifica il risultato che vuoi ottenere.
 - Per creare un file puoi indicare formato, nome e comportamento atteso. Per un progetto esistente importa la cartella da Impostazioni › Progetti e associala alla chat. Earendel crea una copia di lavoro.
-- Per un nuovo progetto, indica dove deve funzionare il risultato e come vuoi usarlo. Se ti serve un linguaggio o un’interfaccia specifica, indicali. Per ricevere un solo file sorgente, specifica il nome e chiedi di scaricare quel file.
-- Per una pagina autonoma, indica il file da consegnare e il comportamento atteso. Per esempio, «Crea un timer offline. Consegnami la pagina come un solo file chiamato timer.html». Se Arc ha già scritto il file, puoi chiederne il download nella stessa chat indicando il nome esistente. Se la consegna corrente ha un solo allegato, «mandami il file attuale» seleziona quello. Se il riferimento è ambiguo, Arc chiede il nome del file.
 - Il terminale dei lavori usa per impostazione predefinita la modalità Open, con file, comandi e rete accessibili al tuo account macOS. In Impostazioni › Sicurezza puoi scegliere Protected oppure Ask.
 - Alla consegna Arc mostra i file prodotti e gli esiti dei comandi eseguiti. Scarica il file dalla chat, aprilo e provalo con un esempio di cui conosci il risultato. Puoi chiedere una modifica nella stessa conversazione.
 - Se vuoi recuperare un file già consegnato, usa il pulsante di download del relativo messaggio.
 
 ## Privacy e diagnosi
-
-Se hai scelto un modello cloud e poi risponde un modello locale, leggi l’avviso. Distingue una richiesta trattenuta prima dell’invio, un invio senza conferma di ricezione e una risposta del provider. Un errore come HTTP 429 conferma che il provider ha già ricevuto la richiesta. Con i modelli cloud disabilitati, l’inferenza rimane sul Mac.
-
-La risposta di un progetto conserva il nome del modello che ha preso in carico il lavoro. Se il lavoro passa al modello locale, la risposta riporta il suo nome. Chiedere di nuovo un allegato conserva il modello indicato nel messaggio originale.
 
 I modelli di chat locali arrivano da Hugging Face, quelli per immagini e documenti dal registro Ollama. L’inferenza locale avviene sul Mac. La ricerca web invia la richiesta al servizio di ricerca. I modelli cloud si abilitano separatamente.
 

@@ -2161,6 +2161,7 @@ extension ChatWindow: NSMenuItemValidation {
         pages.register(.memory) { [weak self] in self?.memory.view }
         memory.token = { [weak self] in self?.client.token ?? "" }
         pages.register(.connectors) { [weak self] in self?.connectors.view }
+        pages.register(.terminal) { [weak self] in self?.terminal.view }
         pages.connect(sidebar, show: [
             .artifacts: { [weak self] in self?.artifactsPage?.isHidden = false; self?.artifactsPage?.reload() },
             .capabilities: { [weak self] in if let self, let chat = self.webView { self.capabilities.show(over: chat) } },
@@ -2169,7 +2170,7 @@ extension ChatWindow: NSMenuItemValidation {
             // Attività di Arc: every chat's work, over the chat; the panel's tab is the open chat's.
             .terminal: { [weak self] in if let self, let chat = self.webView { self.terminal.show(over: chat, token: self.client.token) } },
             .connectors: { [weak self] in if let self, let chat = self.webView { self.connectors.show(over: chat) } },
-        ], agents: { [weak self] in if let self, let chat = self.webView { self.terminal.show(over: chat, token: self.client.token) } })
+        ])
         sidebar.onSettings = { [weak self] in self?.showSettings(nil) }
         avatarObserver = NotificationCenter.default.addObserver(forName: AvatarPrefs.changed, object: nil, queue: .main) { [weak self] _ in
             self?.pushAvatars(profile: true)

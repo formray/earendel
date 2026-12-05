@@ -1321,3 +1321,62 @@ fn every_opening_keeps_stored_values_as_written() {
     }
     assert!(crate::developer_tools::NO_SHELL_INSTRUCTION.contains(RULE));
 }
+
+#[test]
+fn delivery_notes_on_an_existing_project_name_only_what_the_job_changed() {
+    // S5 live 2026-12-04, Django 5.1.4: the notes on CJK text and ASCII-only word patterns listed
+    // hundreds of the repository's own files the job never touched. A note is about the delivery: a
+    // file left as it was is not part of it; a file the job wrote is.
+    let request = "Make slugify keep the digits of the text.";
+    let mut wire = crate::job_runner::contract_for(&json!({"language":"generic"}), request).unwrap();
+    wire["continues"] = json!(true);
+    let ws = MemWs::with(&[
+        ("pkg/text.py", "def slugify(s):\n    return s\n"),
+        ("pkg/locale_zh.py", "NAME = '中文名称'\n"),
+        ("pkg/words.py", "import re\nWORDS = re.compile(r'[a-zA-Z]+')\n"),
+    ]);
+    let cancel = Flag::default();
+    let h = host(&ws, &cancel, None, None, None);
+    let job = tool_job(wire);
+    block(job.init(&h, Value::Null)).unwrap();
+    job.init_tool_loop(4);
+    job.note_start_files(&h).unwrap();
+    ws.write_file(&s("pkg/text.py"), &s("def slugify(s):\n    return s.lower()\n")).unwrap();
+    ws.write_file(&s("pkg/new_zh.py"), &s("# 跳过\nX = 1\n")).unwrap();
+    let noted: Vec<String> = job.changed_sources(&h).unwrap().into_iter().map(|(path, _)| path).collect();
+    assert_eq!(noted, ["pkg/new_zh.py", "pkg/text.py"]);
+    let sources = job.changed_sources(&h).unwrap();
+    assert_eq!(crate::tool_loop::foreign_script_files(&sources, request), ["pkg/new_zh.py"]);
+    assert!(crate::tool_loop::ascii_word_files(&sources).is_empty(), "pkg/words.py was not touched");
+}
+
+#[test]
+fn finish_checks_on_an_existing_project_look_at_what_the_job_changed() {
+    // S5 live 2026-12-04, a Django 5.1.4 copy (6,829 files): the change was right and its own test
+    // command passed, but finish compiled every .py (Django keeps a file with a syntax error on
+    // purpose) and discovered tests/ whole (Django runs its tests through tests/runtests.py).
+    // A file's syntax is its text: one the job left unchanged reads as it did before. The project's
+    // suite is held at finish only when it passed at the start (`existing_tests`).
+    let request = "Make slugify keep the digits of the text.";
+    let mut wire = crate::job_runner::contract_for(&json!({"language":"generic"}), request).unwrap();
+    wire["continues"] = json!(true);
+    let ws = MemWs::with(&[
+        ("pkg/text.py", "def slugify(s):\n    return s\n"),
+        ("pkg/other.py", "X = 1\n"),
+        ("tests/runner_apps/tests_syntax_error.py", "def broken(:\n"),
+        ("tests/test_text.py", "import unittest\n"),
+        ("tools/release.lua", "print(1)\n"),
+    ]);
+    let cancel = Flag::default();
+    let h = host(&ws, &cancel, None, None, None);
+    let job = tool_job(wire);
+    block(job.init(&h, Value::Null)).unwrap();
+    job.init_tool_loop(4);
+    job.note_start_files(&h).unwrap();
+    ws.write_file(&s("pkg/text.py"), &s("def slugify(s):\n    return s.lower()\n")).unwrap();
+    assert_eq!(job.mandatory_checks(&h).unwrap(), [json!({"profile":"python_check","path":"pkg/text.py"})]);
+    // The project's tests passed when the job started: its suite runs at finish too.
+    job.with_state(|st| st.tl.existing_tests = Some((vec!["tests/test_text.py".into()], 1.0)));
+    assert_eq!(job.mandatory_checks(&h).unwrap(),
+        [json!({"profile":"python_check","path":"pkg/text.py"}), json!({"profile":"python_test","path":""})]);
+}

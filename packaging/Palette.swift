@@ -160,11 +160,11 @@ enum ThemeChoice: String, CaseIterable {
         case .notte: return L("Il blu Night di Earendel come sfondo.")
         case .carta: return L("Carta calda e inchiostro, per leggere a lungo.")
         case .ardesia: return L("Grigi neutri, nessun colore in più.")
-        case .catppuccin: return "Latte e Mocha: pastelli morbidi."
+        case .catppuccin: return L("Latte e Mocha: pastelli morbidi.")
         case .solarized: return L("La palette di Ethan Schoonover.")
         case .everforest: return L("Verdi e beige caldi, poco contrasto per gli occhi.")
         case .nord: return L("Blu artici freddi, da Nord.")
-        case .rosepine: return "Dawn e Pine: rosa, viola e pino."
+        case .rosepine: return L("Dawn e Pine: rosa, viola e pino.")
         case .tokyonight: return L("Day e Night: blu elettrici sulla sera.")
         case .one: return L("One Light e One Dark, i temi di Atom.")
         }

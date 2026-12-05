@@ -1,7 +1,8 @@
 # Earendel — operating manual for any AI working on this project
 
 Earendel is a local, offline-first macOS workshop. Its assistant, **Arc**, runs open-weight
-models through its bundled llama.cpp engine on the Mac. Its host (task module, developer job, tools, the
+models through the bundled llama.cpp server on the Mac. The engine exposes an Ollama-compatible API.
+The project website is https://earendel.io. For public descriptions, distinguish memory plans from hardware actually tested. Its host (task module, developer job, tools, the
 build and tests run at finish) is the Rust binary `earendel-host` built from `host/`. Earendel is Rust: since
 2026-10-30 there is no Python rollback host, and since 2026-11-29 its frozen sources and their tests
 are out of the repository (their tests of shipped behaviour were first ported to Rust). The only Python in the app is the
@@ -30,7 +31,7 @@ Bench results decide everything in between.
 3. Read [docs/LEARNINGS.md](docs/LEARNINGS.md) completely and the last three entries of
    [docs/PROGRESS.md](docs/PROGRESS.md). They hold what earlier sessions paid to learn.
 4. Check for concurrent work: `ps -axo pid,etime,command | grep -E "bench/run|developer_evaluation|review_evaluation"`
-   and `curl -s "$(python3 -B scripts/engine_address.py)/api/ps"`. Another session's inference run means: do
+   and `curl -s "http://127.0.0.1:$(cat "$HOME/Library/Application Support/Earendel/engine-port")/api/ps"`. Another session's inference run means: do
    non-inference work, or wait for it in the background — never run two model jobs at once,
    because timings and memory become meaningless.
 5. Run `scripts/check.sh` (Python, Node and the Rust host). If it is red on `main`, making it
@@ -64,8 +65,7 @@ revert before merging. This is what makes the system improve on its own instead 
 
 ## 4. Verification rules (non-negotiable)
 
-- **Read the actual error before forming a hypothesis.** Bundled engine: `~/Library/Application Support/Earendel/engine.log` and
-  `engine/llama-server.log` in the same support folder;
+- **Read the actual error before forming a hypothesis.** Bundled engine: `~/Library/Application Support/Earendel/engine.log`; for the llama.cpp subprocess use `engine/llama-server.log` in the same support folder; for standalone Ollama comparisons use `~/.ollama/logs/server.log`;
   developer jobs: their evidence/plan/invalid files. In October 2026 a whole month was lost
   because an engine crash was retried twelve times without anyone reading its message.
 - **Verify in the real world.** A result counts only when the delivered artifact was used
@@ -172,21 +172,20 @@ release builds; cleaning artifacts your own sessions created.
   they alone keep the local package copy, `install_package`, the host-made venv and leased ports. The app,
   the bench runner and every job test that names no level run at the open level (`DEFAULT_LEVEL`); the
   sandbox crate's own tests and the chat's sandbox keep Strict as their default.
-- The bundled engine serves the Ollama-compatible API on loopback. It tries ports from 11434 upward;
-  `python3 -B scripts/engine_address.py` prints its resolved URL. The task module uses `47321` (`earendel-host`, Rust, the only host);
+- Earendel starts its own llama.cpp server on loopback, trying ports from 11434 upward. `python3 -B scripts/engine_address.py` prints the resolved URL. Read the engine API port from `~/Library/Application Support/Earendel/engine-port`; task module `47321` (`earendel-host`, Rust, the only host);
   Open WebUI `47322` (run by the host from the app bundle, SQLite and Chroma in Application Support;
   no Docker, [docs/chat.md](docs/chat.md)). An install from before 0.3.1 may still have Docker
   containers and volumes with real user data (Postgres, Qdrant, SearXNG): never touch them; only the
   one-time upgrade (`earendel-setup docker-chats`) reads Postgres and turns off `earendel-open-webui`.
 - Models (founder, 2026-11-29: capability first, speed never decides; output/ragionamento-2026-11-29/TABELLA.md),
   all GGUF Q8_0 (MLX builds crash or stall on M1/M2, see LEARNINGS): Light Gemma 4 E4B + MTP at 32K (6.0 GB,
-  routes 65/68 with thinking off), Medium Qwen3.8 27B (dense, 38.0 GB at 256K, 10-12 tokens/s, levels
-  low/medium/xhigh), Heavy Inkling 2 Mini (MoE 26B/5.4B, 38.8 GB at 256K, ≈24 tokens/s, levels none…max,
-  never fully off). Alternatives in the catalog: Qwen3.6 35B-A3B, Gemma 4 26B-A4B (the fast choices),
+  routes 65/68 with thinking off), Medium Inkling 2 Mini (MoE, 38.8 GB at 256K, ≈24 tokens/s, levels none…max,
+  jobs at «medium»), Heavy Qwen4 35B-A3B + MTP (MoE, 41.4 GB at 256K by llama-server's dry run, 57 tokens/s, levels
+  off/low/high/xhigh; both founder 2026-12-05). Alternatives in the catalog: Qwen3.8 27B (dense, 38.0 GB, 10-12 tokens/s), Qwen3.6 35B-A3B, Gemma 4 26B-A4B (the fast choices),
   Gemma 4 12B. Each model's capability rank and measured costs are data in `catalog.rs`; the engine
   (`Catalog::for_budget`) makes the working model the highest-ranked one that fits with ≥ 64K and 5 GB of
-  margin: 16-24 GB Gemma 4 E4B, 32 GB Gemma 4 12B, 48 GB Gemma 4 12B beside Gemma 4 E4B, 64 GB Inkling 2
-  Mini alone (it also routes), 96 GB and more Inkling 2 Mini beside Gemma 4 E4B. No time cap cuts a slow
+  margin: 16-24 GB Gemma 4 E4B, 32 GB Gemma 4 12B, 48 GB Gemma 4 12B beside Gemma 4 E4B, 64 GB Qwen4
+  35B-A3B alone (it also routes; its routing and chat at «off» not yet measured), 96 GB and more Qwen4 35B-A3B beside Gemma 4 E4B (models' reserve 32.5 % of RAM). No time cap cuts a slow
   model's job (founder, 2026-11-29). Caller names stay `qwen3.5:9b`, `qwen3.8:27b` and
   `qwen3.6:35b-coding`. Embedding `qwen3-embedding:4b`; vision `qwen3-vl:8b`.
 - Development Mac: MacBook Pro M2 Max, 64 GB, macOS 27. Signing identity

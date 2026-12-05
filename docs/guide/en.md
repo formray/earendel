@@ -1,6 +1,6 @@
 # Earendel user guide
 
-For the Earendel 0.4.0 candidate. [Italian quick guide](italiano.md) · [0.4.0 qualification](../releases/0.4.0.md)
+For the Earendel 0.4.0 candidate. [Italian quick guide](italiano.md) · [Candidate notes and trial results](../releases/0.4.0.md)
 
 Earendel runs an assistant called Arc on your Mac. Use chat to ask questions, read documents,
 build programs or change files in a project. Arc can show the commands it ran and their output.
@@ -28,7 +28,7 @@ brackets, the English text was not checked on screen.
 
 ## Install
 
-You need an Apple Silicon Mac running macOS 14 or later. The 0.3.1 alpha was tried on macOS 27 on a
+You need an Apple Silicon Mac running macOS 14 or later. This alpha was tried on macOS 27 on a
 64 GB M2 Max. Allow about 48 GB of free disk on that configuration. Memory decides
 which models stay loaded: see [Memory and models](#memory-and-models).
 
@@ -159,10 +159,6 @@ Importing a folder creates a project copy for Arc to work in. With the default O
 commands run with your account’s file permissions and network access. Settings › Security offers
 the fenced Protected and Ask modes.
 
-For a new project, describe where the result will run and how you want to use it. If you need a particular language or interface, name it. To receive a single source file, give its filename and ask for that file as the download.
-
-If you want one downloadable page, specify its name and how it should work. For example, “Make an offline timer. Deliver the finished page as one file named timer.html.” To get a file Arc already wrote, give its existing name and ask for the download in the same chat. If the current delivery has one attachment, “send the existing file” selects it. If the reference is ambiguous, Arc asks for the filename.
-
 **Start a project**
 - Ask for a program in the chat («write a script that…»): Arc makes a new project.
 - Or import a folder: Settings › Projects › Open…, then Import folder…. Earendel copies it and reads
@@ -247,8 +243,8 @@ leaves the Mac.
 **Costs and the budget**
 - Measured: a short answer from Claude Haiku 5.5 about $0.0003; a web search answer $0.0012; a whole
   project job $0.0095.
-- When Arc falls back to a local model, read the notice to see whether it held the cloud request before sending, attempted to send it without confirmation, or received a response from the provider. A provider that returned an error such as HTTP 429 already received the request, even if the answer came from the Mac.
-- A project answer records the model admitted for that job. If the cloud model was unavailable and the local model handled the job, the answer carries the local model’s name. Asking again for an attachment preserves the model recorded on its original message.
+- When the budget is spent, the key is missing or the provider fails before answering, Arc answers
+  on the Mac and says why.
 - A call whose provider reports no usage is estimated at the highest known price.
 
 ## Cloud consent per project

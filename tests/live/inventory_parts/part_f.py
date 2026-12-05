@@ -273,88 +273,215 @@ def f014(ctx):
                    f"project progress «{short(path_line, 80)}», request {rid}, job {outcome}, expected file on disk: {delivered}")
 
 
-LEVELS_NOW = [("Automatico", "pensa quanto serve alla domanda"), ("Rapido", "risponde quasi subito · fino a 128 token"),
-              ("Equilibrato", "pensa un poco · fino a 384 token"), ("Accurato", "pensa di più · fino a 768 token"),
-              ("Profondo", "pensa a fondo · fino a 1536 token, il tetto della chat")]
+# The reasoning menu since 2026-11-29 (loader.js «Ragionamento in the composer»): its rows are the
+# selected model's own levels from the engine's table (GET /earendel/reasoning): Automatico, then the
+# model's named efforts (Off is the menu's switch), each sent as X-Earendel-Thinking «effort:<id>»; a
+# ChatGPT plan model starts with «Gestito dal modello». The old token levels (Rapido…Profondo) are
+# gone: rows that still looked for them missed a menu that showed only Automatico and On for every
+# model (live on 37050e03a, 2026-12-05). The engine keeps the level each answer ran at under its
+# Open WebUI message id (GET /earendel/reasoning/applied), which the rows read back.
+
+HEAVY = "qwen3.6:35b-coding"  # Arc Heavy's caller name (AGENTS.md, Runtime facts)
+
+
+def _engine(path: str) -> dict:
+    import urllib.request
+    from inventory_parts.common_g import engine_address  # scripts/engine_address.py, put on the path there
+    with urllib.request.urlopen(engine_address.url() + path, timeout=5) as r:
+        return json.loads(r.read())
+
+
+def _table() -> dict:
+    """The engine's reasoning table: {model id: {levels: [...], ...}}."""
+    return (_engine("/earendel/reasoning").get("models") or {})
+
+
+def _own_levels(ctx, row: dict) -> list[tuple[str, str, str]]:
+    """(id, name, hint) of a model's named levels as the menu says them, Off left to the switch."""
+    en = ctx.d.language == "en"
+    return [(l["id"], l["en"] if en else l["it"], l.get("hint_en" if en else "hint_it") or "")
+            for l in row.get("levels") or [] if l.get("id") and l["id"] != "spento"]
+
+
+def _selector_words(ctx) -> tuple[str, str, str]:
+    """Open WebUI 0.11.4's selector labels (ModelSelector/Selector.svelte, ModelItem.svelte):
+    the button «Selected model: NAME», each row «Select NAME model»; Italian as sc.selector_items."""
+    if ctx.d.language == "en":
+        return "Selected model:", "Select ", " model"
+    return "Modello scelto:", "Scegli il modello ", ""
+
+
+def _choice(ctx) -> str:
+    button, _, _ = _selector_words(ctx)
+    rows = ctx.d.find("AXPopUpButton", "^" + button, window=WORK, web=True, limit=1)
+    return rows[0]["desc"].split(":", 1)[1].strip() if rows else ""
+
+
+def _pick(ctx, starts: str) -> str:
+    """Chooses the first model whose name starts with `starts`; its name once it is the choice."""
+    button, row, tail = _selector_words(ctx)
+    if _choice(ctx).startswith(starts):
+        return _choice(ctx)
+    ctx.d.press("AXPopUpButton", "^" + button, window=WORK, web=True)
+    rows = ctx.d.wait(lambda: ctx.d.find("*", "^" + row + starts, window=WORK, web=True), 6) or []
+    if not rows:
+        cm.close_menu(ctx)
+        return ""
+    label = rows[0].get("desc") or rows[0].get("title") or ""
+    name = label[len(row):]
+    name = name[:-len(tail)] if tail and name.endswith(tail) else name
+    ctx.d.press("*", "=" + label, window=WORK, web=True)
+    return name if ctx.d.wait(lambda: _choice(ctx).startswith(starts), 6) else ""
+
+
+def _prepare(ctx) -> None:
+    from inventory_parts import common as ci
+    ci.prepare(ctx)
+
+
+def _rows_shown(ctx, levels) -> list[str]:
+    """The names of `levels` the open menu shows as rows with their hint (a row is a menu item whose
+    name holds the hint span: F-015 of final28r read no static text for them)."""
+    def names(name):
+        return " ".join((r.get("desc") or "") + " " + (r.get("title") or "") for r in ctx.d.find("*", "^" + name, window=WORK, web=True, limit=6)
+                        if r.get("role") != "AXPopUpButton" and not (r.get("desc") or r.get("title") or "").startswith(ctx.L("Ragionamento") + ":"))
+    texts = " ".join(cm.web_texts(ctx))
+    # WebKit names a menu item by its whole text («name hint ✓») in its title, its description empty.
+    items = [r.get("title") or "" for r in ctx.d.find("AXMenuItem", "*", window=WORK, web=True)]
+    return [n for n, h in levels if (n in texts and h in texts) or h in names(n) or any(t.startswith(n) and h in t for t in items)]
+
+
+def _heavy_session(ctx) -> tuple[str, dict]:
+    """A new session on Arc Heavy: (its name in the selector, its line of the engine's table)."""
+    _prepare(ctx)
+    ctx.new_session()
+    if ctx.d.dry:
+        return "Arc Heavy", {"levels": [{"id": "low", "en": "Low", "it": "Basso"}]}
+    return _pick(ctx, "Arc Heavy"), _table().get(HEAVY) or {}
+
+
+def _applied(ctx, question: str) -> dict:
+    """The engine's record of the answer to `question` (its Open WebUI message id), {} if none."""
+    if ctx.d.dry:
+        return {}
+    # The page saves the chat a moment after the answer ends (F-019 read webui.db too early once).
+    deadline = time.monotonic() + 20
+    while True:
+        nodes = cm.messages_of(cm.webui_chat(question))
+        users = {m.get("id") for m in nodes if m.get("role") == "user" and question in str(m.get("content"))}
+        answers = [m["id"] for m in nodes if m.get("role") == "assistant" and m.get("parentId") in users and m.get("id")]
+        found = (_engine("/earendel/reasoning/applied?turn=" + ",".join(answers)).get("turns") or {}).get(answers[-1]) if answers else None
+        if found or time.monotonic() > deadline:
+            return found or {"chat_saved": bool(nodes), "answer_ids": answers}
+        time.sleep(1)
 
 
 def f015(ctx):
-    """The reasoning menu since final26 (21112e17, G-111/G-112; Automatico since 288cff9c): sections
-    OPZIONI and QUANTO RAGIONA (no SFORZO), the five levels with their hints, Esc closes it."""
-    ctx.new_session()
+    """Arc Heavy's menu: sections OPZIONI and QUANTO RAGIONA, Automatico and the model's own named
+    levels from the engine's table with their hints, not the menu's fallback On; Esc closes it."""
+    name, row = _heavy_session(ctx)
+    levels = [(ctx.L("Automatico"), ctx.L("pensa quanto serve alla domanda"))] + [(n, h) for _, n, h in _own_levels(ctx, row)]
     opened = cm.thinking_open(ctx)
     has = cm.thinking_menu_texts(ctx)
-    old = bool(ctx.d.find("AXStaticText", "v=" + ctx.L("SFORZO"), window=WORK, web=True, limit=1))
-    texts = " ".join(cm.web_texts(ctx))
-    # A level is a menu item (a button whose name holds the hint span): final28r read no static
-    # text for any of them while F-017…F-020 chose each by its row, so the rows are read too.
-    def row_names(name):
-        return " ".join((r.get("desc") or "") + " " + (r.get("title") or "") for r in ctx.d.find("*", "^" + ctx.L(name), window=WORK, web=True, limit=6)
-                        if r.get("role") != "AXPopUpButton" and not (r.get("desc") or r.get("title") or "").startswith(ctx.L("Ragionamento") + ":"))
-    levels = [n for n, h in LEVELS_NOW if (ctx.L(n) in texts and ctx.L(h) in texts) or ctx.L(h) in row_names(n)]
+    shown = _rows_shown(ctx, levels)
+    fallback = _rows_shown(ctx, [(ctx.L("Acceso"), ctx.L("ragiona sempre, quanto gli serve"))])
     ctx.d.key(KEY_ESCAPE)
     closed = ctx.d.wait(lambda: not cm.thinking_menu_texts(ctx), 3)
-    ok = opened and has == [ctx.L("OPZIONI"), "QUANTO RAGIONA"] and not old and len(levels) == len(LEVELS_NOW) and closed
-    return verdict(ctx, ok, f"sections {has}, SFORZO {'present' if old else 'absent'}; levels with their hints {levels}; Esc closed it {bool(closed)}")
+    ok = name and len(levels) > 1 and opened and has == [ctx.L("OPZIONI"), ctx.L("QUANTO RAGIONA")] and \
+        len(shown) == len(levels) and not fallback and closed
+    return verdict(ctx, ok, f"model «{name}»; sections {has}; table levels {[n for n, _ in levels]}, shown with their hints {shown}; "
+                            f"fallback row On {'shown' if fallback else 'absent'}; Esc closed it {bool(closed)}")
 
 
 def f016(ctx):
-    ctx.new_session()
+    """The switch turns reasoning off on Arc Heavy: the button says Spento, the answer comes, and the
+    engine ran the turn at «spento»; switched back on."""
+    name, _ = _heavy_session(ctx)
     cm.thinking_switch(ctx)
     label = cm.thinking_trigger(ctx)
-    off = ctx.L("Spento") in label or ctx.L("Ragionamento spento") in label
-    turn = ctx.send("Quanto fa 17 per 23? Solo il numero.", 180)
-    no_think = not cm.page_find(ctx, ctx.L("Pensiero per"), "Thought for")
+    off = label == ctx.L("Richiede il livello di ragionamento più basso del modello")
+    turn = ctx.send("Quanto fa 17 per 23? Solo il numero.", 300)
+    ran = _applied(ctx, turn.question)
     if off:
         cm.thinking_switch(ctx)
-    back = ctx.L("Spento") not in cm.thinking_trigger(ctx)
+    back = ctx.L("Ragionamento") + ":" in cm.thinking_trigger(ctx)
     done(ctx, turn, "ragionamento-spento")
-    return verdict(ctx, off and "391" in turn.answer and back,
-                   f"button «{label}»; answer «{short(turn.answer, 60)}» (391 expected); no reasoning block {no_think}; switched back on {back}")
-
-
-def _level(ctx, name: str, hint: str, question: str | None = None):
-    """A level of QUANTO RAGIONA (G-112): chosen, the button names it with its hint, the menu
-    closes; the choice is saved and a new session starts from it (loader.js choose(): the chat's
-    key and earendel-thinking-next); a question gets its answer. Put back to Automatico."""
-    ctx.new_session()
-    chosen = cm.thinking_level(ctx, name)
-    label = cm.thinking_trigger(ctx)
-    closed = not cm.thinking_menu_texts(ctx)
-    want = f"{ctx.L('Ragionamento')}: {ctx.L(name)} ({ctx.L(hint)})"
-    turn = ctx.send(question, 180) if question else None
-    if turn:
-        done(ctx, turn, "livello")
-    ctx.new_session()
-    carried = cm.thinking_trigger(ctx)
-    restored = cm.thinking_level(ctx, "Automatico")
-    ok = chosen and label == want and closed and carried == want and (turn is None or turn.outcome == "succeeded")
-    return verdict(ctx, ok, f"chose «{name}»: button «{label}» (expected «{want}»); menu closed {closed}; a new session starts from it "
-                            f"«{carried}»" + (f"; answer {turn.summary()}" if turn else "") + f"; put back to Automatico {restored}")
+    return verdict(ctx, name and off and "391" in turn.answer and ran.get("level") == "spento" and back,
+                   f"model «{name}»; button «{label}»; answer «{short(turn.answer, 60)}» (391 expected); engine ran it at "
+                   f"«{ran.get('level')}» (spento expected); switched back on {back}")
 
 
 def f017(ctx):
-    return _level(ctx, "Rapido", "risponde quasi subito · fino a 128 token", "Perché il cielo è blu? Una frase.")
+    """Choosing each of Arc Heavy's own levels makes the button name it with its hint."""
+    name, row = _heavy_session(ctx)
+    seen = []
+    for _, level, hint in _own_levels(ctx, row):
+        cm.thinking_level(ctx, level)
+        label = cm.thinking_trigger(ctx)
+        seen.append((level, label == f"{ctx.L('Ragionamento')}: {level} ({hint})", label))
+    restored = cm.thinking_level(ctx, ctx.L("Automatico"))
+    ok = name and seen and all(good for _, good, _ in seen) and restored
+    return verdict(ctx, ok, f"model «{name}»; " + "; ".join(f"{l}: «{lab}»" for l, _, lab in seen) + f"; put back to Automatico {restored}")
 
 
 def f018(ctx):
-    return _level(ctx, "Equilibrato", "pensa un poco · fino a 384 token")
+    """A chosen level is saved: a new session on the same model starts from it."""
+    name, row = _heavy_session(ctx)
+    own = _own_levels(ctx, row)
+    if not own and not ctx.d.dry:
+        return "FAIL", f"the engine's table has no named level for {HEAVY}: {row}"
+    _, level, hint = own[0] if own else ("low", "Low", "")
+    chosen = cm.thinking_level(ctx, level)
+    ctx.new_session()
+    carried = cm.thinking_trigger(ctx)
+    want = f"{ctx.L('Ragionamento')}: {level} ({hint})"
+    restored = cm.thinking_level(ctx, ctx.L("Automatico"))
+    return verdict(ctx, name and chosen and carried == want and restored,
+                   f"model «{name}»; chose «{level}» {chosen}; a new session shows «{carried}» (expected «{want}»); put back to Automatico {restored}")
 
 
 def f019(ctx):
-    return _level(ctx, "Accurato", "pensa di più · fino a 768 token")
+    """The chosen level reaches the model: a one-sentence question sent at Arc Heavy's second named
+    level is run by the engine at that level (the page sends «effort:<id>», the engine records the
+    id). Not the lowest: Automatico gives a brief question little or no reasoning, so a pass at the
+    lowest could be Automatico's choice and not the person's."""
+    name, row = _heavy_session(ctx)
+    own = _own_levels(ctx, row)
+    if not own and not ctx.d.dry:
+        return "FAIL", f"the engine's table has no named level for {HEAVY}: {row}"
+    wanted, level, _ = own[1] if len(own) > 1 else own[0] if own else ("low", "Low", "")
+    chosen = cm.thinking_level(ctx, level)
+    # ASCII only: webui.db keeps the chat as JSON with «è» escaped, and the chat is found by its text.
+    turn = ctx.send("Why is the sky blue? One sentence.", 300)
+    ran = _applied(ctx, turn.question)
+    done(ctx, turn, "livello")
+    ctx.new_session()
+    restored = cm.thinking_level(ctx, ctx.L("Automatico"))
+    return verdict(ctx, name and chosen and turn.outcome == "succeeded" and ran.get("level") == wanted,
+                   f"model «{name}»; chose «{level}» {chosen}; answer {turn.summary()}; engine record {ran} "
+                   f"(level «{wanted}» expected); put back to Automatico {restored}")
 
 
 def f020(ctx):
-    """Automatico is the default level since 288cff9c (the host picks the level from the message,
-    chat_agent::adaptive_thinking_level): after Automatico is chosen, a new session shows it; Profondo
-    (the old default «Alto») is a level of its own. Only the button's text is read here."""
+    """A ChatGPT plan model: the menu starts with «Gestito dal modello» and lists the plan's own
+    levels; nothing is sent (no paid request). Arc Heavy is chosen again at the end."""
+    _prepare(ctx)
     ctx.new_session()
-    cm.thinking_level(ctx, "Automatico")
-    ctx.new_session()
-    label = cm.thinking_trigger(ctx)
-    want = f"{ctx.L('Ragionamento')}: {ctx.L('Automatico')} ({ctx.L('pensa quanto serve alla domanda')})"
-    return verdict(ctx, label == want, f"a new session shows «{label}» (expected «{want}»)")
+    plan = [] if ctx.d.dry else [m for m in _table() if m.startswith("cloud/chatgpt/")]
+    if not plan and not ctx.d.dry:
+        return "NOT_RUN", "no ChatGPT plan model in the engine's table: the plan is not connected on this Mac (requires the operator)"
+    name = "GPT" if ctx.d.dry else _pick(ctx, "GPT-")
+    if not name:
+        return "FAIL", "no «GPT-…» model in the selector although the engine lists " + ", ".join(plan[:4])
+    opened = cm.thinking_open(ctx)
+    # The menu follows the selector once a second (loader.js ensure): its rows may still be the last model's.
+    managed = ctx.d.wait(lambda: _rows_shown(ctx, [(ctx.L("Gestito dal modello"), ctx.L("usa il livello predefinito del provider"))]), 5) or []
+    fallback = _rows_shown(ctx, [(ctx.L("Acceso"), ctx.L("ragiona sempre, quanto gli serve"))])
+    ctx.d.key(KEY_ESCAPE)
+    back = _pick(ctx, "Arc Heavy") if not ctx.d.dry else "Arc Heavy"
+    return verdict(ctx, opened and managed and not fallback and back,
+                   f"model «{name}»; «{ctx.L('Gestito dal modello')}» row {'shown' if managed else 'absent'}; fallback row On "
+                   f"{'shown' if fallback else 'absent'}; Arc Heavy chosen again «{back}»")
 
 
 def f021(ctx):
@@ -1141,12 +1268,12 @@ CHECKS = [
     Row("F-012", "«+» › Riferimenti chat", f012),
     Row("F-013", "Trascina file sul composer", f013),
     Row("F-014", "Richiesta di modifica: avanzamento e file sul disco", f014),
-    Row("F-015", "Selettore del ragionamento", f015),
-    Row("F-016", "Ragionamento (interruttore)", f016),
-    Row("F-017", "Sforzo › Minimo", f017),
-    Row("F-018", "Sforzo › Basso", f018),
-    Row("F-019", "Sforzo › Medio", f019),
-    Row("F-020", "Sforzo › Alto (predefinito)", f020),
+    Row("F-015", "Ragionamento: i livelli del modello (Arc Heavy)", f015),
+    Row("F-016", "Ragionamento (interruttore Spento)", f016),
+    Row("F-017", "Ragionamento: scelta di un livello", f017),
+    Row("F-018", "Ragionamento: livello ricordato nella sessione nuova", f018),
+    Row("F-019", "Ragionamento: livello inviato al modello (effort)", f019),
+    Row("F-020", "Ragionamento: modello del piano ChatGPT (Gestito dal modello)", f020),
     Row("F-021", "Selettore del modello: Arc Light, Medium, Heavy", f021),
     Row("F-022", "Arc Heavy non installato", f022),
     Row("F-023", "Modello cloud (chip della barra di stato)", f023),

@@ -107,7 +107,14 @@ pub const QWEN38_LEVELS: [Level; 3] = [
     level("xhigh", "Extra high", "Altissimo", "its default, the longest", "il suo predefinito, il più lungo"),
 ];
 
-pub const FAMILIES: [Family; 6] = [
+/// Qwen4-35B-A3B's efforts, the only ones its template accepts besides off (ggml-org Q8_0 06c1bf24).
+pub const QWEN4_LEVELS: [Level; 3] = [
+    level("low", "Low", "Basso", "reasons briefly", "ragiona poco"),
+    level("high", "High", "Alto", "its default", "il suo predefinito"),
+    level("xhigh", "Extra high", "Altissimo", "reasons longest", "ragiona più a lungo"),
+];
+
+pub const FAMILIES: [Family; 7] = [
     Family { id: "qwen3.5", title: "Qwen3.5", architectures: &["qwen35"], names: &["qwen3.5"],
         control: Control::Switch { default_on: true }, server_default_on: true, chat_default: AUTO, job_default: AUTO,
         source: "tokenizer.chat_template of Qwen3.5-4B-Q8_0.gguf (ggml-org 8d43d974), read 2026-11-29; misura-ragionamento step 1" },
@@ -127,18 +134,31 @@ pub const FAMILIES: [Family; 6] = [
     // 200-260 tokens on a short question (Q8_0, ragionamento-2026-11-29 measures.jsonl), 89-706 in IQ4_NL
     // (docs/research/inkling-2-mini.md); routing as the only model lost 7 of 68 at a 320-token bound.
     Family { id: "inkling2", title: "Inkling 2", architectures: &["inkling2", "inkling2_loop"], names: &["inkling"],
-        control: Control::Effort { off: "none", off_floor: 768, values: &INKLING_LEVELS }, server_default_on: true, chat_default: AUTO, job_default: AUTO,
+        control: Control::Effort { off: "none", off_floor: 768, values: &INKLING_LEVELS }, server_default_on: true, chat_default: "medium", job_default: "medium",
         source: "not verified here: docs/research/inkling-2-mini.md (model card); off = \"none\" measured 2026-11-24" },
     // Drops «Reasoning effort is set to xhigh» when `enable_thinking` is false (LEARNINGS 2026-11-24);
     // a public listing names low, medium and xhigh, not verified here: on/off only.
     // unsloth's Q8_0 declares Qwen3.5's architecture (`qwen35`): told apart by its name. Its template reads
     // `enable_thinking` (false = off) and `reasoning_effort` low, medium or xhigh (default xhigh).
     Family { id: "qwen3.8", title: "Qwen3.8", architectures: &["qwen38", "qwen35"], names: &["qwen3.8"],
-        control: Control::SwitchEffort { values: &QWEN38_LEVELS }, server_default_on: true, chat_default: AUTO, job_default: AUTO,
+        control: Control::SwitchEffort { values: &QWEN38_LEVELS }, server_default_on: true, chat_default: "medium", job_default: "medium",
         source: "tokenizer.chat_template of Qwen3.8-27B-Q8_0.gguf (unsloth 4af51b35), read 2026-11-29; levels measured that day" },
     Family { id: "qwen3-vl", title: "Qwen3-VL", architectures: &["qwen3vl"], names: &["qwen3-vl"],
         control: Control::Fixed, server_default_on: true, chat_default: AUTO, job_default: AUTO,
         source: "tokenizer.chat_template of qwen3-vl 8b (blob 9c3e4853): no switch, read 2026-11-29" },
+    // Qwen4-35B-A3B (`qwen4exp`): `reasoning_effort` off, low, high (default) or xhigh, any other raises;
+    // `enable_thinking` true with effort off raises too, and llama-server b12977 passes true when the caller
+    // says nothing: so off is `enable_thinking` false (the template then sets effort off), a level is true plus
+    // its effort (setup stopped on candidate 3b85678da, 2026-12-05).
+    // It has no «medium», so a job keeps its own default, high («medium where the model has it, otherwise its
+    // own default», founder 2026-12-05). In the catalog since 2026-12-05 (docs/models/qwen4-m2/).
+    // The template writes «Reasoning effort is set to …» as the prompt's first line, so Automatico (off
+    // for a lookup, on for a question) made a follow-up read the whole chat again: 75 s to the first word
+    // on a 35K-token document instead of 4.6 s with a held level (candidate 7b26d9fb8, 2026-12-05). The
+    // chat holds its own default, «high», unless the person chooses.
+    Family { id: "qwen4", title: "Qwen4", architectures: &["qwen4exp", "qwen4_moe"], names: &["qwen4"],
+        control: Control::SwitchEffort { values: &QWEN4_LEVELS }, server_default_on: true, chat_default: "high", job_default: AUTO,
+        source: "tokenizer.chat_template of Qwen4-35B-A3B-Q8_0 (ggml-org 06c1bf24), read 2026-12-04" },
 ];
 
 /// The family of a GGUF from its metadata: a line of [`FAMILIES`] by architecture, then by name;
@@ -445,9 +465,10 @@ mod tests {
         assert_eq!(ids(Control::Effort { off: "none", off_floor: 0, values: &[] }), [OFF, ON], "efforts not verified: on/off");
         assert_eq!(ids(Control::Effort { off: "none", off_floor: 0, values: &VALUES }), [OFF, "low", "high"]);
         assert_eq!(ids(Control::Fixed), [ON]);
-        // Named efforts only where they were measured on this Mac (2026-11-29): Inkling 2 and Qwen3.8.
+        // Named efforts only where they were measured on this Mac (2026-11-29): Inkling 2 and Qwen3.8; on the
+        // Qwen4 trial branch also Qwen4, whose «low» the trial measures (docs/models/qwen4-35b-a3b-trial.md).
         for f in FAMILIES {
-            assert_eq!(has_named_levels(f.control), ["inkling2", "qwen3.8"].contains(&f.id), "{}", f.id);
+            assert_eq!(has_named_levels(f.control), ["inkling2", "qwen3.8", "qwen4"].contains(&f.id), "{}", f.id);
         }
         assert_eq!(FAMILIES.iter().find(|f| f.id == "gemma4").map(|f| (f.control, f.server_default_on)),
                    Some((Control::Switch { default_on: false }, true)), "template off, server on");
@@ -469,6 +490,28 @@ mod tests {
         // An unknown template keeps both, as before.
         let off = apply(Control::Unknown, &json!(false), None);
         assert_eq!(Value::Object(off.vars), json!({"enable_thinking": false, "reasoning_effort": "none"}));
+    }
+
+    /// Qwen4-35B-A3B (ggml-org 06c1bf24, read 2026-12-04): `qwen4exp`. Its template raises on any effort but
+    /// xhigh, high, low and off, and on `enable_thinking` true with effort off. Read from the template alone,
+    /// off was the effort `off` alone; but llama-server b12977 passes `enable_thinking` true when the caller
+    /// does not, so that raised in the app (2026-12-05). Off is the switch; a level is the switch plus its effort.
+    #[test]
+    fn qwen4_is_turned_off_with_the_switch_its_server_accepts() {
+        let template = "{%- set enable_thinking = enable_thinking | default(none) -%}{%- set reasoning_effort = reasoning_effort | default(none) -%}";
+        let f = family_of(Some(&meta("qwen4exp", "Qwen4-35B-A3B", template)));
+        assert_eq!(f.id, "qwen4");
+        assert_eq!(Value::Object(apply(f.control, &json!(false), None).vars), json!({"enable_thinking": false}));
+        assert_eq!(Value::Object(apply(f.control, &json!("spento"), None).vars), json!({"enable_thinking": false}));
+        assert_eq!(Value::Object(apply(f.control, &json!(true), None).vars), json!({"enable_thinking": true}), "on: the template's own default effort");
+        assert!(apply(f.control, &Value::Null, None).vars.is_empty());
+        // Its efforts are the template's own; «medium» is not one of them, so a job keeps the model's own
+        // default (high): «medium where the model has it, otherwise its own default» (founder, 2026-12-05).
+        assert!(has_named_levels(f.control));
+        for effort in ["low", "high", "xhigh"] {
+            assert_eq!(Value::Object(apply(f.control, &json!(effort), None).vars), json!({"enable_thinking": true, "reasoning_effort": effort}));
+        }
+        assert_eq!(f.job_default, AUTO);
     }
 
     #[test]
@@ -556,14 +599,46 @@ mod tests {
     /// Measured 2026-11-29 (output/ragionamento-2026-11-29/RAPPORTO.md): Gemma 4 jobs off 8/16 in 49 s,
     /// on 4/8 in 345 s, so its jobs stay off now that it is known to think; Qwen3.6 jobs think as before
     /// (Automatico: the job thinks when the model can); the chat was not measured and stays Automatico.
+    /// Founder decision 2026-12-05: a model with levels works at «medium» unless the person chooses
+    /// (Inkling 2 Mini at «low» passed 5 of 5 quick-bench jobs in 32.8 min against 118.7 at its
+    /// default, S3 docs/0.5.0/s3-ab); a model without levels keeps its own default. Since 2026-12-05 the
+    /// chat holds the same level on models whose template writes it first (a change re-reads the chat).
     #[test]
     fn the_defaults_are_the_measured_ones() {
         let default = |id: &str| FAMILIES.iter().find(|f| f.id == id).map(|f| (f.chat_default, f.job_default));
         assert_eq!(default("gemma4"), Some((AUTO, OFF)), "fixing Gemma's detection must not turn its jobs on");
         assert_eq!(default("qwen3.6"), Some((AUTO, AUTO)));
-        for f in FAMILIES.iter().filter(|f| f.id != "gemma4") {
+        // Their templates also render the level before the messages (as Qwen4's): the chat holds one.
+        assert_eq!(default("inkling2"), Some(("medium", "medium")));
+        assert_eq!(default("qwen3.8"), Some(("medium", "medium")));
+        assert_eq!(default("qwen4"), Some(("high", AUTO)), "a level change rewrites Qwen4's first prompt line");
+        for f in FAMILIES.iter().filter(|f| !["gemma4", "inkling2", "qwen3.8", "qwen4"].contains(&f.id)) {
             assert_eq!((f.chat_default, f.job_default), (AUTO, AUTO), "{}", f.id);
         }
+        // Every job default with levels is one of the model's own levels.
+        for f in FAMILIES.iter() {
+            if let Control::Effort { values, .. } | Control::SwitchEffort { values } = f.control {
+                assert!(f.job_default == AUTO || values.iter().any(|l| l.id == f.job_default), "{}", f.id);
+            }
+        }
         assert_eq!(describe(&FAMILIES[2])["job_default"], OFF);
+    }
+
+    /// Qwen4-35B-A3B under llama-server b12977: the server passes `enable_thinking` true when the caller
+    /// says nothing, and the template raises on true with effort «off» (setup stopped at «Arc Light did not
+    /// load», candidate 3b85678da, 2026-12-05). Off is `enable_thinking` false, which the template renders
+    /// as «Reasoning effort is set to off» with an empty think block; a level is true plus its effort.
+    #[test]
+    fn qwen4_turns_off_with_the_switch_and_never_sends_effort_off_alone() {
+        let qwen4 = family_of(Some(&meta("qwen4exp", "Qwen4-35B-A3B", "{{ reasoning_effort }}{{ enable_thinking }}")));
+        assert_eq!(qwen4.id, "qwen4");
+        let off = apply(qwen4.control, &json!(false), None);
+        assert_eq!((Value::Object(off.vars), off.level.as_str()), (json!({"enable_thinking": false}), OFF));
+        let low = apply(qwen4.control, &json!("low"), None);
+        assert_eq!(Value::Object(low.vars), json!({"enable_thinking": true, "reasoning_effort": "low"}));
+        let on = apply(qwen4.control, &json!(true), None);
+        assert_eq!(Value::Object(on.vars), json!({"enable_thinking": true}));
+        let ids: Vec<&str> = levels(qwen4.control).iter().map(|l| l.id).collect();
+        assert_eq!(ids, [OFF, "low", "high", "xhigh"]);
     }
 }

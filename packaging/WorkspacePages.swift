@@ -1,11 +1,12 @@
 import Cocoa
 
-/// The pages that take the chat's place (Artefatti, Capacità, Routine, Memoria, Terminale, Connettori), one at a time. The sidebar's
+/// The pages that take the chat's place (Artefatti, Capacità, Routine, Memoria, Attività di Arc, Connettori), one at a time. The sidebar's
 /// rows go through [`connect`]; going back to a conversation goes through `reveal(nil)`.
 ///
 /// Live on final6 (2026-10-30): each page showed itself and none hid the others. Capacità is placed
 /// just above the chat, so after Artefatti it opened under that page, which stayed on screen while
-/// the Capacità row lit up. Agenti is a panel of its own and leaves the pages as they are.
+/// the Capacità row lit up. Live on b17 (2026-12-04) Attività di Arc was not registered, so Memoria,
+/// Connettori and Capacità opened under it.
 final class WorkspacePages {
     enum Page: CaseIterable {
         case artifacts, capabilities, routines, memory, terminal, connectors
@@ -28,7 +29,8 @@ final class WorkspacePages {
     }
 
     /// The sidebar's rows: each page row hides the others, then `show` puts its page up.
-    func connect(_ sidebar: SessionsSidebarView, show: [Page: () -> Void], agents: @escaping () -> Void) {
+    /// Agenti opens Attività di Arc, the same page as its own row.
+    func connect(_ sidebar: SessionsSidebarView, show: [Page: () -> Void]) {
         let open = { [weak self] (page: Page) in
             self?.reveal(page)
             show[page]?()
@@ -39,7 +41,7 @@ final class WorkspacePages {
         sidebar.onMemory = { open(.memory) }
         sidebar.onTerminal = { open(.terminal) }
         sidebar.onConnectors = { open(.connectors) }
-        sidebar.onAgents = agents
+        sidebar.onAgents = { open(.terminal) }
     }
 }
 

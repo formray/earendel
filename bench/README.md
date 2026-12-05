@@ -142,6 +142,62 @@ To run a new measurement, prepare the local engine and requested model first. Th
 
 The [benchmark harness](run.py) controls task selection, locking, verifier execution and classification. The Rust entry point skips chat tasks. A verifier may run on surviving sources after a failed job for diagnosis. The result still records the job failure. Evidence goes into the primary checkout's ignored output directory. New Rust rows go to [rust-results.jsonl](../docs/rust-migration/bench/rust-results.jsonl). The [reporter](report.py) reads [results.jsonl](results.jsonl) by default.
 
+## Quick bench: where a job's time goes (0.5.0)
+
+One command runs the quick set ([quick/tasks.json](quick/tasks.json): 12 L3 tasks, Python, Node and
+Rust, difficulty 1–4; the bench has no shell-script task) on one model and records, for every job,
+where its time went:
+
+```sh
+python3 -B bench/quick/run.py --model qwen3.6:35b-coding --label inkling-q8 --expect-quant Q8_0
+python3 -B bench/quick/compare.py inkling-q8 inkling-iq4
+```
+
+The job runs exactly as an Arc Bench run (the Rust runner, the hidden verifiers, the same refusals)
+at the open level and, like the app, with helpers on (`--no-delegate` turns them off). Every model
+request goes through a measuring relay ([quick/proxy.py](quick/proxy.py)) that forwards bytes
+unchanged and keeps the engine's own counts; the job's action journal (opened in bench runs since
+2026-12-03, as the app always did) gives the tool calls and file writes. Each result line gets a
+`quick` object; `model` names the model the engine served and its quantisation («Inkling 2 Mini
+Q8_0»), `engine_tag` the name the job called it by. Evidence adds `calls.jsonl` and `breakdown.json`;
+the run's table is `output/bench-quick/<run>/summary.md`.
+
+`quick.breakdown` ([quick/breakdown.py](quick/breakdown.py), definitions in its docstring):
+
+| Field | Meaning |
+|---|---|
+| `wall_s` | job start to end (journal `job_start` → `end`) |
+| `phases.before_first_actor_s` | routing is not exercised (bench requests enter the job directly), so this is the brief and its check: everything before Arc's first tool turn |
+| `phases.actor_loop_s`, `after_last_actor_s` | Arc's turns; then acceptance, review and delivery |
+| `first_write_s` | job start to the first `write_file` / `apply_edit` / `notebook_edit` |
+| `model.by_role.<role>` | per role (`brief`, `actor`, `helper`, `side`, `after_finish`, `other`): calls, wall, prompt tokens evaluated and cached, prefill seconds and tok/s, output tokens, decode seconds and tok/s, thinking vs answer bytes, thinking tokens (estimate: output × thinking share), call overhead (open time beyond prefill + decode) |
+| `cache` | hit rate = cached / (cached + evaluated) over calls that reported both; `actor_misses`: actor turns that re-read more than half of the prompt the previous turn left in the slot, and the prefill seconds they cost |
+| `tools` | per tool: calls, seconds (intent → result), failures; their union in `wall_s` |
+| `refusals` | tool answers `{"ok": false, "reason": …}` without an exit code (the host refused the call), by reason; `wasted_turns`: turns where every call was refused |
+| `unaccounted_s` | wall time outside every model call and tool call (host work between them) |
+
+A run is **invalid**, not failed, when the engine finished more requests than the job sent (another
+app or session used the model; counted in `engine/llama-server.log` across rotations), when another
+runner was active, when the served model's digest changed, or when `--expect-quant` does not match:
+its line has `outcome: "invalid"` (bench/report.py ignores it) with the reasons, and is rerun.
+`quick.sampled` keeps the load average and swap growth during the job.
+
+**A/B of a host change made in another worktree.** Build that worktree's runner
+(`cargo build --release -p earendel-job --bin earendel-job-runner` in its `host/`), then run the quick
+bench from this checkout with that runner and that worktree's results file, and compare against the
+baseline label:
+
+```sh
+EARENDEL_JOB_RUNNER=<worktree>/host/target/release/earendel-job-runner \
+  python3 -B bench/quick/run.py --model qwen3.6:35b-coding --label <change>-q8 --expect-quant Q8_0 \
+  --results <worktree>/bench/results.jsonl
+python3 -B bench/quick/compare.py inkling-q8 <change>-q8 --results bench/results.jsonl <worktree>/bench/results.jsonl
+```
+
+The line's `git` is this checkout's; `quick.settings.runner` (path and SHA-256) names the runner that
+ran. Only the Rust host changes this way: tasks, verifiers and the relay are this checkout's. One model
+job at a time on a Mac: check the engine's queue before starting.
+
 ## Versions
 
 | Version | Tasks | Status |

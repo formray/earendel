@@ -1,0 +1,12 @@
+{
+ "allow_pull": false,
+ "memory_mode": "one",
+ "roles": {
+  "heavy": {
+   "gguf": "/Volumes/M2 990 PRO/Earendel-models/ggml-org--Qwen4-35B-A3B-GGUF@06c1bf24/Qwen4-35B-A3B-Q8_0-00001-of-00003.gguf",
+   "mmproj": "/Volumes/M2 990 PRO/Earendel-models/ggml-org--Qwen4-35B-A3B-GGUF@06c1bf24/mmproj-Qwen4-35B-A3B-Q8_0.gguf",
+   "draft": "/Volumes/M2 990 PRO/Earendel-models/ggml-org--Qwen4-35B-A3B-GGUF@06c1bf24/mtp-Qwen4-35B-A3B-Q8_0.gguf"
+  }
+ },
+ "memory_reserve_gb": 8
+}

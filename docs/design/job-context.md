@@ -6,19 +6,26 @@ Code: `host/crates/job/src/tool_loop.rs` (`view`, `render_state`, `run_turns`),
 
 ## What the loop does today
 
+Updated 2026-12-04 (0.5.0 session 4): one compaction replaced sticky elision, the drop and the hard pass.
+Code: `host/crates/job/src/tool_loop/conversation.rs` (`view`), `tool_loop/render.rs` (`compact_state`).
+
 - **Transcript.** `opening` (system + request) plus one *exchange* per turn: the assistant message with
-  its tool calls and one tool message per call. Every message is stored twice: full and elided (the
-  elided tool message keeps `ok`, `reason`, `path`, `stage`, `profile`, `exit_code`, `sha256` and says
-  `[earlier result shortened]`; the elided call keeps short arguments and the whole `update_plan`).
+  its tool calls and one tool message per call, stored once, never shortened afterwards.
 - **View budget in bytes.** `TOOL_CONTEXT_BYTES` 144 KiB per 65,536 tokens of context. Every model now
   runs at 262,144 tokens (`MODEL_NUM_CTX`, 2026-10-29), so the view may grow to **576 KiB**.
-- **Soft pass (sticky elision).** Over budget, the oldest exchanges are elided in one batch until the
-  view is at 60 % of the budget (`ELIDE_TARGET`), never the 6 newest (`KEEP_RECENT_EXCHANGES`). An
-  elided exchange stays elided, so the prefix changes once per batch and the engine's prompt cache
-  stays valid between batches.
-- **Drop.** Still over budget: the oldest exchanges are dropped (not the 6 newest), with one note
-  "N earlier steps were omitted" that carries the current plan when its exchange is gone.
-- **Failure.** Still over budget: the job ends with `project_context_too_large`.
+- **High-water mark in tokens.** After each actor turn the loop keeps its prompt + cached + output
+  tokens (`dt::turn_context_tokens`). Past 68 % of the model's context (`COMPACT_AT`), or over the byte
+  budget, the next view compacts.
+- **Compaction.** The oldest exchanges fold into one host message built from host state, without a
+  model call: files written in the job, the last runs with their exit codes, the current plan, the
+  person's corrections in order, the model's last note. Folding goes on until the view is within 40 %
+  (`COMPACT_TO`) of the byte budget and, past the token mark, within 40 % of the context (the view's
+  bytes scaled by the tokens just measured), so the next turn is under the mark. The newest exchange is
+  never folded. Between compactions the view only grows, so the engine's cache holds; a compaction
+  re-reads once from the end of the opening.
+- **Failure.** Still over budget with only the newest exchange left: `project_context_too_large`.
+- No `[N bytes elided]` call or `[earlier result shortened]` result is built any more; `write_file`
+  still refuses that marker as file content (`placeholder_content`).
 - **Per-tool caps.** `read_file` 32 KiB (`READ_LIMIT_BYTES`, setting `read_limit_kb`) with
   `truncated`; documents in pages (`READ_CHARS`); web pages in parts with `next_from`; command and
   check output as head + tail excerpts of 16,384 bytes per stream (`OUTPUT_EXCERPT_BYTES`; a failed run centred on its error), failures focused

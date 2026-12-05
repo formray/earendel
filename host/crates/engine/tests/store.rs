@@ -161,7 +161,7 @@ fn pinned_catalog_has_the_four_roles_and_embedding() {
     }
     assert_eq!(c.find("qwen3.6:35b-a3b-coding-mtp-q4_K_M").unwrap().name, "qwen3.6:35b-coding", "the old Q4 source is still Heavy");
     assert_eq!(c.find("qwen3.6:35b-a3b-mtp-q8_0").unwrap().name, "qwen3.6:35b-coding");
-    assert_eq!(c.find("qwen3.8:27b-q4_K_M").unwrap().title(), "Qwen3.8 27B");
+    assert_eq!(c.find("qwen3.8:27b-q4_K_M").unwrap().title(), "Inkling 2 Mini", "the old Medium source is still Medium, Inkling since 2026-12-05");
     assert_eq!(c.find("qwen3.6:35b-coding").unwrap().ctx, 262144);
     // llama.cpp rewrites the tag after a colon in preset names (`:9b` → `:9B`): ids have none.
     assert_eq!(c.find("qwen3.6:35b-coding").unwrap().router_id(), "qwen3.6-35b-coding");
@@ -335,19 +335,24 @@ fn a_hugging_face_level_resolves_with_its_mtp_head_and_the_preset_uses_it() {
 #[test]
 fn the_q8_levels_load_at_their_measured_ubatch_with_the_producers_sampling() {
     let c = Catalog::pinned();
-    // Heavy Inkling 2 Mini at 128 (38.82 GB); Light Gemma 4 E4B (6.0) and Medium Qwen3.8 27B (38.0) were
-    // measured at the preset's 512.
+    // Heavy Qwen4 35B-A3B (41.38 GB) and Medium Inkling 2 Mini (38.82) at 128; Light Gemma 4 E4B (6.0) and
+    // Qwen3.8 27B (38.0, an alternative since 2026-12-05) were measured at the preset's 512.
     assert_eq!(c.find("qwen3.6:35b-coding").unwrap().ubatch, Some(128));
-    assert_eq!((c.find("qwen3.5:9b").unwrap().ubatch, c.find("qwen3.8:27b").unwrap().ubatch), (None, None));
+    assert_eq!(c.find("qwen3.8:27b").unwrap().ubatch, Some(128));
+    assert_eq!(c.find("qwen3.5:9b").unwrap().ubatch, None);
+    assert_eq!(c.alternatives.iter().find(|e| e.title() == "Qwen3.8 27B").unwrap().ubatch, None);
     let gemma = c.alternatives.iter().find(|e| e.title() == "Gemma 4 26B-A4B").unwrap();
     assert_eq!(gemma.ubatch, Some(128));
     assert!(gemma.defaults.contains(&("temperature".to_string(), 1.0)) && gemma.defaults.contains(&("top_k".to_string(), 64.0)));
-    let q38 = c.find("qwen3.8:27b").unwrap();
+    let q38 = c.alternatives.iter().find(|e| e.title() == "Qwen3.8 27B").unwrap();
     assert!(q38.defaults.contains(&("temperature".to_string(), 0.6)) && q38.defaults.contains(&("top_k".to_string(), 20.0)));
     let light = c.find("qwen3.5:9b").unwrap();
     assert!(light.defaults.contains(&("temperature".to_string(), 1.0)) && light.defaults.contains(&("top_k".to_string(), 64.0)));
+    let medium = c.find("qwen3.8:27b").unwrap();
+    assert!(medium.defaults.contains(&("temperature".to_string(), 1.0)) && medium.defaults.contains(&("top_p".to_string(), 1.0)), "Inkling 2 Mini");
     let heavy = c.find("qwen3.6:35b-coding").unwrap();
-    assert!(heavy.defaults.contains(&("temperature".to_string(), 1.0)) && heavy.defaults.contains(&("top_p".to_string(), 1.0)));
+    assert!(heavy.defaults.contains(&("temperature".to_string(), 1.0)) && heavy.defaults.contains(&("top_k".to_string(), 20.0))
+        && heavy.defaults.contains(&("top_p".to_string(), 0.95)), "Qwen4 35B-A3B");
     // The setup's pull of Heavy's old registry source reaches Heavy (prepare_models `source`).
     assert_eq!(c.find("qwen3.6:35b-a3b-mtp-q8_0").map(|e| e.name.as_str()), Some("qwen3.6:35b-coding"));
     // A marker written with the file name after the hash still counts.
@@ -358,4 +363,47 @@ fn the_q8_levels_load_at_their_measured_ubatch_with_the_producers_sampling() {
     std::fs::write(&p, b"xy").unwrap();
     std::fs::write(p.with_extension("gguf.sha256"), format!("{}  m.gguf  https://x\n", "ab".repeat(32))).unwrap();
     assert!(f.present(&dir).is_some());
+}
+
+/// 2026-12-04: a model published as a split GGUF (`<name>-00001-of-00003.gguf`, …; ggml-org's Qwen4-35B-A3B
+/// Q8_0) is one level: every part pinned by its own SHA-256 and kept beside the others, so llama.cpp, given
+/// the first part, loads the rest. It counts only when every part is present and marked; its size is all of them.
+#[test]
+fn a_split_gguf_level_resolves_only_with_every_part_and_loads_from_the_first() {
+    use earendel_engine::catalog::HfFile;
+    let dir = scratch("hf-split");
+    let models = dir.join("models");
+    let parts = HfFile::parts("org/split-GGUF", &"1".repeat(40), &[
+        ("m-00001-of-00003.gguf", 2, &"a1".repeat(32)),
+        ("m-00002-of-00003.gguf", 3, &"a2".repeat(32)),
+        ("m-00003-of-00003.gguf", 4, &"a3".repeat(32)),
+    ]);
+    assert_eq!(parts.iter().map(|p| p.file.as_str()).collect::<Vec<_>>(), ["m-00001-of-00003.gguf", "m-00002-of-00003.gguf", "m-00003-of-00003.gguf"]);
+    let head = HfFile::new("org/split-GGUF", &"1".repeat(40), "mtp-m.gguf", 1, &"b1".repeat(32));
+    let e = Entry::hugging_face_split("qwen3.6:35b-coding", Role::Heavy, "Split", parts.clone(), Some(head.clone()));
+    assert_eq!(e.hf.as_ref().map(|f| f.file.as_str()), Some("m-00001-of-00003.gguf"));
+    assert_eq!(e.hf_files().iter().map(|f| f.file.as_str()).collect::<Vec<_>>(),
+               ["m-00001-of-00003.gguf", "m-00002-of-00003.gguf", "m-00003-of-00003.gguf", "mtp-m.gguf"]);
+    let store = Store::new(models.clone(), None);
+    let write = |f: &HfFile, marked: bool| {
+        let p = f.path(&models);
+        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        std::fs::write(&p, vec![b'x'; f.size as usize]).unwrap();
+        if marked {
+            std::fs::write(p.with_extension("gguf.sha256"), &f.sha256).unwrap();
+        }
+    };
+    write(&parts[0], true);
+    write(&parts[1], true);
+    write(&head, true);
+    let err = store.resolve(&e).unwrap_err();
+    assert!(err.contains("m-00003-of-00003.gguf"), "a missing part is named: {err}");
+    write(&parts[2], false);
+    assert!(store.resolve(&e).is_err(), "a part without its marker does not count");
+    write(&parts[2], true);
+    let r = store.resolve(&e).unwrap();
+    assert_eq!(r.model, parts[0].path(&models), "llama.cpp is given the first part");
+    assert!(parts.iter().all(|p| p.path(&models).parent() == r.model.parent()), "every part beside the first");
+    assert_eq!(r.size, 2 + 3 + 4 + 1);
+    assert_eq!(r.draft.as_deref(), Some(head.path(&models).as_path()));
 }

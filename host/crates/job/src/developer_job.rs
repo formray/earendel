@@ -54,6 +54,9 @@ pub struct ClassAttrs {
     pub refusals_per_source: i64,
     pub review_v2_thinking: Value,
     pub review_v2_model: Value,
+    /// The small toolset (`EARENDEL_TOOLSET=small`, 0.5.0 s3): the tools of
+    /// [`crate::developer_tools::SMALL_TOOLSET_DEFERRED`] are found with find_tools instead of offered.
+    pub small_toolset: bool,
 }
 
 impl Default for ClassAttrs {
@@ -74,6 +77,7 @@ impl Default for ClassAttrs {
             refusals_per_source: 2,
             review_v2_thinking: json!(true),
             review_v2_model: Value::Null,
+            small_toolset: crate::developer_tools::small_toolset_wanted(std::env::var("EARENDEL_TOOLSET").ok().as_deref()),
         }
     }
 }
@@ -987,6 +991,8 @@ impl Job {
             }
             // TimeoutError is an OSError subclass, with its own handling (act-now turn, deadline).
             Err(error) if error.is("TimeoutError") => return Err(error),
+            // Refused for what it says: the same request would be refused the same way.
+            Err(error) if refused_for_the_request(&error) => return Err(error),
             Err(error) if attempt >= retries => return Err(error),
             Err(error) if error.is("ValueError") || error.is("OSError") => {
                 let reason = if error.is("ValueError") { error.message().to_string() } else { "local_model_unreachable".into() };
@@ -1239,6 +1245,7 @@ impl Job {
         let listing = h.workspace.list_files()?;
         let rows = py::list(&listing);
         let existing = self.existing_check_scope();
+        let mut unchanged_paths = BTreeSet::new();
         let paths: Vec<&str> = self.with_state(|st| rows.iter().filter_map(|row| {
             let path = row["path"].as_str()?;
             if target.is_some_and(|target| target != path) || row["read_only"] == true || path.starts_with("build/in/") || st.support["path"].as_str() == Some(path)
@@ -1247,8 +1254,16 @@ impl Job {
             }
             let unchanged = st.tl.start_hashes.get(path).is_some_and(|hash| Some(hash.as_str()) == row["sha256"].as_str());
             if unchanged && (!existing || st.tl.data_helper.as_str() == Some(path)) { return None; }
+            if unchanged { unchanged_paths.insert(path); }
             Some(path)
         }).collect());
+        // A file's syntax is its text: a source this job left unchanged reads as it did before, so
+        // syntax checks look at the changed ones (S5 live 2026-12-04: Django keeps a file that does not
+        // compile on purpose, and finish compiled all 6,829 files). The project's own test suite is held
+        // only when it passed at the start (`existing_tests`): one that failed before the job, or that
+        // the project runs its own way, is not this job's to fix.
+        let changed: Vec<&str> = paths.iter().copied().filter(|p| !unchanged_paths.contains(p)).collect();
+        let suite_passed_at_start = self.with_state(|st| st.tl.existing_tests.is_some());
         // Whole-workspace syntax checks are safe only if all files they would visit are eligible.
         let excluded = |matches: &dyn Fn(&str) -> bool| rows.iter().filter_map(|row| row["path"].as_str())
             .any(|path| matches(path) && !paths.contains(&path));
@@ -1270,14 +1285,17 @@ impl Job {
             (CheckProfile::ShellCheck, &shell, CheckProfile::ShellTest, &shell_test),
         ] {
             if !paths.iter().any(|p| source(p)) { continue; }
-            if excluded(source) {
-                for path in paths.iter().filter(|p| source(p)) {
+            let edited: Vec<&str> = changed.iter().copied().filter(|p| source(p)).collect();
+            if rows.iter().filter_map(|row| row["path"].as_str()).any(|p| source(p) && !edited.contains(&p)) {
+                for path in &edited {
                     checks.push(json!({"profile":profile,"path":path}));
                 }
-            } else {
+            } else if !edited.is_empty() {
                 checks.push(json!({"profile":profile,"path":""}));
             }
-            if paths.iter().any(|p| test(p)) && !excluded(test) {
+            let held = profile != CheckProfile::PythonCheck || suite_passed_at_start
+                || !paths.iter().any(|p| test(p) && unchanged_paths.contains(p));
+            if paths.iter().any(|p| test(p)) && !excluded(test) && held {
                 checks.push(json!({"profile":suite,"path":""}));
             }
         }
@@ -1314,7 +1332,7 @@ impl Job {
                 }
             }
         }
-        for path in &paths {
+        for path in &changed {
             let extension = std::path::Path::new(path).extension().and_then(|e| e.to_str()).unwrap_or_default();
             if earendel_core::developer_intent::cli_for_extension(extension).is_some() {
                 checks.push(json!({"profile":CheckProfile::ScriptSyntax,"path":path}));
@@ -1611,6 +1629,23 @@ pub fn rust_single_file(request: &str) -> bool {
 /// `re.fullmatch(r'edits\[\d+\]\.path', field)`.
 pub fn edit_path_field(field: &str) -> bool {
     pyre!(r"edits\[\d+\]\.path").is_fullmatch(field)
+}
+
+/// The engine refused the request itself: a 4xx other than timeout or rate limit, or a 500 whose
+/// words say it could not read the request (llama-server: «Failed to parse tool call arguments as
+/// JSON», S1's quick bench 2026-12-04). Sending the same request again gets the same refusal.
+pub(crate) fn refused_for_the_request(error: &JobError) -> bool {
+    if !(error.is("ValueError") && error.message() == "local_model_failed") {
+        return false;
+    }
+    let metrics = error.metrics();
+    let words = get(&metrics, "upstream_error").as_str().unwrap_or_default().to_lowercase();
+    match get(&metrics, "upstream_status").as_i64() {
+        Some(408 | 429) | None => false,
+        Some(status) if (400..500).contains(&status) => true,
+        Some(500) => words.contains("parse") || words.contains("invalid"),
+        _ => false,
+    }
 }
 
 /// The engine refused with 503: the model is loading or waits for memory, and loads by itself.

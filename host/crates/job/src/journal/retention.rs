@@ -1,6 +1,6 @@
 //! Retention limits and garbage collection of journal blobs.
 
-use super::{fs_error, read, valid_job_id, BLOBS, DIR};
+use super::{fs_error, read, valid_job_id, BLOBS, DIR, SNAPSHOTS};
 use earendel_sandbox::fsops::Root;
 use serde_json::Value;
 use std::{collections::BTreeSet, io, path::Path};
@@ -46,7 +46,32 @@ pub fn prune(root: &Path, keep: usize, max_bytes: u64) -> io::Result<Vec<String>
     if !removed.is_empty() {
         collect_blobs(&fs)?;
     }
+    prune_snapshots(&fs)?;
     Ok(removed)
+}
+
+/// A job's starting snapshot is removed when its job ends with every earlier version saved. Remove
+/// those such a removal left (the host stopped first) and those whose journal is gone; keep those
+/// of a job still running or that never ended (crashed), or whose end kept it (a Stop, an unsaved
+/// version): its undo reads it as long as the journal is kept.
+fn prune_snapshots(fs: &Root) -> io::Result<()> {
+    let dir = fs.path().join(SNAPSHOTS);
+    for entry in std::fs::read_dir(&dir).into_iter().flatten().flatten() {
+        let id = entry.file_name().to_string_lossy().into_owned();
+        if !valid_job_id(&id) {
+            continue;
+        }
+        let journal = fs.path().join(DIR).join(format!("{id}.jsonl"));
+        let gone = match journal.is_file() {
+            false => true,
+            true => read(&journal)?.records.iter().rev().find(|r| r["kind"] == "end").is_some_and(|end| end.get("unsaved").is_none() && end.get("snapshot_kept").is_none()),
+        };
+        // Best effort: the job's own removal may be running in the background at the same time.
+        if gone {
+            let _ = std::fs::remove_dir_all(entry.path());
+        }
+    }
+    Ok(())
 }
 
 /// Remove the blobs that no job journal (baseline, end manifest, file records) or undo snapshot names.
@@ -80,6 +105,11 @@ fn collect_blobs(fs: &Root) -> io::Result<()> {
     for entry in std::fs::read_dir(&blobs).into_iter().flatten().flatten() {
         let name = entry.file_name().to_string_lossy().into_owned();
         if name.len() == 64 && name.chars().all(|c| c.is_ascii_hexdigit()) && !named.contains(&name) {
+            std::fs::remove_file(entry.path())?;
+        }
+        // A clone a crash left before it was checked and named: gone after an hour.
+        let stale = || entry.metadata().and_then(|m| m.modified()).ok().and_then(|t| t.elapsed().ok()).is_some_and(|age| age.as_secs() > 3600);
+        if name.starts_with(super::PENDING) && stale() {
             std::fs::remove_file(entry.path())?;
         }
     }

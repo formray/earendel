@@ -62,6 +62,11 @@ def L(ctx, italian: str) -> str:
     return ctx.d.L(italian)
 
 
+def work_open(ctx) -> bool:
+    """The work window is open: its title is «Earendel» or names the session first («… / Earendel»)."""
+    return any(t == WORK or t.endswith(" / " + WORK) for t in ctx.d.windows())
+
+
 def default(key: str) -> str | None:
     return defaults_read(key)
 

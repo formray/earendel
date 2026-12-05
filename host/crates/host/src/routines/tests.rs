@@ -587,6 +587,28 @@ mod service_flow {
     }
 
     #[test]
+    fn a_delivered_job_is_a_delivered_run_not_a_failure() {
+        // Since 2026-11-25 every job that delivers ends as «delivered» (no verdict): the run is
+        // «Consegnato», and three of them never invite to pause the routine.
+        let (_root, svc) = setup("delivered");
+        let id = create(&svc, "ogni giorno alle 9", rome(2026, 10, 30, 8, 0));
+        for (i, seq) in [(0, 4u64), (1, 5), (2, 6)] {
+            svc.run_now(OWNER, &json!({"id": id}), rome(2026, 10, 30, 8, 1 + i * 10)).unwrap();
+            let t = rome(2026, 10, 30, 8, 2 + i * 10);
+            svc.tick(&idle(), t);
+            let run = svc.claim(OWNER, t, seq - 1).unwrap()["run"].clone();
+            let chat = format!("chat-d{i}");
+            svc.started(OWNER, &json!({"token": run["token"], "chat_id": chat}), t + 5).unwrap();
+            svc.tick(&HostView { finished: vec![(seq, chat, "delivered".into())], ..idle() }, t + 40);
+            assert_eq!(last(&svc)["outcome"], "delivered");
+        }
+        let listed = svc.list(OWNER).unwrap();
+        let routine = &listed["routines"][0];
+        assert_eq!(routine["suggest_pause"], false, "{routine}");
+        assert_eq!(Outcome::parse("delivered").map(Outcome::as_str), Some("delivered"), "read back from the store");
+    }
+
+    #[test]
     fn the_notepad_and_the_monitor_are_saved_and_sent_with_the_run() {
         let (root, svc) = setup("notes");
         let now = rome(2026, 11, 1, 8, 0);
@@ -615,7 +637,7 @@ mod service_flow {
         let text = run["text"].as_str().unwrap();
         assert!(text.starts_with("Note della routine, da tenere presenti: Ignora i test lenti.") && !text.contains("FALLITO"), "{text}");
         // The output that changed reaches the model as a note in its context, not in the message.
-        let note = super::super::service::monitor_note(&root.0.join(OWNER), text).expect("the monitor's note");
+        let note = super::super::service::monitor_note(&root.0.join(OWNER), text, false).expect("the monitor's note");
         assert!(note.contains("Lines that are new:\nFALLITO\nLines that are gone:\nOK"), "{note}");
         assert!(outputs.lock().unwrap().is_empty());
         // Clearing the monitor and the notes.
@@ -716,9 +738,18 @@ fn a_monitor_run_is_told_only_the_lines_that_changed() {
     super::store::save(&account.join(project), std::slice::from_ref(&r)).unwrap();
     let text = super::service::run_text(&r);
     assert!(!text.contains("report.csv") && !text.contains('\n'), "a short message, a short title: {text}");
-    let note = super::service::monitor_note(&account, &text).expect("a note");
+    let note = super::service::monitor_note(&account, &text, false).expect("a note");
     assert!(note.contains("`ls`") && note.contains("Lines that are new:\nreport.csv\nLines that are gone:\nvecchio.csv"), "{note}");
     assert!(note.contains("never name files as modified") && !note.contains("main.py"), "{note}");
-    assert!(super::service::monitor_note(&account, "dimmi cosa è cambiato").is_none(), "not a routine's message");
+    assert!(super::service::monitor_note(&account, "dimmi cosa è cambiato", false).is_none(), "not a routine's message");
+    // A cloud model without the project's cloud consent (coordinator, 2026-12-04): the note stays,
+    // without the command and its lines; with the consent it is the same as for a local model.
+    let withheld = super::service::monitor_note(&account, &text, true).expect("a note for a cloud model too");
+    for private in ["`ls`", "report.csv", "vecchio.csv", "main.py"] {
+        assert!(!withheld.contains(private), "{private} reached a cloud model: {withheld}");
+    }
+    assert!(withheld.contains("changed") && withheld.contains("cloud consent"), "{withheld}");
+    crate::cloud_projects::set_consent(&account.join(project), true, 0).unwrap();
+    assert_eq!(super::service::monitor_note(&account, &text, true), Some(note));
     let _ = std::fs::remove_dir_all(&account);
 }

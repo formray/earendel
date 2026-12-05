@@ -518,6 +518,13 @@ fn many_old_anchors_do_not_push_out_a_recent_chat() {
 /// renders the messages with the thinking switch either before the first message (`early`: Inkling 2
 /// writes its effort level there, Qwen3.8 drops a system line) or only at the end (Qwen3.6).
 fn fake_template_router(dir: std::path::PathBuf, tokens: i64, early: bool) -> (u16, std::sync::Arc<std::sync::Mutex<Vec<String>>>) {
+    fake_template_router_with(dir, tokens, early, None)
+}
+
+/// [`fake_template_router`] whose template reads only `reasoning_effort` and raises on any value but
+/// `efforts` (Qwen4-35B-A3B's: off, low, high, xhigh): `/apply-template` answers 500, as llama-server
+/// does when the template raises; `off` turns reasoning off.
+fn fake_template_router_with(dir: std::path::PathBuf, tokens: i64, early: bool, efforts: Option<&'static [&'static str]>) -> (u16, std::sync::Arc<std::sync::Mutex<Vec<String>>>) {
     use std::io::{BufRead, BufReader, Read, Write};
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let port = listener.local_addr().unwrap().port();
@@ -545,7 +552,18 @@ fn fake_template_router(dir: std::path::PathBuf, tokens: i64, early: bool) -> (u
             let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
             let reply = if path.starts_with("/apply-template") {
                 log.lock().unwrap().push("apply-template".to_string());
-                let think = body["chat_template_kwargs"]["enable_thinking"] != json!(false);
+                let effort = body["chat_template_kwargs"]["reasoning_effort"].as_str().map(str::to_string);
+                if let (Some(allowed), Some(e)) = (efforts, &effort) {
+                    if !allowed.contains(&e.as_str()) {
+                        let b = r#"{"error":{"code":500,"message":"reasoning_effort must be one of off, low, high, xhigh"}}"#;
+                        write!(stream, "HTTP/1.1 500 Internal Server Error\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{b}", b.len()).unwrap();
+                        continue;
+                    }
+                }
+                let think = match efforts {
+                    Some(_) => effort.as_deref() != Some("off"),
+                    None => body["chat_template_kwargs"]["enable_thinking"] != json!(false),
+                };
                 let text: String = body["messages"].as_array().unwrap().iter().map(|m| format!("<{}>{}", m["role"].as_str().unwrap(), m["content"].as_str().unwrap())).collect();
                 let switch = if think { "[think]" } else { "[no-think]" };
                 let prompt = if early { format!("{switch}{text}<assistant>") } else { format!("{text}<assistant>{switch}") };
@@ -616,6 +634,20 @@ fn a_thinking_switch_the_template_renders_early_keeps_the_reasoning_chat_on_disk
         }
         assert!(calls.lock().unwrap().iter().filter(|c| *c == "apply-template").count() <= 2, "probed once per model");
     }
+}
+
+/// 2026-12-05 (Qwen4 test): the probe's «off» rendering sent `reasoning_effort: "none"`, which Qwen4-35B-A3B's
+/// template refuses (it takes off, low, high, xhigh), so llama-server answered 500 and the engine logged «the
+/// template could not be probed», giving reasoning on and off one chat cache. A template that refuses «none»
+/// is probed again with «off», and its early switch is found.
+#[test]
+fn a_template_that_refuses_none_is_probed_with_off() {
+    let dir = scratch("slot-probe-off");
+    let (port, calls) = fake_template_router_with(dir.clone(), 8_000, true, Some(&["off", "low", "high", "xhigh"]));
+    let cache = SlotCache::new(dir.clone(), 1 << 30, 4096);
+    let request = with_thinking(chat("Sei Arc, il costruttore.", &["passo 0"]), true);
+    assert!(cache.variables_in_start(port, "heavy", &request), "the early switch is found: {:?}", calls.lock().unwrap());
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// Collaudo 2026-11-25 (Qwen3.6 35B-A3B in the Heavy slot, one slot): a question from another chat
@@ -805,4 +837,31 @@ fn a_short_primed_classification_prefix_returns_after_a_job_uses_the_only_slot()
     assert_eq!(ops[0], format!("save heavy-{}.bin", warm.key));
     assert_eq!(ops[1], format!("restore heavy-{}.bin", warm.key));
     assert_eq!(route.held.unwrap().tokens, 110);
+}
+
+/// Gate 0.5.0 on Qwen4 (2026-12-05): a follow-up on a 55,656-token document read it all again and the line
+/// said «other chat», though the slot files showed the start itself had changed (marks[0]: the tools or
+/// the template variables, which Qwen4's template renders before the messages). The line now says which,
+/// and the variables' values (switches and efforts, never the chat's text).
+#[test]
+fn a_miss_names_template_variables_that_changed_the_start() {
+    use earendel_engine::slots::{miss_line, Held, Shape, Usage};
+    let ask = |vars: serde_json::Value| {
+        let mut body = chat("Arc.", &["Nel documento: quante navi?"]);
+        body["chat_template_kwargs"] = vars;
+        body
+    };
+    let first = ask(json!({"enable_thinking": false, "preserve_thinking": true}));
+    let second = ask(json!({"enable_thinking": true, "preserve_thinking": true}));
+    let before = Shape::of_with("heavy", &first, true);
+    let after = Shape::of_with("heavy", &second, true);
+    let held = Held::of(&before, 55_607);
+    let line = miss_line("heavy", 0, &after, Some(&held), Usage { prompt: 55_656, cached: Some(0) }).unwrap();
+    assert!(line.contains("template variables changed") && line.contains("\"enable_thinking\":false") && line.contains("\"enable_thinking\":true"), "{line}");
+    assert!(!line.contains("quante navi"), "never the chat's text: {line}");
+    // Other tools on the same variables still read as tools.
+    let mut tooled = first.clone();
+    tooled["tools"] = json!([{"type": "function", "function": {"name": "search_document"}}]);
+    let line = miss_line("heavy", 0, &Shape::of_with("heavy", &tooled, true), Some(&held), Usage { prompt: 55_700, cached: Some(0) }).unwrap();
+    assert!(line.contains("tools changed"), "{line}");
 }

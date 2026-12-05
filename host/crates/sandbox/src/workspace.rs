@@ -396,7 +396,10 @@ pub struct Workspace {
     pub idle_stop_s: f64,
     /// A tolerant listing's file contents by path: (size, mtime, ctime, inode) when read, its
     /// SHA-256 and whether it is UTF-8 text. A file whose stamp is unchanged is not read again.
-    pub(crate) hashes: Mutex<HashMap<String, (crate::files::Stamp, String, bool)>>,
+    pub(crate) hashes: crate::hash_cache::HashCache,
+    /// Whether this workspace keeps [`Workspace::hashes`] in the project between jobs (a command
+    /// runner twin does not: its listing is partial).
+    pub(crate) persist_hashes: bool,
     /// Where packages come from in a tolerant level's commands and cargo checks: the official
     /// registries through the host's proxy, or the offline mirror ([`crate::registry_proxy`]).
     pub(crate) registries: crate::registry_proxy::Reach,
@@ -790,7 +793,8 @@ impl Workspace {
             host_tools: None,
             tolerant: false,
             idle_stop_s: crate::runs::IDLE_STOP_S,
-            hashes: Mutex::new(HashMap::new()),
+            hashes: crate::hash_cache::HashCache::default(),
+            persist_hashes: true,
             registries: crate::registry_proxy::Reach::Auto,
             migration_stages: HashMap::new(),
             #[cfg(test)]
@@ -803,6 +807,9 @@ impl Workspace {
         // (the preview, the undo, the chat): its files are still there.
         workspace.tolerant = workspace.root.path().join(TOLERANT_MARK).is_file();
         workspace.set_terminal(terminal);
+        if workspace.tolerant {
+            workspace.hashes.load(&workspace.root);
+        }
         workspace.sources()?;
         workspace.seal_receipt = workspace.read_seal_receipt()?;
         if let Some(payload) = workspace.seal_receipt.clone() {
@@ -845,7 +852,8 @@ impl Workspace {
             terminal: self.terminal,
             tolerant: self.tolerant,
             idle_stop_s: self.idle_stop_s,
-            hashes: Mutex::new(HashMap::new()),
+            hashes: crate::hash_cache::HashCache::default(),
+            persist_hashes: false,
             registries: self.registries,
             migration_stages: HashMap::new(),
             #[cfg(test)]

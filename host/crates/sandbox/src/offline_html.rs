@@ -189,7 +189,7 @@ impl crate::workspace::Workspace {
             if !is_html(&row.path) {
                 continue;
             }
-            let source = self.bytes(&row.path, false, self.source_file_limit())?;
+            let source = self.source_bytes(&row.path)?;
             let (rewritten, uses) = localize(&row.path, &source);
             used |= uses;
             if let Some(text) = rewritten.and_then(|bytes| String::from_utf8(bytes).ok()) {

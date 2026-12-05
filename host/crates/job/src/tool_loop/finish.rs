@@ -1,6 +1,16 @@
 use super::*;
 
 impl Job {
+    /// The sources the delivery notes look at: those this job wrote or changed. A file left as it was
+    /// is not part of the delivery (S5 live 2026-12-04, Django: the notes listed hundreds of its files).
+    pub(crate) fn changed_sources(&self, h: &Host<'_>) -> JR<Vec<(String, String)>> {
+        let start = self.with_state(|st| st.tl.start_hashes.clone());
+        let now = tool_policy::file_hashes(&h.workspace.list_files()?);
+        Ok(self.source_snapshot(h)?.iter()
+            .filter(|(p, _)| start.get(*p).is_none() || start.get(*p) != now.get(*p))
+            .map(|(p, t)| (p.clone(), py::str_of(t))).collect())
+    }
+
     /// The project's own Python tests, run as they are: each file loaded from its folder with the
     /// project on the import path, as the `python_test` profile does (run_command runs in build/).
     /// (passed, seconds, output tail); `None` when they cannot be run here.
@@ -233,7 +243,7 @@ impl Job {
         // a refusal must rest on an observed fact the model can fix). What they found is a note for the
         // person. Tonight's journals: ascii_words then data_helper refused 4 correct jobs back to back
         // (10ce4e3e55b4 seq 81/105, c729e596cd57 47/52, 8c326c24a51c 49/54, 2303bd6c684b 71/94), 334 s.
-        let sources: Vec<(String, String)> = self.source_snapshot(h)?.iter().map(|(p, t)| (p.clone(), py::str_of(t))).collect();
+        let sources = self.changed_sources(h)?;
         let foreign = foreign_script_files(&sources, &request);
         if !foreign.is_empty() {
             self.history_push(json!({"step": turn, "phase": "foreign_script", "ok": false, "files": foreign, "noted": true}));

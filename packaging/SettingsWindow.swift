@@ -441,8 +441,10 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate, NSTe
         NSLayoutConstraint.activate([close.topAnchor.constraint(equalTo: detail.topAnchor, constant: 12),
                                      close.trailingAnchor.constraint(equalTo: detail.trailingAnchor, constant: -14)])
         connectors.view.close.isHidden = true
+        connectors.view.columnWidth = SettingsStyle.contentWidth
         connectors.view.close.keyEquivalent = ""
         memory.view.close.isHidden = true
+        memory.view.columnWidth = SettingsStyle.contentWidth
         memory.view.close.keyEquivalent = ""
         _ = WindowChrome.addDragArea(to: content)
         keyMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
@@ -483,15 +485,20 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate, NSTe
         pages[section] = views
     }
 
-    /// An embedded page keeps its own layout; `inset` gives it the page's margins.
+    /// An embedded page keeps its own layout; `inset` puts it in the page column every page uses:
+    /// centred, `contentWidth` wide when the window allows it (SettingsPageView).
     private func embedded(_ view: NSView, inset: Bool = false) -> NSView {
         guard inset else { return view }
         let holder = NSView()
         view.translatesAutoresizingMaskIntoConstraints = false
         holder.addSubview(view)
+        let width = view.widthAnchor.constraint(equalToConstant: SettingsStyle.contentWidth)
+        width.priority = .wish
         NSLayoutConstraint.activate([
-            view.leadingAnchor.constraint(equalTo: holder.leadingAnchor, constant: SettingsStyle.pageInset),
-            view.trailingAnchor.constraint(equalTo: holder.trailingAnchor, constant: -SettingsStyle.pageInset),
+            view.centerXAnchor.constraint(equalTo: holder.centerXAnchor),
+            view.leadingAnchor.constraint(greaterThanOrEqualTo: holder.leadingAnchor, constant: SettingsStyle.pageInset),
+            view.trailingAnchor.constraint(lessThanOrEqualTo: holder.trailingAnchor, constant: -SettingsStyle.pageInset),
+            width,
             view.topAnchor.constraint(equalTo: holder.topAnchor, constant: 12),
             view.bottomAnchor.constraint(lessThanOrEqualTo: holder.bottomAnchor, constant: -24),
         ])
@@ -639,12 +646,20 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate, NSTe
             preset.save(self.defaults)
             self.onLayout?(preset)
         }
-        let row = SettingsRow("layoutPreset", control: layoutPicker)
+        // As the preview row: the cards at the row's start, with their own width; the row, and so the
+        // page, keeps the column's (a control pinned at both ends narrowed the whole page to the cards).
+        let row = SettingsRow(title: "", detail: "", control: nil)
+        row.identifier = NSUserInterfaceItemIdentifier("layoutPreset")
         row.titleLabel.isHidden = true
         row.detailLabel.isHidden = true
-        let start = layoutPicker.leadingAnchor.constraint(equalTo: row.leadingAnchor, constant: SettingsStyle.rowInset.left)
-        start.priority = .defaultHigh
-        start.isActive = true
+        layoutPicker.translatesAutoresizingMaskIntoConstraints = false
+        row.addSubview(layoutPicker)
+        NSLayoutConstraint.activate([
+            layoutPicker.leadingAnchor.constraint(equalTo: row.leadingAnchor, constant: SettingsStyle.rowInset.left),
+            layoutPicker.trailingAnchor.constraint(lessThanOrEqualTo: row.trailingAnchor, constant: -SettingsStyle.rowInset.right),
+            layoutPicker.topAnchor.constraint(equalTo: row.topAnchor, constant: SettingsStyle.rowInset.top),
+            layoutPicker.bottomAnchor.constraint(equalTo: row.bottomAnchor, constant: -SettingsStyle.rowInset.bottom),
+        ])
         return [row]
     }
 

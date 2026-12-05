@@ -215,6 +215,74 @@ impl Root {
         })
     }
 
+    /// A copy-on-write clone ([`crate::snapshot`]) of the regular one-link file `relative` as the new
+    /// host path `dest` (its folders created 0700; the clone is 0600), both reached through
+    /// no-follow descriptors like every other call here. With `private` the clone is 0600 (a host
+    /// copy), else it keeps the file's mode (a builder's copy of the project). `Ok(Some(size))`, the
+    /// clone's size, when cloned; `Ok(None)` when this volume cannot clone, with nothing created: the
+    /// caller copies the bytes instead. `dest` must not exist.
+    pub fn clone_file(&self, relative: &str, internal: bool, dest: &str, private: bool) -> Result<Option<u64>, FsError> {
+        let source = self.parent(relative, false, internal, |parent, name| {
+            let flags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC;
+            let fd = match rustix::fs::openat(parent, name, flags, Mode::empty()) {
+                Ok(fd) => fd,
+                Err(Errno::NOENT) => return Err(Failure::Workspace(WorkspaceError::FileNotFound)),
+                Err(error) => return Err(Failure::Os(error)),
+            };
+            let info = rustix::fs::fstat(&fd)?;
+            if FileType::from_raw_mode(info.st_mode as _) != FileType::RegularFile || info.st_nlink != 1 {
+                return Err(Failure::Workspace(WorkspaceError::UnsafePath));
+            }
+            Ok(fd)
+        })?;
+        self.parent(dest, true, true, |parent, name| {
+            match crate::ffi::fclonefileat(source.as_fd(), parent, name) {
+                Ok(()) => {}
+                Err(error) if matches!(error.raw_os_error(), Some(libc::ENOTSUP) | Some(libc::EXDEV) | Some(libc::EOPNOTSUPP)) => return Ok(None),
+                Err(error) => return Err(Failure::Os(Errno::from_io_error(&error).unwrap_or(Errno::IO))),
+            }
+            if private {
+                rustix::fs::chmodat(parent, name, Mode::from_bits_truncate(0o600), AtFlags::SYMLINK_NOFOLLOW)?;
+            }
+            let info = rustix::fs::statat(parent, name, AtFlags::SYMLINK_NOFOLLOW)?;
+            Ok(Some(info.st_size as u64))
+        })
+    }
+
+    /// The project as it is now, cloned into the new host folder `dest` (created 0700): one
+    /// `clonefileat` per entry at the top of the root that `skip` does not refuse, each a whole
+    /// folder with everything below it (a link as a link), both sides reached by descriptor. On
+    /// APFS this is instant and uses no disk until either side changes. `Ok(Some(entries))` when
+    /// cloned; `Ok(None)` when this volume cannot clone, with `dest` removed again.
+    pub fn clone_tree(&self, dest: &str, skip: impl Fn(&str) -> bool) -> Result<Option<usize>, FsError> {
+        let root = rustix::fs::open(&self.path, DIRECTORY_FLAGS, Mode::empty()).map_err(FsError::Os)?;
+        self.mkdir(dest)?;
+        let target = self.parent(dest, false, true, |parent, name| Ok(rustix::fs::openat(parent, name, DIRECTORY_FLAGS, Mode::empty())?))?;
+        let mut names = Vec::new();
+        for entry in rustix::fs::Dir::read_from(&root).map_err(FsError::Os)? {
+            let entry = entry.map_err(FsError::Os)?;
+            let Ok(name) = std::str::from_utf8(entry.file_name().to_bytes()) else { continue };
+            if name != "." && name != ".." && !skip(name) {
+                names.push(name.to_owned());
+            }
+        }
+        names.sort();
+        for name in &names {
+            match crate::ffi::clonefileat(root.as_fd(), name, target.as_fd()) {
+                Ok(()) => {}
+                Err(error) if matches!(error.raw_os_error(), Some(libc::ENOTSUP) | Some(libc::EXDEV) | Some(libc::EOPNOTSUPP)) => {
+                    drop(target);
+                    let _ = std::fs::remove_dir_all(self.path.join(dest));
+                    return Ok(None);
+                }
+                // Gone since it was listed: not part of the snapshot.
+                Err(error) if error.raw_os_error() == Some(libc::ENOENT) => {}
+                Err(error) => return Err(FsError::Os(Errno::from_io_error(&error).unwrap_or(Errno::IO))),
+            }
+        }
+        Ok(Some(names.len()))
+    }
+
     /// `_bytes` with its default limit, `MAX_FILE_BYTES`.
     pub fn read(&self, relative: &str, internal: bool) -> Result<Vec<u8>, FsError> {
         self.bytes(relative, internal, MAX_FILE_BYTES)

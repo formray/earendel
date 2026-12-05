@@ -543,6 +543,16 @@ def _matches(value, allowed):
     return False
 
 
+def _difference(value, allowed):
+    """Whether `value` is, to the cent, how much one verified figure differs from another (live csv
+    2026-12-05: «−97,94 € dal 2023 al 2024» refused the exact yearly totals beside it). Years are no figures."""
+    cents = Decimal('0.01')
+    known = {k.quantize(cents) for k in allowed
+             if k.is_finite() and not (k == k.to_integral_value() and NOT_A_FIGURE.match(str(int(k))))}
+    gap = abs(value).quantize(cents)
+    return gap > 0 and any((k - gap) in known for k in known)
+
+
 def remember_warning(chat_id, warning):
     """A query result's warning (mixed currencies) the answer must relay."""
     if chat_id and warning:
@@ -693,7 +703,7 @@ def unverified(chat_id, answer):
                 if not _row_supports(entry, values, nearest, symbol, sentence):
                     wrong.append(token)
                 continue
-            if not any(_matches(v, entry['figures']) for v in values):
+            if not any(_matches(v, entry['figures']) or _difference(v, entry['figures']) for v in values):
                 wrong.append(token)
     return entry['results'], list(dict.fromkeys(wrong))
 

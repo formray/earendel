@@ -412,7 +412,7 @@ fn dump(v: &Value, out: &mut Vec<u32>) {
 }
 
 /// `str(value)[:300]`, as JSON (tagged when it holds lone surrogates).
-fn upstream_error(error: &Value) -> Value {
+pub(crate) fn upstream_error(error: &Value) -> Value {
     let mut units = pyobj::str_units(error);
     units.truncate(300);
     pyobj::units_value(units)
@@ -573,6 +573,9 @@ pub struct ChatStream {
     /// Whether the text is watched for repetition: not when the text is the file itself (a turn
     /// offered no tool writes its page as text).
     check_content: bool,
+    /// Whether a frame with no tool calls counts `[]` (2 bytes), as Python's `json.dumps(tool_calls or [])`
+    /// did on the Ollama wire; the direct wire counts only what the model wrote.
+    count_empty_calls: bool,
 }
 
 impl ChatStream {
@@ -601,7 +604,14 @@ impl ChatStream {
             content_repeats: Repeats::default(),
             thinking_repeats: Repeats::default(),
             check_content: true,
+            count_empty_calls: true,
         }
+    }
+
+    /// Count only the bytes the model wrote (the direct wire): no `[]` for a piece without tool calls.
+    pub(crate) fn counting_written_bytes_only(mut self) -> Self {
+        self.count_empty_calls = false;
+        self
     }
 
     /// Feed one decoded body piece; its complete lines are decoded at once (`elapsed_ms` stamps
@@ -651,8 +661,47 @@ impl ChatStream {
             },
             _ => Vec::new(),
         };
+        self.absorb(fragment, thinking, received, elapsed_ms, sink)?;
+        if let Some(call) = dict_get(&response, "earendel_call") {
+            let name = dict_get(call, "name").and_then(Value::as_str).unwrap_or("");
+            let path = dict_get(call, "path").and_then(Value::as_str).unwrap_or("");
+            if !name.is_empty() {
+                sink.call_started(name, path)?;
+            }
+        }
+        if dict_get(&response, "done") == Some(&Value::Bool(true)) {
+            self.final_frame = Some(response);
+        }
+        Ok(())
+    }
+
+    /// One piece of the answer, whatever wire it came on: its text, its reasoning and the tool calls
+    /// it completes (in this decoder's shape: `{"function": {"index", "name", "arguments"}, "id"}`).
+    /// Counted, bounded, shown live and watched for repetition the same way for both wires.
+    pub(crate) fn absorb(&mut self, fragment: PyStr<'_>, thinking: PyStr<'_>, received: Vec<Value>, elapsed_ms: f64, sink: &mut dyn Sink) -> Result<(), Fail> {
+        self.absorb_counted(fragment, thinking, received, 0, elapsed_ms, sink)
+    }
+
+    /// `bytes` of a tool call still being written (the direct wire's argument pieces): counted and
+    /// bounded like the answer, shown as progress, never as text nor watched for repetition (a file's
+    /// code may repeat lines).
+    pub(crate) fn count_call_piece(&mut self, bytes: usize, elapsed_ms: f64, sink: &mut dyn Sink) -> Result<(), Fail> {
+        if self.outputbytes + bytes > self.max_plan_bytes {
+            return Err(code(TOO_LARGE));
+        }
+        if bytes > 0 && self.firstcontent_ms.is_none() {
+            self.firstcontent_ms = Some(elapsed_ms);
+        }
+        self.outputbytes += bytes;
+        sink.progress(self.outputbytes, self.thinkingbytes)
+    }
+
+    /// [`ChatStream::absorb`] where `counted` bytes of the calls were already counted as they arrived
+    /// (the direct wire counts a tool call's argument pieces live, so a long call shows progress).
+    pub(crate) fn absorb_counted(&mut self, fragment: PyStr<'_>, thinking: PyStr<'_>, received: Vec<Value>, counted: usize, elapsed_ms: f64, sink: &mut dyn Sink) -> Result<(), Fail> {
         self.calls.extend(received.iter().cloned());
-        let size = str_len(&fragment)? + utf8_len(&dumps_units(&Value::Array(received)))?;
+        let calls = if received.is_empty() && !self.count_empty_calls { 0 } else { utf8_len(&dumps_units(&Value::Array(received)))? };
+        let size = str_len(&fragment)? + calls.saturating_sub(counted);
         if self.outputbytes + size > self.max_plan_bytes || self.thinkingbytes + str_len(&thinking)? > self.max_plan_bytes {
             return Err(code(TOO_LARGE));
         }
@@ -687,16 +736,6 @@ impl ChatStream {
         let repeating_content = self.check_content && self.content_repeats.push(fragment);
         if repeating_content | self.thinking_repeats.push(thinking) {
             return Err(code(REPEATING));
-        }
-        if let Some(call) = dict_get(&response, "earendel_call") {
-            let name = dict_get(call, "name").and_then(Value::as_str).unwrap_or("");
-            let path = dict_get(call, "path").and_then(Value::as_str).unwrap_or("");
-            if !name.is_empty() {
-                sink.call_started(name, path)?;
-            }
-        }
-        if dict_get(&response, "done") == Some(&Value::Bool(true)) {
-            self.final_frame = Some(response);
         }
         Ok(())
     }

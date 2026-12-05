@@ -22,4 +22,5 @@ pub mod developer_skills;
 pub mod developer_variants;
 pub mod developer_memory;
 pub mod ollama_stream;
+pub mod openai_stream;
 pub mod py;

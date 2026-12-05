@@ -627,11 +627,67 @@
   var PREFIX = "earendel-thinking:";
   var NEXT = "earendel-thinking-next";
 
-  function selectedModel() {
+  // The selected model. Open WebUI 0.11.4 keeps it in its own state: Chat.svelte reads
+  // sessionStorage.selectedModels when a chat opens, removes it, and writes it back only on a send
+  // (its reactive save skips chats started from home). So on a new chat the key is absent (live on
+  // 37050e03a: the menu showed only Automatico and On for every model) and after a switch it can
+  // name the model of the last send. The selector's button shows the model's name as /api/models
+  // gives it (Earendel's names included): that name, found in the same list, is the model; the key
+  // only when the name is not known.
+  var named = {};  // name shown in the selector: [model ids]
+  var namesAt = 0;
+  var namesLoading = false;
+  function loadNames() {
+    if (namesLoading || Date.now() - namesAt < 5000) return;
+    namesAt = Date.now();
+    namesLoading = true;
+    var token = "";
+    try { token = localStorage.getItem("token") || ""; } catch (e) { /* none */ }
+    try {
+      Promise.resolve(window.fetch("/api/models", { headers: { Authorization: "Bearer " + token }, credentials: "same-origin" }))
+        .then(function (r) { return r && r.ok && typeof r.json === "function" ? r.json() : null; })
+        .then(function (body) {
+          if (!body || !Array.isArray(body.data)) return;
+          var found = {};
+          body.data.forEach(function (m) {
+            if (!m || typeof m.id !== "string" || typeof m.name !== "string") return;
+            (found[m.name] = found[m.name] || []).push(m.id);
+          });
+          named = found;
+        })
+        .catch(function () { /* asked again later */ })
+        .then(function () { namesLoading = false; });
+    } catch (e) { namesLoading = false; }
+  }
+  function storedModel() {
     try {
       var list = JSON.parse(sessionStorage.getItem("selectedModels") || "[]");
       return Array.isArray(list) && typeof list[0] === "string" ? list[0] : "";
     } catch (error) { return ""; }
+  }
+  function shownName() {
+    var button = typeof document.querySelector === "function" && document.querySelector('button[id^="model-selector-"][id$="-button"]');
+    // Comparing models, the button says «name +N»: the first is the one the menu is for.
+    return button ? String(button.textContent || "").trim().replace(/\s\+\d+$/, "") : "";
+  }
+  var missed = "";
+  function selectedModel() {
+    var stored = storedModel();
+    var name = shownName();
+    if (!name) return stored;
+    var ids = named[name];
+    // Not in the list (a model added or renamed since it was read): read it again, the key meanwhile.
+    // A name that never is (Open WebUI's placeholder) is asked again only once it changes or a minute on.
+    if (!ids) {
+      if (name !== missed || Date.now() - namesAt > 60000) { missed = name; loadNames(); }
+      return stored;
+    }
+    return ids.indexOf(stored) >= 0 ? stored : ids[0];
+  }
+  // The selector shows a model whose name the list does not have yet: which model it is, is not known.
+  function unresolved() {
+    var name = shownName();
+    return !!name && !named[name];
   }
   // The selected model's levels in words, off left to the switch; the old four when it is not known.
   var MANAGED = { id: "auto", name: t("Gestito dal modello"), hint: t("usa il livello predefinito del provider") };
@@ -670,6 +726,8 @@
     return theirs[Math.round(share * (theirs.length - 1))].id;
   }
   window.__earendelThinkingNearest = nearest;
+  // The model the composer shows, for the other sections that need it (the cloud-project notice).
+  window.__earendelSelectedModel = selectedModel;
 
   function chatId() {
     var match = String(location.pathname || "").match(/^\/c\/([A-Za-z0-9-]{1,64})/);
@@ -811,7 +869,9 @@
       shownModel = model;
     }
     var value = current();
-    if (value.level !== "auto" && !LEVELS.some(function (l) { return l.id === value.level; })) {
+    // A level is repaired only for a known model: against the fallback rows of a model not yet known
+    // (the table loaded before the names, live 2026-12-05) a saved effort became On, then Automatico.
+    if (model && !unresolved() && value.level !== "auto" && !LEVELS.some(function (l) { return l.id === value.level; })) {
       var id = chatId();
       var moved = { on: value.on, level: nearest(LEVELS, before, value.level), picked: true };
       if (id) write(PREFIX + id, moved);
@@ -4643,7 +4703,11 @@
     var m = /^\/c\/([A-Za-z0-9-]{1,64})(?:\/|$)/.exec(location.pathname);
     return m ? m[1] : "";
   }
+  // The model the selector shows (the reasoning section reads it): on a new chat Open WebUI has
+  // removed sessionStorage.selectedModels, so the key alone names no model there.
   function selected() {
+    var shown = typeof window.__earendelSelectedModel === "function" ? window.__earendelSelectedModel() : "";
+    if (shown) return shown;
     try { return JSON.parse(sessionStorage.getItem("selectedModels") || "[]")[0] || ""; }
     catch (e) { return ""; }
   }

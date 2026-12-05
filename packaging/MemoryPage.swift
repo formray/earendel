@@ -291,6 +291,12 @@ final class MemoryRowView: NSView, NSTextFieldDelegate {
 
 final class MemoryPageView: NSView, NSTextFieldDelegate {
     let heading = NSTextField(wrappingLabelWithString: L("Memoria: cosa Arc sa di te"))
+    /// The page's column: 720 pt over the chat, Settings' own column when Settings embeds it.
+    var columnWidth: CGFloat {
+        get { listWidth.constant }
+        set { listWidth.constant = newValue }
+    }
+    private lazy var listWidth = list.widthAnchor.constraint(equalToConstant: 720)
     let summary = NSTextField(wrappingLabelWithString: L("La usano tutte le chat e i progetti. In una chat, «Salva in memoria che …» aggiunge subito una voce; «ricorda che …» la propone qui, da confermare."))
     let close = NSButton(title: L("Torna alla conversazione"), target: nil, action: nil)
     let newEntry: NSTextField = SettingsField(string: "")
@@ -369,7 +375,7 @@ final class MemoryPageView: NSView, NSTextFieldDelegate {
         // The usage line sits right under the switch's label, or under the switch when that is taller.
         let snug = usage.topAnchor.constraint(equalTo: cloudLabel.bottomAnchor, constant: 6)
         snug.priority = .defaultLow
-        let width = list.widthAnchor.constraint(equalToConstant: 720)
+        let width = listWidth
         width.priority = .wish
         NSLayoutConstraint.activate([
             heading.topAnchor.constraint(equalTo: topAnchor, constant: 24),

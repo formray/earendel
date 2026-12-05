@@ -115,6 +115,17 @@ fn stamp(info: &std::fs::Metadata) -> Stamp {
 /// The host directories `_sources` and `remove_stray_outputs` skip at the root.
 const ROOT_SKIPPED: &[&str] = &[".earendel", ".earendel-tmp", "build"];
 
+/// The entries at the top of a project that a job's starting snapshot leaves out
+/// (`journal::SNAPSHOTS`): the host's folders and what no listing walks at any level (the open
+/// level walks the most): dependencies, caches, venvs, version control.
+pub fn outside_snapshot(name: &str) -> bool {
+    let lower = name.to_lowercase();
+    ROOT_SKIPPED.contains(&name)
+        || crate::paths::INTERNAL.contains(&lower.as_str())
+        || crate::paths::GENERATED_HIDDEN.contains(&lower.as_str())
+        || matches!(name, "venv" | "env" | "dist-packages" | "site-packages")
+}
+
 fn join(prefix: &str, name: &str) -> String {
     if prefix.is_empty() {
         name.to_owned()
@@ -150,7 +161,16 @@ impl Workspace {
             &mut total,
         )?;
         rows.sort_by(|a: &Row, b: &Row| a.path.cmp(&b.path));
+        self.save_hashes();
         Ok(rows)
+    }
+
+    /// Keep what the listing learnt about the files' contents for the next workspace on this
+    /// project ([`crate::hash_cache`]).
+    pub(crate) fn save_hashes(&self) {
+        if self.tolerant && self.persist_hashes {
+            self.hashes.save(&self.root);
+        }
     }
 
     fn walk_sources(
@@ -292,14 +312,43 @@ impl Workspace {
         Ok(())
     }
 
+    /// The row a tolerant listing would give `path` as a source, found without walking the project:
+    /// the same rules as [`Workspace::walk_tolerant`] for its folders (none skipped, hidden or a
+    /// link) and for the file (a regular UTF-8 file up to the size of a source). The writers ask
+    /// this of the one path they change, where they once listed every file (0.5.0: on 6,823 files
+    /// each write walked the whole project, and a builder's copy took 408 s).
+    pub(crate) fn listed_source(&self, path: &str) -> Option<Row> {
+        if self.named(path).is_err() || crate::offline_html::is_library_file(path) {
+            return None;
+        }
+        let pieces: Vec<&str> = path.split('/').collect();
+        let mut folder = self.root.path().to_path_buf();
+        for (depth, piece) in pieces[..pieces.len() - 1].iter().enumerate() {
+            folder.push(piece);
+            if (depth == 0 && ROOT_SKIPPED.contains(piece))
+                || self.skipped_folder(piece)
+                || !folder.symlink_metadata().is_ok_and(|info| info.is_dir())
+                || self.named(&pieces[..=depth].join("/")).is_err()
+            {
+                return None;
+            }
+        }
+        let info = folder.join(pieces[pieces.len() - 1]).symlink_metadata().ok()?;
+        if !info.is_file() || info.len() > self.source_file_limit() as u64 {
+            return None;
+        }
+        match self.hashed(path, &info)? {
+            (sha256, true) => Some(Row { path: path.to_owned(), bytes: info.len(), sha256, kind: Kind::Source, executable: false, mode: None }),
+            _ => None,
+        }
+    }
+
     /// A project file's SHA-256 and whether it is UTF-8 text, read without following a link, or
     /// from [`Workspace::hashes`] when its stamp has not changed since; None when it cannot be read.
     fn hashed(&self, path: &str, info: &std::fs::Metadata) -> Option<(String, bool)> {
         let now = stamp(info);
-        if let Some((seen, sha256, text)) = self.hashes.lock().unwrap_or_else(|e| e.into_inner()).get(path) {
-            if *seen == now {
-                return Some((sha256.clone(), *text));
-            }
+        if let Some(known) = self.hashes.get(path, &now) {
+            return Some(known);
         }
         let internal = self.named(path).ok()?;
         let payload = self.root.bytes(path, internal, info.len() as usize + 1).ok()?;
@@ -308,7 +357,7 @@ impl Workspace {
             return None;
         }
         let found = (digest(&payload), std::str::from_utf8(&payload).is_ok());
-        self.hashes.lock().unwrap_or_else(|e| e.into_inner()).insert(path.to_owned(), (now, found.0.clone(), found.1));
+        self.hashes.insert(path, now, found.0.clone(), found.1);
         Some(found)
     }
 
@@ -323,7 +372,22 @@ impl Workspace {
         let (mut rows, mut total, mut others) = (Vec::new(), 0u64, Vec::new());
         self.walk_tolerant(self.root.path().to_path_buf(), String::new(), &mut rows, &mut total, &mut Some(&mut others))?;
         others.sort_by(|a: &Row, b: &Row| a.path.cmp(&b.path));
+        self.save_hashes();
         Ok(others)
+    }
+
+    /// [`Workspace::sources`] and [`Workspace::other_files`] from one walk of the project: what the
+    /// journal compares before and after each tool call.
+    pub fn listing(&self) -> Result<(Vec<Row>, Vec<Row>)> {
+        if !self.tolerant {
+            return Ok((self.sources()?, Vec::new()));
+        }
+        let (mut rows, mut total, mut others) = (Vec::new(), 0u64, Vec::new());
+        self.walk_tolerant(self.root.path().to_path_buf(), String::new(), &mut rows, &mut total, &mut Some(&mut others))?;
+        rows.sort_by(|a: &Row, b: &Row| a.path.cmp(&b.path));
+        others.sort_by(|a: &Row, b: &Row| a.path.cmp(&b.path));
+        self.save_hashes();
+        Ok((rows, others))
     }
 
     /// Put a project file back as it was, or remove it (`None`): the undo of what a command wrote,
@@ -466,6 +530,51 @@ impl Workspace {
         Ok(removed)
     }
 
+    /// The project's listed files (its sources, and where commands may write the other files it
+    /// follows) copied under `dest`, a host folder of this project (a builder's copy,
+    /// `.earendel/parts/<id>`), with the same relative paths and modes: clones where the volume can
+    /// ([`crate::snapshot`]: instant, no disk used), byte copies elsewhere. Each file is reached
+    /// through no-follow descriptors; another file that cannot be (a link, a hard link, one too large
+    /// to copy) is left out, as the listing would refuse it. Returns how many files and how.
+    pub fn clone_listed_into(&self, dest: &str) -> Result<(usize, crate::snapshot::How)> {
+        use crate::snapshot::How;
+        let sources = self.sources()?;
+        let others = self.other_files()?;
+        // At the open level, one clone of the project's top entries (as a job's starting snapshot):
+        // 74 ms on 6,823 files where a clone per file took 1.6 s. It also holds what no listing
+        // shows (large or unlisted files), as the project does; links stay links.
+        // The fenced levels copy only what they list, one file at a time.
+        if self.terminal == crate::terminal::Terminal::Open {
+            match self.root.clone_tree(dest, outside_snapshot) {
+                Ok(Some(_)) => return Ok((sources.len() + others.len(), How::Cloned)),
+                Ok(None) => {}
+                Err(_) => {
+                    let _ = std::fs::remove_dir_all(self.root.path().join(dest));
+                }
+            }
+        }
+        let (mut count, mut how) = (0, How::Cloned);
+        for (row, required) in sources.iter().map(|r| (r, true)).chain(others.iter().map(|r| (r, false))) {
+            let internal = self.named(&row.path)?;
+            let target = format!("{dest}/{}", row.path);
+            let copied = match self.root.clone_file(&row.path, internal, &target, false) {
+                Ok(Some(_)) => Ok(()),
+                Ok(None) => {
+                    how = How::Copied;
+                    let limit = if required { self.source_file_limit() } else { crate::terminal::MAX_OTHER_HASH_BYTES as usize };
+                    self.root.bytes(&row.path, internal, limit).and_then(|bytes| self.root.atomic(&target, &bytes, true, 0o600))
+                }
+                Err(error) => Err(error),
+            };
+            match copied {
+                Ok(()) => count += 1,
+                Err(error) if required => return Err(error.into()),
+                Err(_) => {}
+            }
+        }
+        Ok((count, how))
+    }
+
     /// `_bytes(relative, internal, limit)`: the no-follow reader sibling host modules use
     /// (developer_preview, developer_sessions).
     pub fn bytes(&self, relative: &str, internal: bool, limit: usize) -> Result<Vec<u8>> {
@@ -521,17 +630,24 @@ impl Workspace {
             return Err(WorkspaceError::WorkspaceBusy.into());
         }
         let internal = self.named(relative_path)?;
-        let rows = self.sources()?;
-        let old_row = rows.iter().find(|row| row.path == relative_path);
-        let size = rows.iter().map(|row| row.bytes).sum::<u64>()
-            - old_row.map_or(0, |row| row.bytes)
-            + payload.len() as u64;
         // Where commands write in the project, text files they generated (tables, logs) are listed
         // as sources too and would use up the writer's budget: there the listing bounds itself
-        // (what is past the limits is listed apart) and the writer keeps only its per-file limit.
-        if !self.tolerant && (size > MAX_SOURCE_BYTES || (old_row.is_none() && rows.len() >= MAX_FILES)) {
-            return Err(WorkspaceError::SourceLimit.into());
-        }
+        // (what is past the limits is listed apart) and the writer keeps only its per-file limit,
+        // so it asks about the one file it writes instead of listing the project.
+        let tolerant_row;
+        let rows;
+        let old_row = if self.tolerant {
+            tolerant_row = self.listed_source(relative_path);
+            tolerant_row.as_ref()
+        } else {
+            rows = self.sources()?;
+            let old_row = rows.iter().find(|row| row.path == relative_path);
+            let size = rows.iter().map(|row| row.bytes).sum::<u64>() - old_row.map_or(0, |row| row.bytes) + payload.len() as u64;
+            if size > MAX_SOURCE_BYTES || (old_row.is_none() && rows.len() >= MAX_FILES) {
+                return Err(WorkspaceError::SourceLimit.into());
+            }
+            old_row
+        };
         // A file a tolerant listing holds apart (past the size of a source, or past its limits)
         // exists all the same: its bytes are the previous version, or a rollback would delete it.
         let unlisted = old_row.is_none()
@@ -586,7 +702,12 @@ impl Workspace {
             return Err(WorkspaceError::WorkspaceBusy.into());
         }
         let internal = self.named(relative_path)?;
-        if !self.sources()?.iter().any(|row| row.path == relative_path) {
+        let listed = if self.tolerant {
+            self.listed_source(relative_path).is_some()
+        } else {
+            self.sources()?.iter().any(|row| row.path == relative_path)
+        };
+        if !listed {
             return Err(WorkspaceError::FileMissing.into());
         }
         let previous = self.root.bytes(relative_path, internal, self.source_file_limit())?;
@@ -640,18 +761,15 @@ impl Workspace {
             Some(snapshot) => {
                 // A previous version is a source, or a file kept whole before a write over it.
                 let payload = self.root.bytes(&snapshot, true, crate::terminal::MAX_OTHER_HASH_BYTES as usize)?;
-                let rows = self.sources()?;
-                let total = rows
-                    .iter()
-                    .filter(|row| row.path != relative_path)
-                    .map(|row| row.bytes)
-                    .sum::<u64>()
-                    + payload.len() as u64;
-                let existing = rows.iter().any(|row| row.path == relative_path);
                 // Where the listing bounds itself the restore keeps only the writer's rule (no
                 // total limit), or a full listing could never put a version back.
-                if !self.tolerant && (total > MAX_SOURCE_BYTES || (!existing && rows.len() >= MAX_FILES)) {
-                    return Err(WorkspaceError::SourceLimit.into());
+                if !self.tolerant {
+                    let rows = self.sources()?;
+                    let total = rows.iter().filter(|row| row.path != relative_path).map(|row| row.bytes).sum::<u64>() + payload.len() as u64;
+                    let existing = rows.iter().any(|row| row.path == relative_path);
+                    if total > MAX_SOURCE_BYTES || (!existing && rows.len() >= MAX_FILES) {
+                        return Err(WorkspaceError::SourceLimit.into());
+                    }
                 }
                 self.root.atomic(relative_path, &payload, internal, 0o600)?;
             }

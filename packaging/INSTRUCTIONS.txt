@@ -1,4 +1,4 @@
-Earendel 0.4.0 — release candidate 7
+Earendel 0.5.0 — release candidate 1
 
 WHAT IT IS
 A workshop for your Mac. Arc, its assistant, runs open-weight models on the Mac itself: it answers
@@ -55,5 +55,5 @@ the Trash (it holds chats, projects, memory, backups and the models).
 
 LIMITS
 This is a release candidate. Job times vary by model and task. Check the files Arc delivers.
-For known issues and test results, see https://github.com/formray/earendel/blob/main/docs/releases/0.4.0.md
+For known issues and test results, see https://github.com/formray/earendel/blob/main/docs/releases/0.5.0.md
 To report a problem, open an issue with what you asked, what you got and what you expected.

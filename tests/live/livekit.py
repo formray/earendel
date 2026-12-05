@@ -55,11 +55,27 @@ class Skipped(Exception):
 # --- English texts of the native windows ------------------------------------------------------
 
 def _english_table() -> dict[str, str]:
-    path = ROOT / "packaging" / "en.lproj" / "Localizable.strings"
+    """The app's English texts: the native windows' (Localizable.strings) over the chat page's own
+    (Loader.strings, loader.js t(): the reasoning menu, the composer's controls)."""
     table: dict[str, str] = {}
-    if path.is_file():
-        for m in re.finditer(r'^"((?:[^"\\]|\\.)*)"\s*=\s*"((?:[^"\\]|\\.)*)";', path.read_text(), re.M):
-            table[m.group(1).replace('\\"', '"')] = m.group(2).replace('\\"', '"')
+    # The chat page's Italian table (loader.js `IT`, English → Italian) read backwards: the English
+    # labels Open WebUI shows when Earendel runs in English («Selected model: …», «Remove file»).
+    # The first English key of an Italian text wins; the .strings files below override it.
+    loader = ROOT / "packaging" / "loader.js"
+    if loader.is_file():
+        text = loader.read_text()
+        start = text.find("  var IT = {")
+        end = text.find("\n  };", start)
+        if start >= 0 and end > start:
+            for m in re.finditer(r'^\s*"((?:[^"\\]|\\.)*)":\s*"((?:[^"\\]|\\.)*)",?\s*$', text[start:end], re.M):
+                english, italian = m.group(1), m.group(2)
+                if english != italian and not re.search(r"[àèéìòù’]", english):
+                    table.setdefault(italian, english)
+    for name in ("Loader.strings", "Localizable.strings"):
+        path = ROOT / "packaging" / "en.lproj" / name
+        if path.is_file():
+            for m in re.finditer(r'^"((?:[^"\\]|\\.)*)"\s*=\s*"((?:[^"\\]|\\.)*)";', path.read_text(), re.M):
+                table[m.group(1).replace('\\"', '"')] = m.group(2).replace('\\"', '"')
     return table
 
 
@@ -135,8 +151,20 @@ class Driver:
     _proc: object = None  # the `live serve` process: one for the run, its element cache inside
 
     def L(self, italian: str) -> str:
-        """The native text the app shows now (packaging/en.lproj when Earendel runs in English)."""
-        return ENGLISH.get(italian, italian) if self.language == "en" else italian
+        """The text the app shows now (packaging/en.lproj and the chat's table when Earendel runs in
+        English). A beginning of a longer text («[Shell terminata.», «Modello scelto:») becomes the
+        same beginning of its English text: the part up to the same word count."""
+        if self.language != "en":
+            return italian
+        if italian in ENGLISH:
+            return ENGLISH[italian]
+        bare = lambda t: t.replace("\\r", "").replace("\\n", "").strip()
+        head = bare(italian)
+        if len(head) >= 4:
+            for key, english in ENGLISH.items():
+                if bare(key).startswith(head):
+                    return " ".join(bare(english).split(" ")[:len(head.split(" "))])
+        return italian
 
     # processes
 
@@ -202,7 +230,22 @@ class Driver:
             return 4, f"no answer in 60 s: {shown}"
         reply = json.loads(self._proc.stdout.readline() or '{"code": 4, "out": "the driver exited", "ms": 0}')
         self.lookups.append((shown, reply["ms"], reply["code"]))
+        named = "--window" in args or (args and args[0] in ("winattr", "winbutton") and len(args) > 1)
+        if reply["code"] == 3 and named and str(reply["out"]).startswith("no window"):
+            # The work window names its session first («[prova] … / Earendel», since 0.4.0) and the tool
+            # matches titles exactly: «Earendel» alone found no window, and every chat read came back
+            # empty (gate runs on b17 and 0.5.0, 2026-12-05). Asked again with the real title.
+            # «winattr» and «winbutton» take the window as their first argument.
+            at = args.index("--window") + 1 if "--window" in args else 1
+            real = self._title(str(args[at]))
+            if real != args[at]:
+                return self.run(*args[:at], real, *args[at + 1:], pid=pid, quiet=quiet)
         return reply["code"], reply["out"].strip()
+
+    def _title(self, window: str) -> str:
+        """The open window whose title is `window` or ends with « / `window`»; else `window`."""
+        titles = self.windows()
+        return next((t for t in titles if t == window or t.endswith(" / " + window)), window)
 
     def reset(self) -> None:
         """A new scenario: the driver forgets its cached elements, the lookup log starts again."""

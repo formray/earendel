@@ -1630,6 +1630,7 @@ def d099(ctx):
 # --- D.11 Connessioni --------------------------------------------------------------------------------
 
 SERVICES = ["GitHub", "Linear", "Jira e Confluence", "Sentry", "Notion"]
+HOST_ENGLISH = {"Jira e Confluence": "Jira and Confluence"}  # the host names it (host/crates/i18n/src/en.rs), not en.lproj
 APPS = ["Blender", "Unity"]
 
 
@@ -1657,6 +1658,7 @@ def d100(ctx):
     for head in ("Servizi", "App sul Mac"):
         r.ok(f"group «{head}»", d.dry or any(L(head).lower() == l for l in lower))
     for name in SERVICES + APPS:
+        name = HOST_ENGLISH.get(name, name) if d.language == "en" else name
         r.ok(name, d.exists("AXCheckBox", "=" + name, window=W) or d_shows(ctx, name, 1))
     return r.verdict()
 

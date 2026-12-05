@@ -43,15 +43,21 @@ impl Job {
             return Ok((Some(self.ask_person(h, arguments, turn).await?), None));
         }
         let rows = h.workspace.list_files()?;
+        // Each path once, in first-seen order, holding its last row (an index, not a scan: a
+        // project of thousands of files made this quadratic, 90 ms a call on 6,823 files).
         let mut paths: Vec<(String, Value)> = Vec::new();
+        let mut index: HashMap<String, usize> = HashMap::new();
         for row in py::list(&rows) {
             let path = py::str_of(py::idx(row, "path")?);
-            match paths.iter_mut().find(|(p, _)| *p == path) {
-                Some(slot) => slot.1 = row.clone(),
-                None => paths.push((path, row.clone())),
+            match index.get(&path) {
+                Some(&at) => paths[at].1 = row.clone(),
+                None => {
+                    index.insert(path.clone(), paths.len());
+                    paths.push((path, row.clone()));
+                }
             }
         }
-        let find = |p: &str| paths.iter().find(|(k, _)| k == p).map(|(_, r)| r.clone());
+        let find = |p: &str| index.get(p).map(|&at| paths[at].1.clone());
         let sorted_paths = || {
             let mut v: Vec<String> = paths.iter().map(|(p, _)| p.clone()).collect();
             v.sort();
@@ -191,9 +197,35 @@ impl Job {
                 if py::eq(&arg("old"), &arg("new")) {
                     return Ok((Some(Value::from_iter([("ok", json!(false)), ("reason", Reason::NoChange.value()), ("path", path), ("detail", s("old and new are identical: the edit would change nothing."))])), None));
                 }
+                // The literal match first; past it, the whole lines `old` stands for when they differ only
+                // in whitespace, indentation or typographic punctuation, found once (0.5.0 thin harness:
+                // Gemma 4 26B sent one unplaceable edit nine times at ~40 s each).
+                let (mut old, mut new, mut placed) = (arg("old"), arg("new"), None);
+                let current = py::str_of(&h.workspace.read_file(&path)?);
+                let wanted = py::str_of(&old);
+                if !wanted.is_empty() && !current.contains(&wanted) {
+                    match crate::tolerant_edit::locate(&current, &wanted, &py::str_of(&new)) {
+                        Ok(hit) => {
+                            old = s(&hit.old);
+                            new = s(&hit.new);
+                            placed = Some((hit.rule, hit.line));
+                        }
+                        Err(crate::tolerant_edit::Miss::Ambiguous(lines)) => {
+                            let at: Vec<String> = lines.iter().map(usize::to_string).collect();
+                            return Ok((Some(Value::from_iter([
+                                ("ok", json!(false)),
+                                ("reason", s("edit_source_ambiguous")),
+                                ("path", path),
+                                ("lines", json!(lines)),
+                                ("detail", Value::String(format!("old matches the file at lines {} once whitespace is set aside: add a neighbouring line to old so it names one place.", at.join(", ")))),
+                            ])), None));
+                        }
+                        Err(crate::tolerant_edit::Miss::NotFound) => {}
+                    }
+                }
                 let plan = Value::from_iter([
                     ("files", json!([])),
-                    ("edits", json!([{"path": path.clone(), "before_sha256": get(&row, "sha256").clone(), "old": arg("old"), "new": arg("new")}])),
+                    ("edits", json!([{"path": path.clone(), "before_sha256": get(&row, "sha256").clone(), "old": old, "new": new}])),
                     ("checks", json!([])),
                     ("finish", json!(false)),
                     ("summary", s("")),
@@ -206,6 +238,15 @@ impl Job {
                         failure = py::merge(&failure, &Value::from_iter([
                             ("did_you_mean", s(&closest)),
                             ("detail", s("old does not occur in the file. These are the actual lines that look most like it: copy old exactly from them.")),
+                        ]));
+                    } else if missed {
+                        // Nothing looks like old: the file as it is now, numbered, so the next edit quotes it.
+                        let text = py::str_of(&current);
+                        let total = text.lines().count();
+                        let more = if total > EDIT_MISS_LINES { format!(" (lines 1-{EDIT_MISS_LINES} of {total}: read_file with from_line shows the rest)") } else { String::new() };
+                        failure = py::merge(&failure, &Value::from_iter([
+                            ("current", s(&crate::tolerant_edit::numbered(&text, 1, EDIT_MISS_LINES))),
+                            ("detail", Value::String(format!("old does not occur in the file and no lines look like it. The file now{more} is in current, numbered; copy old from it without the numbers."))),
                         ]));
                     }
                     if missed {
@@ -232,7 +273,12 @@ impl Job {
                 }
                 let t = h.workspace.read_file(&path)?;
                 let bytes = py::encode(&t)?;
-                Ok((Some(Value::from_iter([("ok", json!(true)), ("path", path), ("bytes", json!(bytes.len())), ("sha256", s(&text::sha256_hex(&bytes)))])), None))
+                let mut done = Value::from_iter([("ok", json!(true)), ("path", path), ("bytes", json!(bytes.len())), ("sha256", s(&text::sha256_hex(&bytes)))]);
+                if let Some((rule, line)) = placed {
+                    done["matched"] = s(rule);
+                    done["line"] = json!(line);
+                }
+                Ok((Some(done), None))
             }
             "run_command" if py::str_or_empty(&arg("background")) == "true" => {
                 let stdin = if py::has(arguments, "stdin") { arg("stdin") } else { Value::Null };
