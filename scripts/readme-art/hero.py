@@ -47,7 +47,7 @@ o.append(f'<rect width="{W}" height="380" fill="url(#left)"/>')
 o.append(f'<g transform="translate(76 76) scale(.5)">{inner}</g>')
 font = "font-family=\"-apple-system,BlinkMacSystemFont,'SF Pro Display','Segoe UI',Helvetica,Arial,sans-serif\""
 mono = "font-family=\"ui-monospace,'SF Mono',SFMono-Regular,Menlo,Consolas,monospace\""
-o.append(f'<text x="100" y="312" {font} font-size="32" fill="{PAPER}">A workshop for your Mac.</text>')
+o.append(f'<text x="100" y="312" {font} font-size="32" fill="{PAPER}">An agent harness for your Mac.</text>')
 o.append(f'<text x="100" y="354" {font} font-size="32" fill="{ICE}">The models run here.</text>')
 o.append(f'<text x="100" y="398" {mono} font-size="13" letter-spacing="2" fill="{ICE}" opacity=".7">LOCAL  ·  OPEN WEIGHTS  ·  WORKS WITHOUT A NETWORK  ·  AGPL-3.0</text>')
 o.append('</g></svg>')

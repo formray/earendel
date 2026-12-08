@@ -1,5 +1,7 @@
 # Usare Earendel sul Mac
 
+Earendel è un agent harness locale: fa lavorare sul Mac un assistente, Arc, con modelli aperti.
+
 Guida rapida per la candidata Earendel 0.4.0. [Guida estesa in inglese](en.md) · [Note e risultati delle prove](../releases/0.4.0.md)
 
 ## Installazione

@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="assets/readme/hero.svg" alt="Earendel. A workshop for your Mac. The models run here." width="100%">
+  <img src="assets/readme/hero.svg" alt="Earendel. An agent harness for your Mac. The models run here." width="100%">
 </p>
 
 <p align="center">
@@ -11,7 +11,7 @@
   <a href="docs/LEARNINGS.md">What we learned</a>
 </p>
 
-Earendel is a workshop for your Mac. Its assistant, **Arc**, runs open-weight models on the Mac
+Earendel is a local agent harness for your Mac. Its assistant, **Arc**, runs open-weight models on the Mac
 itself: it answers in the chat, reads your documents, and builds or changes programs in your
 projects. Local chat is meant to work offline after the model download; this alpha was not tried without a network.
 

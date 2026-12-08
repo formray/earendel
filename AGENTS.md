@@ -1,6 +1,6 @@
 # Earendel — operating manual for any AI working on this project
 
-Earendel is a local, offline-first macOS workshop. Its assistant, **Arc**, runs open-weight
+Earendel is a local, offline-first agent harness for macOS. Its assistant, **Arc**, runs open-weight
 models through the bundled llama.cpp server on the Mac. The engine exposes an Ollama-compatible API.
 The project website is https://earendel.io. For public descriptions, distinguish memory plans from hardware actually tested. Its host (task module, developer job, tools, the
 build and tests run at finish) is the Rust binary `earendel-host` built from `host/`. Earendel is Rust: since

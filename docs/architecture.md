@@ -1,6 +1,6 @@
 # Architecture
 
-The native macOS window embeds Open WebUI in a WebKit view. A request from that view goes through the Rust host. It can forward ordinary chat traffic, handle a file action, or start a developer job. The engine runs models, while the host owns projects, job progress, tool calls and deliveries.
+Earendel is a local agent harness: the engine runs open-weight models, and the host gives them tools, a terminal and the person's projects. The native macOS window embeds Open WebUI in a WebKit view. A request from that view goes through the Rust host. It can forward ordinary chat traffic, handle a file action, or start a developer job. The engine runs models, while the host owns projects, job progress, tool calls and deliveries.
 
 | Component | Responsibility | Implementation |
 | --- | --- | --- |

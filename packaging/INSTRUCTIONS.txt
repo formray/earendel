@@ -1,7 +1,7 @@
 Earendel 0.5.0 — release candidate 1
 
 WHAT IT IS
-A workshop for your Mac. Arc, its assistant, runs open-weight models on the Mac itself: it answers
+An agent harness for your Mac. Arc, its assistant, runs open-weight models on the Mac itself: it answers
 in the chat, reads your documents, and builds or changes programs in a project folder. When Arc
 delivers, it shows which commands ran and what came out. It does not grade its own work: you look,
 and you say what to change in the same chat.

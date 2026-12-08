@@ -1,6 +1,6 @@
 # Contributing
 
-Earendel is an alpha made by a very small team. Reports of what does not work are the most useful
+Earendel is an agent harness for the Mac, in alpha, made by a very small team. Reports of what does not work are the most useful
 contribution today.
 
 ## Reporting a problem

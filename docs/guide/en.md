@@ -2,7 +2,7 @@
 
 For the Earendel 0.4.0 candidate. [Italian quick guide](italiano.md) · [Candidate notes and trial results](../releases/0.4.0.md)
 
-Earendel runs an assistant called Arc on your Mac. Use chat to ask questions, read documents,
+Earendel is a local agent harness: it runs an assistant called Arc on your Mac. Use chat to ask questions, read documents,
 build programs or change files in a project. Arc can show the commands it ran and their output.
 Open the delivered file and tell Arc in the same chat if you want changes. Cloud models are optional.
 

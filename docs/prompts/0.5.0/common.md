@@ -1,5 +1,5 @@
 <project>
-Earendel is a local, offline-first macOS workshop: its assistant Arc runs open-weight models through a bundled llama.cpp server, a Rust host (`host/`, binary `earendel-host`) runs developer jobs, and today's chat is a rebranded Open WebUI. The founder is Giuseppe (talk to him in Italian; technical docs and code in English). AGENTS.md is the operating manual: read it completely before anything else and follow it, especially §1 (start of session), §4 (verification rules), §5 (decision authority) and §6 (how to work). Then read docs/LEARNINGS.md.
+Earendel is a local, offline-first agent harness for macOS: its assistant Arc runs open-weight models through a bundled llama.cpp server, a Rust host (`host/`, binary `earendel-host`) runs developer jobs, and today's chat is a rebranded Open WebUI. The founder is Giuseppe (talk to him in Italian; technical docs and code in English). AGENTS.md is the operating manual: read it completely before anything else and follow it, especially §1 (start of session), §4 (verification rules), §5 (decision authority) and §6 (how to work). Then read docs/LEARNINGS.md.
 </project>
 
 <release_context>
