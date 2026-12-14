@@ -798,6 +798,20 @@ result["text_before"] = pageText()
 var rows: [[String: Any]] = []
 for (index, step) in steps.prefix(20).enumerated() {
     var row: [String: Any] = ["step": index + 1, "action": step["action"] ?? "", "target": step["target"] ?? "", "text": step["text"] ?? ""]
+    if (step["action"] as? String) == "reload" {
+        // As a person pressing ⌘R: the same data store, so what the page stored is still there.
+        check.loaded = false
+        check.loadError = nil
+        check.webView.reload()
+        if !wait(until: deadline, { (check.loaded && check.loading == 0) || check.loadError != nil }) { rows.append(row.merging(["ok": false, "error": "timeout"]) { $1 }); finish("timeout", rows) }
+        if let error = check.loadError { rows.append(row.merging(["ok": false, "error": error]) { $1 }); finish("step_failed", rows) }
+        _ = call(check, counter, [:], until: deadline)
+        _ = wait(until: min(deadline, Date().addingTimeInterval(OBSERVE_AFTER_LOAD))) { false }
+        row["ok"] = true
+        row["page_text"] = pageText()
+        rows.append(row)
+        continue
+    }
     let body = stepScript + "\nreturn await run(step);"
     guard let answer = call(check, body, ["step": step], until: deadline) else { rows.append(row.merging(["ok": false, "error": "timeout"]) { $1 }); finish("timeout", rows) }
     switch answer {

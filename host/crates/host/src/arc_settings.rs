@@ -73,6 +73,10 @@ pub struct ArcSettings {
     /// Read an attached document before its question (task_loop/prewarm.rs). Off by default: live
     /// final28a it made the first answer slower (LEARNINGS 2026-11-03).
     pub prewarm_documents: bool,
+    /// The router reads that an answer to read in the chat is chat whatever its format (JSON, YAML, a
+    /// table), and file only when a file is asked for (chat_agent `router_system`). On by default since
+    /// 0.6.0-rc.15 (founder 2026-12-09: quick check 15/15 with it on, 14/15 off).
+    pub format_answers_in_chat: bool,
     /// How much Arc thinks while it works, per model (Impostazioni › Modelli; earendel_core::thinking
     /// level ids, or `effort:<value>`): a model not here keeps its line of the table (Automatico:
     /// the job's measured rules).
@@ -89,8 +93,12 @@ impl ArcSettings {
         let usable = |l: &&str| level_shape(l) && *l != earendel_core::thinking::AUTO && !earendel_core::thinking::OLD_LEVELS.contains(l);
         chosen.filter(usable)
             .or_else(|| self.job_thinking.get(model).map(String::as_str).filter(usable))
-            .or_else(|| table_default.filter(usable))
             .map(str::to_string)
+            // The table names an effort bare («medium»); a job's level names it `effort:…`.
+            .or_else(|| table_default.filter(usable).map(|l| {
+                use earendel_core::thinking::{OFF, ON};
+                if l == OFF || l == ON || l.starts_with("effort:") { l.to_string() } else { format!("effort:{l}") }
+            }))
     }
 }
 
@@ -129,6 +137,7 @@ impl ArcSettings {
             helper_think_bytes: v.get("helper_effort").and_then(Value::as_str).and_then(|e| HELPER_EFFORTS.iter().find(|(id, _)| *id == e))
                 .map(|(_, bytes)| *bytes).unwrap_or(HELPER_EFFORTS[1].1),
             prewarm_documents: v.get("prewarm_documents").and_then(Value::as_bool).unwrap_or(false),
+            format_answers_in_chat: v.get("format_answers_in_chat").and_then(Value::as_bool).unwrap_or(true),
             job_thinking: v.get("job_thinking").and_then(Value::as_object).map(|m| m.iter()
                 .filter(|(model, _)| !model.is_empty() && model.len() <= 200)
                 .filter_map(|(model, level)| level.as_str().filter(|l| level_shape(l)).map(|l| (model.clone(), l.to_string())))
@@ -202,6 +211,25 @@ mod tests {
         assert_eq!(s.job_level(Some("alto"), "qwen3.5:9b", None), None, "an old level picked in an older chat: no choice");
     }
 
+    /// rc.14 walk, 2026-12-09: an Inkling 2 Mini job's journal said «acceso», no effort. The engine's
+    /// table gives Inkling's job default as the bare effort «medium» (earendel_core::thinking
+    /// `job_default`, founder 2026-12-05: medium where the model has it); the job reads only
+    /// `effort:…` (developer_tools::chosen_thinking), so the level was dropped and the turn sent
+    /// `think: true`. The table's effort reaches the job's model call as that effort.
+    #[test]
+    fn the_tables_named_effort_is_the_effort_a_job_sends() {
+        use earendel_job::developer_tools::chosen_thinking;
+        let s = ArcSettings::default();
+        let level = s.job_level(None, "qwen3.8:27b", Some("medium"));
+        assert_eq!(level.as_deref(), Some("effort:medium"));
+        assert_eq!(level.as_deref().and_then(chosen_thinking), Some(json!("medium")), "the job's `think`, as its body sends it");
+        // On, Off and Automatico in the table keep their meaning; the person's choice still wins.
+        assert_eq!(s.job_level(None, "qwen3.8:27b", Some("spento")).as_deref().and_then(chosen_thinking), Some(json!(false)));
+        assert_eq!(s.job_level(None, "qwen3.8:27b", Some("acceso")).as_deref().and_then(chosen_thinking), Some(json!(true)));
+        assert_eq!(s.job_level(None, "qwen3.8:27b", Some("auto")), None);
+        assert_eq!(s.job_level(Some("effort:low"), "qwen3.8:27b", Some("medium")).as_deref(), Some("effort:low"));
+    }
+
     #[test]
     fn no_file_or_damaged_values_are_todays_behaviour() {
         let today = ArcSettings::read_at(Path::new("/nonexistent/arc-settings.json"));
@@ -230,6 +258,11 @@ mod tests {
         // Live final28a: the prewarm made the first answer slower (74.67 s against 48 s): off until on.
         assert!(!today.prewarm_documents);
         assert!(ArcSettings::from_value(&json!({"prewarm_documents": true})).prewarm_documents);
+        // The router's rule for answers in a format (chat_agent `router_system`): on by default since
+        // 0.6.0-rc.15 (founder 2026-12-09, quick check 15/15 with it on), off only when the person turns it off.
+        assert!(today.format_answers_in_chat);
+        assert!(!ArcSettings::from_value(&json!({"format_answers_in_chat": false})).format_answers_in_chat);
+        assert!(ArcSettings::from_value(&json!({"format_answers_in_chat": "yes"})).format_answers_in_chat);
         let odd = ArcSettings::from_value(&json!({"personality": "un prompt lungo", "time_zone": "../../etc/passwd", "max_turns": 100000,
                                                   "generation_retries": -3, "read_limit_kb": "molto", "max_helpers": 0, "approval_minutes": 9999}));
         assert_eq!((odd.personality.as_str(), odd.time_zone.as_str(), odd.max_turns, odd.generation_retries), ("", "", 200, 0));

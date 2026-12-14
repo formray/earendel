@@ -459,6 +459,11 @@ async fn bounded<F: Future<Output = Result<(), Stop>>>(timeout: Option<f64>, can
 /// turn's tool rounds so the model answers before Open WebUI's own stop, and keeps the tools of a
 /// request with this mark: a job is one long turn of tool calls. Other servers ignore it.
 pub const JOB_MARK: &str = "earendel_job";
+
+/// Mark (`options.earendel_person: true`) on the web chat's turn, the person's own message: the engine keeps the
+/// level it runs on as the one they chose (founder, 2026-12-11). That turn carries [`JOB_MARK`] as a job's turns do,
+/// and a job's turn may carry no job id (a plan job, a job's planning call, the bench's), so neither tells them apart.
+pub const PERSON_MARK: &str = "earendel_person";
 pub const JOB_ANSWER: &str = "earendel_job_answer";
 
 /// A local model call belonging to a plan job, without tool-loop or cloud authorization semantics.
@@ -485,6 +490,9 @@ pub struct ChatTurn {
     /// How long the stream may send nothing at all before the engine is taken for dead
     /// ([`ENGINE_SILENCE_S`] when None; tests shorten it).
     pub silence_s: Option<f64>,
+    /// The caller's own sampling options (a chat's Controls), sent as they are; `num_ctx`,
+    /// `num_predict` and a job's temperature 0 are the turn's and win over them.
+    pub options: Map<String, Value>,
     /// How the turn speaks to the engine.
     pub wire: Wire,
 }
@@ -555,11 +563,21 @@ impl ChatTurn {
             _ => self.messages.clone(),
         };
         let mut body = Map::new();
+        // The caller's sampling options (a chat's Controls) first, by llama-server's names; the turn's
+        // bound, window and a job's temperature 0 below win over them.
+        for (key, value) in &self.options {
+            if !matches!(key.as_str(), "num_ctx" | "num_predict") {
+                body.insert(key.clone(), value.clone());
+            }
+        }
         body.insert("model".into(), Value::String(self.model.clone()));
         body.insert("messages".into(), messages);
         body.insert("tools".into(), self.tools.clone());
         body.insert("stream".into(), json!(true));
-        body.insert("max_tokens".into(), self.num_predict.clone());
+        // No bound given (a chat with «max_tokens» left at Default): none sent, the engine's applies.
+        if !self.num_predict.is_null() {
+            body.insert("max_tokens".into(), self.num_predict.clone());
+        }
         if !self.model_sampling {
             body.insert("temperature".into(), json!(0));
         }
@@ -595,10 +613,12 @@ impl ChatTurn {
         if self.wire == Wire::Direct {
             return self.direct_request(budget, chat, job_id, answer);
         }
-        let mut options = Map::new();
+        let mut options = self.options.clone();
         let context = self.context();
         options.insert("num_ctx".into(), context);
-        options.insert("num_predict".into(), self.num_predict.clone());
+        if !self.num_predict.is_null() {
+            options.insert("num_predict".into(), self.num_predict.clone());
+        }
         if !self.model_sampling {
             options.insert("temperature".into(), json!(0));
         }
@@ -1217,6 +1237,7 @@ mod tests {
             stream_limit: stream::STREAM_LIMIT_BYTES,
             max_plan_bytes: MAX_PLAN_BYTES,
             silence_s: None,
+            options: Default::default(),
             wire: Wire::Ollama,
         }
     }

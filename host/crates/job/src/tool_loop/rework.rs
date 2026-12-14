@@ -64,7 +64,9 @@ impl Job {
         let (started, first, reworks, seen) = self.with_state(|st| (st.started, st.tl.first_finish_at.unwrap_or(now), st.tl.reworks, st.tl.refused.contains(&key)));
         let window = (first - started).max(REWORK_MIN_WINDOW_S);
         let at_limit = self.with_state(|st| st.tl.limit_reached.is_some());
-        let why = if at_limit {
+        let why = if !self.rule(Family::Rework) {
+            Some("rule_off")
+        } else if at_limit {
             Some("at_limit")
         } else if !actionable {
             Some("not_actionable")
@@ -118,6 +120,9 @@ impl Job {
     /// The rewrite rule for `path` (no content needed: the decision never reads it), counted and recorded
     /// when it refuses.
     fn rewrite_refusal(&self, h: &Host<'_>, path: &str, rewrite_reason: &str, turn: i64) -> Option<Value> {
+        if !self.rule(Family::EditRefusals) {
+            return None;
+        }
         let current = h.workspace.read_file(&s(path)).ok().map(|v| py::str_or_empty(&v))?;
         let lines = current.lines().count();
         let iteration = self.with_state(|st| st.tl.start_files.contains(path));

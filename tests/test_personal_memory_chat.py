@@ -149,8 +149,15 @@ class Wiring(unittest.TestCase):
         self.assertIn('route == crate::personal_memory::ROUTE || route.starts_with("/earendel/memory/") => self.memory().await', handle)
         route = handle[handle.index('async fn memory(self)'):]
         route = route[:route.index('crate::personal_memory::answer(')]
-        self.assertIn('crate::capabilities::refusal(&request)', route)  # the native app only, as Capacità
-        self.assertIn('let Some(user) = caller(host, &auth_from(&headers)).await?', route)  # a login Open WebUI accepts
+        # Since e17d56558 (chat protocol 2.2) the route asks task_loop::identity who calls: the chat's own
+        # session is the local person; any other caller must be the native app (as Capacità) with a login
+        # Open WebUI accepts.
+        self.assertIn('let Some(person) = who(host, &headers, writer).await?', route)
+        identity = (ROOT / 'host/crates/host/src/task_loop/identity.rs').read_text()
+        person = identity[identity.index('pub async fn person('):]
+        person = person[:person.index('\n}\n')]
+        self.assertIn('crate::capabilities::refusal(&native_caller(headers))', person)  # the native app only, as Capacità
+        self.assertIn('open_webui_login(host, &auth_from(headers))', person)  # a login Open WebUI accepts
         self.assertIn('path_for_user(&user)', handle)
         self.assertIn('if let Some(user) = login_user(host, headers).await?', completion)
         runtime = (ROOT / 'host/crates/host/src/task_loop/runtime_env.rs').read_text()

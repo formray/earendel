@@ -1,0 +1,12 @@
+File big.csv (CSV, separator ",", utf-8).
+Table t: 3000 rows. Columns:
+- "id" integer, 1 .. 3000
+- "warehouse" text, 3 distinct, values: ALFA-1 | BETA-2 | GAMMA-3
+- "city" text, 8 distinct, values: Bologna | Genoa | Florence | Milan | Verona | Bari | Turin | Naples
+- "amount" number, 15.19 .. 9999.77
+- "shipped_on" date (yyyy-mm-dd in the file), 2026-01-01 .. 2026-11-28
+First rows: id | warehouse | city | amount | shipped_on
+  1 | BETA-2 | Genoa | 2481.50 | 2026-11-02
+  2 | GAMMA-3 | Bologna | 8789.12 | 2026-06-19
+  3 | ALFA-1 | Turin | 8323.27 | 2026-01-03
+Ask with query_table: one SQL SELECT (DuckDB dialect) over the table names above. Quote column names in double quotes. Numbers and dates are typed already: sum("Importo"); dates are DATE values, compared with DATE '2026-11-03' or oggi() ("Scadenza" < oggi() - INTERVAL 90 DAY), never with text like '03/11/2026'; date_trunc('month', "Data"), year("Data"), GROUP BY ALL, ORDER BY … DESC LIMIT 10. With a currency column, filter or group by it. Results are exact; at most 50 rows are shown.

@@ -23,7 +23,6 @@ use crate::jobs_host::{JobError, Workspace, JR};
 use crate::jobs_py::{self as py, get};
 
 pub const VISION_LIMIT_S: i64 = 120;
-pub const VISION_MODEL: &str = "qwen3-vl:8b";
 pub const IMAGE_SUFFIXES: [&str; 8] = [".png", ".jpg", ".jpeg", ".gif", ".bmp", ".tif", ".tiff", ".webp"];
 
 

@@ -252,7 +252,7 @@ impl Resident<'_> {
         if let Some(r) = self.over.call("support_dir", vec![]) {
             return as_path(r?);
         }
-        let path = io::home().join("Library/Application Support/Earendel");
+        let path = io::support_dir();
         io::guard_path(&path)?;
         io::mkdir_parents(&path, 0o777)?;
         Ok(path)

@@ -154,14 +154,29 @@ impl Search {
     }
 }
 
+/// Open WebUI's data folder (`EARENDEL_OPENWEBUI_DATA`, else Application Support/Earendel/open-webui)
+/// and `.env` (`EARENDEL_OPENWEBUI_ENV_FILE`, else the support folder's), as [`Config::from_env`] runs it.
+pub fn files_from_env() -> (PathBuf, PathBuf) {
+    let var = |name: &str| std::env::var(name).ok().filter(|v| !v.is_empty());
+    // The support folder of this host (an isolated host's own, never the person's: support_dir).
+    let support = crate::resident_model::io::support_dir();
+    (Config::data_dir(), var("EARENDEL_OPENWEBUI_ENV_FILE").map(PathBuf::from).unwrap_or_else(|| support.join(".env")))
+}
+
 impl Config {
     /// `None` when this host runs no chat (no `EARENDEL_OPENWEBUI_DIR`); `Some(Err)` when the
     /// bundle is incomplete.
+    /// Open WebUI's data folder: `EARENDEL_OPENWEBUI_DATA`, else `open-webui` in the support folder.
+    pub fn data_dir() -> PathBuf {
+        let support = crate::resident_model::io::support_dir();
+        std::env::var_os("EARENDEL_OPENWEBUI_DATA").filter(|v| !v.is_empty()).map(PathBuf::from).unwrap_or_else(|| support.join("open-webui"))
+    }
+
     pub fn from_env() -> Option<Result<Config, String>> {
         let bundle = PathBuf::from(std::env::var_os("EARENDEL_OPENWEBUI_DIR").filter(|v| !v.is_empty())?);
         let var = |name: &str| std::env::var(name).ok().filter(|v| !v.is_empty());
-        let support = PathBuf::from(earendel_sandbox::workspace::home()).join("Library/Application Support/Earendel");
-        let data = var("EARENDEL_OPENWEBUI_DATA").map(PathBuf::from).unwrap_or_else(|| support.join("open-webui"));
+        let support = crate::resident_model::io::support_dir();
+        let (data, env_file) = files_from_env();
         let python = match var("EARENDEL_PYTHON") {
             Some(p) => PathBuf::from(p),
             None => return Some(Err("EARENDEL_PYTHON is not set".into())),
@@ -173,7 +188,7 @@ impl Config {
         let voice_bundle = bundle.clone();
         let config = Config {
             python,
-            env_file: var("EARENDEL_OPENWEBUI_ENV_FILE").map(PathBuf::from).unwrap_or_else(|| support.join(".env")),
+            env_file,
             bundle,
             data,
             port,
@@ -890,6 +905,8 @@ pub fn on_host_signals(supervisor: Option<Arc<Supervisor>>) {
             let signal = SIGNALLED.load(Ordering::SeqCst);
             if signal != 0 {
                 earendel_sandbox::live::end_all();
+                // A delivered page's own server started for «Open» ends with the host.
+                crate::task_loop::artifacts::stop_live(false);
                 if let Some(supervisor) = &supervisor {
                     supervisor.signal_stop();
                 }
@@ -917,6 +934,43 @@ pub fn upstream_refusal() -> Option<String> {
     RUNNING.get()?.upstream_refusal()
 }
 
+/// `.env`'s first-run account as `mac-setup.sh`'s `write_env` makes it (0.5 ran that script before the
+/// host; 0.6's shell starts the host itself, so on a new Mac nothing wrote it and Open WebUI never
+/// started: no prompts, skills, knowledge or Workspace models, rc.8 2026-12-08). Written once, private
+/// from creation; an existing file is kept as it is. `name`: the account's name (its email's slug).
+pub fn first_run_env(path: &std::path::Path, name: &str) -> Result<bool, String> {
+    use std::io::Write;
+    use std::os::unix::fs::OpenOptionsExt;
+    if path.exists() {
+        return Ok(false);
+    }
+    let hex = |bytes: usize| -> Result<String, String> {
+        let mut buf = vec![0u8; bytes];
+        let mut f = std::fs::File::open("/dev/urandom").map_err(|e| format!("/dev/urandom: {e}"))?;
+        std::io::Read::read_exact(&mut f, &mut buf).map_err(|e| format!("/dev/urandom: {e}"))?;
+        Ok(buf.iter().map(|b| format!("{b:02x}")).collect())
+    };
+    let slug: String = name.to_lowercase().chars().filter(|c| c.is_ascii_lowercase()).collect();
+    let slug = if slug.is_empty() { "utente".to_string() } else { slug };
+    let name = if name.trim().is_empty() { slug.clone() } else { name.trim().to_string() };
+    let text = format!(
+        "POSTGRES_PASSWORD={}\nWEBUI_SECRET_KEY={}\nWEBUI_ADMIN_EMAIL={slug}@earendel.local\nWEBUI_ADMIN_PASSWORD={}\nWEBUI_ADMIN_NAME={name}\n",
+        hex(24)?,
+        hex(32)?,
+        hex(18)?
+    );
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+    }
+    let pending = path.with_extension(format!("pending-{}", std::process::id()));
+    let written = std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&pending).and_then(|mut f| f.write_all(text.as_bytes()));
+    if let Err(e) = written.and_then(|_| std::fs::rename(&pending, path)) {
+        let _ = std::fs::remove_file(&pending);
+        return Err(format!("{}: {e}", path.display()));
+    }
+    Ok(true)
+}
+
 /// Called by the host's `main_with`: start the chat when this host owns it.
 pub fn start_from_env() -> Option<Arc<Supervisor>> {
     let config = match Config::from_env()? {
@@ -926,6 +980,10 @@ pub fn start_from_env() -> Option<Arc<Supervisor>> {
             return None;
         }
     };
+    let name = std::env::var("USER").unwrap_or_default();
+    if let Err(message) = first_run_env(&config.env_file, &name) {
+        eprintln!("chat server: {message}");
+    }
     let spec = match config.spec() {
         Ok(spec) => spec,
         Err(message) => {
@@ -939,7 +997,83 @@ pub fn start_from_env() -> Option<Arc<Supervisor>> {
     let supervisor = Supervisor::start(spec);
     let _ = RUNNING.set(supervisor.clone());
     stop_with_host(supervisor.clone());
+    pin_when_ready(&config);
     Some(supervisor)
+}
+
+/// The longest wait for the chat to answer before its pinning is given up for this start.
+const PIN_WAIT: Duration = Duration::from_secs(300);
+
+/// `earendel-setup pin-chat-models` once the chat answers, as `mac-setup.sh`'s `pin_chat_models`
+/// ran it at every start of 0.5: the bridge the new chat's knowledge search and tools go through,
+/// the picture and context filters, the file tool, the retrieval settings. 0.6.0's shell starts the
+/// host itself (`shell_setup`), so that step no longer ran and an install made fresh had none of
+/// them («Manca il ponte tra la nuova chat e Open WebUI.»). Nothing when the setup program is not
+/// beside this host or `.env` names no account; its outcome goes to the chat's log.
+fn pin_when_ready(config: &Config) {
+    let Some(setup) = std::env::current_exe().ok().and_then(|p| p.parent().map(|d| d.join("earendel-setup"))).filter(|p| p.is_file()) else {
+        return;
+    };
+    if crate::resident_model::io::test_isolation() && crate::resident_model::io::in_real_support(&config.env_file) {
+        return;
+    }
+    let dotenv = std::fs::read_to_string(&config.env_file).map(|t| parse_dotenv(&t)).unwrap_or_default();
+    let value = |key: &str| dotenv.iter().find(|(k, _)| k == key).map(|(_, v)| v.clone()).unwrap_or_default();
+    let (email, password) = (value("WEBUI_ADMIN_EMAIL"), value("WEBUI_ADMIN_PASSWORD"));
+    if email.is_empty() || password.is_empty() {
+        return;
+    }
+    let (log, port, host) = (config.log(), config.port, crate::task_loop::app::listen_port());
+    let (database, env_file) = (config.data.join("webui.db"), config.env_file.clone());
+    std::thread::spawn(move || {
+        let began = Instant::now();
+        // The engine's port is read again on each try: it is written when the engine listens.
+        while !ready_to_pin(port, host, earendel_address::port()) {
+            if began.elapsed() > PIN_WAIT {
+                note(&log, "the chat or the engine did not answer in time: the chat's bridge and filters were not pinned");
+                return;
+            }
+            std::thread::sleep(Duration::from_secs(1));
+        }
+        let ran = earendel_child::command(&setup)
+            .arg("pin-chat-models")
+            .env("CHAT_URL", format!("http://127.0.0.1:{host}"))
+            .env("EARENDEL_EMAIL", email)
+            .env("EARENDEL_PASSWORD", password)
+            .env("EARENDEL_CHAT_DB", database)
+            .env("EARENDEL_CHAT_ENV", env_file)
+            .stdin(Stdio::null())
+            .output();
+        let outcome = match ran {
+            Ok(out) => {
+                let said = String::from_utf8_lossy(&out.stderr);
+                let said = said.trim();
+                format!("pinned the chat's bridge and filters ({}){}{}", out.status, if said.is_empty() { "" } else { ": " }, said)
+            }
+            Err(e) => format!("the chat's bridge and filters were not pinned: {e}"),
+        };
+        note(&log, &outcome);
+    });
+}
+
+/// Whether the pinning can run: the chat answers, the host listens, and the engine lists its models
+/// (`pin-chat-models` reads `/api/tags` first and fails on an engine that is not listening yet).
+fn ready_to_pin(chat: u16, host: u16, engine: u16) -> bool {
+    answers(chat, "/health") && port_in_use(host) && answers(engine, "/api/tags")
+}
+
+/// Whether the chat on `port` answers `path` with 200.
+fn answers(port: u16, path: &str) -> bool {
+    let Ok(mut stream) = TcpStream::connect_timeout(&SocketAddr::from(([127, 0, 0, 1], port)), Duration::from_millis(500)) else {
+        return false;
+    };
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(3)));
+    if stream.write_all(format!("GET {path} HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n").as_bytes()).is_err() {
+        return false;
+    }
+    let mut head = [0u8; 16];
+    let n = std::io::Read::read(&mut stream, &mut head).unwrap_or(0);
+    head[..n].starts_with(b"HTTP/1.1 200") || head[..n].starts_with(b"HTTP/1.0 200")
 }
 
 #[cfg(test)]

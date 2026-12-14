@@ -219,7 +219,7 @@ impl Agent {
         let Some(row) = b.agents.iter_mut().find(|r| r.id == self.id) else { return };
         let (status, summary) = match outcome {
             Ok(v) if v.get("ok") == Some(&json!(true)) => (Status::Done, v.get("result").and_then(Value::as_str).unwrap_or("").to_string()),
-            Ok(v) if v.get("reason") == Some(&json!(STOPPED_REASON)) => (Status::Stopped, "Fermato dalla persona".to_string()),
+            Ok(v) if v.get("reason") == Some(&json!(STOPPED_REASON)) => (Status::Stopped, earendel_i18n::pick("Fermato dalla persona", "Stopped by you").to_string()),
             Ok(v) => (Status::Failed, v.get("reason").and_then(Value::as_str).unwrap_or("").to_string()),
             Err(error) => (Status::Failed, error.to_string()),
         };
@@ -329,6 +329,11 @@ impl Board {
         self.lock().root.clone()
     }
 
+    /// The conversation the job works for, when its runner named one (the new chat's jobs).
+    pub fn chat_id(&self) -> Option<String> {
+        self.lock().chat_id.clone()
+    }
+
     pub fn running(&self) -> bool {
         !self.lock().job.status.ended()
     }
@@ -363,7 +368,12 @@ pub fn remember(board: &Arc<Board>) {
 
 /// The remembered boards whose project lies under `account`, newest first.
 pub fn boards_under(account: &Path) -> Vec<Arc<Board>> {
-    recent().iter().rev().filter(|b| b.root().is_some_and(|r| r.starts_with(account))).cloned().collect()
+    boards_where(|b| b.root().is_some_and(|r| r.starts_with(account)))
+}
+
+/// The remembered boards `keep` accepts, newest first.
+pub fn boards_where(keep: impl Fn(&Board) -> bool) -> Vec<Arc<Board>> {
+    recent().iter().rev().filter(|b| keep(b)).cloned().collect()
 }
 
 #[cfg(test)]
@@ -403,8 +413,10 @@ mod tests {
         assert_eq!(board.stop(&agent.id), Stop::AlreadyEnded);
         assert_eq!(board.snapshot(monotonic())["agents"][0]["status_text"], "Mi fermo\u{2026}");
         crate::bridge::block_on(async { tokio::time::timeout(std::time::Duration::from_secs(1), agent.stopped()).await }).expect("woken");
-        agent.close(Ok(&json!({"ok": false, "reason": STOPPED_REASON})));
+        earendel_i18n::in_english(|| agent.close(Ok(&json!({"ok": false, "reason": STOPPED_REASON}))));
         assert_eq!(board.snapshot(monotonic())["agents"][0]["status"], "stopped");
+        // 6d: a helper the person stopped reads in the app's language, as its job does.
+        assert_eq!(board.snapshot(monotonic())["agents"][0]["summary"], "Stopped by you");
     }
 
     #[test]

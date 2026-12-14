@@ -1,0 +1,20 @@
+== protocol 1.34.0
+== the person's variables: {'parola': 'SEDEROMA', 'sede': 'Roma'}
+   refused: {"error":{"code":"invalid","message":"Invalid user variable key: Sede","field":"variables"}}
+== the chat's prompt: Rispondi solo: {{chat.variables.parola|select:options=["BREVE","LUNGO"]:default="BREVE":label="Parola"}}. Firma {{chat.variables.firma}}, sede {{user.variables.sede}}.
+   form fields: [{'key': 'parola', 'default': 'BREVE', 'label': 'Parola', 'options': ['BREVE', 'LUNGO'], 'type': 'select', 'required': False}, {'key': 'firma', 'type': 'text', 'required': False}]
+   answer (complete): BREVE
+   engine saw: chat after_date='\n\nRispondi solo: BREVE. Firma , sede Roma.' options={"num_ctx": 32768, "num_predict": 8192} answer='BREVE'
+== the chat's values: {'parola': 'LUNGO', 'firma': '{{USER_NAME}}'}
+   answer (complete): LUNGO
+   engine saw: chat after_date='\n\nRispondi solo: LUNGO. Firma Ada Rossi, sede Roma.' options={"num_ctx": 32768, "num_predict": 8192} answer='LUNGO'
+== a value outside the options empties them all: {'parola': 'ALTRO', 'firma': 'Ada'}
+   answer (complete): Ok.
+   engine saw: chat after_date='\n\nRispondi solo: . Firma , sede Roma.' options={"num_ctx": 32768, "num_predict": 8192} answer='Ok.'
+== the person's variable as the answer word: ('Rispondi solo: {{user.variables.parola}}.', {})
+   answer (complete): SEDEROMA
+   engine saw: chat after_date='\n\nRispondi solo: SEDEROMA.' options={"num_ctx": 32768, "num_predict": 8192} answer='SEDEROMA'
+== restart the host
+   kept: {'parola': 'SEDEROMA', 'sede': 'Roma'}
+   chat kept: {'x': 1}
+stopped

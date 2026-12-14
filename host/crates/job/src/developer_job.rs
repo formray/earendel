@@ -37,9 +37,12 @@ pub struct ClassAttrs {
     /// `delegate` (developer_subagent, 2026-10-26): Arc may hand a focused question to a
     /// fresh-context subagent; off until measured.
     pub delegate: bool,
-    /// The vision model is installed (Ollama lists it): only then is view_image offered
+    /// A model can read the picture (its projector is loaded with it): only then is view_image offered
     /// (final2, 2026-11-25: offered and called twice with no vision model). On by default.
     pub vision: bool,
+    /// The local model view_image asks: `None` the job's own model (founder, 2026-12-11: every chat model reads
+    /// pictures itself, no images model); for a job on a cloud model, the local model the host chose.
+    pub vision_model: Option<String>,
     pub input_dir: String,
     pub check_dir: String,
     pub max_input_files: usize,
@@ -57,6 +60,25 @@ pub struct ClassAttrs {
     /// The small toolset (`EARENDEL_TOOLSET=small`, 0.5.0 s3): the tools of
     /// [`crate::developer_tools::SMALL_TOOLSET_DEFERRED`] are found with find_tools instead of offered.
     pub small_toolset: bool,
+    /// The host's steering families (harness_rules): all on unless `EARENDEL_RULES_OFF` or the
+    /// developer settings turn some off.
+    pub rules: crate::harness_rules::Rules,
+    /// `report_environment` offered ([`crate::env_report`]): off unless `EARENDEL_ENV_REPORT` or the
+    /// app's developer-settings.json (`env_report`) turns it on.
+    pub env_report: bool,
+    /// «turn N of M · elapsed Ss» on every turn's newest tool result ([`crate::env_report::turn_line`]):
+    /// off unless `EARENDEL_TURN_CLOCK` or developer-settings.json (`turn_clock`) turns it on.
+    pub turn_clock: bool,
+    /// Web pages named among the data that are not instructions in the opening
+    /// ([`crate::developer_tools::web_pages_are_data`]): off unless `EARENDEL_WEB_DATA` or
+    /// developer-settings.json (`web_data`) turns it on.
+    pub web_data: bool,
+    /// `use_app` offered ([`crate::app_use`]): on unless `EARENDEL_USE_APP` or developer-settings.json
+    /// (`use_app`) turns it off; offered only at the open terminal and when the app carries the driver.
+    pub use_app: bool,
+    /// The self-check instruction ([`crate::self_check`]): on unless `EARENDEL_SELF_CHECK` or
+    /// developer-settings.json (`self_check`) turns it off.
+    pub self_check: bool,
 }
 
 impl Default for ClassAttrs {
@@ -66,6 +88,7 @@ impl Default for ClassAttrs {
             shell: true,
             delegate: false,
             vision: true,
+            vision_model: None,
             input_dir: "build/in".into(),
             check_dir: "build/host-check".into(),
             max_input_files: 4,
@@ -78,6 +101,12 @@ impl Default for ClassAttrs {
             review_v2_thinking: json!(true),
             review_v2_model: Value::Null,
             small_toolset: crate::developer_tools::small_toolset_wanted(std::env::var("EARENDEL_TOOLSET").ok().as_deref()),
+            rules: crate::harness_rules::Rules::from_env(),
+            env_report: crate::env_report::from_env(crate::env_report::ENV_REPORT_SWITCH),
+            turn_clock: crate::env_report::from_env(crate::env_report::TURN_CLOCK_SWITCH),
+            web_data: crate::env_report::from_env(crate::developer_tools::WEB_DATA_SWITCH),
+            use_app: crate::app_use::from_env(),
+            self_check: crate::self_check::from_env(),
         }
     }
 }
@@ -306,6 +335,11 @@ impl Job {
     /// The class attributes (`self.shell`, `self.INPUT_DIR`, ...).
     pub fn a(&self) -> ClassAttrs {
         self.attrs.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
+    /// Whether a family of the host's steering is on for this job (harness_rules).
+    pub fn rule(&self, family: crate::harness_rules::Family) -> bool {
+        self.attrs.lock().unwrap_or_else(|e| e.into_inner()).rules.on(family)
     }
 
     pub fn cfg(&self) -> JobsConfig {
@@ -1651,4 +1685,36 @@ pub(crate) fn refused_for_the_request(error: &JobError) -> bool {
 /// The engine refused with 503: the model is loading or waits for memory, and loads by itself.
 pub(crate) fn waits_for_model(error: &JobError) -> bool {
     error.is("ValueError") && error.message() == "local_model_failed" && get(&error.metrics(), "upstream_status") == &json!(503)
+}
+
+#[cfg(test)]
+mod phase_tests {
+    fn sources(dir: &std::path::Path, out: &mut Vec<String>) {
+        for entry in std::fs::read_dir(dir).unwrap().flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                sources(&path, out);
+            } else if path.extension().is_some_and(|e| e == "rs") {
+                let text = std::fs::read_to_string(&path).unwrap();
+                // This module names the marker itself.
+                out.push(text.split(concat!("mod ", "phase_tests")).next().unwrap_or("").to_string());
+            }
+        }
+    }
+
+    /// A job's phase reaches Arc's activity as given, so it is named through `tr` where it is
+    /// announced: 6d saw «Progetto: eseguo build e test.» in an English app, the one phase passed as a
+    /// bare literal. `earendel-i18n`'s own tests then require its English.
+    #[test]
+    fn every_phase_a_job_names_goes_through_tr() {
+        let mut texts = Vec::new();
+        sources(&std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src"), &mut texts);
+        let marker = concat!("phase(h, ", "\"");
+        let literal: Vec<String> = texts
+            .iter()
+            .flat_map(|t| t.match_indices(marker).map(move |(at, _)| t[at + marker.len()..].split('"').next().unwrap_or("").to_string()))
+            .collect();
+        assert!(literal.is_empty(), "phases without tr: {literal:?}");
+        assert!(texts.iter().any(|t| t.contains(concat!("phase(h, earendel_i18n::", "tr("))), "the scan reads the job's sources");
+    }
 }

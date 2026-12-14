@@ -42,6 +42,7 @@ bash scripts/bundle-python.sh "${APP}/Contents/Resources" "$IDENTITY"
 bash scripts/bundle-open-webui.sh "${APP}/Contents/Resources" "$IDENTITY"
 cp scripts/write_file_tool.py "${APP}/Contents/Resources/write_file_tool.py"
 cp scripts/see_image_filter.py "${APP}/Contents/Resources/see_image_filter.py"
+cp scripts/earendel_bridge.py "${APP}/Contents/Resources/earendel_bridge.py"
 cp -R scripts/verification-fixtures "${APP}/Contents/Resources/verification-fixtures"
 cp packaging/heavy-discovery.js "${APP}/Contents/Resources/heavy-discovery.js"
 # The Files panel's editor: CodeMirror 6, prebuilt and pinned by packaging/code-editor/build.sh
@@ -234,6 +235,9 @@ codesign --force --timestamp --options runtime --sign "$IDENTITY" "${APP}/Conten
 # model-engine.json {"engine": "ollama"} goes back to Ollama). earendel-setup prepares its models:
 # earendel-engine serves Ollama's API on 11434 and supervises llama.cpp's llama-server beside it.
 bash scripts/bundle-llama-cpp.sh "${APP}/Contents/Resources" "$IDENTITY"
+# The job's use_app tool (host/crates/job/src/app_use.rs): Cua's cua-driver, pinned, re-signed, beside
+# earendel-host, which finds it in Resources/cua-driver.
+bash scripts/bundle-cua-driver.sh "${APP}/Contents/Resources" "$IDENTITY"
 # Dictation and voice conversation: whisper.cpp and Kokoro, started by the engine when used
 # (docs/voice-comparison.md); voice.json tells the engine and the chat what is there.
 bash scripts/bundle-voice.sh "${APP}/Contents/Resources" "$IDENTITY" "${HOST_BIN_DIR}/earendel-tts"
@@ -254,6 +258,10 @@ required=(
   licenses/release/notices.zip
   licenses/voice-NOTICE.txt
   licenses/llama.cpp-MIT.txt
+  cua-driver/cua-driver
+  cua-driver/PROVENANCE.txt
+  licenses/cua-driver-MIT.txt
+  licenses/cua-driver-THIRD_PARTY_NOTICES.md
   earendel-documents
   earendel-media
   heavy-discovery.js
@@ -289,6 +297,7 @@ required=(
   mac-setup.sh
   write_file_tool.py
   see_image_filter.py
+  earendel_bridge.py
   loader.js
   chat-cards.js
   composer.js
@@ -329,7 +338,7 @@ codesign --verify --deep --strict "$APP"
 
 mkdir -p "$STAGE"
 cp -R "$APP" "${STAGE}/Earendel.app"
-cp packaging/INSTRUCTIONS.txt "${STAGE}/INSTRUCTIONS.txt"
+sed "1s/@VERSION@/${VERSION}/" packaging/INSTRUCTIONS.txt > "${STAGE}/INSTRUCTIONS.txt"
 ditto -c -k --keepParent "$STAGE" "${BUILD}/Earendel-${VERSION}.zip"
 rm -rf "$STAGE"
 

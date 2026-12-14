@@ -1,4 +1,4 @@
-Earendel 0.5.0 — release candidate 1
+Earendel @VERSION@
 
 WHAT IT IS
 An agent harness for your Mac. Arc, its assistant, runs open-weight models on the Mac itself: it answers
@@ -7,12 +7,10 @@ delivers, it shows which commands ran and what came out. It does not grade its o
 and you say what to change in the same chat.
 
 WHAT IT NEEDS
-- A Mac with Apple Silicon and macOS 14 or later. RC4 clean installs were tested on an M2 Max
-  with 64 GB and an M4 Max with 128 GB.
-- Disk: allow about 48 GB on the tested 64 GB Mac. Its first start downloaded 44.6 GB of
-  models including Inkling 2 Mini. Other memory configurations and optional models use different amounts.
-- The internet for the first start (to download the models), for web search and for cloud models.
-  Local chat and projects work without it afterwards.
+- A Mac with Apple Silicon and macOS 14 or later. This candidate was tested on an M2 Max with 64 GB.
+- Allow about 72 GB of disk for setup on a 64 GB Mac. Other models change the space needed.
+- Internet access is needed for setup, missing packages, web search and optional cloud services.
+  Web search is on by default. Local inference runs on your Mac.
 - Arc's projects use the tools already on the Mac, in the Mac's own terminal (Settings ›
   Security › Arc's terminal: Open is the default; a fenced level, Protected, is an option that
   keeps commands inside the project). Arc installs packages as you would type them (npm install,
@@ -30,12 +28,12 @@ INSTALL
    problem, keep its message and do not turn off the Mac's protections.
 
 FIRST START
-The first start shows a setup screen and downloads the models. Arc Light (Gemma 4 E4B, 8.1 GB) comes
-first and the chat opens on it; then the model Arc works on, the most capable that fits this Mac:
-Inkling 2 Mini (27.8 GB) on 64 GB and more, Gemma 4 12B (13.1 GB) on 32 and 48 GB, Gemma 4 E4B alone on
-16 and 24 GB. Inkling 2 Mini is the most capable and slow: a single one-shot task took 7 to 15 minutes
-on an M2 Max, and a job can take longer; Arc does not cut it short, and you can stop it. Settings ›
-Models lists every model this Mac can run; the others are downloaded when you choose them. You can quit during setup: the next start reuses what was finished and resumes the downloads.
+Setup downloads models for the Mac's available memory. On the 64 GB M2 Max, the engine
+chose Qwen4 35B-A3B. Settings > Models shows alternatives and context estimates.
+Speech recognition and reading aloud download about 2 GB of weights when enabled.
+Review the permissions in Security and Capabilities. With permission, Arc can interact with
+other windows and capture the screen. Try a disposable project first.
+You can quit during setup: the next start reuses what was finished and resumes the downloads.
 
 If a step fails, the screen says what happened and offers to try again. A diagnostic file,
 Earendel-diagnostica-<id>.zip, is saved in Downloads (or in
@@ -55,5 +53,5 @@ the Trash (it holds chats, projects, memory, backups and the models).
 
 LIMITS
 This is a release candidate. Job times vary by model and task. Check the files Arc delivers.
-For known issues and test results, see https://github.com/formray/earendel/blob/main/docs/releases/0.5.0.md
+For what changed in this candidate, see https://github.com/formray/earendel/blob/main/CHANGELOG.md
 To report a problem, open an issue with what you asked, what you got and what you expected.

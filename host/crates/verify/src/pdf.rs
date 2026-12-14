@@ -1,6 +1,8 @@
 //! `pdf_text`: validate Earendel's uncompressed PDF writer format, including xref/streams.
 //!
-//! Intentionally narrow: unsupported formats fail, never pass on a magic header.
+//! Intentionally narrow: unsupported formats fail, never pass on a magic header. Any other PDF (the
+//! compressed ones macOS writes) is read by the parser the app uses for attachments
+//! (earendel-documents, pdf-extract) without its OCR step, which fails on a document it cannot read.
 //!
 //! Python matches bytes regexes here; each one is a fixed literal frame around `\d+` runs, so it is
 //! scanned by hand with the same leftmost-match, greedy-digit results (bytes `\s` is ASCII
@@ -187,6 +189,16 @@ fn unescape(literal: &[u8]) -> String {
 }
 
 pub fn pdf_text(payload: &[u8]) -> Result<String, PdfError> {
+    if payload.starts_with(b"%PDF-") && !payload.starts_with(b"%PDF-1.4\n") {
+        // The app's parser without its OCR step (founder, 2026-12-09: the check wants a real text layer).
+        let (kind, limits) = (earendel_documents::Kind::Pdf, &earendel_documents::LIMITS);
+        let document = match earendel_documents::helper() {
+            Some(program) => earendel_documents::extract_in_child(&program, kind, payload, limits),
+            None => earendel_documents::extract_in_thread(kind, payload, limits),
+        }
+        .map_err(|_| PdfError("pdf"))?;
+        return Ok(document.pages.into_iter().map(|page| page.text).collect::<Vec<_>>().join("\n"));
+    }
     if !payload.starts_with(b"%PDF-1.4\n") || !rstrip(payload).ends_with(b"%%EOF") {
         return Err(PdfError("pdf"));
     }
@@ -293,4 +305,58 @@ pub fn pdf_text(payload: &[u8]) -> Result<String, PdfError> {
         }
     }
     Ok(text.join("\n"))
+}
+
+/// A one-page PDF whose content stream is FlateDecode-compressed, as macOS and most writers make them.
+#[cfg(test)]
+pub(crate) fn test_pdf(content: &str) -> Vec<u8> {
+    use std::io::Write;
+    let mut z = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::default());
+    z.write_all(content.as_bytes()).unwrap();
+    let stream = z.finish().unwrap();
+    let mut objects: Vec<Vec<u8>> = vec![
+        b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
+        b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_vec(),
+        b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 4 0 R >> >> /Contents 5 0 R >>".to_vec(),
+        b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>".to_vec(),
+    ];
+    let mut last = format!("<< /Length {} /Filter /FlateDecode >>\nstream\n", stream.len()).into_bytes();
+    last.extend_from_slice(&stream);
+    last.extend_from_slice(b"\nendstream");
+    objects.push(last);
+    let mut pdf = b"%PDF-1.3\n".to_vec();
+    let mut offsets = Vec::new();
+    for (i, body) in objects.iter().enumerate() {
+        offsets.push(pdf.len());
+        pdf.extend_from_slice(format!("{} 0 obj\n", i + 1).as_bytes());
+        pdf.extend_from_slice(body);
+        pdf.extend_from_slice(b"\nendobj\n");
+    }
+    let xref = pdf.len();
+    pdf.extend_from_slice(format!("xref\n0 {}\n0000000000 65535 f \n", objects.len() + 1).as_bytes());
+    for at in offsets {
+        pdf.extend_from_slice(format!("{at:010} 00000 n \n").as_bytes());
+    }
+    pdf.extend_from_slice(format!("trailer\n<< /Size {} /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF\n", objects.len() + 1).as_bytes());
+    pdf
+}
+
+#[cfg(test)]
+mod tests {
+    use super::test_pdf;
+
+    /// The rc.12 check failed its pdf case on a right PDF: the reader knew only the old uncompressed writer.
+    #[test]
+    fn a_compressed_pdf_gives_its_text() {
+        let text = super::pdf_text(&test_pdf("BT /F1 12 Tf 72 720 Td (Versa 200 ml di acqua, attendi tre minuti. Codice VERIFICA-307.) Tj ET")).unwrap();
+        for wanted in ["200 ml", "tre minuti", "VERIFICA-307"] {
+            assert!(text.contains(wanted), "{wanted:?} not in {text:?}");
+        }
+    }
+
+    /// Still never a pass on a magic header.
+    #[test]
+    fn a_header_alone_is_not_a_pdf() {
+        assert!(super::pdf_text(b"%PDF-1.3\nVERIFICA-307\n%%EOF\n").is_err());
+    }
 }

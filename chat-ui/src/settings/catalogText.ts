@@ -1,0 +1,86 @@
+import type { Lang } from "@/i18n/i18n";
+
+// The engine writes its catalog in Italian (a local model's description, badges and parameters, two level names,
+// a cloud model's description); today's app shows them through its English table (L10n.swift `catalogText`).
+// This is that table's part for the engine's texts, the same words as packaging/en.lproj (its test reads both).
+// Logic compares the raw Italian.
+
+export const CATALOG_ENGLISH: Record<string, string> = {
+  "117 miliardi, 5,1 attivi": "117 billion, 5.1 billion active",
+  "12 miliardi": "12B",
+  "124 miliardi, 5,5 attivi": "124 billion, 5.5 billion active",
+  "24 miliardi": "24B",
+  "26 miliardi, 4 attivi": "26B, 4B active",
+  "26 miliardi, 5,4 attivi": "26B, 5.4B active",
+  "27 miliardi": "27B",
+  "27,8 miliardi": "27.8B",
+  "29,3 miliardi": "29.3B",
+  "30,5 miliardi, 3 attivi": "30.5B, 3B active",
+  "31,2 miliardi, esperti misti": "31.2B, MoE",
+  "36 miliardi, 3 attivi": "36B, 3B active",
+  "4 miliardi": "4B",
+  "40 miliardi": "40B",
+  "7,5 miliardi": "7.5B",
+  "8,2 miliardi": "8.2B",
+  "8,8 miliardi": "8.8B",
+  "8,9 miliardi": "8.9B",
+  "9 miliardi": "9B",
+  "Arc Medium fino al 5/12/2026: denso, ragiona a livelli (basso, medio, altissimo); lento, 10-12 parole al secondo.": "Arc Medium until 5 Dec 2026: dense, reasons at levels (low, medium, extra high); slow, 10-12 words a second.",
+  "Ci sta sul tuo Mac": "Fits on your Mac",
+  "Consigliato": "Recommended",
+  "Contesto 256K pieno": "Full 256K context",
+  "Denso, per i Mac da 32 e 48 GB: entra con il contesto pieno; 44-46 parole al secondo.": "Dense, for 32 and 48 GB Macs: fits with the full context; 44-46 words a second.",
+  "Di IBM: denso, quindi più lento per parola delle versioni a esperti.": "By IBM: dense, so slower per word than the mixture-of-experts ones.",
+  "Di IBM: testo soltanto, contesto fino a 128K.": "By IBM: text only, context up to 128K.",
+  "Di Mistral: ragionamento, testo soltanto in GGUF.": "By Mistral: reasoning, text only in GGUF.",
+  "Di Mistral: veloce, vede le immagini, contesto lungo.": "By Mistral: fast, sees images, long context.",
+  "Di Qwen, fatto per il codice; testo soltanto.": "By Qwen, made for code; text only.",
+  "Di Qwen: generazione precedente, testo soltanto.": "By Qwen: previous generation, text only.",
+  "Di RecursiveSI: denso, testo soltanto; risolve meno compiti di Qwen3.6.": "By RecursiveSI: dense, text only; solves fewer tasks than Qwen3.6.",
+  "Di Z.ai: esperti misti, testo soltanto, contesto fino a 198K.": "By Z.ai: mixture of experts, text only, context up to 198K.",
+  "Documenti": "Documents",
+  "Equilibrato; prezzi doppi oltre 272.000 token.": "Balanced; double prices beyond 272,000 tokens.",
+  "Generazione precedente del Medium, stessa architettura.": "Previous generation of the Medium, same architecture.",
+  "Generazione precedente di Fable.": "Previous generation of Fable.",
+  "Generazione precedente di Haiku.": "Previous generation of Haiku.",
+  "Generazione precedente di Opus.": "Previous generation of Opus.",
+  "Generazione precedente di Sol.": "Previous generation of Sol.",
+  "Generazione precedente di Sonnet.": "Previous generation of Sonnet.",
+  "Generazione precedente.": "Previous generation.",
+  "Generazione precedente; prezzi doppi da 200.000 token.": "Previous generation; double prices from 200,000 tokens.",
+  "Il Heavy fino al 29/11/2026: esperti misti, veloce; testo soltanto.": "The Heavy until 29/11/2026: mixture of experts, fast; text only.",
+  "Il Light di prima: più lento del 4B e quasi il doppio della memoria.": "The previous Light: slower than the 4B and almost twice the memory.",
+  "Il Light fino al 29/11/2026: smista peggio di Gemma 4 E4B; usato a 32K.": "The Light until 29/11/2026: routes worse than Gemma 4 E4B; used at 32K.",
+  "Il Medium fino al 29/11/2026: esperti misti, la scelta veloce (61-72 parole al secondo), con la sua testa MTP.": "The Medium until 29/11/2026: mixture of experts, the fast choice (61-72 words a second), with its MTP head.",
+  "Il modello di Arc Light: veloce, smista le richieste; usato a 32K con la sua testa MTP.": "Arc Light's model: fast, routes requests; used at 32K with its MTP head.",
+  "Il modello di Arc Medium dal 5/12/2026 (prima Heavy): esperti misti a ciclo, 24 parole al secondo; vede le immagini.": "Arc Medium's model since 5 Dec 2026 (Heavy before): looped mixture of experts, 24 words a second; sees images.",
+  "Il più capace di Anthropic: ragionamento difficile e lavori lunghi.": "Anthropic's most capable: hard reasoning and long jobs.",
+  "Il più capace di OpenAI; prezzi doppi oltre 272.000 token.": "OpenAI's most capable; double prices beyond 272,000 tokens.",
+  "Il più piccolo.": "The smallest.",
+  "Il più rapido ed economico; 5 volte il prezzo oltre 100.000 token di richiesta.": "The fastest and cheapest; 5 times the price beyond 100,000 request tokens.",
+  "Il più rapido ed economico; prezzi doppi oltre 272.000 token.": "The fastest and cheapest; double prices beyond 272,000 tokens.",
+  "Il più recente di xAI; prezzi doppi da 200.000 token.": "xAI's most recent; double prices from 200,000 tokens.",
+  "Immagini": "Images",
+  "MXFP4 per ragionamento e codice. Memoria stimata a 32K; esecuzione su Mac da verificare.": "MXFP4 for reasoning and coding. Memory estimated at 32K. Operation on Mac has yet to be verified.",
+  "Per il codice; prezzi doppi da 200.000 token.": "For code; double prices from 200,000 tokens.",
+  "Per la maggior parte dei lavori: codice e conoscenza.": "For most jobs: code and knowledge.",
+  "Piccolo ed economico.": "Small and cheap.",
+  "Più economico; prezzi doppi da 200.000 token.": "Cheaper; double prices from 200,000 tokens.",
+  "Più economico; prezzi doppi oltre 272.000 token.": "Cheaper; double prices beyond 272,000 tokens.",
+  "Prova a 4 bit del modello di Arc Light, da misurare contro il suo Q8_0; senza testa MTP.": "A 4-bit trial of Arc Light's model, to measure against its Q8_0; without the MTP head.",
+  "Prova a 4 bit del modello di Arc Medium, da misurare contro il suo Q8_0: più piccolo, forse più veloce, forse meno preciso.": "A 4-bit trial of Arc Medium's model, to measure against its Q8_0: smaller, maybe faster, maybe less accurate.",
+  "Prova a 4 bit di Qwen3.8 27B, da misurare contro il suo Q8_0: più piccolo, forse più veloce, forse meno preciso.": "A 4-bit trial of Qwen3.8 27B, to measure against its Q8_0: smaller, maybe faster, maybe less accurate.",
+  "Prova Q4": "Q4 test option",
+  "Q4_K_M per documenti e strumenti. Memoria stimata a 32K; esecuzione su Mac da verificare.": "Q4_K_M for documents and tools. Memory estimated at 32K. Operation on Mac has yet to be verified.",
+  "Troppo grande per questo Mac": "Too large for this Mac",
+  "Vede le immagini": "Sees images",
+  "Veloce e intelligente insieme.": "Fast and intelligent at once.",
+};
+
+/** A catalog text in the page's language; unknown ones as they came. */
+export function catalogText(italian: string, lang: Lang): string {
+  if (lang === "it") return italian;
+  const context = /^Contesto fino a ([0-9]+)K$/.exec(italian);
+  if (context) return `Context up to ${context[1]}K`;
+  return CATALOG_ENGLISH[italian] ?? italian;
+}

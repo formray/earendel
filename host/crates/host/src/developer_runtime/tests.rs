@@ -910,6 +910,116 @@ fn a_web_page_is_delivered_as_a_web_page_not_a_terminal_program() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// rc.5 walk (2026-12-06): «una piccola app web con un server Node» put its page in public/ beside main.js and was
+/// delivered as «un'app con finestra in Node» with a Terminal command; the page never opened. A page in public/ or
+/// static/, with or without a small server, is delivered as a web page, in both languages.
+#[test]
+fn a_page_in_public_or_static_beside_its_server_is_delivered_as_a_web_page() {
+    for (folder, server, runtime, command) in [("public", "main.js", "node", "node main.js"), ("static", "server.py", "python", "python3 server.py")] {
+        let dir = std::env::temp_dir().join(format!("earendel-web-folder-{folder}-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join(folder)).unwrap();
+        std::fs::write(dir.join(folder).join("index.html"), "<!doctype html><title>contatore</title>").unwrap();
+        std::fs::write(dir.join(server), "serve\n").unwrap();
+        let shown = dir.to_string_lossy().to_string();
+        let contract = json!({"runtime": runtime, "open_terminal": true});
+        let example = json!({"command": command, "output": "pronto"});
+        let text = delivery_text(&contract, &json!("x"), &Value::Null, None, &example, Some(&shown), &Value::Null).unwrap();
+        assert!(text.starts_with("Fatto. È una pagina web: si apre da sola nel browser accanto alla chat"), "{folder}: {text}");
+        assert!(!text.contains("finestra") && !text.contains("Terminale"), "{folder}: {text}");
+        crate::language::FORCED.with(|f| f.set(Some(true)));
+        let english = delivery_text(&contract, &json!("x"), &Value::Null, None, &example, Some(&shown), &Value::Null).unwrap();
+        crate::language::FORCED.with(|f| f.set(None));
+        assert!(english.contains("It is a web page: it opens by itself in the browser beside the chat"), "{folder}: {english}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+    // A public/ folder of pictures only is no page.
+    let dir = std::env::temp_dir().join(format!("earendel-web-folder-pictures-{}", std::process::id()));
+    std::fs::create_dir_all(dir.join("public")).unwrap();
+    std::fs::write(dir.join("public").join("logo.png"), "png").unwrap();
+    std::fs::write(dir.join("main.js"), "serve\n").unwrap();
+    let shown = dir.to_string_lossy().to_string();
+    let text = delivery_text(&json!({"runtime": "node", "open_terminal": true}), &json!("x"), &Value::Null, None, &Value::Null, Some(&shown), &Value::Null).unwrap();
+    assert!(!text.contains("pagina web"), "{text}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// rc.5 walk (2026-12-06), second request: «Build a small Vite app: a page with a big button…» had an
+/// index.html at its top and no app bundle, yet a routing guess left window_app on and it was delivered as
+/// «un'app con finestra in Node». What was delivered decides: a page and no window bundle is a web page; a
+/// real .app bundle is still a window app.
+#[test]
+fn a_delivered_page_without_a_window_bundle_is_a_web_page_whatever_the_routing_guessed() {
+    let dir = std::env::temp_dir().join(format!("earendel-web-not-window-{}", std::process::id()));
+    std::fs::create_dir_all(dir.join("src")).unwrap();
+    std::fs::write(dir.join("index.html"), "<!doctype html><div id=app></div><script type=module src=/src/main.js></script>").unwrap();
+    std::fs::write(dir.join("package.json"), r#"{"scripts": {"dev": "vite", "build": "vite build"}}"#).unwrap();
+    let shown = dir.to_string_lossy().to_string();
+    let guessed = json!({"runtime": "node", "open_terminal": true, "window_app": true,
+        "request": "Build a small Vite app: a page with a big button and a counter that goes up on every click, plus a reset link. Clean light style."});
+    let text = delivery_text(&guessed, &json!("x"), &Value::Null, None, &Value::Null, Some(&shown), &Value::Null).unwrap();
+    assert!(text.starts_with("Fatto. È una pagina web: si apre da sola nel browser accanto alla chat"), "{text}");
+    assert!(!text.contains("finestra"), "{text}");
+    // A real window bundle beside the page: the app with a window it is.
+    std::fs::create_dir_all(dir.join("Contatore.app/Contents")).unwrap();
+    std::fs::write(dir.join("Contatore.app/Contents/Info.plist"), "<plist/>").unwrap();
+    let native = json!({"runtime": "node", "open_terminal": true, "window_app": true, "request": "Crea un'app con finestra nativa in Node con un contatore."});
+    let text = delivery_text(&native, &json!("x"), &Value::Null, None, &Value::Null, Some(&shown), &Value::Null).unwrap();
+    assert!(text.contains("un’app con finestra") && !text.contains("pagina web"), "{text}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Rc.5 walk (coordinator, 2026-12-06): «Crea una piccola app web con un server Node: una pagina con un
+/// contatore…» kept its page in main.js (no .html) and was told «È un servizio in Node. Per avviarlo:
+/// `npm start`». A server whose own source holds the page it serves is a web page; a JSON API stays a service.
+#[test]
+fn a_server_that_serves_its_own_page_is_a_web_page_and_a_json_api_a_service() {
+    let dir = std::env::temp_dir().join(format!("earendel-served-delivery-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("package.json"), r#"{"name": "contatore", "scripts": {"start": "node main.js", "test": "node --test"}}"#).unwrap();
+    std::fs::write(dir.join("main.js"), crate::task_loop::project_server::tests::INLINE_NODE).unwrap();
+    let shown = dir.to_string_lossy().to_string();
+    let contract = json!({"runtime": "node", "open_terminal": true, "role": "backend", "request": "Crea una piccola app web con un server Node: una pagina con un contatore e un pulsante grande."});
+    let service = json!({"service": true, "command": "npm start"});
+    let text = delivery_text(&contract, &json!("x"), &Value::Null, None, &service, Some(&shown), &Value::Null).unwrap();
+    assert!(text.starts_with("Fatto. È una pagina web: si apre da sola nel browser accanto alla chat"), "{text}");
+    assert!(!text.contains("servizio"), "{text}");
+    std::fs::write(dir.join("main.js"), "const http = require('node:http');\nhttp.createServer((q, s) => { s.writeHead(200, {'Content-Type': 'application/json'}); s.end('{\"items\":[]}'); }).listen(process.env.PORT || 3000);\n").unwrap();
+    let api = json!({"runtime": "node", "open_terminal": true, "role": "backend", "request": "Make a small JSON API in Node for a todo list."});
+    let text = delivery_text(&api, &json!("x"), &Value::Null, None, &service, Some(&shown), &Value::Null).unwrap();
+    assert!(text.contains("un servizio") && !text.contains("pagina web"), "{text}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Coordinator, rc.5: at the Protected and Ask levels the host starts no project's server for a page
+/// (`artifacts::start_live`), so a page held in its server's source is not «si apre da sola»: it is a
+/// program the person runs from the Terminal, with the server's own command, `npm start` or `python3 …`.
+#[test]
+fn a_page_in_a_servers_source_at_a_fenced_level_is_run_from_the_terminal() {
+    for level in ["protected", "ask"] {
+        let dir = std::env::temp_dir().join(format!("earendel-served-fenced-{level}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("package.json"), r#"{"name": "contatore", "scripts": {"start": "node main.js"}}"#).unwrap();
+        std::fs::write(dir.join("main.js"), crate::task_loop::project_server::tests::INLINE_NODE).unwrap();
+        let shown = dir.to_string_lossy().to_string();
+        let open = level == "open";
+        let node = json!({"runtime": "node", "open_terminal": open, "role": "backend", "request": "Crea una piccola app web con un server Node: una pagina con un contatore."});
+        let text = delivery_text(&node, &json!("x"), &Value::Null, None, &json!({"service": true, "command": "npm start"}), Some(&shown), &Value::Null).unwrap();
+        assert!(!text.contains("si apre da sola") && !text.contains("pagina web"), "{level}: {text}");
+        assert!(text.contains("`npm start`") && text.contains("Terminale"), "{level}: {text}");
+        // A Python server with its page inline, read by the router as a «frontend».
+        std::fs::remove_file(dir.join("package.json")).unwrap();
+        std::fs::remove_file(dir.join("main.js")).unwrap();
+        std::fs::write(dir.join("server.py"), "from http.server import HTTPServer, BaseHTTPRequestHandler\nPAGE = b'<!DOCTYPE html><html><body><button>+1</button></body></html>'\nclass H(BaseHTTPRequestHandler):\n    def do_GET(self):\n        self.send_response(200); self.send_header('Content-Type', 'text/html'); self.end_headers(); self.wfile.write(PAGE)\nHTTPServer(('127.0.0.1', 8000), H).serve_forever()\n").unwrap();
+        let python = json!({"runtime": "python", "open_terminal": open, "role": "frontend", "request": "Make a small web app with a Python server: a page with a counter."});
+        let text = delivery_text(&python, &json!("x"), &Value::Null, None, &Value::Null, Some(&shown), &Value::Null).unwrap();
+        assert!(!text.contains("si apre da sola") && !text.contains("pagina web"), "{level}: {text}");
+        assert!(text.contains("python3 server.py") && text.contains("Terminale"), "{level}: {text}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
 /// The same delivery's «What I did: Ho realizzato … ### Caratteristiche del gioco: - **Modalità** …»:
 /// Arc's account lost its headings and lists and was cut at 600 characters. Its lines stay, in a
 /// block of their own; a very long one is cut at a line, with «…».
@@ -1954,6 +2064,54 @@ fn a_chained_run_of_the_project_is_shown_as_the_person_types_it_and_says_where_t
     assert!(super::chained_example(&[command("cd build && python3 ../analyzer.py ../sample.txt", 0, "")], &exists).is_none());
     assert!(super::chained_example(&[command("python3 analyzer.py --top 3", 0, "")], &exists).is_some());
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// rc.18 walk (2026-12-10, eb7442658, Orione chat 2): a change job's only run of the program was
+/// «python3 orione.py; echo ---; python3 orione.py --en» (exit 0, both modes printed), and its card showed no
+/// command at all, where chat 1's showed `python3 orione.py` and its two lines. A part that only prints a
+/// literal (`echo ---`, `echo`, `printf '\n'`) separates runs: the first run is shown with what it printed
+/// before the separator. Without a separator the output cannot be told apart, and nothing is shown.
+#[test]
+fn a_run_separated_by_a_printed_literal_is_shown_with_its_own_output() {
+    let command = |line: &str, out: &str| json!({"phase": "command", "command": line, "ok": true, "exit_code": 0, "stdout_head": out, "with_stdin": false, "backend": "open"});
+    let exists = |p: &str| p == "orione.py";
+    let both = "Oggi è 10/12/2026\nMancano 15 giorni a Natale.\n---\nToday is 10/12/2026\nThere are 15 days left until Christmas.\n";
+    let italian = "Oggi è 10/12/2026\nMancano 15 giorni a Natale.";
+    for line in [
+        "python3 orione.py; echo ---; python3 orione.py --en",
+        "python3 orione.py && echo --- && python3 orione.py --en",
+        "python3 orione.py; echo '---'; python3 orione.py --en",
+    ] {
+        let rows = vec![command(line, both)];
+        let example = super::delivery_run(&rows, &exists);
+        assert_eq!(example["command"], "python3 orione.py", "{line}");
+        assert_eq!(example["output"], "Oggi è 10/12/2026", "{line}");
+        assert_eq!(super::printed_whole(&rows, &example).as_deref(), Some(italian), "{line}");
+    }
+    // A blank line printed by `echo` or `printf '\n'` separates as well.
+    for line in ["python3 orione.py; echo; python3 orione.py --en", "python3 orione.py; printf '\\n'; python3 orione.py --en"] {
+        let rows = vec![command(line, &both.replace("---\n", "\n"))];
+        let example = super::delivery_run(&rows, &exists);
+        assert_eq!(example["command"], "python3 orione.py", "{line}");
+        assert_eq!(super::printed_whole(&rows, &example).as_deref(), Some(italian), "{line}");
+    }
+    // Never shown: two runs with nothing between them, a status that is not a literal, a loop, a first part
+    // that is not the project's program, and a first run that printed nothing before the separator.
+    for (line, out) in [
+        ("python3 orione.py; python3 orione.py --en", both),
+        ("python3 orione.py; echo \"exit=$?\"", "Oggi è 10/12/2026\nexit=0\n"),
+        ("for a in '' --en; do python3 orione.py $a; echo ---; done", both),
+        ("ls; echo ---; python3 orione.py", "orione.py\n---\nOggi è 10/12/2026\n"),
+        ("python3 gone.py; echo ---; python3 orione.py", "---\nOggi è 10/12/2026\n"),
+        ("python3 orione.py; echo ---; python3 orione.py --en", "---\nToday is 10/12/2026\n"),
+    ] {
+        let example = super::chained_example(&[command(line, out)], &exists);
+        assert!(example.is_none(), "{line}: {example:?}");
+    }
+    // A `;` inside quotes separates nothing: the check snippet after the run is dropped as before.
+    let snippet = command("python3 orione.py && python3 -c \"import orione; print(orione.__name__)\"", "Oggi è 10/12/2026\norione\n");
+    let example = super::chained_example(&[snippet], &exists).expect("the run before the snippet");
+    assert_eq!((example["command"].as_str(), example.get("output_whole")), (Some("python3 orione.py"), None));
 }
 
 /// collaudo 2026-11-26 (e1, e3, n1: «it stopped on an error (turn_limit)»; e5: «I could not answer: the
@@ -3018,4 +3176,129 @@ fn workspace_admission_preserves_the_refusal_in_the_receipt_and_message() {
         assert_ne!(text, super::broken_job_text("unknown", ""));
     }
     assert_ne!(super::broken_job_text("workspace_busy", ""), super::broken_job_text("sandbox_probe_failed", ""));
+}
+
+/// rc.18 walk (2026-12-09): a command-line counter of a folder's logs, whose only run was
+/// `python3 -m unittest … && python3 conteggio_log.py "/…/Registri server"`, was delivered as «It is a
+/// service in Python» (the folder's name «server» made the router's guess «backend») and with «During the
+/// checks `…` printed `None`» (the run picked had no output, and Python's None was printed for it).
+#[test]
+fn a_program_run_once_on_a_folder_is_a_command_line_program_and_never_prints_none() {
+    let dir = std::env::temp_dir().join(format!("earendel-rc18-kind-{}", std::process::id()));
+    std::fs::create_dir_all(dir.join("tests")).unwrap();
+    std::fs::write(dir.join("conteggio_log.py"), "print('x')\n").unwrap();
+    let line = r#"python3 -m unittest discover -s tests -v && python3 conteggio_log.py "/private/tmp/prove/Registri server""#;
+    let rows = vec![json!({"phase": "command", "ok": true, "exit_code": 0, "command": line, "with_stdin": false, "backend": "open",
+        "stdout_head": "File .log letti: 3\n\nData  ERROR  WARN\n2026-12-01  2  6\n"})];
+    let exists = |p: &str| p == "conteggio_log.py" || p == "tests" || p == "tests/test_conteggio_log.py";
+    let run = super::delivery_run(&rows, &exists);
+    assert!(run["command"].as_str().is_some_and(|c| c.starts_with("python3 conteggio_log.py")), "{run}");
+    let contract = json!({"runtime": "python", "role": "backend", "needs_launch": false, "open_terminal": true,
+        "request": "Scrivimi un programmino da terminale che conti gli ERROR nei file .log della cartella /private/tmp/prove/Registri server"});
+    for english in [false, true] {
+        earendel_i18n::FORCED.with(|f| f.set(Some(english)));
+        let (what, how) = super::delivery_parts(&contract, None, &run, Some(&dir.to_string_lossy())).unwrap();
+        earendel_i18n::FORCED.with(|f| f.set(None));
+        let all = format!("{what}\n{}", how.join("\n"));
+        assert!(!all.contains("None"), "{all}");
+        assert!(what.contains(if english { "a command-line program in Python" } else { "un programma da riga di comando in Python" }), "{what}");
+    }
+    // A service the job started and reached is still one.
+    let started = json!({"command": "python3 server.py", "chain": true, "service": true});
+    let (what, _) = super::delivery_parts(&contract, None, &started, Some(&dir.to_string_lossy())).unwrap();
+    assert!(what.contains("È un servizio in Python"), "{what}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// rc.18 gate 2 (2026-12-10), rows 2 and 3: two command-line tools headlined «It is a project in Python».
+/// Row 2 («a little terminal tool… Run it on that folder») ran `python3 sensor_stats.py <folder>` and
+/// printed, but its routing role was neither backend nor frontend and «terminal tool» was not read as a
+/// command line. Row 3 (a working-days counter «a cui passo le due date») printed only from runs chained
+/// with `;` (`…; echo "exit=$?"`), which no quoted run accepts, so it had no command and no kind. The
+/// commands are the gate's own, from the jobs' journals.
+#[test]
+fn a_tool_that_ran_and_printed_is_a_command_line_program_whatever_the_role() {
+    let base = std::env::temp_dir().join(format!("earendel-rc18-gate2-{}", std::process::id()));
+    let folder = "/private/tmp/claude-501/s/549689745493/scratchpad/gate2/sensor-readings";
+    let row = |line: &str, exit: i64, out: &str| json!({"phase": "command", "ok": exit == 0, "exit_code": exit, "command": line,
+        "with_stdin": false, "backend": "open", "stdout_head": out});
+    // Row 2.
+    let sensors = base.join("sensors");
+    std::fs::create_dir_all(&sensors).unwrap();
+    for f in ["sensor_stats.py", "leggi_dati.py"] {
+        std::fs::write(sensors.join(f), "print('x')\n").unwrap();
+    }
+    let rows2 = vec![
+        row(&format!("ls -la {folder}/"), 0, "total 24\n"),
+        row(&format!("cat {folder}/attic.csv; echo ---; cat {folder}/cellar.csv"), 0, "timestamp,temperature_c\n"),
+        row(&format!("python3 sensor_stats.py {folder}"), 0,
+            "attic: 25 readings, min 12.40 °C, max 23.70 °C, average 17.68 °C\ncellar: 20 readings, min 6.10 °C, max 17.00 °C, average 12.15 °C\n"),
+        row("python3 -c \"\nimport csv\nprint(1)\n\"", 0, "attic 25 12.4 23.7 17.683999999999997\n"),
+    ];
+    let exists2 = |p: &str| p == "sensor_stats.py" || p == "leggi_dati.py";
+    let run2 = super::delivery_run(&rows2, &exists2);
+    let request2 = format!("I keep temperature logs from three sensors as CSV files, one file per sensor, in {folder}. Could you write me a little terminal tool that prints, for each sensor, how many readings there are and the lowest, highest and average temperature? Run it on that folder so I can see the numbers.");
+    // Row 3.
+    let days = base.join("days");
+    std::fs::create_dir_all(&days).unwrap();
+    std::fs::write(days.join("giorni_lavorativi.py"), "print('x')\n").unwrap();
+    let rows3 = vec![
+        row("python3 -c \"\ndef easter(year):\n    return year\nprint(easter(2026))\n\"", 1, ""),
+        row("python3 -c \"\nfrom datetime import date\nprint(date(2026, 4, 5))\n\"", 0, "2026 2026-04-05\n"),
+        row("python3 giorni_lavorativi.py 2026-12-01 2027-01-15 && echo --- && python3 giorni_lavorativi.py 01/12/2026 15/01/2027 && echo --- && python3 giorni_lavorativi.py 2026-12-01 2027-01-15 --help 2>&1 | head -5", 1,
+            "Dal 01/12/2026 al 15/01/2027 (estremi compresi):\nGiorni lavorativi: 30\n"),
+        row("python3 giorni_lavorativi.py 01/12/2026 15/01/2027 && echo --- && python3 giorni_lavorativi.py 2026-12-01 2027-01-15 && echo --- && python3 giorni_lavorativi.py 31/03/2026 20/04/2026 && echo --- && python3 giorni_lavorativi.py 2026-01-01 2026-01-10 && echo --- && python3 giorni_lavorativi.py 2026-12-31 2026-12-01; echo \"exit=$?\" && echo --- && python3 giorni_lavorativi.py 32/12/2026 15/01/2027; echo \"exit=$?\"", 0,
+            "Dal 01/12/2026 al 15/01/2027 (estremi compresi):\nGiorni lavorativi: 30\n"),
+        row("python3 -c \"\nfrom giorni_lavorativi import feste_tra\nprint(30)\n\"", 0, "30\n"),
+    ];
+    let exists3 = |p: &str| p == "giorni_lavorativi.py";
+    let run3 = super::delivery_run(&rows3, &exists3);
+    let request3 = "Devo sapere quanti giorni lavorativi ci sono tra due date, contando solo dal lunedì al venerdì e saltando le feste nazionali italiane (anche quelle mobili come Pasquetta). Fammi un programmino in Python a cui passo le due date, e dimmi quanti giorni lavorativi ci sono dal 1 dicembre 2026 al 15 gennaio 2027, estremi compresi.";
+    // Row 5 (runtime «generic»): `roman.py` ran only inside a `for` loop, so it had no run either, and the
+    // «un progetto» fallback overwrote the kind its request asked for («a command-line converter»).
+    let roman = base.join("roman");
+    std::fs::create_dir_all(&roman).unwrap();
+    std::fs::write(roman.join("roman.py"), "print('x')\n").unwrap();
+    let rows5 = vec![
+        row("python3 -c \"\nimport roman\nprint('round-trip failures:', [])\n\"", 0, "round-trip failures: []\n"),
+        row("for n in MCMXCIV 2026 IC MMXXVI; do\n  if [[ \"$n\" == *[0-9]* ]]; then cmd=\"to-roman $n\"; else cmd=\"from-roman $n\"; fi\n  echo \"--- $cmd\"; python3 roman.py $cmd; echo \"exit=$?\"\ndone\nfor bad in IIII VX IC; do\n  echo \"--- from-roman $bad\"; python3 roman.py from-roman \"$bad\"; echo \"exit=$?\"\ndone", 0,
+            "--- from-roman MCMXCIV\n1994\nexit=0\n--- to-roman 2026\nMMXXVI\nexit=0\n"),
+    ];
+    let exists5 = |p: &str| p == "roman.py";
+    let run5 = super::delivery_run(&rows5, &exists5);
+    let request5 = "Can you put together a command-line converter between Roman numerals and ordinary numbers, working in both directions, that refuses malformed numerals such as IIII, VX or IC instead of guessing? Afterwards tell me what it answers for MCMXCIV, 2026 and IC.";
+    assert!(earendel_core::developer_intent::requests_cli(request5));
+    // A program sent to the background while another command printed is not one that printed and ended.
+    let served = vec![row("python3 server.py 8000 & sleep 1; curl -s localhost:8000", 0, "<html>hi</html>\n")];
+    assert_eq!(super::delivery_run(&served, &|p: &str| p == "server.py").get("printed"), None);
+    for role in [json!("development"), Value::Null] {
+        for english in [false, true] {
+            let kind = if english { "It is a command-line program in Python." } else { "È un programma da riga di comando in Python." };
+            earendel_i18n::FORCED.with(|f| f.set(Some(english)));
+            let contract2 = json!({"runtime": "python", "role": role, "needs_launch": false, "open_terminal": true, "request": request2});
+            let (what2, how2) = super::delivery_parts(&contract2, None, &run2, Some(&sensors.to_string_lossy())).unwrap();
+            let contract3 = json!({"runtime": "python", "role": role, "needs_launch": false, "open_terminal": true, "request": request3});
+            let (what3, how3) = super::delivery_parts(&contract3, None, &run3, Some(&days.to_string_lossy())).unwrap();
+            earendel_i18n::FORCED.with(|f| f.set(None));
+            assert!(what2.starts_with(kind), "{role} {what2}");
+            assert!(what2.contains(&format!("python3 sensor_stats.py {folder}")), "{what2}");
+            assert!(what3.starts_with(kind), "{role} {what3}");
+            // No run of row 3 is shown: its exit 0 is `echo`'s, and the parts beside it tried wrong dates.
+            let all3 = format!("{what3}\n{}", how3.join("\n"));
+            assert!(!all3.contains("giorni_lavorativi.py 2026-12-31") && !all3.contains("32/12/2026"), "{all3}");
+            assert!(!how2.is_empty(), "{role}");
+            let contract5 = json!({"runtime": "generic", "role": role, "needs_launch": false, "open_terminal": true, "request": request5});
+            earendel_i18n::FORCED.with(|f| f.set(Some(english)));
+            let (what5, how5) = super::delivery_parts(&contract5, None, &run5, Some(&roman.to_string_lossy())).unwrap();
+            earendel_i18n::FORCED.with(|f| f.set(None));
+            let kind5 = if english { "It is a command-line program." } else { "È un programma da riga di comando." };
+            assert!(what5.starts_with(kind5), "{role} {what5}");
+            assert!(!format!("{what5}\n{}", how5.join("\n")).contains("roman.py from-roman"), "{what5}");
+        }
+    }
+    // A request for a terminal tool asks for a command line, as «da terminale» and «da riga di comando» do.
+    for request in [request2.as_str(), "Mi scrivi un programmino da terminale che conti le righe?", "Uno strumento da riga di comando per rinominare foto."] {
+        assert!(earendel_core::developer_intent::requests_cli(request), "{request}");
+    }
+    let _ = std::fs::remove_dir_all(&base);
 }

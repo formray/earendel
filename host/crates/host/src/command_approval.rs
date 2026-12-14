@@ -41,6 +41,18 @@ pub struct Approvals {
     /// arc-settings.json; None reads nothing (every command runs, as before).
     file: Option<PathBuf>,
     pending: Mutex<Vec<Pending>>,
+    /// The shell started this host with its key (N12.31): «Consenti sempre» from a card is held for
+    /// the shell's confirmation instead of written.
+    shell_confirms: bool,
+}
+
+/// What «Consenti sempre» did with a command.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Kept {
+    Written,
+    /// Waiting for the shell (`chat_v1::arc`): the command ran this once.
+    Held { change_id: String, expires_at: i64 },
+    Not,
 }
 
 /// The command exactly as it runs, as the card shows it and «Consenti sempre» keeps it: the
@@ -63,14 +75,20 @@ pub fn must_ask(mode: &str, risk: &Risk, command: &str, allowed: &[String]) -> O
     match (mode, risk) {
         ("always", Risk::Risky(why)) | ("risky", Risk::Risky(why)) => Some(why.clone()),
         // «Sempre» asks for everything, also what the sandbox would refuse.
-        ("always", _) => Some("approvi ogni comando".into()),
+        ("always", _) => Some(earendel_i18n::tr("approvi ogni comando").into()),
         _ => None,
     }
 }
 
 impl Approvals {
     pub fn new(file: Option<PathBuf>) -> Approvals {
-        Approvals { file, pending: Mutex::new(Vec::new()) }
+        Approvals { file, pending: Mutex::new(Vec::new()), shell_confirms: crate::shell_key::key().is_some() }
+    }
+
+    /// The same as on a host the shell started with its key (tests).
+    pub fn confirmed_by_shell(mut self) -> Approvals {
+        self.shell_confirms = true;
+        self
     }
 
     fn settings(&self) -> ArcSettings {
@@ -125,17 +143,24 @@ impl Approvals {
         // Taken now, «sempre» not yet kept: a failed write below still allowed it once.
         p.taken = key.map(|key| (key.to_string(), json!({"id": id, "allowed": allow, "always": false})));
         drop(list);
+        let mut row = json!({"id": id, "allowed": allow, "always": false});
         if always {
-            if let Some(file) = &self.file {
-                remember(file, &command).map_err(|_| (500, "write_failed"))?;
+            match self.keep(&command) {
+                Kept::Written => row["always"] = json!(true),
+                Kept::Held { change_id, expires_at } => {
+                    row["change_id"] = json!(change_id);
+                    row["expires_at"] = json!(expires_at);
+                }
+                Kept::Not if self.file.is_some() => return Err((500, "write_failed")),
+                Kept::Not => {}
             }
             if let Some(p) = self.lock().iter_mut().find(|p| p.id == id) {
-                if let Some((_, row)) = p.taken.as_mut() {
-                    row["always"] = json!(true);
+                if let Some((_, taken)) = p.taken.as_mut() {
+                    *taken = row.clone();
                 }
             }
         }
-        Ok(json!({"id": id, "allowed": allow, "always": always}))
+        Ok(row)
     }
 
     /// `GET /earendel/commands` and `POST /earendel/commands/<id>`.
@@ -154,6 +179,37 @@ impl Approvals {
             }
             _ => (404, json!({})),
         }
+    }
+}
+
+impl Approvals {
+    /// Whether `argv` must wait for the person under the current settings: the command as the card
+    /// shows it and the reason, or None when it runs.
+    pub fn must_ask_for(&self, argv: &[String]) -> Option<(String, String)> {
+        let settings = self.settings();
+        let command = shown(argv);
+        must_ask(&settings.approval_mode, &classify_argv(argv), &command, &settings.allow_commands).map(|reason| (command, reason))
+    }
+
+    /// How long a request waits for the person (the chosen approval wait).
+    pub fn wait(&self) -> Duration {
+        Duration::from_secs(self.settings().approval_minutes * 60)
+    }
+
+    /// «Consenti sempre» answered on another card (the chat's): kept when the command can be.
+    pub fn keep_always(&self, command: &str) -> bool {
+        self.keep(command) == Kept::Written
+    }
+
+    /// Keeps `command` for good, or, on a host the shell started with its key, holds it for the
+    /// shell's confirmation (N12.31: a page never widens the list alone).
+    pub fn keep(&self, command: &str) -> Kept {
+        let Some(file) = self.file.as_deref().filter(|_| can_always(command)) else { return Kept::Not };
+        if self.shell_confirms {
+            let (change_id, expires_at) = crate::chat_v1::arc::hold_command(crate::chat_v1::arc::store(), file, command, std::time::Instant::now());
+            return Kept::Held { change_id, expires_at };
+        }
+        if remember(file, command).is_ok() { Kept::Written } else { Kept::Not }
     }
 }
 
@@ -238,7 +294,8 @@ pub fn shared() -> &'static Approvals {
 
 /// At the host's start: jobs and the chat ask through [`shared`].
 pub fn install() {
-    earendel_job::command_approval::install(shared());
+    // The chat's own conversations (earendel-chat) get their cards there; every other chat as before.
+    earendel_job::command_approval::install(&crate::chat_v1::gate::GATE);
 }
 
 #[cfg(test)]
@@ -279,6 +336,14 @@ mod tests {
         assert_eq!(listing["pending"][0]["reason"], "approvi ogni comando");
     }
 
+    /// 6a, 2026-12-04: «Sempre» gave its reason in Italian with the app in English.
+    #[test]
+    fn the_reason_always_gives_follows_the_language() {
+        let ask = || must_ask("always", &Risk::Safe, "ls", &[]);
+        assert_eq!(earendel_i18n::in_language(true, ask).as_deref(), Some("you approve every command"));
+        assert_eq!(earendel_i18n::in_language(false, ask).as_deref(), Some("approvi ogni comando"));
+    }
+
     /// Terminale di Arc, «Chiedi»: a command that goes outside the project is a card even with
     /// «Approvazione dei comandi: Mai», with the reason the job gave; «Consenti sempre» ends it.
     #[test]
@@ -304,6 +369,26 @@ mod tests {
         let (allowed, _) = store(r#"{"approval_mode": "risky", "allow_commands": ["rm -rf build"]}"#);
         assert_eq!(allowed.ask(&shell("rm -rf build"), "lavoro", ""), Ask::Run);
         assert!(matches!(allowed.ask_outside(&shell("rm -rf build"), "legge o scrive fuori", "lavoro", ""), Ask::Pending(_)));
+        let _ = std::fs::remove_dir_all(file.parent().unwrap());
+    }
+
+    /// N12.31: with the shell's key, «Consenti sempre» from a card (a page) runs the command this
+    /// once and holds the addition for the shell to confirm; nothing is written until then.
+    #[test]
+    fn with_the_shells_key_allow_always_is_held_for_the_shell() {
+        let shell = |s: &str| argv(&["/bin/zsh", "--emulate", "sh", "--no-rcs", "-c", s]);
+        let (gate, file) = store(r#"{"approval_mode": "risky"}"#);
+        let gate = gate.confirmed_by_shell();
+        let Ask::Pending(id) = gate.ask(&shell("rm -rf build"), "lavoro", "") else { panic!("asks") };
+        let (code, row) = gate.answer("POST", &format!("{ROUTE}/{id}"), br#"{"allow": true, "always": true}"#);
+        assert_eq!((code, row["allowed"].clone(), row["always"].clone()), (200, json!(true), json!(false)), "{row}");
+        assert!(row["change_id"].is_string() && row["expires_at"].is_i64(), "{row}");
+        assert_eq!(CommandApprovals::answer(&gate, &id), Some(true), "allowed this once");
+        assert!(!std::fs::read_to_string(&file).unwrap().contains("allow_commands"), "not kept yet");
+        assert!(matches!(gate.ask(&shell("rm -rf build"), "lavoro", ""), Ask::Pending(_)), "asked again next time");
+        // The chat's card («Consenti sempre» on a v1 card) goes the same way.
+        assert!(matches!(gate.keep("make clean"), Kept::Held { .. }));
+        assert!(!std::fs::read_to_string(&file).unwrap().contains("make clean"));
         let _ = std::fs::remove_dir_all(file.parent().unwrap());
     }
 

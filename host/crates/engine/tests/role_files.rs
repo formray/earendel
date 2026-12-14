@@ -75,7 +75,7 @@ fn a_gguf_is_checked_measured_and_given_to_its_level() {
     let mut catalog = Catalog::pinned();
     let heavy = catalog.entries.iter_mut().find(|e| e.role == Role::Heavy).unwrap();
     role_files::apply(heavy, &file, &checked);
-    assert!(!heavy.mtp && !heavy.needs_projector && heavy.ctx == 131_072);
+    assert!(!heavy.mtp && heavy.mmproj.is_none() && heavy.ctx == 131_072, "the file brings its own projector or none");
     assert!((entry_memory_gb(heavy, 2) - (checked.gb + checked.gb_per_slot)).abs() < 1e-9, "memory from the file, per slot");
     let resolved = Store::new(dir.join("own"), None).resolve(heavy).unwrap();
     assert_eq!((resolved.model, resolved.origin, resolved.size), (file.gguf.clone(), Origin::File, std::fs::metadata(&file.gguf).unwrap().len()));
@@ -92,8 +92,10 @@ fn what_is_not_gguf_or_too_big_is_refused() {
     model(&real.gguf, 262_144);
     gguf(real.mmproj.as_ref().unwrap(), &[("general.architecture", json!("llama"))], 0);
     assert!(role_files::check(&real, "q8_0", 1, 262_144).unwrap_err().contains("proiettore"), "a projector must be one");
-    // 64 GiB: 46.4 GB for the models (32.5 % reserve); Heavy beside Light (Gemma 4 E4B at 32K, 6.0) has about 40.4.
-    assert!(role_files::fits(Role::Heavy, 40.3, 64 << 30) && !role_files::fits(Role::Heavy, 40.5, 64 << 30));
+    // 64 GiB: 53.5 GB for the models (what macOS gives the GPU, 55.66, less the router's 2 GiB; 2026-12-11);
+    // Heavy beside Light (Gemma 4 E4B at 32K, 6.0, its picture projector 0.72, its head 0.15 and its host part 3.13,
+    // 10.0 in a real load) has about 43.52.
+    assert!(role_files::fits(Role::Heavy, 43.5, 64 << 30) && !role_files::fits(Role::Heavy, 43.6, 64 << 30));
     assert!(role_files::fits(Role::Light, 40.0, 64 << 30), "Light has the whole budget");
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -349,7 +351,7 @@ fn each_catalog_model_runs_only_with_the_companions_it_has() {
     assert!(all.len() >= 8);
     for e in all {
         let draft = e.draft.as_ref().map(|d| PathBuf::from(format!("/m/{}", d.file)));
-        let projector = e.needs_projector.then(|| PathBuf::from("/m/mmproj.gguf"));
+        let projector = e.mmproj.as_ref().map(|p| PathBuf::from(format!("/m/{}", p.file)));
         let r = Resolved { entry: e.clone(), model: PathBuf::from("/m/model.gguf"), model_hex: String::new(), projector, params: Default::default(),
                            origin: Origin::Own, size: 0, draft: draft.clone() };
         let ini = earendel_engine::preset::preset_ini(&[r]);
@@ -359,7 +361,7 @@ fn each_catalog_model_runs_only_with_the_companions_it_has() {
             assert!(d.file_name().unwrap().to_string_lossy().starts_with("mtp-") && e.mtp, "{who}");
         }
         assert_eq!(ini.contains("spec-type = draft-mtp"), e.mtp, "{who}: {ini}");
-        assert_eq!(ini.contains("mmproj = "), e.needs_projector, "{who}: {ini}");
+        assert_eq!(ini.contains("mmproj = "), e.mmproj.is_some(), "{who}: {ini}");
         if e.mtp && draft.is_none() {
             // Its own MTP layer: only the registry's Qwen3.6 35B-A3B, whose file declares one.
             assert_eq!(e.source(), "qwen3.6:35b-a3b-mtp-q8_0", "{who}");
@@ -368,9 +370,9 @@ fn each_catalog_model_runs_only_with_the_companions_it_has() {
     // Medium Inkling 2 Mini has no MTP head; Heavy Qwen4 35B-A3B has one in its own file (2026-12-05).
     let level = |name: &str, role: Role| catalog.entries.iter().find(|e| e.name == name && e.role == role).unwrap();
     let medium = level("qwen3.8:27b", Role::Medium);
-    assert!(!medium.mtp && medium.draft.is_none() && !medium.needs_projector, "Medium");
+    assert!(!medium.mtp && medium.draft.is_none() && medium.mmproj.is_some(), "Medium reads pictures itself (2026-12-11)");
     let heavy = level("qwen3.6:35b-coding", Role::Heavy);
-    assert!(heavy.draft.as_ref().is_some_and(|d| d.file.starts_with("mtp-")) && !heavy.needs_projector, "Heavy");
+    assert!(heavy.draft.as_ref().is_some_and(|d| d.file.starts_with("mtp-")) && heavy.mmproj.is_some(), "Heavy reads pictures itself (2026-12-11)");
 }
 
 /// 2026-12-04: «Usa per» on the first part of a split GGUF (`m-00001-of-00003.gguf`, `split.count = 3`;

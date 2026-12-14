@@ -203,7 +203,7 @@ impl Job {
             self.with_state(|st| st.feedback = Vec::new());
             self.current_review(h)?; // A changed path/byte/request/SDK invalidates the previous report.
             self.progress_event(h, Some("check"), true, vec![]);
-            self.phase(h, "Progetto: eseguo build e test.").await?;
+            self.phase(h, earendel_i18n::tr("Progetto: eseguo build e test.")).await?;
             // Run SQL once, last, against the final source snapshot. Caller
             // checks cannot select a different SQL file or data identity.
             if py::list(get(&plan, "checks")).iter().any(|c| get(c, "profile").as_str() == Some(CheckProfile::SqliteMigrate.as_str())) && !migration_allowed {
@@ -309,7 +309,7 @@ impl Job {
                     let mut delivery = dict(vec![
                         ("ok", json!(true)),
                         ("payload", payload),
-                        ("name", s("progetto.zip")),
+                        ("name", s(earendel_i18n::project_archive())),
                         ("sha256", s(&py::sha256_hex(&bytes))),
                         ("bytes", json!(bytes.len())),
                         ("history", Value::Array(st.history.clone())),

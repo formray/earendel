@@ -1,0 +1,36 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Earendel</title>
+<link rel="stylesheet" href="style.css">
+<link rel="stylesheet" href="placeholder.css">
+</head>
+<body class="ph">
+<header data-tauri-drag-region>
+  <strong data-tauri-drag-region>Earendel</strong>
+  <span class="tag" data-tauri-drag-region>Placeholder: the new web chat (session 6) is not served by this host yet</span>
+</header>
+<section>
+  <h2>Host</h2>
+  <dl id="system"></dl>
+</section>
+<section>
+  <h2>Conversations <small>(GET /conversations with the session token)</small></h2>
+  <ol id="conversations"></ol>
+</section>
+<section>
+  <h2>Shell bridge</h2>
+  <div class="row">
+    <button id="pick">Attach files…</button>
+    <button id="reveal" class="secondary" disabled>Reveal in Finder</button>
+    <button id="link" class="secondary">Open tauri.app in the browser</button>
+    <button id="notify" class="secondary">Send a notification</button>
+  </div>
+  <div id="drop" class="drop">Drop files here</div>
+  <pre id="out"></pre>
+</section>
+<script src="placeholder.js"></script>
+</body>
+</html>

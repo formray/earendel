@@ -108,6 +108,10 @@ enum DownloadsCheck {
         // chip waiting for it, and its row says how to get it.
         let onRequest = DownloadsStatus(status: status(#"{"downloads_on": true, "models": [{"name": "qwen3.5:9b", "label": "Arc Light", "state": "loaded", "usable": true}, {"name": "qwen3.6:35b-coding", "label": "Arc Heavy", "state": "on_request", "usable": false}]}"#))!
         expect(!onRequest.visible && onRequest.details.contains(L("si scarica quando lo scegli")), "on request: \(onRequest.details)")
+        // An install from before 2026-12-11: Light usable, its picture projector arriving. The chip shows that
+        // download.
+        let projector = DownloadsStatus(status: status(#"{"downloads_on": true, "active": "qwen3.5:9b", "models": [{"name": "qwen3.5:9b", "label": "Arc Light", "state": "downloading", "usable": true, "done_bytes": 250000000, "total_bytes": 1000000000}, {"name": "qwen3.6:35b-coding", "label": "Arc Heavy", "state": "loaded", "usable": true}]}"#))!
+        expect(projector.visible && projector.pending.map { $0.label } == ["Arc Light"], "projector arriving: \(projector.pending.map { $0.label })")
         print("PASS")
     }
 }

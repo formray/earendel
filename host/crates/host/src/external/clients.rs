@@ -184,6 +184,15 @@ impl Registry {
 
     /// The person approved `id` from the app signed in as `user` with `auth`.
     pub fn approve(&self, id: &str, user: &str, auth: Map<String, Value>, now: f64) -> bool {
+        if !self.approve_for(id, user, now) {
+            return false;
+        }
+        self.bind(user, auth);
+        true
+    }
+
+    /// `approve` with no login bound: the shell approved it for the local person (N12.25).
+    pub fn approve_for(&self, id: &str, user: &str, now: f64) -> bool {
         let mut clients = lock(&self.clients);
         let Some(client) = clients.iter_mut().find(|c| c.id == id) else { return false };
         if client.user.as_deref().is_some_and(|u| u != user) {
@@ -192,8 +201,6 @@ impl Registry {
         client.approved = Some(now);
         client.user = Some(user.to_string());
         self.save(&clients);
-        drop(clients);
-        self.bind(user, auth);
         true
     }
 
@@ -296,12 +303,29 @@ pub fn answer(reg: &Registry, method: &str, route: &str, body: &[u8], app: Optio
     }
 }
 
+/// `/earendel/clients…` from the Tauri shell with its key (N12.25): the local person `user`
+/// manages its clients with no Open WebUI login; none is bound (the gateway serves them as the local
+/// person, `gate`'s `local`).
+pub fn answer_local(reg: &Registry, method: &str, route: &str, body: &[u8], user: &str, now: f64) -> (u16, Value) {
+    let body: Value = if body.is_empty() { json!({}) } else { serde_json::from_slice(body).unwrap_or(Value::Null) };
+    let id = body.get("client_id").and_then(Value::as_str).unwrap_or("");
+    match (method, route) {
+        ("GET", "/earendel/clients") => (200, reg.list(user)),
+        ("POST", "/earendel/clients/approve") if reg.approve_for(id, user, now) => (200, json!({"approved": true})),
+        ("POST", "/earendel/clients/revoke") if reg.revoke(id, user) => (200, json!({"revoked": true})),
+        ("POST", "/earendel/clients/approve" | "/earendel/clients/revoke") => (404, json!({"reason": "unknown_client"})),
+        _ => (404, json!({})),
+    }
+}
+
 /// `GET /earendel/clients/self` with a client token: whether it is approved (and the app bound),
 /// for a transport that checks before it serves (`mcp_http`) and for `mcp pair`.
-pub fn self_state(reg: &Registry, token: &str, now: f64) -> (u16, Value) {
+/// `local`: the local person's id while the chat's session can serve their clients (N12.25).
+pub fn self_state(reg: &Registry, token: &str, local: Option<&str>, now: f64) -> (u16, Value) {
     match reg.verify(token, now) {
         Verdict::Unknown => (401, json!({"state": "unknown"})),
         Verdict::Pending { name, .. } => (200, json!({"state": "pending", "name": name})),
+        Verdict::Approved { auth: None, user, id } if local == Some(user.as_str()) => (200, json!({"state": "approved", "client_id": id})),
         Verdict::Approved { auth: None, .. } => (200, json!({"state": "app_signed_out"})),
         Verdict::Approved { id, .. } => (200, json!({"state": "approved", "client_id": id})),
     }
@@ -321,12 +345,29 @@ pub fn client_token(authorization: &str) -> Option<&str> {
 }
 
 /// Gate one request: the token must be approved, the route allowed, and the app's login bound.
-pub fn gate(reg: &Registry, token: &str, method: &str, route: &str, headers: &Map<String, Value>, now: f64) -> Gate {
+/// `local` is the local person (its id, and the chat's session headers): a client of theirs with no
+/// login bound reaches the host's own routes as them (N12.25), never Open WebUI's.
+pub fn gate(reg: &Registry, token: &str, method: &str, route: &str, headers: &Map<String, Value>, local: Option<(&str, &Map<String, Value>)>, now: f64) -> Gate {
+    let signed_out = || Gate::Refuse(503, json!({"reason": "app_signed_out", "detail": tr("Apri Earendel: il collegamento riprende da solo.")}));
     match reg.verify(token, now) {
         Verdict::Unknown => Gate::Refuse(401, json!({"reason": "unknown_client"})),
         Verdict::Pending { name, .. } => Gate::Refuse(401, json!({"reason": "client_not_approved", "name": name,
                                                                   "detail": tr("Approva questo collegamento in Earendel: menu Earendel › App collegate.")})),
-        Verdict::Approved { auth: None, .. } => Gate::Refuse(503, json!({"reason": "app_signed_out", "detail": tr("Apri Earendel: il collegamento riprende da solo.")})),
+        Verdict::Approved { auth: None, user, .. } => {
+            let Some((_, session)) = local.filter(|(id, _)| *id == user) else { return signed_out() };
+            if !allowed(method, route) {
+                return Gate::Refuse(403, json!({"reason": "route_not_allowed"}));
+            }
+            if !route.starts_with("/earendel/") {
+                // Open WebUI's own routes: only with a login of Open WebUI, which the shell has none of.
+                return Gate::Refuse(503, json!({"reason": "open_webui_login_required"}));
+            }
+            let mut forwarded: Map<String, Value> = headers.iter().filter(|(k, _)| !matches!(k.as_str(), "authorization" | "cookie")).map(|(k, v)| (k.clone(), v.clone())).collect();
+            for (k, v) in session {
+                forwarded.insert(k.clone(), v.clone());
+            }
+            Gate::Forward(forwarded)
+        }
         Verdict::Approved { auth: Some(auth), .. } => {
             if !allowed(method, route) {
                 return Gate::Refuse(403, json!({"reason": "route_not_allowed"}));
@@ -359,33 +400,72 @@ mod tests {
         assert!(token.starts_with(TOKEN_PREFIX) && token.len() == 4 + 64);
         assert!(matches!(reg.verify(&token, 2.0), Verdict::Pending { .. }));
         let headers = auth(&token);
-        assert!(matches!(gate(&reg, &token, "GET", "/earendel/artifacts", &headers, 2.0), Gate::Refuse(401, _)));
+        assert!(matches!(gate(&reg, &token, "GET", "/earendel/artifacts", &headers, None, 2.0), Gate::Refuse(401, _)));
         // The file keeps only the hash.
         let saved = std::fs::read_to_string(dir.join(FILE_NAME)).unwrap();
         assert!(!saved.contains(&token) && saved.contains(&sha256(&token)));
         assert!(reg.approve(&id, "u1", auth("app-jwt"), 3.0));
-        match gate(&reg, &token, "GET", "/earendel/artifacts", &headers, 4.0) {
+        match gate(&reg, &token, "GET", "/earendel/artifacts", &headers, None, 4.0) {
             Gate::Forward(h) => assert_eq!(h["authorization"], json!("Bearer app-jwt")),
             other => panic!("{other:?}"),
         }
         // Not every route: capabilities, verification and project controls stay app-only.
         for (m, r) in [("POST", "/earendel/capabilities/web_search"), ("POST", "/earendel/verification/start"), ("POST", "/earendel/projects/import"), ("POST", "/earendel/routines/delete"),
                        ("DELETE", "/api/v1/chats/c1"), ("POST", "/api/v1/chats/c1/share"), ("GET", "/api/v1/files/f1/content"), ("GET", "/api/v1/chats/../auths")] {
-            assert!(matches!(gate(&reg, &token, m, r, &headers, 4.0), Gate::Refuse(403, _)), "{m} {r}");
+            assert!(matches!(gate(&reg, &token, m, r, &headers, None, 4.0), Gate::Refuse(403, _)), "{m} {r}");
         }
         // After a host restart the approval stays, the login must be bound again.
         let reopened = Registry::for_support(&dir);
-        assert!(matches!(gate(&reopened, &token, "GET", "/earendel/artifacts", &headers, 5.0), Gate::Refuse(503, _)));
+        assert!(matches!(gate(&reopened, &token, "GET", "/earendel/artifacts", &headers, None, 5.0), Gate::Refuse(503, _)));
         reopened.refresh("u2", auth("other"));
-        assert!(matches!(gate(&reopened, &token, "GET", "/earendel/artifacts", &headers, 5.0), Gate::Refuse(503, _)), "only the approver's login binds");
+        assert!(matches!(gate(&reopened, &token, "GET", "/earendel/artifacts", &headers, None, 5.0), Gate::Refuse(503, _)), "only the approver's login binds");
         reopened.refresh("u1", auth("app-jwt-2"));
-        assert!(matches!(gate(&reopened, &token, "GET", "/earendel/artifacts", &headers, 5.0), Gate::Forward(_)));
+        assert!(matches!(gate(&reopened, &token, "GET", "/earendel/artifacts", &headers, None, 5.0), Gate::Forward(_)));
         // Another account cannot revoke or take it over.
         assert!(!reopened.revoke(&id, "u2") && !reopened.approve(&id, "u2", auth("x"), 6.0));
         assert!(reopened.revoke(&id, "u1"));
         assert_eq!(reopened.verify(&token, 7.0), Verdict::Unknown);
         assert_eq!(reg.verify("not-a-client-token", 7.0), Verdict::Unknown);
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// N12.25: the shell, with its key, approves a client for the local person (no Open WebUI
+    /// login). Its calls to the host's own routes go as the local person, with the chat's session,
+    /// also after a restart; Open WebUI's routes are not served without a login of Open WebUI.
+    #[test]
+    fn a_client_the_shell_approved_acts_as_the_local_person() {
+        let reg = Registry::open(None);
+        let (id, token) = reg.request("Zed", "acp", 1.0).unwrap();
+        let headers = auth(&token);
+        let session = auth("chat-session-token");
+        let local = Some(("me", &session));
+        let body = format!(r#"{{"client_id":"{id}"}}"#);
+        assert_eq!(answer_local(&reg, "POST", "/earendel/clients/approve", body.as_bytes(), "me", 2.0), (200, json!({"approved": true})));
+        match gate(&reg, &token, "GET", "/earendel/artifacts", &headers, local, 3.0) {
+            Gate::Forward(h) => assert_eq!(h["authorization"], json!("Bearer chat-session-token")),
+            other => panic!("{other:?}"),
+        }
+        match gate(&reg, &token, "POST", "/api/chat/completions", &headers, local, 3.0) {
+            Gate::Refuse(503, why) => assert_eq!(why["reason"], json!("open_webui_login_required"), "Open WebUI's routes need its login"),
+            other => panic!("{other:?}"),
+        }
+        // A transport that asks before it serves (mcp_http, `mcp pair`) hears it is approved.
+        assert_eq!(self_state(&reg, &token, Some("me"), 3.0).1["state"], json!("approved"));
+        assert_eq!(self_state(&reg, &token, None, 3.0).1["state"], json!("app_signed_out"));
+        assert!(matches!(gate(&reg, &token, "POST", "/earendel/capabilities/x", &headers, local, 3.0), Gate::Refuse(403, _)));
+        assert!(matches!(gate(&reg, &token, "GET", "/earendel/artifacts", &headers, Some(("someone-else", &session)), 3.0), Gate::Refuse(503, _)));
+        assert!(matches!(gate(&reg, &token, "GET", "/earendel/artifacts", &headers, None, 3.0), Gate::Refuse(503, _)));
+        // The Swift app's own login, when it binds one, is used as before.
+        reg.refresh("me", auth("app-jwt"));
+        match gate(&reg, &token, "POST", "/api/chat/completions", &headers, local, 4.0) {
+            Gate::Forward(h) => assert_eq!(h["authorization"], json!("Bearer app-jwt")),
+            other => panic!("{other:?}"),
+        }
+        let (code, listed) = answer_local(&reg, "GET", "/earendel/clients", b"", "me", 5.0);
+        assert_eq!((code, listed["clients"][0]["name"].clone()), (200, json!("Zed")));
+        assert_eq!(answer_local(&reg, "POST", "/earendel/clients/revoke", body.as_bytes(), "me", 6.0).0, 200);
+        assert_eq!(reg.verify(&token, 7.0), Verdict::Unknown);
+        assert_eq!(answer_local(&reg, "POST", "/earendel/clients/approve", body.as_bytes(), "me", 8.0).0, 404);
     }
 
     #[test]
@@ -404,9 +484,9 @@ mod tests {
         assert_eq!(answer(&reg, "POST", "/earendel/clients/approve", format!(r#"{{"client_id":"{id}"}}"#).as_bytes(), Some(("u1", &login)), 3.0).0, 200);
         assert_eq!(answer(&reg, "POST", "/earendel/clients/approve", br#"{"client_id":"nope"}"#, Some(("u1", &login)), 3.0).0, 404);
         let token = created["token"].as_str().unwrap();
-        assert_eq!(self_state(&reg, token, 3.5).1["state"], json!("approved"));
+        assert_eq!(self_state(&reg, token, None, 3.5).1["state"], json!("approved"));
         assert_eq!(answer(&reg, "POST", "/earendel/clients/revoke", format!(r#"{{"client_id":"{id}"}}"#).as_bytes(), Some(("u1", &login)), 4.0).0, 200);
-        assert_eq!(self_state(&reg, token, 5.0), (401, json!({"state": "unknown"})));
+        assert_eq!(self_state(&reg, token, None, 5.0), (401, json!({"state": "unknown"})));
     }
 
     #[test]

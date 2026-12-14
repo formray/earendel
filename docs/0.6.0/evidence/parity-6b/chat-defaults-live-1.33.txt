@@ -1,0 +1,27 @@
+Live test of the person's defaults (6b, 2026-12-04). Host: host-workspace's debug build of c34347d89 (protocol 1.33.0),
+copied and run isolated (scratch support folder, scripted engine). Settings were set on the page (Settings › Chat);
+each line is what the engine received for a chat answer (the host's own warm-up call left out).
+
+1. New chat after the page set: system prompt «MARKER-6B: answer in one short sentence.», temperature 0.3 (typed), top_k 5 (typed), max_tokens Custom (128).
+   engine options: {"temperature": 0.3, "top_k": 5, "num_ctx": 32768, "num_predict": 128}
+   person's prompt in the system message: True
+   user: Say hello to the defaults test.
+
+2. Same chat after PATCH /conversations/{id} {params: {temperature: 0.9, num_predict: 111}} (the chat's own; its panel is 6a's, not built yet).
+   engine options: {"temperature": 0.9, "top_k": 5, "num_ctx": 32768, "num_predict": 111}
+   person's prompt in the system message: True
+   user: And once more, with this chat's own values.
+
+3. New chat after the page set top_k back to Default and emptied the system prompt (GET /settings: params {temperature: 0.3, num_predict: 128}, no system_prompt).
+   engine options: {"temperature": 0.3, "num_ctx": 32768, "num_predict": 128}
+   person's prompt in the system message: False
+   user: A third chat after the defaults were reset.
+
+Again on host-workspace's 0b20f6c54 (c34347d89 with S2's 1.32.0 and 1.32.1 merged under it, protocol 1.33.0), the same
+support folder: the defaults saved before were still there after the restart (temperature 0.3, num_predict 128).
+4. New chat after the page set the prompt «MARKER-6B-AGAIN: be brief.» and top_k to Custom (its start, 40).
+   engine options: {"temperature": 0.3, "top_k": 40, "num_ctx": 32768, "num_predict": 128}
+   person's prompt in the system message: True
+5. Same chat after PATCH /conversations/{id} {params: {temperature: 0.9, num_predict: 111}}.
+   engine options: {"temperature": 0.9, "top_k": 40, "num_ctx": 32768, "num_predict": 111}
+   person's prompt in the system message: True

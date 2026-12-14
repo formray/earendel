@@ -5,6 +5,9 @@
 //! rebuilds it. Its sources are only read:
 //! - Open WebUI's `webui.db`, opened read-only: the chats stay the person's data, written only
 //!   by Open WebUI;
+//! - the new chat's store, `<support>/chat/chat.db`, opened read-only: its conversations are the
+//!   person's of this Mac, each its branch shown, text only; an Open WebUI chat imported there and
+//!   not changed since is one session for Arc (its copy in the new chat);
 //! - the job journals, `Projects/<account>/progetto-*/.earendel/journal/<job_id>.jsonl`, with
 //!   the job receipts (`.earendel-jobs`) naming the chat of each project.
 //!
@@ -15,7 +18,8 @@
 //! Who reads it:
 //! - Arc, through the `cerca_sessioni` tool of the host's MCP endpoint for the chat
 //!   ([`MCP_PATH`], [`mcp`]): short results, a session in full only when asked for by id;
-//! - the app's sidebar, through `GET /earendel/sessions/search?q=` (task_loop/workspace.rs).
+//! - the 0.5 app's sidebar, through `GET /earendel/sessions/search?q=` (task_loop/workspace.rs):
+//!   Open WebUI's chats and the jobs, which it opens in Open WebUI ([`Listing::Sidebar`]).
 //!
 //! Routine sessions (chats a routine ran in, and their jobs) come after the person's own: their
 //! repeated words would otherwise cover them.
@@ -64,6 +68,11 @@ pub struct Sources {
     pub projects: PathBuf,
     /// The Memoria profiles (personal_memory::dir), written by [`MEMORY_TOOL`].
     pub memory: PathBuf,
+    /// The new chat's store (`<support>/chat/chat.db`): its conversations are the person's of this Mac.
+    pub chat_db: PathBuf,
+    /// Whose the new chat's conversations are: None is the person of this Mac
+    /// (`identity::local_id`, asked only when a search runs).
+    pub chat_owner: Option<String>,
 }
 
 impl Sources {
@@ -79,6 +88,8 @@ impl Sources {
             webui_db: var("EARENDEL_OPENWEBUI_DATA").unwrap_or_else(|| support.join("open-webui")).join("webui.db"),
             projects: var("EARENDEL_PROJECTS_DIR").unwrap_or_else(|| support.join("Projects")),
             memory: crate::personal_memory::dir(),
+            chat_db: crate::chat_v1::data_dir().join("chat.db"),
+            chat_owner: None,
         }
     }
 }
@@ -88,7 +99,7 @@ impl Sources {
 pub(crate) static TEST_SOURCES: Mutex<Option<Sources>> = Mutex::new(None);
 
 fn support_dir() -> PathBuf {
-    PathBuf::from(earendel_sandbox::workspace::home()).join("Library/Application Support/Earendel")
+    crate::resident_model::io::support_dir()
 }
 
 /// The account folder of an Open WebUI user id, as the job records use (`sha256(id)[:24]`).
@@ -119,6 +130,17 @@ pub struct Hit {
     pub archived: bool,
     /// Up to two, cut at [`SNIPPET_CHARS`]; the matched words are between `[` and `]`.
     pub snippets: Vec<String>,
+    /// A conversation of the new chat (its store), not one of Open WebUI's.
+    pub native: bool,
+}
+
+/// Which sessions a search lists.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Listing {
+    /// Arc's search: every session, an Open WebUI chat imported into the new chat once.
+    Sessions,
+    /// The 0.5 app's sidebar, which opens what it lists in Open WebUI: its chats and the jobs.
+    Sidebar,
 }
 
 /// One session read whole: its parts in order, each cut at [`MESSAGE_CHARS`].
@@ -132,6 +154,9 @@ pub struct Session {
 
 pub struct Index {
     db: Connection,
+    /// The Open WebUI chats whose copy in the new chat is current (from the last refresh): Arc's
+    /// search shows that copy only.
+    covered: HashSet<String>,
 }
 
 impl Index {
@@ -184,7 +209,7 @@ impl Index {
              PRAGMA user_version = {SCHEMA};"
         ))
         .map_err(|e| e.to_string())?;
-        Ok(Index { db })
+        Ok(Index { db, covered: HashSet::new() })
     }
 
     /// Bring `user`'s sessions up to date with the sources: only what changed is read again.
@@ -195,8 +220,21 @@ impl Index {
         let tx = self.db.transaction().map_err(|e| e.to_string())?;
         let known = known_docs(&tx, user)?;
         let mut seen: HashSet<String> = HashSet::new();
+        // The new chat's conversations are the person's of this Mac (its owner asked only when
+        // there is a store to read).
+        let (mut imported, mut covered) = (HashMap::new(), HashSet::new());
+        if sources.chat_db.is_file() && sources.chat_owner.clone().unwrap_or_else(crate::task_loop::identity::local_id) == user {
+            match open_native(&sources.chat_db) {
+                Ok(native) => imported = refresh_native(&tx, &native, user, &known, &routine_chats, &mut seen, &mut done)?,
+                Err(error) => {
+                    // Unreadable now (not gone): its conversations stay found as they were.
+                    eprintln!("[earendel-host] session search: the chat's store: {error}");
+                    seen.extend(known.keys().filter(|k| k.starts_with(NATIVE_KEY)).cloned());
+                }
+            }
+        }
         if let Some(chats) = open_chats(&sources.webui_db)? {
-            refresh_chats(&tx, &chats, user, &known, &routine_chats, &mut seen, &mut done)?;
+            refresh_chats(&tx, &chats, user, &known, &routine_chats, &imported, &mut covered, &mut seen, &mut done)?;
         } else {
             // No chat database (the Docker chat): its chats are not searched, and none is removed.
             seen.extend(known.keys().filter(|k| k.starts_with("chat:")).cloned());
@@ -220,6 +258,7 @@ impl Index {
         )
         .map_err(|e| e.to_string())?;
         tx.commit().map_err(|e| e.to_string())?;
+        self.covered = covered;
         Ok(done)
     }
 
@@ -227,6 +266,11 @@ impl Index {
     /// one message or journal part; with `loose`, sessions with only some of the words follow.
     /// `exclude` leaves out one chat (the conversation that asks).
     pub fn search(&self, user: &str, query: &str, limit: usize, loose: bool, exclude: Option<&str>) -> Result<Vec<Hit>, String> {
+        self.search_in(user, query, limit, loose, exclude, Listing::Sessions)
+    }
+
+    /// [`Index::search`] for one listing.
+    pub fn search_in(&self, user: &str, query: &str, limit: usize, loose: bool, exclude: Option<&str>, listing: Listing) -> Result<Vec<Hit>, String> {
         let words = words_of(query);
         if words.is_empty() || limit == 0 {
             return Ok(Vec::new());
@@ -247,6 +291,13 @@ impl Index {
         let mut hits = Vec::new();
         for doc in order {
             if let Some(mut hit) = self.hit(doc)? {
+                let shown = match listing {
+                    Listing::Sessions => hit.native || hit.kind != "chat" || !self.covered.contains(&hit.id),
+                    Listing::Sidebar => !hit.native,
+                };
+                if !shown {
+                    continue;
+                }
                 hit.snippets = snippets.remove(&doc).unwrap_or_default();
                 hits.push(hit);
             }
@@ -286,7 +337,7 @@ impl Index {
 
     fn hit(&self, doc: i64) -> Result<Option<Hit>, String> {
         self.db
-            .query_row("SELECT kind, ref, chat_id, project, title, at, routine, archived FROM docs WHERE id = ?1", [doc], |r| {
+            .query_row("SELECT kind, ref, chat_id, project, title, at, routine, archived, key FROM docs WHERE id = ?1", [doc], |r| {
                 Ok(Hit {
                     kind: r.get(0)?,
                     id: r.get(1)?,
@@ -297,6 +348,7 @@ impl Index {
                     routine: r.get::<_, i64>(6)? != 0,
                     archived: r.get::<_, i64>(7)? != 0,
                     snippets: Vec::new(),
+                    native: r.get::<_, String>(8)?.starts_with(NATIVE_KEY),
                 })
             })
             .optional()
@@ -399,12 +451,120 @@ fn open_chats(path: &Path) -> Result<Option<Connection>, String> {
     Ok(["id", "user_id", "title", "updated_at", "chat", "archived"].iter().all(|c| has(c)).then_some(db))
 }
 
+/// The key prefix of the new chat's conversations (`chat:` is Open WebUI's).
+const NATIVE_KEY: &str = "conv:";
+
+fn open_native(path: &Path) -> Result<Connection, String> {
+    let db = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX).map_err(|e| e.to_string())?;
+    db.busy_timeout(Duration::from_secs(5)).map_err(|e| e.to_string())?;
+    Ok(db)
+}
+
+/// The new chat's conversations (its store, only read). Returns the Open WebUI chats imported into
+/// it, with when their copy here last changed (ms), so an imported chat is one session.
+fn refresh_native(
+    tx: &Connection,
+    native: &Connection,
+    user: &str,
+    known: &HashMap<String, (i64, String)>,
+    routines: &HashSet<String>,
+    seen: &mut HashSet<String>,
+    done: &mut Refreshed,
+) -> Result<HashMap<String, i64>, String> {
+    let mut list = native
+        .prepare("SELECT id, title, updated_at, archived, current_message_id, imported_source, imported_id FROM conversations")
+        .map_err(|e| e.to_string())?;
+    type Row = (String, String, i64, bool, Option<String>, Option<String>, Option<String>);
+    let rows: Vec<Row> = list
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?)))
+        .map_err(|e| e.to_string())?
+        .collect::<Result<_, _>>()
+        .map_err(|e| e.to_string())?;
+    let mut read = native
+        .prepare("SELECT id, parent_id, role, parts FROM messages WHERE conversation_id = ?1 ORDER BY created_at, rowid")
+        .map_err(|e| e.to_string())?;
+    let mut imported = HashMap::new();
+    for (id, title, updated, archived, current, source, source_id) in rows {
+        if let (Some(earendel_chat::import::SOURCE), Some(source_id)) = (source.as_deref(), source_id) {
+            imported.insert(source_id, updated);
+        }
+        let key = format!("{NATIVE_KEY}{id}");
+        seen.insert(key.clone());
+        // A new message or another branch shown changes the conversation's time or its current message.
+        let stamp = format!("{updated}:{}", current.as_deref().unwrap_or(""));
+        let old = known.get(&key);
+        if old.is_some_and(|(_, s)| *s == stamp) {
+            continue;
+        }
+        let messages: Vec<(String, Option<String>, String, String)> = read
+            .query_map([&id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
+            .map_err(|e| e.to_string())?
+            .collect::<Result<_, _>>()
+            .map_err(|e| e.to_string())?;
+        let parts = native_parts(&messages, current.as_deref());
+        let title = Some(one_line(&title)).filter(|t| !t.is_empty()).unwrap_or_else(|| "Sessione senza titolo".into());
+        let doc = Doc {
+            key: &key,
+            kind: "chat",
+            owner: user,
+            reference: &id,
+            chat_id: Some(&id),
+            project: None,
+            title: &title,
+            at: updated as f64 / 1000.0,
+            stamp: &stamp,
+            routine: routines.contains(&id),
+            archived,
+        };
+        put_doc(tx, old.map(|(d, _)| *d), &doc, &parts)?;
+        done.chats += 1;
+    }
+    Ok(imported)
+}
+
+/// A native conversation's messages as (role, text): the branch shown, from `current` up its
+/// parents (without one, every message by time); only the text parts, never reasoning or tools.
+fn native_parts(messages: &[(String, Option<String>, String, String)], current: Option<&str>) -> Vec<(String, String)> {
+    let by_id: HashMap<&str, &(String, Option<String>, String, String)> = messages.iter().map(|m| (m.0.as_str(), m)).collect();
+    let mut branch = Vec::new();
+    let mut id = current;
+    while let Some(message) = id.and_then(|i| by_id.get(i)) {
+        if branch.len() >= messages.len() {
+            break; // a parent loop
+        }
+        branch.push(*message);
+        id = message.1.as_deref();
+    }
+    branch.reverse();
+    if branch.is_empty() {
+        branch = messages.iter().collect();
+    }
+    let mut parts = Vec::new();
+    for (_, _, role, body) in branch {
+        let role = match role.as_str() {
+            "user" => "persona",
+            "assistant" => "arc",
+            _ => continue,
+        };
+        let items: Vec<Value> = serde_json::from_str(body).unwrap_or_default();
+        let text = items.iter().filter(|p| p["type"] == "text").filter_map(|p| p["text"].as_str()).collect::<Vec<_>>().join("\n");
+        let text = text.trim();
+        if !text.is_empty() {
+            parts.push((role.to_string(), text.to_string()));
+        }
+    }
+    parts
+}
+
+#[allow(clippy::too_many_arguments)]
 fn refresh_chats(
     tx: &Connection,
     chats: &Connection,
     user: &str,
     known: &HashMap<String, (i64, String)>,
     routines: &HashSet<String>,
+    imported: &HashMap<String, i64>,
+    covered: &mut HashSet<String>,
     seen: &mut HashSet<String>,
     done: &mut Refreshed,
 ) -> Result<(), String> {
@@ -417,6 +577,10 @@ fn refresh_chats(
         .map_err(|e| e.to_string())?;
     let mut read = chats.prepare("SELECT title, chat, archived FROM chat WHERE id = ?1").map_err(|e| e.to_string())?;
     for (id, updated) in current {
+        // Imported into the new chat and not changed here since: Arc's search shows its copy there.
+        if imported.get(&id).is_some_and(|there| *there >= earendel_chat::import::millis(updated)) {
+            covered.insert(id.clone());
+        }
         let key = format!("chat:{id}");
         seen.insert(key.clone());
         let stamp = updated.to_string();
@@ -965,7 +1129,7 @@ pub fn call(sources: &Sources, user: &str, chat: Option<&str>, arguments: &Value
 
 /// The sidebar's search for `user`.
 pub fn sidebar(sources: &Sources, user: &str, query: &str) -> Result<Value, String> {
-    with_index(sources, user, |index| Ok(sidebar_rows(&index.search(user, query, SIDEBAR_SESSIONS, false, None)?)))
+    with_index(sources, user, |index| Ok(sidebar_rows(&index.search_in(user, query, SIDEBAR_SESSIONS, false, None, Listing::Sidebar)?)))
 }
 
 #[cfg(test)]

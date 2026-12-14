@@ -258,6 +258,9 @@ impl ControlLoop for ControlAdapter {
             .map_err(sess_error)?;
         Ok(bytes_value(&body))
     }
+    fn chat_jobs_running(&self) -> ds::Res<bool> {
+        Ok(crate::chat_v1::jobs_running())
+    }
     fn admission_locked(&self) -> ds::Res<Value> {
         Ok(json!(self.host.admission.try_lock().is_err()))
     }
@@ -294,6 +297,11 @@ impl ControlLoop for ControlAdapter {
     fn sessions(&self) -> ds::Res<Box<dyn Controller + '_>> {
         Ok(Box::new(NativeController { sessions: self.sessions, resources: self.resources }))
     }
+    fn chat_person(&self) -> ds::Res<Option<Value>> {
+        let io = lock(&self.io);
+        let chat = io.as_ref().is_some_and(|io| super::identity::chat_session(&io.headers));
+        Ok(chat.then(|| json!(super::identity::local_id())))
+    }
 }
 
 /// `ProjectSessions` with the preview/API resources of this process.
@@ -305,6 +313,9 @@ pub struct NativeController {
 impl Controller for NativeController {
     fn authorize(&self, user: &Value, window: &Value, native_key: &Value) -> ds::Res<()> {
         self.sessions.authorize(user, window, native_key)
+    }
+    fn authorize_chat(&self, user: &Value, window: &Value) -> ds::Res<()> {
+        self.sessions.authorize_chat(user, window)
     }
     fn project_choices(&self, user: &Value) -> ds::Res<Value> {
         self.sessions.project_choices(user)

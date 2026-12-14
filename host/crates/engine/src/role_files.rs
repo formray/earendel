@@ -215,9 +215,8 @@ pub fn measure_with_server(server: &Path, file: &RoleFile, kv_cache: &str, conte
         if let Some(p) = file.mmproj.as_deref().and_then(path_ok) {
             let _ = writeln!(ini, "mmproj = {p}");
         }
-        if kv_cache != "f16" {
-            let _ = writeln!(ini, "cache-type-k = {kv_cache}\ncache-type-v = {kv_cache}");
-        }
+        // As the preset will load it, so the measure is of what runs.
+        ini.push_str(&crate::preset::attention_lines(Some(kv_cache), crate::preset::flash_attention_on_cpu(&file.gguf)));
         // With its head, as it will run: the dry measure then counts the draft's context too.
         if let Some(p) = file.draft.as_deref().and_then(path_ok) {
             let _ = writeln!(ini, "spec-type = draft-mtp\nspec-draft-model = {p}");
@@ -322,7 +321,8 @@ pub fn apply(e: &mut Entry, file: &RoleFile, checked: &Checked) {
     e.file = Some(file.clone());
     e.display = Some(checked.model_name.clone().unwrap_or_else(|| file.file_title()));
     e.mtp = file.draft.is_some() || (file.mtp && checked.mtp_layers > 0);
-    e.needs_projector = file.mmproj.is_some();
+    // The file's own projector (RoleFile::mmproj) replaces the catalog's, which belongs to Arc's model.
+    e.mmproj = None;
     e.ctx = checked.ctx;
     e.memory_gb = Some((checked.gb, checked.gb_per_slot));
     e.ubatch = checked.ubatch;

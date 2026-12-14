@@ -1,0 +1,30 @@
+/* Today's CodePalette (CodeEditor.swift): light is CodeMirror's default, dark is One Dark lifted to AA. */
+:root {
+  --code-background: #ffffff; --code-gutter: #f6f8fa; --code-active-line: #f2f5f8; --code-selection: #cfe3ff; --code-match: #ffe69a;
+  --code-text: #1f2328; --code-gutter-text: #636c76;
+  --code-keyword: #770088; --code-string: #aa1111; --code-comment: #8a4500; --code-number: #116644; --code-type: #007a4d;
+  --code-function: #0000ff; --code-constant: #221199; --code-property: #2f5d8a; --code-tag: #117700; --code-meta: #555555;
+  --code-link: #2346c8; --code-invalid: #c00000;
+}
+[data-theme="dark"] {
+  --code-background: #282c34; --code-gutter: #21252b; --code-active-line: #2c313a; --code-selection: #3e4451; --code-match: #5a4a1e;
+  --code-text: #abb2bf; --code-gutter-text: #99a1b0;
+  --code-keyword: #d08ae6; --code-string: #98c379; --code-comment: #8f99ab; --code-number: #d19a66; --code-type: #e5c07b;
+  --code-function: #61afef; --code-constant: #d19a66; --code-property: #e9888f; --code-tag: #e9888f; --code-meta: #8f99ab;
+  --code-link: #61afef; --code-invalid: #ff7b72;
+}
+.cm-editor .tok-keyword { color: var(--code-keyword); }
+.cm-editor .tok-string { color: var(--code-string); }
+.cm-editor .tok-comment { color: var(--code-comment); font-style: italic; }
+.cm-editor .tok-number { color: var(--code-number); }
+.cm-editor .tok-type { color: var(--code-type); }
+.cm-editor .tok-function { color: var(--code-function); }
+.cm-editor .tok-constant { color: var(--code-constant); }
+.cm-editor .tok-property { color: var(--code-property); }
+.cm-editor .tok-tag { color: var(--code-tag); }
+.cm-editor .tok-meta { color: var(--code-meta); }
+.cm-editor .tok-heading { color: var(--code-keyword); font-weight: 600; }
+.cm-editor .tok-link { color: var(--code-link); text-decoration: underline; }
+.cm-editor .tok-emphasis { font-style: italic; }
+.cm-editor .tok-strong { font-weight: 600; }
+.cm-editor .tok-invalid { color: var(--code-invalid); }

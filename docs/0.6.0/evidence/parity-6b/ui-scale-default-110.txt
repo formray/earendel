@@ -1,0 +1,24 @@
+Interface scale default 110 % (founder, 2026-12-04, «100 è tutto piccolissimo»), session 6b
+
+Page: PREFS.EarendelInterfaceScale.standard 110; only a scale never chosen gets it (tests: interfaceScale.test.ts:
+unset 110; a stored 100 stays; a host's 100 stays; a settings file's 0 is 110, its 100 stays 100).
+
+Re-run at 1.1 on the current code (with the pinned preview), WebKit r2248 and Chromium r1208, real app:
+  window filled: body and #root 600 of 600 in both engines (app.mjs)
+  menus: Arrange, Chat actions, Add, Project, Model, Reasoning all in place at 1024x768 and 800x600 in both
+  Settings window: 707 of 768 and 552 of 600 in both
+
+Not yet visible in the app: a fresh host (protocol 1.34.0, empty support folder) answers GET /preferences with
+EarendelInterfaceScale 100, and the page takes the host's value. The host's default (S2, model.rs Preferences
+Default interface_scale: 100) must become 110 too; the shell's carry-over from the Swift app (S7, preferences.rs
+Size(.., 100)) and its own zoom.json (zoom::ACTUAL = 100, ⌘0) also say 100.
+
+Live, 2026-12-04, with S2's host 7b7cd1f11 (protocol 1.45.4, a copy of its builds/latest) on an empty support folder,
+page on this branch (vite 5183), fresh browsers (probe: ui-scale-110-fresh-probe.mjs):
+  GET /preferences on the fresh host: EarendelInterfaceScale 110
+  webkit   introduction shown first, at --ui-scale 1.1
+  webkit   fresh: --ui-scale 1.1, Settings shows «110 %», #root ends at 768 of 768, ⌘0 help says 110
+  webkit   chose 100 %: host keeps 100, after a reload --ui-scale 1 (a chosen 100 stays)
+  webkit   back to 110 %: host keeps 110
+  chromium fresh: --ui-scale 1.1, Settings shows «110 %», #root ends at 768 of 768, ⌘0 help says 110
+Still 100 in the shell (S7): zoom.rs ACTUAL (⌘0, fallback) and the Swift carry-over's Size(.., 100).

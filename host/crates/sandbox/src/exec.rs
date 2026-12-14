@@ -196,7 +196,7 @@ _next_sitecustomize()
 
 /// Writes [`LEASED_PORTS_SITECUSTOMIZE`] in the run's private folder and gives the PYTHONPATH that
 /// loads it, for a run whose servers listen on leased ports.
-fn leased_python_path(private: &Path) -> io::Result<String> {
+pub(crate) fn leased_python_path(private: &Path) -> io::Result<String> {
     let folder = private.join("earendel-python");
     mkdir_private(&folder)?;
     std::fs::write(folder.join("sitecustomize.py"), LEASED_PORTS_SITECUSTOMIZE)?;
@@ -435,6 +435,9 @@ pub struct Request<'a> {
     /// stopped, never one still printing or computing). None: no such stop. The result's reason is
     /// then [`IDLE_STOPPED`].
     pub idle_limit: Option<f64>,
+    /// Once set, `idle_limit` and `summary_stop` no longer apply (a run found to be a server that
+    /// waits for visitors, moved to the background while it runs).
+    pub idle_lifted: Option<Event>,
     /// Stop a test run that printed its final summary ([`final_test_summary`]) and has then printed
     /// nothing and used no CPU for this many seconds: its work is done, and what keeps it alive is
     /// something its tests left open. The result is the summary's verdict, with
@@ -521,6 +524,7 @@ impl<'a> Request<'a> {
             cargo_config: None,
             open: false,
             idle_limit: None,
+            idle_lifted: None,
             summary_stop: None,
             registries: None,
         }
@@ -769,12 +773,8 @@ impl Sandbox {
             }
         }
         if let Some(config) = &request.cargo_config {
-            let home = environment.iter().find(|(k, _)| k == "CARGO_HOME").map(|(_, v)| v.clone());
-            if let Some(home) = home {
-                let written = mkdir_private(Path::new(&home)).and_then(|()| std::fs::write(Path::new(&home).join("config.toml"), config));
-                if let Err(error) = written {
-                    return Ok(unavailable(result, format!("cargo config: {error}")));
-                }
+            if let Err(error) = write_cargo_config(&environment, config) {
+                return Ok(unavailable(result, format!("cargo config: {error}")));
             }
         }
         if request.open {
@@ -876,7 +876,7 @@ impl Sandbox {
                     break (state.exited.is_some(), cancelled, aborted);
                 }
                 let now = Instant::now();
-                if let Some(limit) = idle {
+                if let Some(limit) = idle.filter(|_| !request.idle_lifted.as_ref().is_some_and(Event::is_set)) {
                     let activity = sample();
                     // Processes that cannot be looked at count as working: only a run seen idle is stopped.
                     if activity.1.is_none() || activity != last_activity {
@@ -935,9 +935,12 @@ impl Sandbox {
         }
         let code = waiter.join().unwrap_or(-libc::SIGKILL);
         sweep_run();
+        // Not the processes of the other runs in this project: a command beside this one, or a
+        // person's fenced terminal (crate::fenced_shell), which live holds.
         let spare = || -> Vec<String> {
             let own = marker.clone().unwrap_or_default();
-            request.spare.as_ref().map(|spare| spare()).unwrap_or_default().into_iter().filter(|m| *m != own).collect()
+            let others = request.spare.as_ref().map(|spare| spare()).unwrap_or_default();
+            others.into_iter().chain(crate::live::markers_in(&self.host.root)).filter(|m| *m != own).collect()
         };
         match &request.sweep {
             Sweep::No => {}
@@ -1015,7 +1018,15 @@ pub fn open_env_withheld(name: &str) -> bool {
     upper.starts_with("EARENDEL_") || ["_API_KEY", "_TOKEN", "_SECRET", "_PASSWORD"].iter().any(|end| upper.ends_with(end))
 }
 
-fn set(environment: &mut Vec<(String, String)>, key: &str, value: String) {
+/// Cargo's settings of a fenced run, in its own `CARGO_HOME` (none named: nothing to write).
+pub(crate) fn write_cargo_config(environment: &[(String, String)], config: &str) -> io::Result<()> {
+    match environment.iter().find(|(k, _)| k == "CARGO_HOME") {
+        Some((_, home)) => mkdir_private(Path::new(home)).and_then(|()| std::fs::write(Path::new(home).join("config.toml"), config)),
+        None => Ok(()),
+    }
+}
+
+pub(crate) fn set(environment: &mut Vec<(String, String)>, key: &str, value: String) {
     match environment.iter_mut().find(|(k, _)| k == key) {
         Some(entry) => entry.1 = value,
         None => environment.push((key.to_owned(), value)),

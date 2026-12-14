@@ -1,0 +1,9 @@
+== protocol 1.34.0
+== a day that does not exist: {"error":{"code":"invalid","message":"birth_date is a real calendar day, YYYY-MM-DD","field":"birth_date"}}
+== the profile: {'name': 'Ada Rossi', 'call_name': '', 'about': '', 'email': 'ada@example.org', 'bio': 'Scrivo romanzi.', 'gender': 'donna', 'birth_date': '2000-01-01'}
+   answer (complete): ada@example
+   engine saw: chat after_date='\n\nRispondi solo: ada@example.org Scrivo romanzi. donna 2000-01-01 26' options={"num_ctx": 32768, "num_predict": 8192} answer='ada@example'
+== cleared: {'name': 'Ada Rossi', 'call_name': '', 'about': ''}
+   answer (complete): Ok.
+   engine saw: chat after_date='\n\nRispondi solo: Unknown None None None None' options={"num_ctx": 32768, "num_predict": 8192} answer='Ok.'
+stopped

@@ -21,31 +21,61 @@ What a model takes (GB, 10^9) is llama-server b11960's own measure at 262144 tok
 buffers. A file from «Usa per» uses its own measure (`entry_memory_gb`). On disk the weights are Light 5.63 (+0.92
 projector), Medium 16.81, Heavy 21.72, Vision 5.03, embedding 2.50.
 
-## Budget
+## Budget (since 2026-12-11: the Mac's own ceiling)
 
-`budget = RAM − reserve`. The reserve covers macOS, Docker's VM (22 GB measured with an 8 GB
-setting), Open WebUI, the host and the person's apps. Default `max(16 GB, 40 % of RAM)`, the reserve
-the 60 % budget already implied, so no tested number moves; `memory_reserve_gb` in
-`model-engine.json` overrides it. On 2026-11-02 the processes outside the models held the 64 GB Mac in
-swap (18.0 of 19.5 GB) with only 10.4 GB of llama-server RSS: the reserve is not lowered.
+Founder, 2026-12-11: no 256K floor; memory adapts to the Mac it runs on. `budget = Metal's
+recommendedMaxWorkingSetSize − the router's margin (2048 MiB)` (`plan::budget_within`, `engine::metal`).
+macOS declares how much the GPU may hold; the router's margin is left so the router never evicts by
+itself (the 2026-11-02 cycle). `memory_reserve_gb` in `model-engine.json` still overrides: RAM less it,
+never above that budget. Where Metal cannot be read, a FIXTURE of 3/4 of the RAM (published llama.cpp
+logs show about 70-75 %); only the 64 GiB M2 Max with macOS 27 is measured.
 
-| Mac | RAM GB | reserve | budget |
+| Mac | ceiling | budget | source |
 |---|---|---|---|
-| 64 GiB | 68.72 | 27.49 | 41.23 |
-| 32 GiB | 34.36 | 16.00 | 18.36 |
-| 128 GiB | 137.44 | 54.98 | 82.46 |
+| 64 GiB | 55.66 | 53.52 | measured (M2 Max, macOS 27, 81 %) |
+| 16 / 24 / 32 / 36 / 48 GiB | 3/4 of RAM | 10.74 / 17.18 / 23.62 / 26.84 / 36.51 | fixture |
+| 96 / 128 / 192 GiB | 3/4 of RAM | 75.16 / 100.93 / 152.47 | fixture |
+
+Replaced: the fixed share kept for macOS and the apps (40 %, then 32.5 % with an 8 GB floor). Each
+model change moved that line; on 2026-12-11 Qwen4 35B-A3B at 256K with its projector no longer fitted
+64 GB by 0.9 GB. What the share protected against, swap with apps open, is judged at each load by
+what macOS has free then (below).
+
+A model's cost is llama-server's own dry measure of the main model (`GET /models`,
+`memory.max.devices[MTL0]`) plus its picture projector, which that measure leaves out (Qwen4 +0.90,
+Inkling 2 Mini +1.51) and its MTP head, which that measure leaves out too (+0.007 GB with `model-draft` for
+Qwen4's 2.0 GB head). Both are per-model data in the catalog (`PartCost`: GB, measured or estimate, source and
+date). Qwen4's head is measured in a real load (2.85 GB at 256K); every other head is an estimate (its file
+× 1.42, Qwen4's ratio), and engine.log names each estimate at start. A model's host part (the router's «Host»
+line, outside MTL0) is counted where a real load put it in wired memory: Gemma 4 E4B's per-layer table (3.71 GB
+by the router) was, Qwen4's 12.06 GB one was not. Light: 6.0 + 0.72 + 0.15 + 3.13 = 10.0, its real load
+(2026-12-11: counted at 6.87, Light beside Qwen4 made the Mac swap 7.5 GB on a picture read). A real cost is
+read as the rise of macOS wired memory once the model has answered: right after a load the weights may not be
+resident yet.
 
 ## Resident set
 
-Chosen in order until the budget is full, at start and again when «Usa per» changes a level:
+The working level is the most capable model whose own cost fits the budget with at least
+`JOB_MIN_CTX` (64K) (`Catalog::for_budget`); the 5 GB planning margin no longer decides it. Light is
+resident beside it when both fit the budget. Per Mac (64 GiB measured, the rest fixtures):
 
-1. Light, one slot: always (every chat message and every routing call uses it).
-2. Heavy, with the most slots up to its cap (3) that fit beside Light.
-3. The embedding model, if it still fits.
+| Mac | resident |
+|---|---|
+| 16 GB | Light alone (10.0) |
+| 24 GB | Gemma 4 12B alone (17.12) |
+| 32 / 36 GB | Gemma 4 12B alone + embedding (Light beside it would be 27.12) |
+| 48 GB | Inkling 2 Mini at 128K alone |
+| 64 GB | Qwen4 35B-A3B at 256K alone, one slot, + embedding (45.13 + 3.77 = 48.90 of 53.52) |
+| 96 GB and up | Light + Qwen4 35B-A3B at 256K |
 
-64 GiB: Light 11.09 + Heavy 2 slots 28.96 = 40.05 of 41.23; embedding not resident (it runs on
-the CPU on request, as today). 32 GiB: Light and embedding (14.86); Heavy (25.35) does not fit the budget even alone.
-128 GiB: Light + Heavy 3 slots + embedding = 47.43.
+Only 64 GB is measured; the other sizes use the 3/4 fixture, and Gemma 4 12B's and 26B's costs are the router's
+measure with estimated heads, not real loads.
+| 96 / 128 / 192 GB | Light + Qwen4 35B-A3B at 256K, three slots, embedding (192: Medium too) |
+
+On 64 GB and up Qwen4 35B-A3B and Inkling 2 Mini (Q8_0, 256K, with projector) always fit alone, at
+both the measured and the fixture ceiling (`tests/plan.rs`, `qwen4_and_inkling_always_fit_alone_from_64_gb`).
+
+The history of the earlier rule (Light, then Heavy, then the embedding) follows.
 
 Coordinator's choice (2026-11-02, option B): the embedding model is resident only when it fits
 after Light and Heavy; otherwise it loads on request. Embedding before Heavy (always warm) would cost
@@ -89,6 +119,31 @@ reads (final27f: 7.6 GB available, swap +6 GB).
 anyway): models outside the plan, always (a kept one of 20 GB or more only for a larger model);
 residents but Light for the person's explicit choice (a preload, or a chat naming Medium); Light for
 Heavy when the two do not fit together and Heavy fits alone (Heavy first, final27h).
+
+Since 2026-12-11 the level the person chose is always the one that loads, and Light is the first to
+leave its room to it (`Policy::fit_light_last`, two passes). First the other idle models leave,
+smallest first. Light leaves only when the level still does not fit beside it. Then the window steps
+down at once to the largest measured one that fits (`fit_window`, floor `JOB_MIN_CTX`), and the chat
+says so (`Window::note`). Nothing waits, and nothing that left swaps back. Light does not leave for the person's
+Medium while swap grows, and the reaper's turn never sends a loaded Light away. When not even the
+floor fits, the load is refused with the GB missing («Arc Medium non carica Qwen3.8 27B: mancano 2,5 GB
+…»); a loaded level answers meanwhile.
+
+Founder, 2026-12-11 («A, si carica»): «Qwen4 e Inkling devono entrare sempre» wins over «mai swap». While swap is
+steady, a load is judged by the larger of the strict figure and macOS's own estimate (`Reading::room`). So with the
+person's apps open, Qwen4 or Inkling loads at its planned window when only macOS's figure holds it. macOS then moves
+idle apps to swap, never the model. On the 64 GB Mac this cost 1-3 GB of swap per Qwen4 load. The refusal with the
+GB missing is for when macOS's figure is short too. While swap is growing, the strict figure alone still decides
+(the swap guard, kept). Swap counts as growing when it rose more than 0.5 GB within the last 60 s
+(`SWAP_GROWTH_GB`, `swap_window`). The person's level is then refused at once, with the cause and the GB missing
+(«Arc Heavy non carica Qwen4 35B-A3B: lo swap sta crescendo (+1,2 GB nell'ultimo minuto) e mancano …»), and no
+wait is promised. A loaded level answers meanwhile with that note. Until 2026-12-11 the sentence was «aspetta che
+il Mac liberi memoria … si carica da solo appena c'è spazio», with no limit. The plan's reaper still loads a resident
+later once swap has been steady for its window; no request waits for that. Test: `qwen4_and_inkling_load_on_macos_figure_when_the_strict_one_is_short_and_refuse_only_when_both_are`.
+
+The level the person chats with (`choose` in facade.rs: their own message, not a job's turn or the
+host's internal calls) is kept forever, whatever keep_alive the chat sends, until they choose another
+level; the one before then gets the default keep unless the plan keeps it (founder, 2026-12-11).
 
 **Who answers** a request for a model that does not fit: a loaded chat model (Heavy, Light, Medium;
 for images one with a projector), else a resident that fits, with a note that opens the answer;
@@ -135,11 +190,13 @@ Verifica, held pressure.
 1. No load grows swap; while swap grows, a load leaves the margin by the strict figure alone, a
    model on the CPU by its own size.
 2. No model serving a running request is unloaded.
-3. Light and Heavy swap roles at most once per change of memory; Light's calls never send away the
-   chat model the person is using.
+3. Light and the working level swap roles at most once per change of memory or of the level the
+   person chose (since 2026-12-11: a choice of Medium moves Light once more); Light's calls never send
+   away the chat model the person is using.
 4. Every note's numbers are the decision's and say why.
 5. Every request is answered in its step; a resident's note stops saying «aspetta» after `WAIT_MAX`.
-6. The person's explicit choice loads whenever it fits once idle models but Light left.
+6. The person's explicit choice loads whenever it fits once the idle models left, Light last (since
+   2026-12-11; Light stayed before).
 7. Heavy, asked by a request, never waits when the memory outside the engine has been the same for
    `ROOM_WINDOW` and Heavy fits once the idle models leave (final27u); while swap grows, by the strict
    figure (final27v).
@@ -157,7 +214,7 @@ the facade's (`held_pressure_steps_a_busy_heavy_down_as_soon_as_its_running_requ
 | Today | With the plan |
 |---|---|
 | `--models-max 3`: the router evicts the LRU model at the fourth | `--models-max 0` (no count limit): only the host unloads |
-| `--models-memory-margin 2048` | unchanged: a last-resort guard at Metal's 53 GiB, never reached within 41.2 |
+| `--models-memory-margin 2048` | unchanged; since 2026-12-11 the budget is Metal's ceiling less this margin, so the guard is never reached |
 | keep_alive per request (`facade.rs`) | unchanged; Light and Heavy are kept forever, so the reaper never takes them |
 | Heavy's slots from 55 % of RAM, then the reading at load | the plan's slots are the cap; the reading at load may still lower them (`heavy_slots_available`) |
 | `make_room` reading-based for every model | one rule for every model: the reading and the budget (`policy::fit`) |

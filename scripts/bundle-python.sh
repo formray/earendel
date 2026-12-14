@@ -29,7 +29,10 @@ for path in sorted(root.rglob('*')):
     with path.open('rb') as f:
         magic = f.read(4)
     if magic in (b'\xcf\xfa\xed\xfe', b'\xfe\xed\xfa\xcf', b'\xca\xfe\xba\xbe'):
-        subprocess.run(['codesign', '--force', '--timestamp', '--options', 'runtime',
-                        '--sign', identity, str(path)], check=True, capture_output=True)
+        done = subprocess.run(['codesign', '--force', '--timestamp', '--options', 'runtime',
+                               '--sign', identity, str(path)], capture_output=True, text=True)
+        if done.returncode:  # codesign's own words in the build log (rc.6, 2026-12-07: only the exit status was kept)
+            print(f'codesign failed on {path}: {done.stderr.strip()}', file=sys.stderr, flush=True)
+            done.check_returncode()
 PY
 PYTHONDONTWRITEBYTECODE=1 "$destination/python/bin/python3" -I -B -c 'import asyncio, ssl, sqlite3, ctypes; print("Bundled Python ready")'

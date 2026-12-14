@@ -1,0 +1,14 @@
+Job undo / redo seen by another window (job.undone, job.redone), 2026-12-05, session 6b.
+Host: a copy of S2's build 963a793f2 (protocol 1.47.0), sha256 5a8d749535c4f19a…, on 47415, own support and projects
+in the scratchpad; host-workspace's scripted engine (job-undo-146-scripted-engine.py) on 47414; no model ran.
+Page: chat-ui of claude/060-ui-settings-e63112 rebased on 6a's trunk e69d43cda, under vite (5185), two windows open
+on the same chat «Undo across windows», each with Changes showing.
+Two jobs made through the routes (the typed path is in job-undo-146-live.txt): «Make a hello page in JavaScript.»,
+then «Add notes and change the greeting.» in chat/make-a-hello-page-acd7f3.
+
+Both windows: «Before Arc's last job → now», “Add notes and change the greeting.”, index.html +1 −1, notes.md +3.
+1. Window B, Changes › Undo this job… → «Job undone: 2 files are back as they were (index.html, notes.md).»
+   Window A, no reload, no click: Changes now “Make a hello page in JavaScript.”, app.js +2, index.html +4.
+2. Window B, Redo → window A, no reload: back to “Add notes and change the greeting.”, index.html +1 −1, notes.md +3
+   (job-undo-147-other-window.jpg). On disk: notes.md present, <p>Hello again</p>.
+Console: errors only from an earlier load against the stopped 1.46.0 host; none in this run.

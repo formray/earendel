@@ -177,7 +177,33 @@ fn terminate_group(pid: libc::pid_t) -> i32 {
 }
 
 /// `main()`: the exit status (negative for a child killed by a signal, as Python returns it).
+/// `<support>/setup-running` holds this runner's pid while it runs (the host's `/system` reads it
+/// as `setup_running`); dropped on every way out. A runner killed outright leaves it, and the host
+/// then finds no such process.
+struct Running(Option<PathBuf>);
+
+impl Running {
+    fn start() -> Running {
+        let support = ["EARENDEL_SUPPORT_DIR", "EARENDEL_ROOT"]
+            .iter()
+            .find_map(|v| std::env::var_os(v).filter(|d| !d.is_empty()).map(PathBuf::from))
+            .unwrap_or_else(|| PathBuf::from(std::env::var_os("HOME").unwrap_or_default()).join("Library/Application Support/Earendel"));
+        let file = support.join("setup-running");
+        let written = std::fs::create_dir_all(&support).and_then(|_| std::fs::write(&file, format!("{}\n", std::process::id())));
+        Running(written.ok().map(|_| file))
+    }
+}
+
+impl Drop for Running {
+    fn drop(&mut self) {
+        if let Some(file) = &self.0 {
+            let _ = std::fs::remove_file(file);
+        }
+    }
+}
+
 pub fn main(args: &[String], diagnostics: Diagnostics) -> i32 {
+    let _running = Running::start();
     // SAFETY: getppid has no preconditions; signal installs an async-signal-safe handler.
     let parent = unsafe { libc::getppid() };
     unsafe {

@@ -32,6 +32,33 @@ use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
 
 pub const ROUTE: &str = "/earendel/memory";
+/// Earendel's ARC.md: the person's instructions for every project (`<support>/ARC.md`, read by every
+/// job, `earendel_job::tool_loop::conversation::system_arc_md`). GET `{text}`, POST `{text}`.
+pub const INSTRUCTIONS_ROUTE: &str = "/earendel/memory/instructions";
+/// The most ARC.md may hold (the job reads no more).
+pub const INSTRUCTIONS_LIMIT: usize = 16 * 1024;
+
+/// GET or POST on [`INSTRUCTIONS_ROUTE`] for `file`: (status, body).
+pub fn instructions_answer(file: &Path, method: &str, body: &[u8]) -> (u16, Value) {
+    match method {
+        "GET" => (200, json!({"text": std::fs::read_to_string(file).unwrap_or_default()})),
+        "POST" => {
+            let Some(text) = serde_json::from_slice::<Value>(body).ok().and_then(|v| v["text"].as_str().map(str::to_string)) else {
+                return (400, json!({"reason": "invalid_instructions"}));
+            };
+            if text.len() > INSTRUCTIONS_LIMIT {
+                return (400, json!({"reason": "instructions_too_long", "limit": INSTRUCTIONS_LIMIT}));
+            }
+            let pending = file.with_extension("md.pending");
+            let written = std::fs::write(&pending, text.as_bytes()).and_then(|_| std::fs::rename(&pending, file));
+            match written {
+                Ok(()) => (200, json!({"text": text})),
+                Err(_) => (500, json!({"reason": "instructions_unwritable"})),
+            }
+        }
+        _ => (405, json!({})),
+    }
+}
 pub const DIR: &str = "memory";
 /// The child environment variable that tells the chat's filter where the files are.
 pub const ENV: &str = "EARENDEL_PERSONAL_MEMORY";
@@ -93,7 +120,7 @@ pub struct Memory {
 pub fn dir() -> PathBuf {
     match std::env::var_os(ENV).filter(|v| !v.is_empty()) {
         Some(dir) => PathBuf::from(dir),
-        None => PathBuf::from(earendel_sandbox::workspace::home()).join("Library/Application Support/Earendel").join(DIR),
+        None => crate::resident_model::io::support_dir().join(DIR),
     }
 }
 
@@ -116,9 +143,20 @@ pub fn path_for_user(user: &str) -> PathBuf {
     dir().join(format!("{}.json", key(user)))
 }
 
-/// The profile of a job's owner: its workspace is `Projects/<key>/<slug>`.
+/// The profile of a job's owner: its workspace is `Projects/<key>/<slug>`, or `Projects/chat/<slug>`
+/// for a project of Earendel's own chat (0.6), which the Mac's person owns (rc.9 read no profile and
+/// kept no lesson for those: their parent is `chat`, not a key).
 pub fn path_for_workspace(dir: &Path, root: &Path) -> Option<PathBuf> {
-    path_for_key(dir, root.parent()?.file_name()?.to_str()?)
+    let parent = root.parent()?;
+    if parent.file_name()? == "chat" {
+        return chat_project_owner(dir, root, &crate::task_loop::services::projects_dir(), &crate::task_loop::identity::local_id());
+    }
+    path_for_key(dir, parent.file_name()?.to_str()?)
+}
+
+/// [`path_for_workspace`] of a chat project `root` when `projects` is the projects folder and `person` the Mac's person.
+pub fn chat_project_owner(dir: &Path, root: &Path, projects: &Path, person: &str) -> Option<PathBuf> {
+    (root.parent()? == projects.join("chat") && !person.is_empty()).then(|| dir.join(format!("{}.json", key(person))))
 }
 
 /// A disabled chat gets an empty marker beside its owner's profile. The profile remains unchanged.
@@ -490,6 +528,59 @@ pub fn import_open_webui(dir: &Path, rows: &[(String, String, String)], now: i64
 /// The model's note when the message only proposed a memory: it waits for the person's confirmation
 /// on the Memoria page, so the answer must not say it is remembered (live test final15: "Ho
 /// ricordato" for a proposal; final22: "Ho aggiunto alla memoria" after "it is saved as a proposal").
+/// The line a proposal's answer ends with (context_budget.py PENDING_MEMORY_LINE).
+pub const PENDING_LINE: &str = "Ricordo in attesa di conferma nella pagina Memoria.";
+/// What a claim that a proposal was kept becomes (context_budget.py PROPOSED_SENTENCE).
+pub const PROPOSED_SENTENCE: &str = "L'ho proposto: confermalo nella pagina Memoria.";
+
+/// Sentences that say a memory was kept, which a proposal is not (final22: «Ho aggiunto alla memoria»
+/// above the pending line); context_budget.py SAVED_CLAIM.
+fn saved_claim() -> &'static pycompat::re::Re {
+    static RE: std::sync::OnceLock<pycompat::re::Re> = std::sync::OnceLock::new();
+    RE.get_or_init(|| {
+        pycompat::re::Re::compile(
+            r"[^.!?\n]*\b(?:ho\s+(?:aggiunto|salvato|memorizzato|registrato|annotato|ricordato)|l'ho\s+(?:aggiunto|salvato|memorizzato|registrato|annotato)|(?:me\s+lo\s+|lo\s+)?ricorderò|terrò\s+a\s+mente|è\s+stato\s+(?:aggiunto|salvato|memorizzato)|i(?:'ve| have)\s+(?:added|saved|stored|noted|remembered)|i'll\s+remember|i\s+will\s+remember)\b[^.!?\n]*[.!?]?",
+            pycompat::re::I,
+        )
+    })
+}
+
+/// `text` with every sentence claiming a memory was kept replaced, once, by [`PROPOSED_SENTENCE`]
+/// (context_budget.py `without_saved_claims`).
+pub fn without_saved_claims(text: &str) -> String {
+    let re = saved_claim();
+    if !re.is_search(text) {
+        return text.to_string();
+    }
+    let mut first = true;
+    let swapped = re.sub_fn(text, 0, |m| {
+        let found = m.as_str();
+        let lead = &found[..found.len() - found.trim_start().len()];
+        if std::mem::take(&mut first) {
+            format!("{lead}{}", earendel_i18n::tr(PROPOSED_SENTENCE))
+        } else {
+            String::new()
+        }
+    });
+    let spaces = pycompat::re::Re::compile(r"[ \t]{2,}", 0);
+    pycompat::text::strip(&spaces.sub(" ", &swapped, 0)).to_string()
+}
+
+/// The answer of a message that only proposed a memory: no claim that it was kept, and the pending
+/// line at the end (context_budget.py outlet, 1450-1459).
+pub fn pending_answer(answer: &str) -> String {
+    let content = without_saved_claims(answer);
+    let pending = earendel_i18n::tr(PENDING_LINE);
+    if content.contains(pending) {
+        return content;
+    }
+    if pycompat::text::strip(&content).is_empty() {
+        format!("_{pending}_")
+    } else {
+        format!("{}\n\n_{pending}_", pycompat::text::rstrip(&content))
+    }
+}
+
 pub fn proposed_note(text: &str) -> String {
     trf!(
         "<memoria>La persona ha chiesto di ricordare: «{}». Non è stato aggiunto nulla alla memoria: è solo una proposta e vale quando la persona la conferma nella pagina Memoria (barra laterale, Memoria). Dillo esattamente in una frase breve nella lingua della persona (in italiano: «L'ho proposto: confermalo nella pagina Memoria.»). Non scrivere mai che l'hai aggiunto, salvato, registrato, memorizzato o che lo ricorderai. Non chiamare lo strumento ricorda: la proposta esiste già.</memoria>",
@@ -506,6 +597,16 @@ pub fn refused_note(error: &str) -> Option<String> {
         "<memoria>La persona ha chiesto di ricordare qualcosa, ma non è stata fatta alcuna proposta: nella pagina Memoria ci sono già {0} proposte in attesa di conferma. Dillo esattamente in una frase breve nella lingua della persona (in italiano: «Non l'ho proposto: ci sono già {0} proposte da confermare nella pagina Memoria; conferma o elimina quelle, poi ripetimelo.»). Non scrivere mai che l'hai aggiunto, salvato, memorizzato, registrato o che lo ricorderai. Non chiamare lo strumento ricorda.</memoria>",
         MAX_PENDING
     ))
+}
+
+/// Whether a message asks to remember something ([`explicit_statement`] or [`proposed_statement`]).
+pub fn asks_to_remember(message: &str) -> bool {
+    explicit_statement(message).or_else(|| proposed_statement(message)).is_some()
+}
+
+/// The model's note when a temporary chat's message asks to remember something: nothing was kept.
+pub fn temporary_note() -> String {
+    trf!("<memoria>La persona ha chiesto di ricordare qualcosa, ma questa chat è temporanea: non è stato salvato né proposto nulla nella memoria. Dillo esattamente in una frase breve nella lingua della persona (in italiano: «Questa chat è temporanea: non salvo nulla in memoria.»). Non scrivere mai che l'hai aggiunto, salvato, memorizzato, registrato o che lo ricorderai.</memoria>")
 }
 
 pub fn add_proposed_note(body: &mut Value, text: &str) {
@@ -656,6 +757,11 @@ mod tests {
         let workspace = Path::new("/Users/p/Projects").join(key("user-1")).join("conta-parole");
         assert_eq!(path_for_workspace(dir, &workspace), path_for_key(dir, &key("user-1")));
         assert_eq!(path_for_workspace(dir, Path::new("/tmp/job")), None);
+        // Earendel's own chat keeps its projects in Projects/chat/<slug>: the Mac's person's profile.
+        let projects = Path::new("/Users/p/Projects");
+        assert_eq!(chat_project_owner(dir, &projects.join("chat/a-game-1a2b3c"), projects, "user-1"), path_for_key(dir, &key("user-1")));
+        assert_eq!(chat_project_owner(dir, Path::new("/tmp/chat/a-game"), projects, "user-1"), None, "a «chat» folder elsewhere");
+        assert_eq!(chat_project_owner(dir, &projects.join("chat/a-game"), projects, ""), None);
     }
 
     #[test]
@@ -938,4 +1044,26 @@ mod tests {
         assert!(job.contains("plan steps and finish summary") && job.contains("language of the request"), "{job}");
     }
 
+}
+
+#[cfg(test)]
+mod instructions_tests {
+    use super::*;
+
+    #[test]
+    fn earendels_arc_md_is_read_and_written_whole_within_its_limit() {
+        let dir = std::env::temp_dir().join(format!("earendel-arc-md-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("ARC.md");
+        assert_eq!(instructions_answer(&file, "GET", b""), (200, json!({"text": ""})), "none yet: empty");
+        assert_eq!(instructions_answer(&file, "POST", br#"{"text":"Answer in Italian.\n"}"#).0, 200);
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "Answer in Italian.\n");
+        assert_eq!(instructions_answer(&file, "GET", b"").1["text"], "Answer in Italian.\n");
+        let long = json!({"text": "x".repeat(INSTRUCTIONS_LIMIT + 1)}).to_string();
+        assert_eq!(instructions_answer(&file, "POST", long.as_bytes()).0, 400);
+        assert_eq!(instructions_answer(&file, "POST", b"[1]").0, 400);
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "Answer in Italian.\n", "a refused write leaves it");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

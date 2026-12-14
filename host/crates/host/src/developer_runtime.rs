@@ -484,7 +484,10 @@ impl<'e> Rt<'e> {
     fn projects_base(&self) -> R<String> {
         let base = match self.env.environ("EARENDEL_PROJECTS_DIR")? {
             Some(dir) => dir,
-            None => py::join(&self.env.home()?, "Library/Application Support/Earendel/Projects"),
+            None => match self.env.environ("EARENDEL_SUPPORT_DIR")? {
+                Some(support) if !support.is_empty() => py::join(&support, "Projects"),
+                _ => py::join(&self.env.home()?, "Library/Application Support/Earendel/Projects"),
+            },
         };
         if crate::resident_model::io::test_isolation() && crate::resident_model::io::in_real_support(std::path::Path::new(&base)) {
             return Err(RtErr::raise("PermissionError", format!("test isolation: refusing the real Earendel support folder ({base})")));
@@ -950,6 +953,13 @@ pub fn chained_example(rows: &[Value], exists: &dyn Fn(&str) -> bool) -> Option<
         r#"^(?:(?:echo|printf)\s+(?:-[ne]+\s+)?(?:"[^"$`\\]*"|'[^']*'|[\w.,:!?=+-]+(?:\s+[\w.,:!?=+-]+)*)\s*>>?\s*(?!/)(?![\w./-]*\.\.)[\w./-]+"#,
         r"|touch(?:\s+(?!/)(?![\w./-]*\.\.)[\w./-]+)+)$"));
     let looks = pycompat::pyre!(r"^(?:ls|cat|head|tail|wc)(?:\s+[\w./-]+)*$");
+    // An inline snippet that calls the program's own functions after its run (`node -e "…require('./main.js')…"`,
+    // `python3 -c "…"`): a check of the program, not a use of it (rc.5 walk at Protected, 2026-12-06: the
+    // only run was `node main.js && node -e "…"`, and the delivery showed no command at all).
+    let snippet = pycompat::pyre!(r"^(?:node|python3?|build/venv/bin/python3?)\s+(?:-e|-c|--eval|-p|--print)\s");
+    // A part that only prints the time or the folder after the run (`… && date`): S2's copy, same walk.
+    let stamp = pycompat::pyre!(r"^(?:date|pwd)\b");
+    let assignment = pycompat::pyre!(r"^[A-Za-z_]\w*=");
     for lenient in [false, true] {
         'rows: for row in rows.iter().rev() {
             let line = match (row.get("phase").and_then(Value::as_str), row.get("command").and_then(Value::as_str)) {
@@ -963,8 +973,28 @@ pub fn chained_example(rows: &[Value], exists: &dyn Fn(&str) -> bool) -> Option<
             let line = earendel_job::developer_tools::without_comments(line);
             let mut parts: Vec<&str> = line.split("&&").map(str::trim).collect();
             let mut looked = false;
-            if lenient {
-                while parts.len() > 1 && parts.last().is_some_and(|p| looks.is_match(p)) {
+            // What the shown run printed itself, when the row's output is also other runs'.
+            let mut own: Option<String> = None;
+            // Cut at `;` and `&&` outside quotes (`node -e "a; b"` is one part: the rc.5 walk's check snippet).
+            let sequence: Vec<&str> = split_outside_quotes(&line, ";").into_iter().flat_map(|p| split_outside_quotes(p, "&&")).map(str::trim).filter(|p| !p.is_empty()).collect();
+            if lenient && (split_outside_quotes(&line, ";").len() > 1 || sequence.iter().any(|p| printed_literal(p).is_some())) {
+                // Runs apart from each other by `;`, or by a part that only prints a literal (rc.18 walk,
+                // 2026-12-10, Orione chat 2: «python3 orione.py; echo ---; python3 orione.py --en», and the
+                // card showed no command). The first run is shown, after the `mkdir` and `cd` before it, with
+                // what it printed before the separator. After `;` the row's exit is the last part's, so the run
+                // must have printed something of its own; with no separator after it, nothing tells its output
+                // from the next run's, and the row is not shown.
+                let Some(at) = sequence.iter().position(|p| !matches!(p.split_whitespace().next(), Some("mkdir" | "cd"))) else { continue };
+                let printed = row.get("stdout_long").or(row.get("stdout_head")).and_then(Value::as_str).unwrap_or("");
+                let segment = match sequence.get(at + 1) {
+                    None => Some(printed.to_string()),
+                    Some(next) => printed_literal(next).and_then(|mark| before_separator(printed, &mark)),
+                };
+                let Some(segment) = segment.map(|s| s.trim_start_matches(['\n', '\r']).trim_end().to_string()).filter(|s| !s.is_empty()) else { continue };
+                own = Some(segment);
+                parts = sequence[..=at].to_vec();
+            } else if lenient {
+                while parts.len() > 1 && parts.last().is_some_and(|p| looks.is_match(p) || snippet.is_search(p) || stamp.is_search(p)) {
                     parts.pop();
                     looked = true;
                 }
@@ -985,7 +1015,13 @@ pub fn chained_example(rows: &[Value], exists: &dyn Fn(&str) -> bool) -> Option<
             let mut ran = false;
             for part in line.split("&&") {
                 let words: Vec<&str> = part.split_whitespace().collect();
-                match words.as_slice() {
+                // Leading assignments stay in the run shown (`NODE_PATH=build/node_modules node main.js`: the
+                // fenced level's package copy); a path one names must still be in the project.
+                let assigned = words.iter().take_while(|w| assignment.is_search(w)).count();
+                if words[..assigned].iter().map(|w| w.split_once('=').map_or("", |(_, v)| v)).any(|v| (v.contains('/') || names_file(v)) && !found(&cwd, v)) {
+                    continue 'rows;
+                }
+                match &words[assigned..] {
                     ["mkdir", rest @ ..] if !rest.is_empty() && rest.iter().all(|w| *w == "-p" || (!w.starts_with('/') && inside(&cwd, w).is_some())) => {}
                     ["cd", dir] if !dir.starts_with('/') => match inside(&cwd, dir) {
                         Some(next) => cwd = next,
@@ -1010,10 +1046,109 @@ pub fn chained_example(rows: &[Value], exists: &dyn Fn(&str) -> bool) -> Option<
                 continue;
             }
             // After a look the first line out may be the look's: no «printed» then.
-            let output = if looked { "" } else { row.get("stdout_head").and_then(Value::as_str).unwrap_or("").lines().map(str::trim).find(|l| !l.is_empty()).unwrap_or("") };
+            let printed = own.as_deref().or(row.get("stdout_head").and_then(Value::as_str)).unwrap_or("");
+            let output = if looked { "" } else { printed.lines().map(str::trim).find(|l| !l.is_empty()).unwrap_or("") };
             let command = pycompat::text::split_ws(line).join(" ");
-            return Some(json!({"command": command, "output": pycompat::text::head(output, 80).replace('`', "'"), "chain": true, "folder": cwd.join("/")}));
+            let mut found = json!({"command": command, "output": pycompat::text::head(output, 80).replace('`', "'"), "chain": true, "folder": cwd.join("/")});
+            if let Some(own) = own {
+                found["output_whole"] = json!(own);
+            }
+            return Some(found);
         }
+    }
+    None
+}
+
+/// `line` cut at each `separator` that is outside quotes.
+fn split_outside_quotes<'a>(line: &'a str, separator: &str) -> Vec<&'a str> {
+    let (mut parts, mut start, mut quote) = (Vec::new(), 0, None::<char>);
+    let mut at = 0;
+    while at < line.len() {
+        let c = line[at..].chars().next().unwrap_or(' ');
+        match quote {
+            Some(q) if c == q => quote = None,
+            Some(_) => {}
+            None if c == '\'' || c == '"' => quote = Some(c),
+            None if line[at..].starts_with(separator) => {
+                parts.push(&line[start..at]);
+                at += separator.len();
+                start = at;
+                continue;
+            }
+            None => {}
+        }
+        at += c.len_utf8();
+    }
+    parts.push(&line[start..]);
+    parts
+}
+
+/// The text a part prints when it only prints a literal: `echo ---`, `echo 'IT'`, a bare `echo`, `printf '\n'`
+/// (a separator between two runs). None for any other part, an `echo -n` or a `printf` with a format.
+fn printed_literal(part: &str) -> Option<String> {
+    let (program, rest) = part.split_once(char::is_whitespace).unwrap_or((part, ""));
+    // Its words, quotes taken off; None for anything a shell would expand or redirect.
+    let mut words: Vec<String> = Vec::new();
+    let mut chars = rest.trim().chars().peekable();
+    while let Some(&c) = chars.peek() {
+        if c.is_whitespace() {
+            chars.next();
+            continue;
+        }
+        let mut word = String::new();
+        while let Some(&c) = chars.peek() {
+            match c {
+                c if c.is_whitespace() => break,
+                '\'' => {
+                    chars.next();
+                    loop {
+                        match chars.next()? {
+                            '\'' => break,
+                            c => word.push(c),
+                        }
+                    }
+                }
+                '"' => {
+                    chars.next();
+                    loop {
+                        match chars.next()? {
+                            '"' => break,
+                            '\\' if chars.peek() == Some(&'n') => word.push('\\'),
+                            '$' | '`' | '\\' => return None,
+                            c => word.push(c),
+                        }
+                    }
+                }
+                c if c.is_alphanumeric() || "_.,:!?=+/-".contains(c) => {
+                    chars.next();
+                    word.push(c);
+                }
+                _ => return None,
+            }
+        }
+        words.push(word);
+    }
+    match (program, words.as_slice()) {
+        ("echo", [flag, ..]) if flag.len() > 1 && flag.starts_with('-') && flag[1..].chars().all(|c| "neE".contains(c)) => None,
+        ("echo", _) => Some(words.join(" ")),
+        ("printf", [format]) if format.ends_with("\\n") && !format.contains('%') && !format.replace("\\n", "").contains('\\') => {
+            Some(format.replace("\\n", "\n").trim_end_matches('\n').to_string())
+        }
+        _ => None,
+    }
+}
+
+/// What `printed` holds before the first line a separator printed (`mark`, its first line), after some
+/// output of the run's own; None when no such line is there.
+fn before_separator(printed: &str, mark: &str) -> Option<String> {
+    let mark = mark.lines().next().unwrap_or("").trim();
+    let lines: Vec<&str> = printed.lines().collect();
+    let mut seen = false;
+    for (at, line) in lines.iter().enumerate() {
+        if seen && line.trim() == mark {
+            return Some(lines[..at].join("\n"));
+        }
+        seen |= !line.trim().is_empty();
     }
     None
 }
@@ -1055,7 +1190,7 @@ pub fn build_outputs(root: &std::path::Path) -> Vec<String> {
 }
 
 /// The engine uses its working model when available, falling back to Medium or Light during setup.
-fn download_stand_in<'a>(downloads: &Value, models: &'a [Value], asked: &Value) -> Option<&'a Value> {
+pub(crate) fn download_stand_in<'a>(downloads: &Value, models: &'a [Value], asked: &Value) -> Option<&'a Value> {
     let usable = |m: &&Value| m["usable"] == true && m["name"] != asked["name"];
     downloads["working"].as_str().and_then(|name| models.iter().filter(usable).find(|m| m["name"] == name))
         .or_else(|| ["medium", "light"].iter().find_map(|r| models.iter().filter(usable).find(|m| m["role"] == *r)))
@@ -1166,8 +1301,8 @@ pub fn media_type(name: &str) -> Option<&'static str> {
 }
 
 /// The most files of this kind, and the largest, a delivery hands to the chat.
-const MEDIA_FILES: usize = 8;
-const MEDIA_BYTES: u64 = 32 * 1024 * 1024;
+pub const MEDIA_FILES: usize = 8;
+pub const MEDIA_BYTES: u64 = 32 * 1024 * 1024;
 
 /// The pictures, videos and sounds the job's run made in the project `root` (`since`: the job's
 /// start), sorted by path: regular files only (no link is followed), at most three folders deep, never
@@ -1397,7 +1532,10 @@ pub fn person_command(command: &str, root: &std::path::Path) -> (String, Vec<&'s
                 shown = format!("{up}build/node_modules/.bin/{word}");
                 node = true;
             } else if word == "node" && root.join("build/node_modules").is_dir() {
-                shown = format!("NODE_PATH={up}build/node_modules node");
+                // The run may name it already (`NODE_PATH=build/node_modules node main.js`): once.
+                if !words.last().is_some_and(|w: &String| w.starts_with("NODE_PATH=")) {
+                    shown = format!("NODE_PATH={up}build/node_modules node");
+                }
                 node = true;
             }
         }
@@ -1444,7 +1582,120 @@ pub fn delivery_run(rows: &[Value], exists: &dyn Fn(&str) -> bool) -> Value {
     if !found.is_null() {
         return found;
     }
-    script_run(rows, exists).or_else(|| usage_run(rows, exists)).unwrap_or_else(|| json!({"no_run": true}))
+    script_run(rows, exists).or_else(|| usage_run(rows, exists)).or_else(|| launched_run(rows, exists)).unwrap_or_else(|| {
+        // No run to quote, but a project script ran with its arguments in a clean row that printed (rc.18
+        // gate 2: `…; echo "exit=$?"`): a program used from the Terminal, its command not shown.
+        if script_printed(rows, exists) { json!({"no_run": true, "printed": true}) } else { json!({"no_run": true}) }
+    })
+}
+
+/// A project script the job started and left running to look at it (`python3 app.py & PID=$!; sleep 4;
+/// kill $PID`), in a clean row: how the person starts it, its output not quoted (what that line printed
+/// is the job's own check, not the program's). rc.18 walk 2026-12-10: a window app launched so was the
+/// only run of it, and the card said no command.
+fn launched_run(rows: &[Value], exists: &dyn Fn(&str) -> bool) -> Option<Value> {
+    rows.iter().rev().find_map(|row| {
+        let phase = row.get("phase").and_then(Value::as_str);
+        let line = row.get("command").and_then(Value::as_str).filter(|_| matches!(phase, Some("command" | "background")))?;
+        // A run the job started with background="true", or one the host moved there, is the program left
+        // running to look at it: its whole line is the start (rc.18 final walk, 2026-12-10: the dice window).
+        let first = if phase == Some("background") {
+            line
+        } else {
+            if row.get("ok") != Some(&json!(true)) || row.get("exit_code") != Some(&json!(0)) || row.get("with_stdin") == Some(&json!(true)) {
+                return None;
+            }
+            line.split_once(" & ")?.0
+        };
+        let words: Vec<&str> = first.split_whitespace().collect();
+        if words.iter().any(|w| w == &"&&" || w == &"||" || w.contains(|c: char| "|;<>()$`*?[]{}~#'\"\\&".contains(c))) {
+            return None;
+        }
+        let (program, script) = script_of(&words, &[], exists, row["backend"] == "open")?;
+        let shown = std::iter::once(program).chain(std::iter::once(script)).chain(words[2..].iter().map(|w| w.to_string())).collect::<Vec<_>>().join(" ");
+        Some(json!({"command": shown, "chain": true}))
+    })
+}
+
+/// A clean row that printed and ran a project script with arguments in one of its commands: `;`, `&&`,
+/// `||`, a pipe or a line apart, also in a `for` loop's body (rc.18 gate 2, row 5: `for n in …; do
+/// python3 roman.py $cmd; echo "exit=$?"; done`). Its exit 0 may be another command's (`echo`), so no
+/// part of it is quoted: it only says what kind of program it is. A command sent to the background
+/// (`&`) is a program left running, not one that printed and ended.
+fn script_printed(rows: &[Value], exists: &dyn Fn(&str) -> bool) -> bool {
+    rows.iter().any(|row| {
+        let Some(line) = row.get("command").and_then(Value::as_str).filter(|_| row.get("phase").and_then(Value::as_str) == Some("command")) else {
+            return false;
+        };
+        if row.get("ok") != Some(&json!(true)) || row.get("exit_code") != Some(&json!(0)) || row.get("with_stdin") == Some(&json!(true))
+            || !row.get("stdout_head").and_then(Value::as_str).is_some_and(|o| !o.trim().is_empty())
+        {
+            return false;
+        }
+        shell_commands(line).iter().filter(|(_, background)| !background).any(|(command, _)| {
+            let words: Vec<&str> = command.split_whitespace().collect();
+            let skip = words.iter().take_while(|w| matches!(**w, "do" | "then" | "else" | "time" | "!" | "{" | "(")).count();
+            let words = &words[skip..];
+            words.len() > 2 && !earendel_job::developer_tools::asks_help(command) && script_of(words, &[], exists, row["backend"] == "open").is_some()
+        })
+    })
+}
+
+/// `line` cut into its simple commands at `;`, `&&`, `||`, `|`, `&` and line ends outside quotes, each
+/// with whether a lone `&` sent it to the background.
+fn shell_commands(line: &str) -> Vec<(String, bool)> {
+    let (mut commands, mut part, mut quote) = (Vec::new(), String::new(), None::<char>);
+    let mut chars = line.chars().peekable();
+    while let Some(c) = chars.next() {
+        match quote {
+            Some(q) => {
+                if c == q {
+                    quote = None;
+                }
+                part.push(c);
+            }
+            None if c == '\'' || c == '"' => {
+                quote = Some(c);
+                part.push(c);
+            }
+            None if (c == '&' || c == '|') && chars.peek() == Some(&c) => {
+                chars.next();
+                commands.push((std::mem::take(&mut part), false));
+            }
+            // `2>&1` keeps its `&`.
+            None if c == '&' && part.ends_with('>') => part.push(c),
+            None if c == '&' => commands.push((std::mem::take(&mut part), true)),
+            None if matches!(c, ';' | '|' | '\n') => commands.push((std::mem::take(&mut part), false)),
+            None => part.push(c),
+        }
+    }
+    commands.push((part, false));
+    commands
+}
+
+/// All that the run the delivery quotes printed: [`delivery_run`] keeps its first line (at most 80
+/// characters), which says a table is there but not the table (rc.18 gate, «mostrami l'output»). The
+/// row is the latest clean run whose first printed line is that line, as the finders read it (its
+/// `stdout_long` when it printed more than 200 characters, else its `stdout_head`), so a
+/// chain whose last part only looked at a file has none. Blank lines around it dropped, the rest as it
+/// printed (a table keeps its columns); None when the run printed nothing.
+pub fn printed_whole(rows: &[Value], example: &Value) -> Option<String> {
+    let first = example.get("output").and_then(Value::as_str).map(|o| o.replace('`', "'")).filter(|o| !o.is_empty())?;
+    // A run shown out of a row that holds other runs' output too ([`chained_example`]): only its own.
+    if let Some(own) = example.get("output_whole").and_then(Value::as_str) {
+        return Some(own.to_string());
+    }
+    let printed = |r: &Value| -> Option<String> {
+        let line = r["stdout_head"].as_str()?.lines().map(str::trim).find(|l| !l.is_empty())?;
+        // The row's longer head when the run printed more than its first 200 characters.
+        let out = r["stdout_long"].as_str().or(r["stdout_head"].as_str())?;
+        (pycompat::text::head(line, 80).replace('`', "'") == first).then(|| out.trim_start_matches(['\n', '\r']).trim_end().to_string())
+    };
+    let clean: Vec<&Value> = rows.iter().rev().filter(|r| r["phase"] == "command" && r["ok"] == json!(true) && r["exit_code"] == json!(0)).collect();
+    // The run of that very command first: two runs on two files may print the same header line.
+    let command = example.get("command").and_then(Value::as_str).unwrap_or_default();
+    let same = |r: &&Value| pycompat::text::split_ws(&earendel_job::developer_tools::without_comments(r["command"].as_str().unwrap_or_default())).join(" ") == command;
+    clean.iter().copied().filter(same).find_map(printed).or_else(|| clean.iter().copied().find_map(printed))
 }
 
 /// A service the job started in the background and then reached (live 2026-11-30, J7: «Done. It is a
@@ -1596,7 +1847,9 @@ fn script_run(rows: &[Value], exists: &dyn Fn(&str) -> bool) -> Option<Value> {
             found = Some(shown.join(" "));
         }
         if let Some(command) = found {
-            return Some(json!({"command": command, "chain": true}));
+            // It ran once and printed: a program used from the Terminal, whatever the routing guessed.
+            let printed = row.get("stdout_head").and_then(Value::as_str).is_some_and(|o| !o.trim().is_empty());
+            return Some(json!({"command": command, "chain": true, "printed": printed}));
         }
     }
     None
@@ -1655,7 +1908,24 @@ fn window_bundle(root: &std::path::Path) -> Option<String> {
 /// the one command; the second goes in the answer's details («What Arc did»), the `cd` into the project
 /// folder included (founder, 2026-11-30: «a me interessa sempre il risultato in chat»). No remark that
 /// does not apply to this kind of project, no internal terms.
+/// The key of a delivery's contract ([`delivery_parts`]) that lists the files the job made or changed, when
+/// known: only a page among them makes the delivery a web page.
+pub const MADE_FILES: &str = "made_files";
+
 pub fn delivery_parts(contract: &Value, desktop_name: Option<&str>, example: &Value, project_dir: Option<&str>) -> R<(String, Vec<String>)> {
+    delivery_parts_quoting(contract, desktop_name, example, project_dir, &mut None)
+}
+
+/// [`delivery_parts`], and the run its details quote («During the checks `…` printed …»): the command as
+/// the person runs it and what the job's run printed, for the job card's face (rc.18 gate: «mostrami
+/// l'output», the table only inside «What Arc did»). None when the details quote no run.
+pub fn delivery_parts_run(contract: &Value, desktop_name: Option<&str>, example: &Value, project_dir: Option<&str>) -> R<(String, Vec<String>, Option<(String, String)>)> {
+    let mut quoted = None;
+    let (text, how) = delivery_parts_quoting(contract, desktop_name, example, project_dir, &mut quoted)?;
+    Ok((text, how, quoted))
+}
+
+fn delivery_parts_quoting(contract: &Value, desktop_name: Option<&str>, example: &Value, project_dir: Option<&str>, quoted: &mut Option<(String, String)>) -> R<(String, Vec<String>)> {
     let runtime = py::dget(contract, Field::Runtime.name())?;
     let packaged_window = py::truthy(&py::dget(contract, Field::NeedsLaunch.name())?) && runtime.as_str() == Some("rust");
     let open = contract[Field::OpenTerminal.name()] == true;
@@ -1664,23 +1934,49 @@ pub fn delivery_parts(contract: &Value, desktop_name: Option<&str>, example: &Va
     // small server.py read as a Python command-line program): the page opens by itself beside the
     // chat (ChatBrowser.swift), so the delivery says that, and no Terminal command.
     let root = project_dir.filter(|d| !d.is_empty()).map(|d| local_dir(d, &std::env::var("HOME").unwrap_or_default()));
-    let has_page = root.as_ref().and_then(|r| std::fs::read_dir(r).ok()).is_some_and(|entries| {
-        entries.flatten().any(|e| e.file_name().to_str().is_some_and(|n| n.to_ascii_lowercase().ends_with(".html")) && e.path().is_file())
+    // The files this job made or changed, when the caller knows them ([`MADE_FILES`]): a page an earlier
+    // job left in the project is not this delivery (rc.18 walk 2026-12-10: a window app added beside the
+    // clock page of the job before was told «È una pagina web»).
+    let made: Option<Vec<&str>> = contract.get(MADE_FILES).and_then(Value::as_array).map(|m| m.iter().filter_map(Value::as_str).collect());
+    let made_here = |path: &str| made.as_ref().is_none_or(|m| m.contains(&path));
+    // Also a page in public/ or static/ beside a small server (rc.5 walk: Node's public/index.html).
+    let has_page = root.as_ref().is_some_and(|r| {
+        std::iter::once((r.clone(), "")).chain(answer::PAGE_FOLDERS.iter().map(|f| (r.join(f), *f))).filter_map(|(d, f)| std::fs::read_dir(d).ok().map(|e| (e, f))).any(|(entries, folder)| {
+            entries.flatten().any(|e| e.file_name().to_str().is_some_and(|n| {
+                n.to_ascii_lowercase().ends_with(".html") && made_here(&if folder.is_empty() { n.to_string() } else { format!("{folder}/{n}") })
+            }) && e.path().is_file())
+        })
     });
-    if !window && (has_page || py::dget(contract, Field::Role.name())?.as_str() == Some("frontend")) {
-        return Ok((tr("È una pagina web: si apre da sola nel browser accanto alla chat; il globo in alto la riapre, e la trovi anche in Artifacts.").to_string(), Vec::new()));
+    // Or a server whose own source holds the page it serves (rc.5 walk: a counter's page in main.js, no
+    // .html, read as «un servizio»): a page only at the open level, where «Apri» starts that server; at
+    // Protected and Ask the host starts none, so it is a program the person starts from the Terminal.
+    let served = !has_page && root.as_deref().and_then(crate::task_loop::project_server::served_page).is_some_and(|source| made_here(&source));
+    let has_page = has_page || (served && open);
+    let served_fenced = served && !open;
+    // What was delivered decides, not the routing guess (rc.5 walk: a Vite page with window_app from the
+    // router's «graphical» read as «un'app con finestra»): a page and no window bundle is a web page.
+    let bundled = root.as_deref().and_then(window_bundle).is_some();
+    let delivered_page = has_page && !packaged_window && !bundled;
+    if delivered_page || (!window && !served_fenced && (has_page || py::dget(contract, Field::Role.name())?.as_str() == Some("frontend"))) {
+        return Ok((tr("È una pagina web: si apre da sola nel browser accanto alla chat; «Apri» la riapre, e la trovi anche in Artifacts.").to_string(), Vec::new()));
     }
     let swift_sources = open && window && root.as_ref().and_then(|r| std::fs::read_dir(r).ok()).is_some_and(|entries|
         entries.flatten().any(|e| e.path().extension().is_some_and(|ext| ext == "swift") && e.file_type().is_ok_and(|t| t.is_file())));
+    let ran_and_printed = example.get("service") != Some(&json!(true))
+        && (example.get("printed") == Some(&json!(true)) || example.get("output").and_then(Value::as_str).is_some_and(|o| !o.is_empty()));
     let kind = if window {
         tr("un’app con finestra")
     } else {
         match py::dget(contract, Field::Role.name())?.as_str() {
             // A project the job started and kept running as a service is one, whatever the request said.
-            Some("backend") => tr("un servizio"),
             _ if example.get("service") == Some(&json!(true)) => tr("un servizio"),
+            // A run that ended after printing is a command-line program, even when the router guessed a
+            // backend (rc.18 walk 2026-12-09: the folder «Registri server» made a log counter «un servizio»).
+            Some("backend") if !ran_and_printed => tr("un servizio"),
+            Some("backend") => tr("un programma da riga di comando"),
             Some("frontend") => tr("un sito"),
-            _ if contract[Field::Request.name()].as_str().is_some_and(earendel_core::developer_intent::requests_cli) => tr("un programma da riga di comando"),
+            // Whatever role the router gave it (rc.18 gate 2: «a little terminal tool» read as «un progetto»).
+            _ if ran_and_printed || contract[Field::Request.name()].as_str().is_some_and(earendel_core::developer_intent::requests_cli) => tr("un programma da riga di comando"),
             _ => tr("un progetto"),
         }
     };
@@ -1734,7 +2030,9 @@ pub fn delivery_parts(contract: &Value, desktop_name: Option<&str>, example: &Va
     if chain && py::truthy(&recorded) {
         // A chain the job really ran (chained_example): shown as it ran, its output when it printed.
         command = Some(py::str_of(&recorded));
-        output = Some(py::str_of(&printed)).filter(|o| !o.is_empty());
+        // A run with no output recorded prints nothing here: `str_of` of a missing value is Python's
+        // «None» (rc.18 walk 2026-12-09: «printed `None`»).
+        output = printed.as_str().map(str::to_string).filter(|o| !o.is_empty());
     } else if py::truthy(&recorded) && py::truthy(&printed) {
         let joined = pycompat::text::split_ws(&py::str_of(&recorded)).join(" ");
         command = Some(pycompat::pyre!(r"^build/app\b").sub("./build/app", &joined, 1).replace('`', "'"));
@@ -1756,7 +2054,7 @@ pub fn delivery_parts(contract: &Value, desktop_name: Option<&str>, example: &Va
     // with another run, the one that answered at the address (live 2026-11-30, J7).
     let role = py::dget(contract, Field::Role.name())?;
     let service = example.get("service") == Some(&json!(true));
-    let starts = service || role.as_str() == Some("backend");
+    let starts = service || role.as_str() == Some("backend") || served_fenced;
     let address = example.get("address").and_then(Value::as_str).filter(|_| service);
     if starts {
         let root = project_dir.map(|d| local_dir(d, &std::env::var("HOME").unwrap_or_default()));
@@ -1770,12 +2068,16 @@ pub fn delivery_parts(contract: &Value, desktop_name: Option<&str>, example: &Va
             }
         }
     }
+    // Its server's own command when nothing else gave one (a Python server.py, not main.py).
+    if command.is_none() && served_fenced {
+        command = root.as_deref().and_then(crate::task_loop::project_server::served_command);
+    }
     let Some(dir) = project_dir else {
         return Ok((trf!("{} Scarica il progetto con Scarica: il programma e i sorgenti sono nella cartella.", text), Vec::new()));
     };
     // Without a command the host saw run, it does not say what kind of program it is (a library, a
     // program that needs a file): only that it is a project in its language.
-    if command.is_none() && !window && !starts && role.as_str() != Some("frontend") {
+    if command.is_none() && !window && !starts && role.as_str() != Some("frontend") && !ran_and_printed {
         text = trf!("È {}", tr("un progetto"));
         text.push_str(&language.map_or(".".to_string(), |l| format!(" in {l}.")));
     }
@@ -1843,6 +2145,7 @@ pub fn delivery_parts(contract: &Value, desktop_name: Option<&str>, example: &Va
     // `build/venv/bin/python3 main.py`; outside the job's environment the first finds no numpy).
     if let (Some(_), Some(output)) = (command, output) {
         how.push(trf!("\n\nDurante le prove `{}` ha stampato `{}`.", ran, output).trim_start().to_string());
+        *quoted = Some((ran, output));
     }
     Ok((text, how))
 }
@@ -2916,7 +3219,7 @@ impl<'e> Rt<'e> {
             cancelled()?;
             let mut named = jp::plain_dict(&snapshot).cloned().unwrap_or_default();
             // The full package under the delivery's own name (coordinator, 2026-11-25: no «incompleti»).
-            named.insert("name".into(), s("progetto.zip"));
+            named.insert("name".into(), s(earendel_i18n::project_archive()));
             let card = self.upload(lp, turn, &Value::Object(named))?;
             remaining()?;
             cancelled()?;

@@ -1,0 +1,27 @@
+:root { color-scheme: light dark; --bg: #0d1016; --fg: #e8ebf1; --muted: #9aa3b2; --line: #232a36; --accent: #8fb4ff; --warn: #f0b860; --bad: #ff8a80; --ok: #7fd1a0; }
+@media (prefers-color-scheme: light) { :root { --bg: #f6f7f9; --fg: #161a22; --muted: #5d6575; --line: #dde1e8; --accent: #2f62d6; --warn: #a66a00; --bad: #c0392b; --ok: #1d7f4a; } }
+* { box-sizing: border-box; }
+html, body { margin: 0; height: 100%; background: var(--bg); color: var(--fg); font: 14px/1.45 -apple-system, BlinkMacSystemFont, "SF Pro Text", system-ui, sans-serif; -webkit-user-select: none; user-select: none; }
+body.start { display: grid; place-items: center; }
+.card { width: min(560px, 90vw); text-align: center; }
+.symbol { opacity: .92; }
+@media (prefers-color-scheme: light) { .symbol { filter: invert(1); } }
+h1 { font-size: 22px; font-weight: 600; margin: 18px 0 6px; }
+.detail { color: var(--muted); min-height: 1.45em; margin: 0 0 16px; }
+.bar { height: 6px; background: var(--line); border-radius: 3px; overflow: hidden; margin: 0 auto 16px; width: 70%; }
+.bar > div { height: 100%; width: 0; background: var(--accent); transition: width .3s; }
+.reasons { list-style: none; padding: 0; margin: 0 0 14px; text-align: left; }
+.reasons li { border: 1px solid var(--line); border-radius: 8px; padding: 10px 12px; margin: 6px 0; }
+.reasons li b { display: block; font-weight: 600; }
+.reasons li span { color: var(--muted); }
+.reasons li.warn { border-color: color-mix(in srgb, var(--warn) 55%, var(--line)); }
+.reasons li.bad { border-color: color-mix(in srgb, var(--bad) 55%, var(--line)); }
+.error { color: var(--bad); white-space: pre-wrap; -webkit-user-select: text; user-select: text; }
+.actions { display: flex; gap: 8px; justify-content: center; margin: 12px 0; }
+button { font: inherit; padding: 6px 14px; border-radius: 7px; border: 1px solid transparent; background: var(--accent); color: #fff; cursor: default; }
+button.secondary { background: transparent; color: var(--fg); border-color: var(--line); }
+.elapsed { color: var(--muted); font-size: 12px; }
+details { text-align: left; color: var(--muted); font-size: 12px; }
+pre { max-height: 180px; overflow: auto; white-space: pre-wrap; background: color-mix(in srgb, var(--line) 40%, transparent); padding: 8px; border-radius: 6px; -webkit-user-select: text; user-select: text; }
+/* The integrated title bar (main.rs TITLE_BAR): the window is dragged by it; the traffic lights sit on its left. */
+.titlebar { position: fixed; top: 0; left: 0; right: 0; height: 52px; z-index: 1; }

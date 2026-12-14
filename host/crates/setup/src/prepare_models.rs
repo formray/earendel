@@ -21,7 +21,8 @@ use std::path::PathBuf;
 pub const LIGHT: &str = resident::CHAT_MODELS[0];
 pub const MEDIUM: &str = resident::CHAT_MODELS[1];
 pub const HEAVY: &str = resident::CHAT_MODELS[2];
-pub const REQUIRED: [&str; 4] = [LIGHT, MEDIUM, "qwen3-embedding:4b", "qwen3-vl:8b"];
+/// No images model since 2026-12-11 (founder): every chat model reads pictures with its projector.
+pub const REQUIRED: [&str; 3] = [LIGHT, MEDIUM, "qwen3-embedding:4b"];
 
 /// `LABELS`
 pub fn label(model: &str) -> Option<&'static str> {
@@ -30,14 +31,13 @@ pub fn label(model: &str) -> Option<&'static str> {
         MEDIUM => "Arc Medium",
         HEAVY => "Arc Heavy",
         "qwen3-embedding:4b" => "Documenti",
-        "qwen3-vl:8b" => "Immagini",
         _ => return None,
     })
 }
 
 /// The embedded engine's download order: startup waits for Light, the engine downloads the rest
 /// in the background in this order (`earendel-engine serve`).
-pub const EMBEDDED_ORDER: [&str; 5] = [LIGHT, HEAVY, "qwen3-embedding:4b", "qwen3-vl:8b", MEDIUM];
+pub const EMBEDDED_ORDER: [&str; 4] = [LIGHT, HEAVY, "qwen3-embedding:4b", MEDIUM];
 
 /// Bytes done and expected for a whole model from `/api/pull`'s per-layer events (the embedded
 /// engine announces every layer's size right after the manifest, so the total is known from the
@@ -61,10 +61,12 @@ pub fn download_detail(label: &str, done: f64, total: f64) -> String {
 
 /// One `downloading` progress line: the window's usual fields plus `model`, `label`,
 /// `done_bytes` and `total_bytes` (whole model, bytes), from which it shows speed and time left.
-pub fn download_line(model: &str, label: &str, done: f64, total: f64, percent: Val) -> String {
+/// The message names the level with its model, «Scarico Arc Light (Gemma 4 E4B)…» (Giuseppe on
+/// 0.6.0-rc.6, 2026-12-07), as the loading line does; `label` alone stays the progress line's name.
+pub fn download_line(model: &str, label: &str, title: &str, done: f64, total: f64, percent: Val) -> String {
     let body = py::dict(vec![
         ("phase", py::s("downloading")),
-        ("message", py::s(&format!("Scarico {label}…"))),
+        ("message", py::s(&format!("Scarico {}…", named(label, title)))),
         ("detail", py::s(&download_detail(label, done, total))),
         ("percent", percent),
         ("model", py::s(model)),
@@ -83,7 +85,6 @@ pub fn size(model: &str) -> Option<f64> {
         LIGHT => 8.2,
         MEDIUM => 27.9,
         "qwen3-embedding:4b" => 2.6,
-        "qwen3-vl:8b" => 6.2,
         HEAVY => 51.1,
         _ => return None,
     })
@@ -208,12 +209,11 @@ fn engine_state(url: &str, model: &str) -> Option<bool> {
 
 /// The watcher beside a pending load or answer: every `every` seconds until `done` closes, what the
 /// engine says and for how long ([`watch_detail`]) goes to `sink`.
-fn watch(url: &str, model: &str, every: f64, done: std::sync::mpsc::Receiver<()>, sink: Box<dyn Fn(&str, &str) + Send>) {
+fn watch(url: &str, model: &str, message: &str, every: f64, done: std::sync::mpsc::Receiver<()>, sink: Box<dyn Fn(&str, &str) + Send>) {
     let started = std::time::Instant::now();
-    let message = format!("Carico {} in memoria…", label(model).unwrap_or(model));
     while let Err(std::sync::mpsc::RecvTimeoutError::Timeout) = done.recv_timeout(std::time::Duration::from_secs_f64(every)) {
         let since = waited(started.elapsed().as_secs());
-        sink(&message, &watch_detail(&since, engine_state(url, model)));
+        sink(message, &watch_detail(&since, engine_state(url, model)));
     }
 }
 
@@ -446,6 +446,12 @@ pub trait Prepare {
         }
     }
 
+    /// «Carico Arc Heavy (Qwen4 35B-A3B) in memoria…»: a level is named with the model it holds, as its
+    /// «pronto» line is (Giuseppe on 0.6.0-rc.5, 2026-12-07: «Carico Arc Heavy in memoria…» named the slot alone).
+    fn loading_line(&self, model: &str) -> String {
+        format!("Carico {} in memoria…", named(label(model).unwrap_or(model), &self.title(model)))
+    }
+
     /// The engine does not download `model` on this Mac: larger than its budget («skipped»).
     fn skipped(&self, model: &str) -> bool {
         self.download_row(model).and_then(|r| r.get("state").cloned()).is_some_and(|s| py_eq(&s, &Val::Str("skipped".into())))
@@ -516,9 +522,10 @@ pub trait Prepare {
     /// window hears what the engine says ([`watch`]).
     fn watched<T>(&self, model: &str, work: impl FnOnce() -> T) -> T {
         let (url, every, sink) = (self.config().ollama_url.clone(), self.watch_every(), self.progress_sink());
+        let message = self.loading_line(model);
         let (done, wait) = std::sync::mpsc::channel::<()>();
         std::thread::scope(|scope| {
-            scope.spawn(move || watch(&url, model, every, wait, sink));
+            scope.spawn(move || watch(&url, model, &message, every, wait, sink));
             let outcome = work();
             drop(done);
             outcome
@@ -663,8 +670,7 @@ pub trait Prepare {
         let mut heavy_error: Option<String> = None;
         let mut light_error: Option<String> = None;
         for model in &order {
-            let name = label(model).unwrap_or(model);
-            self.report("loading", &format!("Carico {name} in memoria…"), "Lo carico e controllo che risponda a una domanda breve.", Val::Null);
+            self.report("loading", &self.loading_line(model), "Lo carico e controllo che risponda a una domanda breve.", Val::Null);
             let outcome = self.ready(model);
             match outcome {
                 Ok(()) => {}
@@ -751,7 +757,7 @@ pub trait Prepare {
         let mut level_error: Option<String> = None;
         let mut light_error: Option<String> = None;
         for model in &order {
-            self.report("loading", &format!("Carico {} in memoria…", short(model)), "Lo carico e controllo che risponda a una domanda breve.", Val::Null);
+            self.report("loading", &self.loading_line(model), "Lo carico e controllo che risponda a una domanda breve.", Val::Null);
             match self.ready(model) {
                 Ok(()) => {}
                 Err(error) if error.is("Exception") && *model != LIGHT => level_error = Some(ollama_reason(&error)),
@@ -807,10 +813,10 @@ pub trait Prepare {
     }
 
     /// A `downloading` line with the whole model's bytes ([`download_line`]).
-    fn report_download(&self, model: &str, label: &str, done: f64, total: f64, percent: Val) {
+    fn report_download(&self, model: &str, label: &str, title: &str, done: f64, total: f64, percent: Val) {
         use std::io::Write;
         let mut out = std::io::stdout().lock();
-        let _ = writeln!(out, "{}", download_line(model, label, done, total, percent));
+        let _ = writeln!(out, "{}", download_line(model, label, title, done, total, percent));
         let _ = out.flush();
     }
 
@@ -892,9 +898,11 @@ pub trait Prepare {
             );
             self.ollama("/api/delete", &py::dict(vec![("model", py::s(model))]), "DELETE")?;
         }
+        // The model's title once per download: it is an HTTP call to the engine, not one per progress line.
+        let title = self.title(model);
         self.report(
             "downloading",
-            &format!("Scarico {label}…"),
+            &format!("Scarico {}…", named(label, &title)),
             "La prima preparazione richiede Internet. Il tempo dipende dalla connessione.",
             Val::Null,
         );
@@ -945,8 +953,8 @@ pub trait Prepare {
                     self.write_state("downloading", &detail, percent.clone())?;
                 }
                 match bytes {
-                    Some((done, all)) => self.report_download(model, label, done, all, percent),
-                    None => self.report("downloading", &format!("Scarico {label}…"), &detail, percent),
+                    Some((done, all)) => self.report_download(model, label, &title, done, all, percent),
+                    None => self.report("downloading", &format!("Scarico {}…", named(label, &title)), &detail, percent),
                 }
                 last = now;
             }
@@ -982,7 +990,7 @@ pub trait Prepare {
         for model in order {
             self.report(
                 "loading",
-                &format!("Carico {} in memoria…", label(model).unwrap_or(model)),
+                &self.loading_line(model),
                 "I download sono terminati. Lo carico e controllo che risponda a una domanda breve.",
                 Val::Null,
             );

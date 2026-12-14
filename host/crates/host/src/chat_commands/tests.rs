@@ -490,6 +490,22 @@ fn a_project_chat_is_titled_from_its_request() {
     assert_eq!(chat_title(""), "Comando");
 }
 
+/// Walk 2026-12-08 (C2): «the zip please» zipped the project.zip an earlier job had left at the
+/// project's top, a zip inside the zip. The project's own archive name at the top is never one of
+/// the sources; another archive, or one in a subfolder, is the person's file and stays.
+#[test]
+fn the_project_archive_left_at_the_top_is_not_zipped_again() {
+    let root = scratch("archive-sources-zip");
+    std::fs::create_dir_all(root.join("assets")).unwrap();
+    for name in ["index.html", "project.zip", "progetto.zip", "data.zip", "assets/project.zip"] {
+        std::fs::write(root.join(name), b"x").unwrap();
+    }
+    assert_eq!(
+        archive_sources(&root).unwrap(),
+        vec!["assets/project.zip".to_string(), "data.zip".to_string(), "index.html".to_string()]
+    );
+}
+
 #[test]
 fn delivered_sources_leave_out_compiled_caches() {
     let root = scratch("delivered-cache");

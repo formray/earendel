@@ -262,6 +262,9 @@ pub const FAILED_REASONING_FILES: usize = 30;
 pub fn keep_failed_reasoning(dir: &std::path::Path, message_id: &str, outcome: &str, reasoning: &str) -> std::io::Result<std::path::PathBuf> {
     use std::io::Write;
     use std::os::unix::fs::OpenOptionsExt;
+    // Under test isolation never the founder's folder (2026-12-09: tests run with the real HOME kept
+    // their reasoning there, and pruning could remove real files).
+    pycompat::isolation::guard(dir, cfg!(test))?;
     std::fs::create_dir_all(dir)?;
     let safe: String = message_id.chars().filter(|c| c.is_ascii_alphanumeric() || *c == '-').take(64).collect();
     let millis = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis()).unwrap_or(0);
@@ -1183,7 +1186,7 @@ fn project_record(account: &std::path::Path, chat_id: &str, cursor: &Value) -> O
 pub(super) async fn recover_opened_chat(host: &Host, id: &str, headers: &Headers, raw: &[u8]) -> Res<bool> {
     let Ok(saved) = loads_bytes(raw) else { return Ok(false) };
     if saved["id"] != id || !saved["chat"]["history"].is_object() { return Ok(false) }
-    let Some(account) = super::workspace::account(host, headers, &super::services::projects_dir()).await? else { return Ok(false) };
+    let Some(account) = super::workspace::account(host, headers, headers, &super::services::projects_dir()).await? else { return Ok(false) };
     recover_project(host, &account, id, headers, &saved["chat"]).await
 }
 

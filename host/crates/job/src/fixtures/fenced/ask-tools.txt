@@ -67,7 +67,7 @@
     "type": "function",
     "function": {
       "name": "view_image",
-      "description": "Look at an image under build/ (a screenshot, a chart your program wrote, a photo attached in build/in/): a local vision model describes it and answers your question; text gives the words in it exactly (OCR).",
+      "description": "Look at an image under build/ (a screenshot, a chart your program wrote, a photo attached in build/in/): a separate look describes it and answers your question; text gives the words in it exactly (OCR).",
       "parameters": {
         "type": "object",
         "properties": {
@@ -296,11 +296,7 @@
             "description": "previous: run it on the files as they were before your last change (a script, not build/app; optional)."
           },
           "background": {
-            "type": "string",
-            "enum": [
-              "true",
-              "false"
-            ],
+            "type": "boolean",
             "description": "true: start it and return at once with an id and its ports, for a server or a long run (no trailing &); read it with command_status. One at a time; run_command and file edits can go on beside it."
           }
         },
@@ -323,11 +319,7 @@
             "description": "The id run_command returned."
           },
           "stop": {
-            "type": "string",
-            "enum": [
-              "true",
-              "false"
-            ],
+            "type": "boolean",
             "description": "true: stop the command (optional)."
           }
         },

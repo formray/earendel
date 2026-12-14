@@ -224,6 +224,9 @@ pub(crate) fn archive_sources(root: &Path) -> Option<Vec<String>> {
             let name = entry.file_name();
             let piece = name.to_str()?;
             if earendel_sandbox::paths::restricted_piece(piece) || piece.ends_with(".pyc") { continue; }
+            // The archive this makes, left at the top by an earlier hand-over or job: never a zip
+            // inside the zip (walk 2026-12-08, C2).
+            if dir.as_os_str().is_empty() && earendel_i18n::is_project_archive(piece) { continue; }
             let relative = dir.join(name);
             let kind = entry.file_type().ok()?;
             if kind.is_dir() {

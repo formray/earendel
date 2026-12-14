@@ -1,0 +1,173 @@
+{
+ "c1_status": "complete",
+ "c1_job": {
+  "id": "5379c621e3d135faaa6fbc4bd9a4d04c",
+  "status": "delivered",
+  "project": "hello",
+  "project_dir": "/private/tmp/claude-501/s/382723827575/scratchpad/e2e/g45/run/projects/chat/hello-e54b1a",
+  "changes": [
+   {
+    "path": "hello.py",
+    "change": "added",
+    "diff": "+print('hello from the v1 job')\n",
+    "diff_truncated": false
+   }
+  ],
+  "error": null
+ },
+ "agents_while_working": {
+  "id": "5379c621e3d135faaa6fbc4bd9a4d04c",
+  "role": "arc",
+  "role_text": "Arc",
+  "goal": "Write hello.py that prints hello and run it.",
+  "model": "qwen3.6:35b-coding",
+  "status": "working",
+  "status_text": "Working",
+  "elapsed_ms": 86,
+  "last_step": null,
+  "summary": "",
+  "stoppable": true,
+  "chat_id": "cb1078d5b7baa1d476882aac773de534",
+  "agents": [],
+  "model_text": "Heavy"
+ },
+ "agents_after": [
+  {
+   "id": "5379c621e3d135faaa6fbc4bd9a4d04c",
+   "role": "arc",
+   "role_text": "Arc",
+   "goal": "Write hello.py that prints hello and run it.",
+   "model": "qwen3.6:35b-coding",
+   "status": "done",
+   "status_text": "Done",
+   "elapsed_ms": 9895,
+   "last_step": {
+    "tool": "finish",
+    "target": "",
+    "text": "finish",
+    "seq": null
+   },
+   "summary": "Delivered",
+   "stoppable": false,
+   "chat_id": "cb1078d5b7baa1d476882aac773de534",
+   "agents": [],
+   "model_text": "Heavy"
+  }
+ ],
+ "artifacts": [
+  {
+   "id": "384eb6000458d581bb2e09d9714dbdf0",
+   "relative": "hello.py",
+   "kind": "program",
+   "project": "hello",
+   "chat_id": "cb1078d5b7baa1d476882aac773de534",
+   "chat_title": "Write hello.py that prints hello and run it.",
+   "verification": {
+    "verified": false,
+    "label": "Delivered",
+    "detail": "No verdict from the host: what ran is in the chat."
+   },
+   "path": "/private/tmp/claude-501/s/382723827575/scratchpad/e2e/g45/run/projects/chat/hello-e54b1a/hello.py"
+  }
+ ],
+ "content": [
+  200,
+  "print('hello from the v1 job')\n"
+ ],
+ "c2_working_row": {
+  "id": "043fffe0f570d9abca0be8eea2557322",
+  "role": "arc",
+  "role_text": "Arc",
+  "goal": "SLOW: write hello.py and run a long command.",
+  "model": "qwen3.6:35b-coding",
+  "status": "working",
+  "status_text": "Working",
+  "elapsed_ms": 765,
+  "last_step": {
+   "tool": "run_command",
+   "target": "sleep 30",
+   "text": "run_command · sleep 30",
+   "seq": null
+  },
+  "summary": "",
+  "stoppable": true,
+  "chat_id": "cfc4cc5ab2291356fc055a46e35c84e3",
+  "agents": [],
+  "model_text": "Heavy"
+ },
+ "c2_stop": [
+  200,
+  {
+   "stopped": true
+  }
+ ],
+ "c2_status": "stopped",
+ "c2_job_status": "stopped",
+ "c2_agents_after": [
+  {
+   "id": "043fffe0f570d9abca0be8eea2557322",
+   "status": "stopped",
+   "status_text": "Stopped",
+   "summary": "Stopped by you"
+  }
+ ],
+ "c3_row_with_helper": {
+  "id": "267a95e62cb9c89673657e0885cb8f77",
+  "role": "arc",
+  "role_text": "Arc",
+  "goal": "HELPER: write hello.py with a helper's look first.",
+  "model": "qwen3.6:35b-coding",
+  "status": "working",
+  "status_text": "Working",
+  "elapsed_ms": 1027,
+  "last_step": {
+   "tool": "delegate",
+   "target": "Find where hello.py prints its greeting.",
+   "text": "delegate · Find where hello.py prints its greeting.",
+   "seq": null
+  },
+  "summary": "",
+  "stoppable": true,
+  "chat_id": "bda406b1aa42221b5051c9a34730e228",
+  "agents": [
+   {
+    "id": "a7-135de",
+    "role": "explore",
+    "role_text": "Exploring",
+    "goal": "Find where hello.py prints its greeting.",
+    "model": "qwen3.6:35b-coding",
+    "status": "working",
+    "status_text": "Working",
+    "elapsed_ms": 199,
+    "last_step": null,
+    "summary": "",
+    "stoppable": true,
+    "model_text": "Heavy"
+   }
+  ],
+  "model_text": "Heavy"
+ },
+ "c3_helper_stop": [
+  200,
+  {
+   "stopped": true
+  }
+ ],
+ "c3_status": "complete",
+ "c3_agents_after": [
+  {
+   "id": "267a95e62cb9c89673657e0885cb8f77",
+   "status": "done",
+   "summary": "Delivered",
+   "agents": [
+    {
+     "id": "a7-135de",
+     "role_text": "Exploring",
+     "status": "stopped",
+     "status_text": "Stopped",
+     "summary": "Fermato dalla persona"
+    }
+   ]
+  }
+ ]
+}

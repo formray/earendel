@@ -282,7 +282,7 @@ fn fake_engine(reply: Value) -> (u16, std::thread::JoinHandle<Vec<u8>>) {
 #[test]
 fn the_engine_client_asks_for_segments_and_the_vision_model_for_a_short_description() {
     let (port, request) = fake_engine(json!({"text": "ciao", "language": "italian", "segments": [{"start": 0.0, "end": 1.0, "text": "ciao"}]}));
-    let engine = Engine { port, timeout: Duration::from_secs(5) };
+    let engine = Engine { port, timeout: Duration::from_secs(5), model: None };
     let piece = wav(&[0u8; 3200]);
     let answer = engine.transcribe(&piece).unwrap();
     assert_eq!(answer["segments"][0]["text"], "ciao");
@@ -292,15 +292,18 @@ fn the_engine_client_asks_for_segments_and_the_vision_model_for_a_short_descript
     assert!(sent.contains("name=\"response_format\"\r\n\r\nverbose_json"), "{sent}");
     assert!(sent.contains("filename=\"piece.wav\"\r\nContent-Type: audio/wav\r\n\r\nRIFF"), "{sent}");
     let (port, request) = fake_engine(json!({"message": {"role": "assistant", "content": " Una schermata\n con un grafico. "}}));
-    let engine = Engine { port, timeout: Duration::from_secs(5) };
+    let engine = Engine { port, timeout: Duration::from_secs(5), model: Some("qwen3.6:35b-coding".into()) };
     assert_eq!(engine.describe(&[0xFF, 0xD8, 0xFF]).unwrap(), "Una schermata con un grafico.");
     let sent = String::from_utf8_lossy(&request.join().unwrap()).to_string();
     let body: Value = serde_json::from_str(&sent[sent.find("\r\n\r\n").unwrap() + 4..]).unwrap();
-    assert_eq!(body["model"], VISION_MODEL);
-    assert_eq!(body["options"]["num_ctx"], 262144);
+    // Since 2026-12-11 (founder) the model that reads the frame is a chat model with its own projector, here the
+    // one given (until then the images model qwen3-vl:8b at 256K). No window or keep_alive of its own: the loaded
+    // model serves it as it is, and stays as long as it would.
+    assert_eq!(body["model"], "qwen3.6:35b-coding");
+    assert!(body["options"].get("num_ctx").is_none() && body.get("keep_alive").is_none(), "{body}");
     assert_eq!(body["messages"][0]["images"][0], "/9j/");
     // Nobody listening: a short reason, no panic.
-    let closed = Engine { port: 9, timeout: Duration::from_secs(1) };
+    let closed = Engine { port: 9, timeout: Duration::from_secs(1), model: None };
     assert_eq!(closed.transcribe(&piece).unwrap_err(), "speech_unavailable");
 }
 
@@ -314,4 +317,27 @@ fn kinds_follow_the_extension() {
     assert!(is_image("scan.HEIC") && !is_image("scan.pdf"));
     assert_eq!(clock(65.4), "01:05");
     assert_eq!(clock(3725.0), "1:02:05");
+}
+
+#[test]
+fn a_keyframe_is_described_with_no_output_cap() {
+    // A model that thinks first (qwen3-vl did) ends inside its thinking under a cap (200 before 2026-12-11), with no answer.
+    let body = earendel_media::frame_request("qwen3.5:9b", &[0xFF, 0xD8, 0xFF]);
+    assert_eq!(body["model"], "qwen3.5:9b");
+    assert!(body["options"].get("num_predict").is_none(), "{body}");
+    assert_eq!(body["messages"][0]["images"].as_array().unwrap().len(), 1);
+}
+
+/// With no model given (the chat's attachment route), a keyframe is read by the model already in memory that has its
+/// projector (`earendel_vision` in the engine's `/api/tags`), so nothing loads beside it; none loaded: the first that
+/// reads pictures. An old images model the engine no longer marks is no one's eyes (2026-12-11).
+#[test]
+fn a_keyframe_is_read_by_the_loaded_model_that_reads_pictures() {
+    let tags = json!({"models": [{"name": "qwen3.5:9b", "earendel_vision": true}, {"name": "qwen3.6:35b-coding", "earendel_vision": true},
+        {"name": "qwen3-vl:8b"}, {"name": "qwen3-embedding:4b"}]});
+    let ps = |names: &[&str]| json!({"models": names.iter().map(|n| json!({"name": n})).collect::<Vec<_>>()});
+    assert_eq!(seeing_model(&tags, &ps(&["qwen3-embedding:4b", "qwen3.6:35b-coding"])).as_deref(), Some("qwen3.6:35b-coding"));
+    assert_eq!(seeing_model(&tags, &ps(&[])).as_deref(), Some("qwen3.5:9b"));
+    assert_eq!(seeing_model(&tags, &ps(&["qwen3-vl:8b"])).as_deref(), Some("qwen3.5:9b"));
+    assert_eq!(seeing_model(&json!({"models": [{"name": "qwen3-vl:8b"}]}), &ps(&["qwen3-vl:8b"])), None);
 }

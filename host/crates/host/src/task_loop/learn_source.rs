@@ -10,7 +10,7 @@
 use super::http::reply_json;
 use super::recall::{declare_message, Declare};
 use super::services::Writer;
-use super::state::{turn_busy, Host, TraceRef};
+use super::state::{Host, TraceRef};
 use super::view::{auth_from, dumps, header, ids_of, is_dict, Headers};
 use super::{Fail, Res};
 use earendel_core::developer_skill_learning::{self as dsl, sources};
@@ -186,7 +186,7 @@ fn start_drain(host: &Arc<Host>) {
     use crate::developer_runtime::learn::native;
     use earendel_core::developer_skill_learning::{IDLE_POLL_S, IDLE_WAIT_S};
     let watched = host.clone();
-    let idle = Box::new(move || watched.admission.try_lock().is_ok() && !watched.active_values().iter().any(|t| turn_busy(Some(t))));
+    let idle = Box::new(move || watched.idle());
     let port = earendel_job::job_runner::Endpoint::parse(&crate::chat_agent::ollama_url()).map(|e| e.port).unwrap_or_else(|_| earendel_address::port());
     let setup = native::Setup { scripts: host.scripts.clone(), port, idle, lease: Some(host.admission.clone()), wait_s: IDLE_WAIT_S, poll_s: IDLE_POLL_S };
     let _ = native::start_drain(setup);

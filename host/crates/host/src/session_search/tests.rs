@@ -53,7 +53,48 @@ fn put_chat(db: &Connection, id: &str, user: &str, title: &str, updated: i64, te
 }
 
 fn sources(dir: &Path) -> Sources {
-    Sources { webui_db: dir.join("webui.db"), projects: dir.join("Projects"), memory: dir.join("memory") }
+    Sources {
+        webui_db: dir.join("webui.db"),
+        projects: dir.join("Projects"),
+        memory: dir.join("memory"),
+        chat_db: dir.join("chat").join("chat.db"),
+        chat_owner: Some(ANNA.into()),
+    }
+}
+
+/// The new chat's store (`<support>/chat/chat.db`), made by the chat crate itself.
+fn native(dir: &Path) -> earendel_chat::store::Store {
+    std::fs::create_dir_all(dir.join("chat")).unwrap();
+    earendel_chat::store::Store::open_at(&dir.join("chat").join("chat.db"), dir.join("chat").join("files")).unwrap()
+}
+
+/// One native conversation whose current branch is `branch` (each message the child of the one
+/// before); `imported` is the Open WebUI chat it was imported from.
+fn put_conversation(store: &earendel_chat::store::Store, id: &str, title: &str, updated_ms: i64, imported: Option<&str>, branch: &[Value]) {
+    let current = branch.last().map(|m| m["id"].as_str().unwrap().to_string());
+    let mut conv = json!({"id": id, "title": title, "created_at": updated_ms, "updated_at": updated_ms, "pinned": false,
+        "archived": false, "current_message_id": current, "seq": 0});
+    if let Some(source_id) = imported {
+        conv["imported_from"] = json!({"source": "open-webui", "id": source_id, "imported_at": updated_ms});
+    }
+    let conv: earendel_chat::model::Conversation = serde_json::from_value(conv).unwrap();
+    store
+        .write(|tx| {
+            earendel_chat::store::insert_conversation(&tx.tx, &conv, None)?;
+            for m in branch {
+                let mut m = m.clone();
+                m["conversation_id"] = json!(id);
+                let message: earendel_chat::model::Message = serde_json::from_value(m).unwrap();
+                earendel_chat::store::insert_message(&tx.tx, &message)?;
+            }
+            Ok(())
+        })
+        .unwrap();
+}
+
+fn native_message(id: &str, parent: Option<&str>, role: &str, parts: Value) -> Value {
+    json!({"id": id, "conversation_id": "", "parent_id": parent, "role": role, "status": "complete", "created_at": 1,
+        "updated_at": 1, "parts": parts, "attachments": []})
 }
 
 fn project(dir: &Path, user: &str, name: &str) -> PathBuf {
@@ -451,4 +492,53 @@ fn a_large_index_answers_quickly_and_refreshes_without_rereading() {
     let bound = if cfg!(debug_assertions) { 1500 } else { 150 };
     assert!(slowest < Duration::from_millis(bound), "search took {slowest:?}");
     assert!(unchanged < Duration::from_millis(500), "a refresh with nothing new took {unchanged:?}");
+}
+
+/// 0.5's Past sessions searched every chat; the 0.6 chat keeps its conversations in its own store,
+/// which the search did not read (rc.4: a chat made in the new chat was never found).
+#[test]
+fn conversations_of_the_new_chat_are_found_once_and_only_by_the_person_of_this_mac() {
+    let dir = scratch("native");
+    let chats = webui(&dir.0);
+    put_chat(&chats, "w1", ANNA, "Ricetta del pesto", 100, &["Quanto basilico serve?", "Due mazzi di basilico e pinoli"]);
+    let store = native(&dir.0);
+    // The Open WebUI chat imported unchanged: one session, not two.
+    put_conversation(&store, "n1", "Ricetta del pesto", 100_000, Some("w1"), &[
+        native_message("a1", None, "user", json!([{"type": "text", "text": "Quanto basilico serve?"}])),
+        native_message("a2", Some("a1"), "assistant", json!([{"type": "text", "text": "Due mazzi di basilico e pinoli"}])),
+    ]);
+    // A conversation made in the new chat, with reasoning and a branch left behind.
+    let question = native_message("b1", None, "user", json!([{"type": "text", "text": "Quando arriva il furgone del trasloco?"}]));
+    let left = native_message("b2", Some("b1"), "assistant", json!([{"type": "text", "text": "Risposta di un ramo abbandonato"}]));
+    let answer = native_message("b3", Some("b1"), "assistant", json!([
+        {"type": "thinking", "text": "pensiero nascosto sul calendario"},
+        {"type": "text", "text": "Il furgone arriva giovedì mattina"}
+    ]));
+    put_conversation(&store, "n2", "Piano del trasloco", 200_000, None, &[question, left, answer]);
+
+    let mut index = Index::open(&dir.0.join("index.sqlite3")).unwrap();
+    index.refresh(&sources(&dir.0), ANNA).unwrap();
+    let hits = index.search(ANNA, "furgone giovedi", 3, true, None).unwrap();
+    assert_eq!(titles(&hits), ["Piano del trasloco"]);
+    assert_eq!((hits[0].id.as_str(), hits[0].chat_id.as_deref()), ("n2", Some("n2")));
+    assert_eq!(index.search(ANNA, "basilico pinoli", 5, true, None).unwrap().len(), 1, "an imported chat is one session");
+    assert!(index.search(ANNA, "abbandonato", 3, true, None).unwrap().is_empty(), "only the branch shown");
+    assert!(index.search(ANNA, "calendario", 3, true, None).unwrap().is_empty(), "reasoning is left out");
+    assert!(index.search(ANNA, "furgone", 3, true, Some("n2")).unwrap().is_empty(), "the asking chat is left out");
+    let session = index.session(ANNA, "n2").unwrap().unwrap();
+    assert!(session.parts.iter().any(|(role, body)| role == "arc" && body.contains("giovedì")), "{:?}", session.parts);
+
+    // The 0.5 app's sidebar opens what it lists in Open WebUI: its chats and jobs only, as before.
+    let side = |q: &str| index.search_in(ANNA, q, 5, false, None, Listing::Sidebar).unwrap();
+    assert!(side("furgone").is_empty());
+    assert_eq!(side("basilico").iter().map(|h| h.id.as_str()).collect::<Vec<_>>(), ["w1"]);
+
+    // Continued in Open WebUI after the import: what was said there is found too.
+    put_chat(&chats, "w1", ANNA, "Ricetta del pesto", 300, &["Quanto basilico serve?", "Aggiungi anche le noci"]);
+    index.refresh(&sources(&dir.0), ANNA).unwrap();
+    assert_eq!(titles(&index.search(ANNA, "noci", 3, true, None).unwrap()), ["Ricetta del pesto"]);
+
+    // The new chat's conversations are the Mac's person's, never another Open WebUI account's.
+    index.refresh(&sources(&dir.0), BRUNO).unwrap();
+    assert!(index.search(BRUNO, "furgone", 3, true, None).unwrap().is_empty());
 }

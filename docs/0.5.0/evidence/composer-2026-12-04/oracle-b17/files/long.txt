@@ -1,0 +1,23 @@
+Section 1. ALFA-1.1 is the code of the first warehouse, in Turin. It opens at seven in the morning and closes at six in the evening. The forklifts there are electric and are charged overnight; the team of twelve people handles incoming pallets from the northern suppliers and checks every delivery against its paper slip before it is shelved. Questions about stock in Turin go to the shift lead.
+
+Section 2. BETA-2.2 is the code of the second warehouse, in Bologna. It works in two shifts and ships most of the orders for the south. Its loading bay has four doors; door three is reserved for refrigerated trucks, which must be unloaded within twenty minutes. The Bologna team keeps a daily log of temperatures and returns, and sends it to head office every Friday afternoon.
+
+Section 3. GAMMA-3.3 is the code of the third site, a small depot in Bari used only in summer. It has no forklifts, so heavy items are never routed there. It stores seasonal goods, mostly garden furniture and fans, and closes at the end of September. Its keys are kept by the Bologna team, which sends one person down to open it each June and to close it again in autumn.
+
+Section 4. ALFA-1.4 is the code of the first warehouse, in Turin. It opens at seven in the morning and closes at six in the evening. The forklifts there are electric and are charged overnight; the team of twelve people handles incoming pallets from the northern suppliers and checks every delivery against its paper slip before it is shelved. Questions about stock in Turin go to the shift lead.
+
+Section 5. BETA-2.5 is the code of the second warehouse, in Bologna. It works in two shifts and ships most of the orders for the south. Its loading bay has four doors; door three is reserved for refrigerated trucks, which must be unloaded within twenty minutes. The Bologna team keeps a daily log of temperatures and returns, and sends it to head office every Friday afternoon.
+
+Section 6. GAMMA-3.6 is the code of the third site, a small depot in Bari used only in summer. It has no forklifts, so heavy items are never routed there. It stores seasonal goods, mostly garden furniture and fans, and closes at the end of September. Its keys are kept by the Bologna team, which sends one person down to open it each June and to close it again in autumn.
+
+Section 7. ALFA-1.7 is the code of the first warehouse, in Turin. It opens at seven in the morning and closes at six in the evening. The forklifts there are electric and are charged overnight; the team of twelve people handles incoming pallets from the northern suppliers and checks every delivery against its paper slip before it is shelved. Questions about stock in Turin go to the shift lead.
+
+Section 8. BETA-2.8 is the code of the second warehouse, in Bologna. It works in two shifts and ships most of the orders for the south. Its loading bay has four doors; door three is reserved for refrigerated trucks, which must be unloaded within twenty minutes. The Bologna team keeps a daily log of temperatures and returns, and sends it to head office every Friday afternoon.
+
+Section 9. GAMMA-3.9 is the code of the third site, a small depot in Bari used only in summer. It has no forklifts, so heavy items are never routed there. It stores seasonal goods, mostly garden furniture and fans, and closes at the end of September. Its keys are kept by the Bologna team, which sends one person down to open it each June and to close it again in autumn.
+
+Section 10. ALFA-1.10 is the code of the first warehouse, in Turin. It opens at seven in the morning and closes at six in the evening. The forklifts there are electric and are charged overnight; the team of twelve people handles incoming pallets from the northern suppliers and checks every delivery against its paper slip before it is shelved. Questions about stock in Turin go to the shift lead.
+
+Section 11. BETA-2.11 is the code of the second warehouse, in Bologna. It works in two shifts and ships most of the orders for the south. Its loading bay has four doors; door three is reserved for refrigerated trucks, which must be unloaded within twenty minutes. The Bologna team keeps a daily log of temperatures and returns, and sends it to head office every Friday afternoon.
+
+Section 12. GAMMA-3.12 is the code of the third site, a small depot in Bari used only in summer. It has no forklifts, so heavy items are never routed there. It stores seasonal goods, mostly garden furniture and fans, and closes at the end of September. Its keys are kept by the Bologna team, which sends one person down to open it each June and to close it again in autumn.

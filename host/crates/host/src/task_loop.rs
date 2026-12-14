@@ -31,11 +31,13 @@
 pub mod adapters;
 pub mod app;
 pub mod artifacts;
+pub mod project_server;
 pub mod check;
 pub mod completion;
 mod project_turn;
 pub mod handle;
 pub mod http;
+pub mod identity;
 pub mod learn_source;
 pub mod pins;
 pub mod prewarm;

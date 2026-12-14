@@ -121,6 +121,9 @@ pub struct Spec {
     pub parallel: usize,
     /// Write the Agenti board (what `/earendel/agents` serves) here once a second, as JSON lines.
     pub board_log: Option<PathBuf>,
+    /// The Agenti board the job's steps and helpers land on (the new chat's runner lists it);
+    /// None: the job's own, which nobody lists.
+    pub board: Option<std::sync::Arc<crate::agent_board::Board>>,
     /// `earendel-migrate` (default: next to this binary).
     pub migrate: Option<PathBuf>,
     /// `EARENDEL_BRIEF_LANGUAGE` is read by the brief itself, from the environment.
@@ -131,10 +134,81 @@ pub struct Spec {
     /// cancellation event, which every workspace call and tool watches and the app's stop sets for
     /// its own jobs. `None`: the job makes its own, as before.
     pub stop: Option<Event>,
+    /// The chat the job belongs to (`st.tl.chat_id`): what its command approvals and questions name.
+    pub chat: Option<String>,
+    /// The person's messages while the job runs: taken from here about twice a second and handed to
+    /// the job as corrections ([`Job::add_correction`]), as the app's own chat does.
+    pub inbox: Option<Inbox>,
     /// Journal the job as the app does (`.earendel/journal`, its starting snapshot, every command),
     /// so it can be reviewed and undone afterwards. Off for the bench.
     pub journal: bool,
+    /// The terminal level the job runs at ("open", "protected", "ask"): the app's chats give the
+    /// person's (Arc's settings); None keeps the bench's EARENDEL_TERMINAL, else open ([`spec_level`]).
+    pub level: Option<String>,
+    /// What the app's own jobs get and the bench's do not ([`Extras`]). Default: none.
+    pub extras: Extras,
 }
+
+/// What the app's jobs read beside the request, as the Open WebUI chat's jobs do (runtime_env
+/// `job_future`): web search, the person's connectors, and the context line (today, the person's
+/// Memoria profile, what earlier jobs of theirs taught, the personality). The bench runs without.
+#[derive(Clone, Default)]
+pub struct Extras {
+    pub web: Option<&'static earendel_web::Web>,
+    pub connectors: Option<&'static dyn crate::connector_tool::Connectors>,
+    pub today: Option<String>,
+    /// The job's reasoning level as the app sets it (`effort:medium`, `acceso`, `spento`; see
+    /// [`crate::developer_tools::chosen_thinking`]); None keeps the job's rule.
+    pub think_level: Option<String>,
+    /// The Capacità switches of the person's developer-settings.json, as the app's own jobs get them
+    /// (runtime_env `configure_job`); None: the job's defaults, from the environment (the bench).
+    pub switches: Option<Switches>,
+}
+
+/// The Capacità switches a job runs with (C8: the new chat's jobs never got them).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Switches {
+    /// `Some(true)`: the small toolset; `Some(false)`: the whole table; None: the job's default.
+    pub small_toolset: Option<bool>,
+    pub rules: crate::harness_rules::Rules,
+    pub env_report: bool,
+    pub turn_clock: bool,
+    pub web_data: bool,
+    /// use_app: on by default ([`crate::app_use::from_env`]).
+    pub use_app: bool,
+    /// The self-check instruction: on by default ([`crate::self_check::from_env`]).
+    pub self_check: bool,
+}
+
+/// Each switch at its own default: use_app and self_check on, the others off.
+impl Default for Switches {
+    fn default() -> Self {
+        Switches { small_toolset: None, rules: Default::default(), env_report: false, turn_clock: false, web_data: false, use_app: true, self_check: true }
+    }
+}
+
+impl Switches {
+    pub fn apply(&self, attrs: &mut crate::developer_job::ClassAttrs) {
+        if let Some(small) = self.small_toolset {
+            attrs.small_toolset = small;
+        }
+        attrs.rules = self.rules;
+        attrs.env_report = self.env_report;
+        attrs.turn_clock = self.turn_clock;
+        attrs.web_data = self.web_data;
+        attrs.use_app = self.use_app;
+        attrs.self_check = self.self_check;
+    }
+}
+
+impl std::fmt::Debug for Extras {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Extras").field("web", &self.web.is_some()).field("connectors", &self.connectors.is_some()).field("today", &self.today).field("think_level", &self.think_level).field("switches", &self.switches).finish()
+    }
+}
+
+/// Corrections waiting for a running job ([`Spec::inbox`]).
+pub type Inbox = Arc<Mutex<Vec<String>>>;
 
 impl Spec {
     /// From the wrapper's JSON object.
@@ -160,11 +234,16 @@ impl Spec {
             delegate: v.get("delegate").map(py::truthy).unwrap_or(false),
             parallel: v["parallel"].as_u64().map(|n| n.clamp(1, 4) as usize).unwrap_or(1),
             board_log: v["board_log"].as_str().map(PathBuf::from),
+            board: None,
             migrate: v["migrate"].as_str().map(PathBuf::from),
             max_turns: v["max_turns"].as_i64().unwrap_or(crate::developer_tools::MAX_TURNS),
             trace: v["trace"].as_str().map(PathBuf::from),
             stop: None,
+            chat: v["chat_id"].as_str().filter(|c| !c.is_empty()).map(str::to_string),
+            inbox: None,
             journal: v.get("journal").map(py::truthy).unwrap_or(false),
+            level: None,
+            extras: Extras::default(),
         })
     }
 }
@@ -499,7 +578,9 @@ impl RustWs {
             (ws.command_runner(live.clone()), ws.state(), source_hashes(&ws))
         };
         runner.idle_stop_s = idle_s;
-        let mut run = ShellRun { live, stop: earendel_sandbox::exec::Event::new(), result: Arc::new(Mutex::new(None)), ports: Vec::new() };
+        let lifted = earendel_sandbox::exec::Event::new();
+        runner.idle_lifted = Some(lifted.clone());
+        let mut run = ShellRun { live, stop: earendel_sandbox::exec::Event::new(), lifted, result: Arc::new(Mutex::new(None)), ports: Vec::new() };
         let (stop, result, line, main) = (run.stop.clone(), run.result.clone(), line.to_string(), self.ws.clone());
         let input = stdin.map(Input::Bytes).unwrap_or(Input::None);
         std::thread::Builder::new()
@@ -542,6 +623,8 @@ fn source_hashes(ws: &earendel_sandbox::Workspace) -> Option<Vec<(String, String
 struct ShellRun {
     live: earendel_sandbox::exec::LiveOutput,
     stop: earendel_sandbox::exec::Event,
+    /// Set: the idle stop no longer applies (`lift_idle_stop`).
+    lifted: earendel_sandbox::exec::Event,
     result: Arc<Mutex<Option<Value>>>,
     ports: Vec<u16>,
 }
@@ -558,6 +641,9 @@ impl crate::jobs_host::Background for ShellRun {
     }
     fn stop(&self) {
         self.stop.set();
+    }
+    fn lift_idle_stop(&self) {
+        self.lifted.set();
     }
     fn ports(&self) -> Vec<u16> {
         self.ports.clone()
@@ -742,6 +828,9 @@ impl Workspace for RustWs {
     }
     fn read_recipe(&self) -> JR<Option<Value>> {
         self.with(|ws| ws.read_recipe())
+    }
+    fn agent_instructions(&self) -> Vec<(&'static str, String)> {
+        self.with(|ws| Ok(ws.agent_instructions())).unwrap_or_default()
     }
     fn run_recipe<'a>(&'a self, step: Value, cancel: Value, timeout: Value) -> Fut<'a, JR<Value>> {
         let event = self.event(&cancel);
@@ -965,16 +1054,22 @@ impl Callable for ChatFn<'_> {
                 stream_limit: crate::developer_tools::STREAM_LIMIT_BYTES,
                 max_plan_bytes: crate::developer_tools::TURN_STREAM_BYTES,
                 silence_s: None,
+                options: Default::default(),
                 wire: crate::ollama::Wire::for_job(&py::str_of(&model)),
             };
             let observers = *self.observers.lock().unwrap_or_else(|e| e.into_inner());
             let mut sink = StreamSink { observers, stream: scope.stream, live: scope.live };
+            // A new model turn: the live sink starts its reasoning afresh (a turn that only calls a tool
+            // sends no `text` to end the last one).
+            earendel_core::ollama_stream::Sink::live(&mut sink, "turn", "");
             let budget = kwargs.get("thinking_budget_tokens").and_then(Value::as_u64).and_then(|n| u32::try_from(n).ok());
             // The person's Stop ends the model turn in progress, not only the next one (motore-difetti,
             // 2026-11-25: job 16cba03b generated 53 s after the Stop before it saw the cancel).
             let cancelled = on_cancel(observers.map(|o| o.cancel));
+            // A look (view_image, on the job's own model since 2026-12-11) is not the answer: no answer id.
+            let look = kwargs.get("look").is_some_and(py::truthy);
             let (chat, answer) = observers.map(|o| o.job.with_state(|st| {
-                let answer = (st.model == model).then(|| st.tl.assistant_message_id.clone());
+                let answer = (st.model == model && !look).then(|| st.tl.assistant_message_id.clone());
                 (Some(st.tl.chat_id.clone()), answer)
             })).unwrap_or_default();
             match crate::ollama::chat_turn_with_budget(&turn, &mut sink, cancelled, budget, chat.as_deref(), self.engine_job_id, answer.as_deref()).await {
@@ -1068,6 +1163,25 @@ impl Callable for NotifyFn<'_> {
     }
 }
 
+/// `live_sink(kind, text)`: the model's stream (`turn`, `thinking`, `text`) as `live` lines, for a chat
+/// job's card (B13).
+pub struct LiveFn<'a>(pub &'a Out);
+
+impl Callable for LiveFn<'_> {
+    fn identity(&self) -> u64 {
+        self as *const _ as *const u8 as u64
+    }
+    fn call<'b>(&'b self, args: Vec<Value>, kwargs: Map<String, Value>, _scope: Scope) -> Fut<'b, JR<Value>> {
+        let result = self.call_sync(args, kwargs);
+        Box::pin(async move { result })
+    }
+    fn call_sync(&self, args: Vec<Value>, _kwargs: Map<String, Value>) -> JR<Value> {
+        let text = |i: usize| args.get(i).map(py::str_of).unwrap_or_default();
+        self.0.send(&json!({"event": "live", "kind": text(0), "text": text(1)}));
+        Ok(Value::Null)
+    }
+}
+
 /// `progress_observer(snapshot)`: live progress as `progress` lines (observability only).
 pub struct ProgressFn<'a>(pub &'a Out);
 
@@ -1088,10 +1202,18 @@ impl Callable for ProgressFn<'_> {
 // ---------------------------------------------------------------------------------------------
 // The run
 
+/// What skill learning reads of a finished job (developer_skill_learning `after_job`, as the app's
+/// runtime gives it in `learn_after_job`): its brief and its journal's id.
+#[derive(Debug, Clone, Default)]
+pub struct Learning {
+    pub brief: Value,
+    pub journal_id: Option<String>,
+}
+
 /// How the run ended, as `run_job` ends: a result, a `HarnessError`, or another exception.
 #[derive(Debug)]
 pub enum Outcome {
-    Result { result: Value, transcript: Option<Value> },
+    Result { result: Value, transcript: Option<Value>, learning: Learning },
     Harness(String),
     Exception { kind: String, message: String, transcript: Option<Value> },
 }
@@ -1099,7 +1221,7 @@ pub enum Outcome {
 impl Outcome {
     pub fn to_line(&self) -> Value {
         match self {
-            Outcome::Result { result, transcript } => json!({"event": "result", "result": result, "transcript": transcript}),
+            Outcome::Result { result, transcript, .. } => json!({"event": "result", "result": result, "transcript": transcript}),
             Outcome::Harness(message) => json!({"event": "harness_error", "message": message}),
             Outcome::Exception { kind, message, transcript } => json!({"event": "exception", "type": kind, "message": message, "transcript": transcript}),
         }
@@ -1123,6 +1245,11 @@ pub fn bench_level(named: Option<&str>) -> String {
     named.filter(|n| !n.is_empty()).unwrap_or(earendel_sandbox::terminal::DEFAULT_LEVEL).to_string()
 }
 
+/// The level a job runs at: its spec's, else the bench's (`bench`, EARENDEL_TERMINAL), else open.
+pub fn spec_level(spec: &Spec, bench: Option<&str>) -> String {
+    spec.level.clone().filter(|level| !level.is_empty()).unwrap_or_else(|| bench_level(bench))
+}
+
 /// The job's action journal, opened as the app opens it when a job runs (runtime_env `run_job`): the
 /// bench's time breakdown reads its tool calls, file writes and model turns (bench/quick), and a job
 /// with a journal behaves as the app's does (a declared archive is exported from it). Until
@@ -1133,7 +1260,7 @@ pub fn open_bench_journal(job: &Job, engine: &str, model: &str, runtime: &str, r
 }
 
 pub async fn run(spec: &Spec, out: &Out) -> Outcome {
-    let Some(contract) = contract_for(&spec.task, &spec.request) else {
+    let Some(mut contract) = contract_for(&spec.task, &spec.request) else {
         return Outcome::Harness("request_not_selected: developer_request() returned no contract".into());
     };
     if py::truthy(py::get(&contract, Field::SkillError.name())) {
@@ -1145,6 +1272,9 @@ pub async fn run(spec: &Spec, out: &Out) -> Outcome {
     };
     let mut class = JobClass::select(&contract, &spec.loop_name, review.as_deref(), spec.brief, spec.shell);
     class.attrs.delegate = spec.delegate;
+    if let Some(switches) = &spec.extras.switches {
+        switches.apply(&mut class.attrs);
+    }
     let cancel_event = spec.stop.clone().unwrap_or_default();
     let config = HostConfig { python: spec.python.clone(), support_dir: Some(spec.scripts_dir.join("developer-support")) };
     let trace = match &spec.trace {
@@ -1154,7 +1284,7 @@ pub async fn run(spec: &Spec, out: &Out) -> Outcome {
         },
         None => None,
     };
-    let level = bench_level(std::env::var("EARENDEL_TERMINAL").ok().as_deref());
+    let level = spec_level(spec, std::env::var("EARENDEL_TERMINAL").ok().as_deref());
     let opened = RustWs::open_at(&spec.project, &config, spec.migrate.as_deref(), cancel_event.clone(), &level);
     if let Some(log) = &trace {
         Traced::note(log, "__init__", s(&spec.project.to_string_lossy()), &opened.as_ref().map(|_| Value::Null).map_err(Clone::clone));
@@ -1176,6 +1306,10 @@ pub async fn run(spec: &Spec, out: &Out) -> Outcome {
         None => Box::new(rust_ws),
     };
     let workspace = &*workspace;
+    // A fenced level leaves the person's folders out of the request; the open one keeps them (rc.17 walk).
+    if workspace.terminal() != "open" {
+        earendel_core::developer_intent::fence_person_folders(&mut contract);
+    }
     if !py::truthy(py::get(&admission, "ok")) {
         return Outcome::Harness(format!("workspace admission failed: {}", py::str_of(py::get(&admission, "reason"))));
     }
@@ -1196,17 +1330,41 @@ pub async fn run(spec: &Spec, out: &Out) -> Outcome {
             Ok(false) => {
                 class = JobClass::tools(review.as_deref(), spec.brief, spec.shell);
                 class.attrs.delegate = spec.delegate;
+                if let Some(switches) = &spec.extras.switches {
+                    switches.apply(&mut class.attrs);
+                }
             }
             Err(error) => return Outcome::Exception { kind: error.type_name(), message: error.message().to_string(), transcript: None },
         }
     }
     let review_name = class.review_v2_model();
+    let journal_fields = json!({"route": "developer", "engine": class.name, "model": spec.model, "runtime": py::get(&contract, Field::Runtime.name()), "request": py::get(&contract, Field::Request.name())});
     let job = Job::new(class.kind.clone(), class.attrs.clone(), cfg.clone(), contract, s(&spec.model), Value::Null);
     job.with_state(|st| st.tl.parallel = spec.parallel);
+    if let Some(chat) = &spec.chat {
+        job.with_state(|st| st.tl.chat_id = chat.clone());
+        // A chat's job keeps its journal, as the app's own jobs do (runtime_env `run_job`): its
+        // `job_start` names the chat, and the chat's Arc's commands are read from it (§4.5).
+        if job.kind.tool_loop {
+            job.defer_journal(journal_fields);
+        }
+    }
     let _board = spec.board_log.clone().map(|path| BoardLog::start(job.board(), path));
     job.with_state(|st| st.tl.cfg = tools_cfg);
+    if let Some(level) = spec.extras.think_level.clone() {
+        job.with_state(|st| st.tl.cfg.think_level = Some(level));
+    }
     out.send(&json!({"event": "log", "text": format!("job class {}, runtime {}, review model {}", class.name, runtime, review_name.clone().unwrap_or_else(|| spec.model.clone()))}));
-    open_bench_journal(&job, class.name, &spec.model, &runtime, &spec.request, workspace);
+    if let Some(board) = &spec.board {
+        job.with_state(|st| st.board = board.clone());
+    }
+    // A chat's job opens the journal deferred above, as the app's own jobs; any other job journals as the
+    // bench does.
+    if spec.chat.is_some() {
+        job.open_journal(workspace);
+    } else {
+        open_bench_journal(&job, class.name, &spec.model, &runtime, &spec.request, workspace);
+    }
 
     if spec.journal {
         job.defer_journal(json!({"model": spec.model, "request": spec.request, "route": "developer"}));
@@ -1223,9 +1381,12 @@ pub async fn run(spec: &Spec, out: &Out) -> Outcome {
     let chat = ChatFn::new(spec.endpoint.port);
     let notify = NotifyFn(out);
     let progress = ProgressFn(out);
+    // A chat's job streams its model's reasoning to the card; the bench and the MCP wrapper read no such lines.
+    let live = LiveFn(out);
+    let live_sink: Option<&dyn Callable> = spec.chat.is_some().then_some(&live as &dyn Callable);
     let generator = crate::jobs_bridge::NativePlan { assistant_message_id: None, review: false, cfg: cfg.clone(), port: spec.endpoint.port };
     let reviewer = crate::jobs_bridge::NativePlan { assistant_message_id: None, review: true, cfg: cfg.clone(), port: spec.endpoint.port };
-    chat.attach(Observers { job: &job, workspace, cancel: &cancel, transport: &transport, progress_observer: Some(&progress), live_sink: None });
+    chat.attach(Observers { job: &job, workspace, cancel: &cancel, transport: &transport, progress_observer: Some(&progress), live_sink });
     let host = Host {
         workspace,
         cancel: &cancel,
@@ -1235,29 +1396,32 @@ pub async fn run(spec: &Spec, out: &Out) -> Outcome {
         notify: Some(&notify),
         briefer: None,
         progress_observer: Some(&progress),
-        live_sink: None,
+        live_sink,
         vision: None,
         review_v2_generate: None,
         overrides: HashMap::new(),
-        connectors: None,
+        connectors: spec.extras.connectors,
         engine_probe: None,
         thinking_supported: None,
         chat_turn_module: Some(&chat),
         chat_turn_default: Some(&chat),
         transport: &transport,
-        web: None,
-        today: None,
+        web: spec.extras.web,
+        today: spec.extras.today.clone(),
     };
-    let outcome: JR<Value> = async {
-        // The tool loop runs read-only requests and migrations too (review 2026-11-29): a project
-        // past the plan engine's frame gets it above.
-        job.init(&host, Value::Null).await?;
-        if job.kind.tool_loop {
-            job.init_tool_loop(spec.max_turns);
+    let work = async {
+        let ran = async {
+            // The tool loop runs read-only requests and migrations too (review 2026-11-29): a project
+            // past the plan engine's frame gets it above.
+            job.init(&host, Value::Null).await?;
+            if job.kind.tool_loop {
+                job.init_tool_loop(spec.max_turns);
+            }
+            if job.kind.tool_loop { job.run_tool_loop(&host).await } else { job.run_plan(&host).await }
         }
-        let ran = if job.kind.tool_loop { job.run_tool_loop(&host).await } else { job.run_plan(&host).await };
-        if let Some(journal) = &journal {
-            crate::journal::finish_job(journal, &ran, workspace);
+        .await;
+        if let Some(journal) = job.journal() {
+            crate::journal::finish_job(&journal, &ran, workspace);
         }
         let mut result = ran?;
         // Python's result holds `self.history` itself (rows appended after the result was built).
@@ -1265,18 +1429,33 @@ pub async fn run(spec: &Spec, out: &Out) -> Outcome {
             result["history"] = Value::Array(job.history());
         }
         Ok(result)
-    }
-    .await;
-    if let Some(journal) = job.journal() {
-        crate::journal::finish_job(&journal, &outcome, workspace);
-    }
+    };
+    let outcome: JR<Value> = match &spec.inbox {
+        None => work.await,
+        Some(inbox) => {
+            let taking = async {
+                loop {
+                    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+                    let texts: Vec<String> = std::mem::take(&mut *inbox.lock().unwrap_or_else(|e| e.into_inner()));
+                    for text in texts {
+                        job.add_correction(&text);
+                    }
+                }
+            };
+            tokio::select! {
+                outcome = work => outcome,
+                _ = taking => unreachable!("the inbox loop never ends"),
+            }
+        }
+    };
     let transcript = transcript(&job);
     match outcome {
         Ok(mut result) => {
             py::set(&mut result, "review_model", s(&review_name.unwrap_or_else(|| spec.model.clone())));
             py::set(&mut result, "job_class", s(class.name));
             py::set(&mut result, "contract", job.inputs.runner_summary());
-            Outcome::Result { result, transcript }
+            let learning = Learning { brief: job.with_state(|st| st.tl.brief.clone()), journal_id: job.journal().map(|j| j.job_id().to_string()) };
+            Outcome::Result { result, transcript, learning }
         }
         Err(error) => Outcome::Exception { kind: error.type_name(), message: error.message().to_string(), transcript },
     }
@@ -1285,6 +1464,22 @@ pub async fn run(spec: &Spec, out: &Out) -> Outcome {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Coordinator, rc.5: the job runs at the level its spec names (the app's chats fill it from the
+    /// person's Settings); a spec that names none keeps the bench's EARENDEL_TERMINAL, else open.
+    #[test]
+    fn a_job_runs_at_the_level_its_spec_names() {
+        let mut spec = Spec::from_json(&serde_json::json!({"request": "x", "model": "m", "project": "/tmp/p", "python": "python3", "scripts_dir": "/tmp/s", "ollama_url": "http://127.0.0.1:11434"})).unwrap();
+        assert_eq!(spec.level, None, "the bench's wrapper names none");
+        for level in ["protected", "ask", "open"] {
+            spec.level = Some(level.to_string());
+            assert_eq!(spec_level(&spec, None), level);
+            assert_eq!(spec_level(&spec, Some("open")), level, "the spec's level is the one the job runs at");
+        }
+        spec.level = None;
+        assert_eq!(spec_level(&spec, None), earendel_sandbox::terminal::DEFAULT_LEVEL);
+        assert_eq!(spec_level(&spec, Some("protected")), "protected", "the bench's level");
+    }
 
     /// librerie-offline, 2026-11-25: the job's install_package tool reaches the offline mirror
     /// through the runner's workspace (the path a job in the app takes): a listed name is installed
@@ -1380,6 +1575,52 @@ mod tests {
         assert!(result["text"].as_str().unwrap_or("").contains("Served by the job"), "{result}");
     }
 
+    /// rc.4, job e7e91c21 (coordinator, 2026-12-06): at the open level the job's server listens where
+    /// it likes, no port is leased, and check_web refused its page, so the model ran `open` on the
+    /// person's Mac. There check_web opens a loopback port the job's own background command listens
+    /// on, and no other: not a port another program held before the command started, and nothing
+    /// once the command has ended.
+    #[test]
+    fn check_web_at_the_open_level_opens_the_page_the_jobs_own_server_serves() {
+        let root = std::env::temp_dir().join(format!("earendel-job-served-open-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let python = ["/opt/homebrew/bin/python3", "/usr/bin/python3"].into_iter().find(|p| Path::new(p).exists()).unwrap();
+        let support = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../scripts/developer-support");
+        let ws = RustWs::open_at(&root, &HostConfig { python: python.into(), support_dir: Some(support) }, None, Event::default(), "open").unwrap();
+        std::fs::write(root.join("serve.py"), "import http.server, sys\n\
+            class H(http.server.BaseHTTPRequestHandler):\n    def do_GET(self):\n        self.send_response(200); self.send_header('Content-Type', 'text/html'); self.end_headers(); self.wfile.write(b'<!doctype html><title>S</title><p>Served at the open level</p>')\n    def log_message(self, *a):\n        pass\n\
+            http.server.HTTPServer(('127.0.0.1', int(sys.argv[1])), H).serve_forever()\n").unwrap();
+        let free = || std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+        // A port another program held before the job's command started is not the job's.
+        let other = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let other_port = other.local_addr().unwrap().port();
+        let check = |port: u16| crate::bridge::block_on(ws.check_web(json!(format!("http://127.0.0.1:{port}/")), json!([]), Value::Null, false)).unwrap();
+        let port = free();
+        let run = ws.start_shell(&format!("python3 serve.py {port}"), f64::INFINITY, None).unwrap().expect("a background run");
+        let started = std::time::Instant::now();
+        while std::net::TcpStream::connect(("127.0.0.1", port)).is_err() {
+            assert!(started.elapsed() < std::time::Duration::from_secs(30), "the server did not listen");
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        let seen = check(port);
+        let foreign = check(other_port);
+        run.stop();
+        while run.finished().is_none() {
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        let after = check(port);
+        drop(other);
+        let _ = std::fs::remove_dir_all(&root);
+        assert_eq!(foreign["ok"], json!(false), "another program's port: {foreign}");
+        assert_eq!(after["ok"], json!(false), "no background command runs: {after}");
+        if matches!(seen["reason"].as_str(), Some("no_frames" | "web_check_unavailable")) {
+            eprintln!("SKIPPED: {seen}");
+            return;
+        }
+        assert_eq!(seen["ok"], json!(true), "{seen}");
+        assert!(seen["text"].as_str().unwrap_or("").contains("Served at the open level"), "{seen}");
+    }
+
     /// Python's `_THINKS` is a module global: a second job of the same host does not ask
     /// `/api/show` again (the cache used to live in each job's transport).
     #[test]
@@ -1408,6 +1649,94 @@ mod tests {
         let second = crate::bridge::block_on(PortTransport::new(port).thinking_supported(&model)).unwrap();
         assert!(!first && !second);
         assert!(!server.join().unwrap(), "the second transport asked /api/show again");
+    }
+
+    /// An engine that answers each `/api/chat` with the next scripted message (then «done»), as the
+    /// host's chat tests do; every other request gets `{}`.
+    fn scripted_engine(replies: Vec<Value>) -> u16 {
+        use std::io::{BufRead, BufReader, Read};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            let mut replies = replies.into_iter();
+            for stream in listener.incoming() {
+                let Ok(mut stream) = stream else { continue };
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let (mut first, mut len) = (String::new(), 0);
+                let _ = reader.read_line(&mut first);
+                loop {
+                    let mut line = String::new();
+                    if reader.read_line(&mut line).unwrap_or(0) == 0 || line == "\r\n" {
+                        break;
+                    }
+                    if let Some(v) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                        len = v.trim().parse().unwrap();
+                    }
+                }
+                let mut body = vec![0; len];
+                let _ = reader.read_exact(&mut body);
+                let whole = if first.starts_with("POST /api/chat") {
+                    let message = replies.next().unwrap_or(json!({"role": "assistant", "content": "done"}));
+                    let streamed = serde_json::from_slice::<Value>(&body).map(|r| r["stream"] != false).unwrap_or(true);
+                    if streamed {
+                        format!("{}\n{}\n", json!({"message": message, "done": false}), json!({"message": {"role": "assistant", "content": ""}, "done": true, "done_reason": "stop", "prompt_eval_count": 10, "eval_count": 5}))
+                    } else {
+                        json!({"message": message, "done": true}).to_string()
+                    }
+                } else {
+                    "{}".to_string()
+                };
+                let _ = write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{whole}", whole.len());
+            }
+        });
+        port
+    }
+
+    /// A chat's job keeps a journal whose `job_start` names the chat, with every command it ran: what
+    /// the chat's Arc's commands (protocol §4.5) read. A job of no chat (bench, editors) keeps none,
+    /// as before. No model is asked: a scripted engine runs one command and finishes.
+    #[test]
+    fn a_chats_job_keeps_a_journal_of_its_commands_named_by_its_chat() {
+        let python = ["/opt/homebrew/bin/python3", "/usr/bin/python3"].into_iter().find(|p| Path::new(p).exists()).unwrap();
+        let scripts = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../scripts");
+        for chat in [Some("v1:c1:m1:j1"), None] {
+            let call = |name: &str, arguments: Value| json!({"role": "assistant", "content": "", "tool_calls": [{"function": {"name": name, "arguments": arguments}}]});
+            let port = scripted_engine(vec![call("run_command", json!({"command": "python3 hello.py"})), call("finish", json!({"summary": "Ran hello.py."}))]);
+            let root = std::env::temp_dir().join(format!("earendel-job-journal-{}-{}", std::process::id(), chat.is_some()));
+            let _ = std::fs::remove_dir_all(&root);
+            std::fs::create_dir_all(&root).unwrap();
+            std::fs::write(root.join("hello.py"), "print('hello from the job')\n").unwrap();
+            let mut spec = Spec::from_json(&json!({"request": "Run hello.py and tell me what it prints.", "task": {"language": "python"},
+                "model": "fixture", "project": root.to_string_lossy(), "python": python, "scripts_dir": scripts.to_string_lossy(),
+                "ollama_url": format!("http://127.0.0.1:{port}"), "review_model": "fixture", "brief": false, "shell": true, "max_turns": 6}))
+            .unwrap();
+            spec.chat = chat.map(str::to_string);
+            let outcome = crate::bridge::block_on(run(&spec, &Out::to(Box::new(std::io::sink()))));
+            assert!(!matches!(outcome, Outcome::Harness(_) | Outcome::Exception { .. }), "{}", outcome.to_line());
+            let journals: Vec<String> = std::fs::read_dir(root.join(crate::journal::DIR)).map(|d| d.filter_map(|e| e.ok()?.file_name().into_string().ok()).filter(|n| n.ends_with(".jsonl")).collect()).unwrap_or_default();
+            match chat {
+                Some(chat) => {
+                    assert_eq!(journals.len(), 1, "{journals:?}");
+                    let text = std::fs::read_to_string(root.join(crate::journal::DIR).join(&journals[0])).unwrap();
+                    let last: Value = serde_json::from_str(text.lines().last().unwrap()).unwrap();
+                    assert_eq!(last["kind"], "end", "the journal is closed when the job ends: {last}");
+                    let commands = crate::journal::chat_commands(&root, chat).unwrap();
+                    let ran: Vec<(&str, Option<i64>)> = commands.iter().map(|c| (c.line.as_str(), c.exit_code)).collect();
+                    assert!(ran.contains(&("python3 hello.py", Some(0))), "{ran:?}\n{text}");
+                    let saved = commands.iter().find(|c| c.line == "python3 hello.py").and_then(|c| c.stream).expect("its output is saved");
+                    let output = crate::journal::command_output(&root, &journals[0].trim_end_matches(".jsonl").to_string(), saved).unwrap();
+                    assert!(String::from_utf8_lossy(&output).contains("hello from the job"));
+                }
+                // Since 0.5.0 a job with no chat keeps the bench's journal (`open_bench_journal`), named by no chat.
+                None => {
+                    assert_eq!(journals.len(), 1, "{journals:?}");
+                    let text = std::fs::read_to_string(root.join(crate::journal::DIR).join(&journals[0])).unwrap();
+                    let start: Value = serde_json::from_str(text.lines().next().unwrap()).unwrap();
+                    assert_eq!((start["source"].as_str(), start.get("chat_id")), (Some("bench"), None), "{start}");
+                }
+            }
+            let _ = std::fs::remove_dir_all(&root);
+        }
     }
 
     #[test]

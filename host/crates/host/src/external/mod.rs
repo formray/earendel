@@ -14,12 +14,9 @@ pub mod mcp_tools;
 use std::path::PathBuf;
 use std::sync::OnceLock;
 
-/// `~/Library/Application Support/Earendel` (`EARENDEL_SUPPORT_DIR` in tests).
+/// Earendel's support folder ([`crate::resident_model::io::support_dir`]).
 pub fn support_dir() -> PathBuf {
-    match std::env::var("EARENDEL_SUPPORT_DIR") {
-        Ok(dir) if !dir.is_empty() => PathBuf::from(dir),
-        _ => crate::resident_model::io::home().join("Library/Application Support/Earendel"),
-    }
+    crate::resident_model::io::support_dir()
 }
 
 /// The host's registry of external clients (`<support>/external-clients.json`).

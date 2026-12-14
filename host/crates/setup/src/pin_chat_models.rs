@@ -51,6 +51,8 @@ pub fn finished(failed: bool, with_session: bool) -> i32 {
 pub const SESSIONS_TOOL_ID: &str = "server:mcp:earendel-sessioni";
 pub const SEE_IMAGE_ID: &str = "see_image";
 pub const BUDGET_ID: &str = "context_budget";
+/// The new chat's way into Open WebUI's code (scripts/earendel_bridge.py): an action on no model.
+pub const BRIDGE_ID: &str = "earendel_bridge";
 /// Arc's instructions: one text for the setup and the host (chat_context::ARC_SYSTEM).
 pub const FILE_SYSTEM: &str = chat_context::ARC_SYSTEM;
 /// The same in English: the chat filter picks one by Earendel's language at each request.
@@ -680,6 +682,42 @@ impl Pins {
         Ok(true)
     }
 
+    /// The bridge, an action function: active and never global, since a global action shows its
+    /// button under every answer of today's chat; one found global is turned back. It is on no
+    /// model, so no button anywhere; the host calls it by id.
+    pub fn ensure_bridge(&self, token: &str) -> PyResult<bool> {
+        let path = self.scripts.join("earendel_bridge.py");
+        if !path.is_file() {
+            self.say(tr("Manca il ponte tra la nuova chat e Open WebUI."));
+            return Ok(false);
+        }
+        let body = dict(vec![
+            ("id", s(BRIDGE_ID)),
+            ("name", s("Earendel bridge")),
+            ("content", Val::Str(read_text(&path)?)),
+            ("meta", dict(vec![("description", s(tr("Fa usare alla nuova chat la ricerca nei documenti e gli strumenti di Open WebUI.")))])),
+        ]);
+        let failure = tr("Non sono riuscito a installare il ponte tra la nuova chat e Open WebUI.");
+        let (status, payload) = self.upsert(
+            &format!("/api/v1/functions/id/{BRIDGE_ID}"),
+            &format!("/api/v1/functions/id/{BRIDGE_ID}/update"),
+            "/api/v1/functions/create",
+            &body,
+            token,
+        )?;
+        let Some(d) = payload.dict().filter(|_| status == 200) else {
+            self.say(failure);
+            return Ok(false);
+        };
+        if !d.get("is_active").is_some_and(Val::truthy) {
+            self.post_empty(&format!("/api/v1/functions/id/{BRIDGE_ID}/toggle"), token)?;
+        }
+        if d.get("is_global").is_some_and(Val::truthy) {
+            self.post_empty(&format!("/api/v1/functions/id/{BRIDGE_ID}/toggle/global"), token)?;
+        }
+        Ok(true)
+    }
+
     pub fn ensure_vision_filter(&self, token: &str) -> PyResult<bool> {
         let path = self.scripts.join("see_image_filter.py");
         if !path.is_file() {
@@ -1012,6 +1050,7 @@ impl Pins {
         failed |= !with_files;
         failed |= !self.ensure_vision_filter(&token)?;
         failed |= !self.ensure_budget_filter(&token)?;
+        failed |= !self.ensure_bridge(&token)?;
         failed |= !self.ensure_retrieval_config(&token)?;
         failed |= !self.ensure_engine_address(&token)?;
         failed |= !self.ensure_memories_off(&token)?;
@@ -1569,6 +1608,41 @@ mod tests {
                     assert_eq!(connection[0]["OLLAMA_BASE_URLS"], serde_json::json!(["http://127.0.0.1:11435", user]), "the addresses stay");
                 }
             }
+        }
+    }
+
+    /// The bridge goes in as the file is, active and never global: a global action would show a
+    /// button under every answer of today's chat.
+    #[test]
+    fn the_bridge_is_installed_active_and_never_global() {
+        use crate::testing::{respond, FakeServer};
+        for (answer, toggles) in [
+            ("{\"is_active\": false, \"is_global\": true}", vec!["/api/v1/functions/id/earendel_bridge/toggle", "/api/v1/functions/id/earendel_bridge/toggle/global"]),
+            ("{\"is_active\": true, \"is_global\": false}", vec![]),
+        ] {
+            let server = FakeServer::start(move |seen, stream| {
+                let body = if seen.method == "GET" { "null".to_string() } else { answer.to_string() };
+                respond(stream, if seen.method == "GET" { 404 } else { 200 }, body.as_bytes());
+            });
+            let pins = Pins {
+                chat_url: server.url.clone(),
+                ollama_url: "http://127.0.0.1:11435".into(),
+                email: "test".into(),
+                password: "test".into(),
+                scripts: repo_scripts(),
+                profile: Profile::new(32768).unwrap(),
+                messages: RefCell::new(vec![]),
+                echo: false,
+                chat_db: None,
+                engine_pass: None,
+            };
+            assert!(pins.ensure_bridge("t").unwrap());
+            let paths: Vec<String> = server.requests().iter().filter(|r| r.method == "POST").map(|r| r.path.clone()).collect();
+            assert_eq!(paths[0], "/api/v1/functions/create");
+            assert_eq!(paths[1..], toggles[..], "{answer}");
+            let created = server.requests().iter().find(|r| r.path == "/api/v1/functions/create").unwrap().json();
+            assert_eq!(created["id"], "earendel_bridge");
+            assert_eq!(created["content"], std::fs::read_to_string(repo_scripts().join("earendel_bridge.py")).unwrap());
         }
     }
 

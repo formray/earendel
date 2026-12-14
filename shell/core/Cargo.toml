@@ -1,0 +1,19 @@
+[package]
+name = "earendel-shell-core"
+description = "The shell's start-up and quit logic, without Tauri: loopback HTTP, the session token, /system readiness, setup lines, the quit sequence."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+# The Browser panel's cookie import (cookies.rs): Chromium's database and its AES/PBKDF2 key. Exact versions,
+# the host's where it has them (host/Cargo.lock).
+aes = "=0.8.4"
+cbc = { version = "=0.1.2", features = ["alloc"] }
+hmac = "=0.12.1"
+rusqlite = { version = "=0.40.0", default-features = false, features = ["bundled"] }
+sha1 = "=0.10.6"
+sha2 = "=0.10.9"

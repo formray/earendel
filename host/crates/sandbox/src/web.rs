@@ -36,7 +36,9 @@ pub const OFFLINE_NOTE_TAIL: &str = " from the internet, but the page must work 
 /// Where the screenshot of the last check is written (build/ is the host's output area).
 pub const WEB_CHECK_DIR: &str = "build/web-check";
 pub const MAX_STEPS: usize = 10;
-pub const ACTIONS: [&str; 6] = ["click", "type", "press", "hold", "drag", "wait"];
+/// `reload` loads the page again, as ⌘R: what it stored (localStorage) stays (founder 2026-12-10: Hermes
+/// reloaded to check a choice persisted).
+pub const ACTIONS: [&str; 7] = ["click", "type", "press", "hold", "drag", "wait", "reload"];
 /// A held key or a wait lasts at most this long (seconds); one second when not given.
 pub const MAX_STEP_SECONDS: f64 = 5.0;
 pub const MAX_TARGET_CHARS: usize = 120;
@@ -51,9 +53,14 @@ fn base(reason: &str) -> Value {
     json!({"ok": false, "reason": reason, "steps": [], "console": [], "text": ""})
 }
 
-/// `resolve(target, files)`: the listed source a request line names, or None. Only absolute
-/// paths, no empty, `.` or `..` segment after decoding, nothing hidden; `/dir/` is `dir/index.html`.
+/// `resolve(target, files)`: the listed source a request line names, or None. See [`clean`].
 pub fn resolve(target: &str, files: &[String]) -> Option<String> {
+    clean(target).filter(|path| files.contains(path))
+}
+
+/// The relative path a request line names, or None. Only absolute paths, no empty, `.` or `..`
+/// segment after decoding, nothing hidden (`.env`, `.earendel`); `/dir/` is `dir/index.html`.
+fn clean(target: &str) -> Option<String> {
     if !target.starts_with('/') || target.starts_with("//") {
         return None;
     }
@@ -79,7 +86,7 @@ pub fn resolve(target: &str, files: &[String]) -> Option<String> {
     if path.split('/').any(|segment| segment.is_empty() || segment.starts_with('.') || segment.contains('\\')) {
         return None;
     }
-    files.contains(&path).then_some(path)
+    Some(path)
 }
 
 fn content_type(path: &str) -> &'static str {
@@ -92,6 +99,24 @@ fn content_type(path: &str) -> &'static str {
         "svg" => "image/svg+xml",
         "csv" => "text/csv; charset=utf-8",
         "xml" => "application/xml; charset=utf-8",
+        // A live preview serves the project's assets too (`nosniff` needs the right type).
+        "png" => "image/png",
+        "jpg" | "jpeg" => "image/jpeg",
+        "gif" => "image/gif",
+        "webp" => "image/webp",
+        "ico" => "image/x-icon",
+        "wasm" => "application/wasm",
+        "glb" => "model/gltf-binary",
+        "gltf" => "model/gltf+json",
+        "mp3" => "audio/mpeg",
+        "wav" => "audio/wav",
+        "ogg" => "audio/ogg",
+        "mp4" => "video/mp4",
+        "webm" => "video/webm",
+        "woff" => "font/woff",
+        "woff2" => "font/woff2",
+        "ttf" => "font/ttf",
+        "otf" => "font/otf",
         _ => "text/plain; charset=utf-8",
     }
 }
@@ -102,8 +127,35 @@ struct Log {
     missing: Vec<String>,
 }
 
+/// Reads one cleaned relative path of a live preview's project when the page asks for it: its bytes,
+/// or None (missing, a link, too large, refused). The host's reader opens it without following links.
+pub type Reader = Arc<dyn Fn(&str) -> Option<Vec<u8>> + Send + Sync>;
+
+/// What a server answers from: `check_web`'s snapshot of listed files, or a live preview's reader.
+enum Source {
+    Files(HashMap<String, Vec<u8>>, Vec<String>),
+    Reader(Reader),
+}
+
+impl Source {
+    fn read(&self, target: &str) -> Option<(String, std::borrow::Cow<'_, [u8]>)> {
+        match self {
+            Source::Files(files, names) => resolve(target, names).map(|path| {
+                let bytes = std::borrow::Cow::Borrowed(files[&path].as_slice());
+                (path, bytes)
+            }),
+            Source::Reader(read) => {
+                let path = clean(target)?;
+                let bytes = read(&path)?;
+                Some((path, std::borrow::Cow::Owned(bytes)))
+            }
+        }
+    }
+}
+
 /// The snapshot server: one thread, one request per connection, GET and HEAD only. Also the
-/// app's live preview of a delivered web page (earendel-host `artifacts`), with the same rules.
+/// app's live preview of a delivered web page (earendel-host `artifacts`), with the same rules,
+/// reading each file the page asks for when it asks (node_modules included).
 pub struct Server {
     port: u16,
     /// A secret first path segment (live previews); empty for `check_web`.
@@ -116,16 +168,17 @@ pub struct Server {
 impl Server {
     /// Serves `files` (relative path → bytes) on a new private 127.0.0.1 port.
     pub fn start(files: HashMap<String, Vec<u8>>) -> std::io::Result<Server> {
-        Server::start_with(files, String::new())
+        let names = files.keys().cloned().collect();
+        Server::start_with(Source::Files(files, names), String::new())
     }
 
-    /// As [`Server::start`], every path under a random first segment ([`Server::prefix`]): another
-    /// local program that finds the port still cannot guess a file's address.
-    pub fn start_private(files: HashMap<String, Vec<u8>>) -> std::io::Result<Server> {
-        Server::start_with(files, uuid4_hex())
+    /// A live preview: each path `read` when asked, every path under a random first segment
+    /// ([`Server::prefix`]), so another local program that finds the port cannot guess a file's address.
+    pub fn start_private(read: Reader) -> std::io::Result<Server> {
+        Server::start_with(Source::Reader(read), uuid4_hex())
     }
 
-    fn start_with(files: HashMap<String, Vec<u8>>, prefix: String) -> std::io::Result<Server> {
+    fn start_with(source: Source, prefix: String) -> std::io::Result<Server> {
         // socket2 without SO_REUSEADDR (std sets it, LEARNINGS 2026-10-25): nothing else may share
         // the port, and only the loopback address is bound.
         let socket = Socket::new(Domain::IPV4, Type::STREAM, None)?;
@@ -137,10 +190,9 @@ impl Server {
         let (stop, log) = (Arc::new(AtomicBool::new(false)), Arc::new(Mutex::new(Log::default())));
         let (stopped, record, own) = (stop.clone(), log.clone(), prefix.clone());
         let thread = std::thread::spawn(move || {
-            let names: Vec<String> = files.keys().cloned().collect();
             while !stopped.load(Ordering::SeqCst) {
                 match listener.accept() {
-                    Ok((stream, _)) => answer(stream, &files, &names, &record, port, &own),
+                    Ok((stream, _)) => answer(stream, &source, &record, port, &own),
                     Err(_) => std::thread::sleep(Duration::from_millis(5)),
                 }
             }
@@ -177,6 +229,22 @@ fn host_ok(head: &str, port: u16) -> bool {
     head.lines().skip(1).filter_map(|line| line.split_once(':')).any(|(name, value)| name.trim().eq_ignore_ascii_case("host") && value.trim() == expected)
 }
 
+/// Where a live page's absolute path (`/assets/app.js`, an importmap's `/node_modules/…`) may be: from the
+/// project's root, then from each folder of the file that asked (a build's `dist/`). Only for a request whose
+/// Referer is a file under this server's secret segment, which no other program knows.
+fn from_page(head: &str, target: &str, port: u16, prefix: &str) -> Vec<String> {
+    if prefix.is_empty() || !target.starts_with('/') || target.starts_with("//") {
+        return Vec::new();
+    }
+    let own = format!("http://127.0.0.1:{port}/{prefix}/");
+    let referer = head.lines().skip(1).filter_map(|line| line.split_once(':')).find(|(name, _)| name.trim().eq_ignore_ascii_case("referer"));
+    let Some(page) = referer.and_then(|(_, value)| value.trim().strip_prefix(own.as_str())) else {
+        return Vec::new();
+    };
+    let folders: Vec<&str> = page.split(['?', '#']).next().unwrap_or("").split('/').collect();
+    std::iter::once(target.to_string()).chain((1..folders.len()).map(|depth| format!("/{}{target}", folders[..depth].join("/")))).collect()
+}
+
 /// The target without the server's secret first segment; `None` when it does not start with it.
 fn unprefixed<'a>(target: &'a str, prefix: &str) -> Option<&'a str> {
     if prefix.is_empty() {
@@ -186,7 +254,7 @@ fn unprefixed<'a>(target: &'a str, prefix: &str) -> Option<&'a str> {
     rest.starts_with('/').then_some(rest)
 }
 
-fn answer(mut stream: TcpStream, files: &HashMap<String, Vec<u8>>, names: &[String], log: &Mutex<Log>, port: u16, prefix: &str) {
+fn answer(mut stream: TcpStream, source: &Source, log: &Mutex<Log>, port: u16, prefix: &str) {
     let _ = stream.set_nonblocking(false);
     let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
     let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
@@ -203,32 +271,44 @@ fn answer(mut stream: TcpStream, files: &HashMap<String, Vec<u8>>, names: &[Stri
     let mut parts = line.split(' ');
     let (method, target) = (parts.next().unwrap_or(""), parts.next().unwrap_or(""));
     let inside = unprefixed(target, prefix);
-    let (status, kind, body): (&str, &str, &[u8]) = if method != "GET" && method != "HEAD" {
-        ("405 Method Not Allowed", "text/plain; charset=utf-8", b"")
+    // A live page's absolute path goes back under the secret segment, so what that file loads in turn
+    // (a module's `./chunk.js`, a stylesheet's `url(…)`) keeps it.
+    let moved = match inside {
+        None if (method == "GET" || method == "HEAD") && host_ok(&text, port) => {
+            from_page(&text, target, port, prefix).into_iter().find(|candidate| source.read(candidate).is_some()).map(|candidate| format!("/{prefix}{candidate}"))
+        }
+        _ => None,
+    };
+    let empty = std::borrow::Cow::Borrowed(&b""[..]);
+    let (status, kind, body): (&str, &str, std::borrow::Cow<'_, [u8]>) = if method != "GET" && method != "HEAD" {
+        ("405 Method Not Allowed", "text/plain; charset=utf-8", empty)
     } else if !host_ok(&text, port) {
-        ("403 Forbidden", "text/plain; charset=utf-8", b"")
-    } else if let Some(path) = inside.and_then(|target| resolve(target, names)) {
+        ("403 Forbidden", "text/plain; charset=utf-8", empty)
+    } else if moved.is_some() {
+        ("307 Temporary Redirect", "text/plain; charset=utf-8", empty)
+    } else if let Some((path, bytes)) = inside.and_then(|target| source.read(target)) {
         let mut log = log.lock().unwrap_or_else(|e| e.into_inner());
         if log.served.len() < 40 && !log.served.contains(&format!("/{path}")) {
             log.served.push(format!("/{path}"));
         }
-        ("200 OK", content_type(&path), files[&path].as_slice())
+        ("200 OK", content_type(&path), bytes)
     } else {
         let mut log = log.lock().unwrap_or_else(|e| e.into_inner());
         let shown: String = target.split(['?', '#']).next().unwrap_or("").chars().take(200).collect();
         if shown != "/favicon.ico" && log.missing.len() < 20 && !log.missing.contains(&shown) {
             log.missing.push(shown);
         }
-        ("404 Not Found", "text/plain; charset=utf-8", b"")
+        ("404 Not Found", "text/plain; charset=utf-8", empty)
     };
+    let location = moved.map(|to| format!("Location: {to}\r\n")).unwrap_or_default();
     let header = format!(
-        "HTTP/1.1 {status}\r\nContent-Type: {kind}\r\nContent-Length: {}\r\nCache-Control: no-store\r\n\
+        "HTTP/1.1 {status}\r\nContent-Type: {kind}\r\nContent-Length: {}\r\n{location}Cache-Control: no-store\r\n\
          X-Content-Type-Options: nosniff\r\nConnection: close\r\n\r\n",
         body.len()
     );
     let _ = stream.write_all(header.as_bytes());
     if method != "HEAD" {
-        let _ = stream.write_all(body);
+        let _ = stream.write_all(&body);
     }
 }
 
@@ -259,6 +339,7 @@ fn valid_steps(steps: &Value) -> Result<Vec<Value>, String> {
             "sleep" | "pause" | "delay" | "idle" => "wait",
             "tap" | "press_button" => "click",
             "fill" | "input" | "write" => "type",
+            "refresh" | "reload_page" => "reload",
             other => ACTIONS.iter().find(|a| **a == other).copied().ok_or(format!("step {n}: unknown action {other:?}; use {}", ACTIONS.join(", ")))?,
         };
         // A press, hold, click or wait without a target acts on the page itself.
@@ -362,7 +443,15 @@ impl Workspace {
             // it is, while that command runs (review 2026-11-29: check_web served only the project's
             // files and was refused beside a background command). Any other port is not this job's.
             let leased = self.state().background_ports().unwrap_or_default();
-            if !leased.contains(&port) {
+            // The open terminal leases no port: there the page is the job's when a server its background
+            // command started listens on it (rc.4, job e7e91c21: refused, the model ran `open`).
+            let open = self.terminal == crate::terminal::Terminal::Open;
+            if open && !leased.contains(&port) && !self.state().background_listens_on(port) {
+                let mut refused = base("not_a_leased_port");
+                refused["detail"] = json!(format!("check_web opens a http://127.0.0.1:PORT/ or http://localhost:PORT/ address only while your background command (run_command background=\"true\") runs and a server it started listens on that port; nothing of yours listens on {port} now. A project page opens with its project-relative path."));
+                return Ok(refused);
+            }
+            if !open && !leased.contains(&port) {
                 let mut refused = base("not_a_leased_port");
                 refused["detail"] = json!(if leased.is_empty() {
                     "check_web opens a http://127.0.0.1:PORT/ address only while your background command (run_command background=\"true\") runs and listens on one of its ports; none runs now.".to_owned()
@@ -518,10 +607,82 @@ mod server_tests {
         answer
     }
 
+    fn get_from(port: u16, target: &str, referer: &str) -> String {
+        let mut stream = TcpStream::connect(("127.0.0.1", port)).unwrap();
+        let head = format!("GET {target} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nReferer: {referer}\r\n\r\n");
+        stream.write_all(head.as_bytes()).unwrap();
+        let mut answer = String::new();
+        let _ = stream.read_to_string(&mut answer);
+        answer
+    }
+
+    /// A page under the secret segment that names a file by an absolute path (an importmap's `/node_modules/…`,
+    /// a build's `/assets/…`) is sent back under the segment: the browser's Referer carries it, which no other
+    /// program knows, and what the moved file loads in turn keeps it (a module's base is its final address).
+    #[test]
+    fn a_live_pages_absolute_paths_go_back_under_its_secret_segment() {
+        let reader: Reader = Arc::new(|path: &str| match path {
+            "index.html" => Some(b"<h1>ok</h1>".to_vec()),
+            "node_modules/three/build/three.module.js" => Some(b"export const REVISION = '170';".to_vec()),
+            "dist/index.html" => Some(b"<script type=module src=/assets/app.js></script>".to_vec()),
+            "dist/assets/app.js" => Some(b"import('/assets/chunk.js')".to_vec()),
+            "dist/assets/chunk.js" => Some(b"console.log(1)".to_vec()),
+            _ => None,
+        });
+        let server = Server::start_private(reader).unwrap();
+        let (port, prefix) = (server.port(), server.prefix().to_string());
+        let at = |path: &str| format!("http://127.0.0.1:{port}/{prefix}/{path}");
+        let moved = |answer: String| answer.lines().find_map(|l| l.strip_prefix("Location: ").map(str::to_string)).filter(|_| answer.starts_with("HTTP/1.1 307"));
+        assert_eq!(moved(get_from(port, "/node_modules/three/build/three.module.js", &at("index.html"))), Some(format!("/{prefix}/node_modules/three/build/three.module.js")));
+        assert_eq!(moved(get_from(port, "/assets/app.js", &at("dist/index.html"))), Some(format!("/{prefix}/dist/assets/app.js")));
+        // The moved module's own absolute import, asked from its final address.
+        assert_eq!(moved(get_from(port, "/assets/chunk.js?v=1", &at("dist/assets/app.js"))), Some(format!("/{prefix}/dist/assets/chunk.js?v=1")));
+        let own = format!("127.0.0.1:{port}");
+        assert!(get(port, &format!("/{prefix}/dist/assets/chunk.js"), &own).ends_with("console.log(1)"));
+        // Without the page's own address the secret segment is still required; nothing hidden is offered.
+        assert!(get(port, "/index.html", &own).starts_with("HTTP/1.1 404"));
+        for other in [format!("http://127.0.0.1:{port}/guess/index.html"), format!("http://rebound.example:{port}/{prefix}/index.html"), format!("http://127.0.0.1:{port}/assets/app.js")] {
+            assert!(get_from(port, "/index.html", &other).starts_with("HTTP/1.1 404"), "{other}");
+        }
+        assert!(get_from(port, "/.env", &at("index.html")).starts_with("HTTP/1.1 404"));
+        assert!(get_from(port, "/missing.js", &at("dist/index.html")).starts_with("HTTP/1.1 404"));
+        server.stop();
+    }
+
+    #[test]
+    fn a_live_preview_reads_each_asked_file_when_asked_node_modules_included() {
+        let asked = Arc::new(Mutex::new(Vec::<String>::new()));
+        let seen = asked.clone();
+        let reader: Reader = Arc::new(move |path: &str| {
+            seen.lock().unwrap().push(path.to_string());
+            match path {
+                "index.html" => Some(b"<h1>ok</h1>".to_vec()),
+                "node_modules/three/build/three.module.js" => Some(b"export const REVISION = '170';".to_vec()),
+                "assets/ship.glb" => Some(vec![0x67, 0x6c, 0x54, 0x46]),
+                _ => None,
+            }
+        });
+        let server = Server::start_private(reader).unwrap();
+        let (port, prefix) = (server.port(), server.prefix().to_string());
+        let own = format!("127.0.0.1:{port}");
+        let module = get(port, &format!("/{prefix}/node_modules/three/build/three.module.js"), &own);
+        assert!(module.starts_with("HTTP/1.1 200") && module.contains("text/javascript") && module.ends_with("REVISION = '170';"), "{module}");
+        assert!(get(port, &format!("/{prefix}/assets/ship.glb"), &own).contains("Content-Type: model/gltf-binary"));
+        assert!(get(port, &format!("/{prefix}/missing.js"), &own).starts_with("HTTP/1.1 404"));
+        // Hidden files and parent folders never reach the reader.
+        for target in ["/.env", "/.earendel/plan.json", "/a/../index.html", "/%2e%2e/index.html", "//etc/passwd"] {
+            assert!(get(port, &format!("/{prefix}{target}"), &own).starts_with("HTTP/1.1 404"), "{target}");
+        }
+        assert!(get(port, &format!("/{prefix}/index.html"), &format!("rebound.example:{port}")).starts_with("HTTP/1.1 403"));
+        assert!(get(port, "/index.html", &own).starts_with("HTTP/1.1 404"), "the prefix is required");
+        server.stop();
+        assert_eq!(*asked.lock().unwrap(), ["node_modules/three/build/three.module.js", "assets/ship.glb", "missing.js"]);
+    }
+
     #[test]
     fn only_this_servers_own_host_and_secret_prefix_are_answered() {
-        let files: HashMap<String, Vec<u8>> = [("index.html".to_string(), b"<h1>ok</h1>".to_vec())].into_iter().collect();
-        let server = Server::start_private(files).unwrap();
+        let reader: Reader = Arc::new(|path: &str| (path == "index.html").then(|| b"<h1>ok</h1>".to_vec()));
+        let server = Server::start_private(reader).unwrap();
         let (port, prefix) = (server.port(), server.prefix().to_string());
         assert_eq!(prefix.len(), 32);
         let own = format!("127.0.0.1:{port}");

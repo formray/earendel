@@ -1430,6 +1430,8 @@ fn a_request_for_the_delivered_file_is_handed_over_by_rule_and_its_neighbours_st
         ("Where is the file?", ONE, true, "file:index.html"),
         ("dammi il file da scaricare", ONE, true, "file:index.html"),
         ("mandami lo zip", ONE, true, "zip"),
+        ("Send me the zip of the project.", ONE, true, "zip"),
+        ("mandami lo zip del progetto", ONE, true, "zip"),
         ("fammelo scaricare", ONE, true, "file:index.html"),
         ("solo il file grazie", ONE, true, "file:index.html"),
         ("Can you send me the file please?", ONE, true, "file:index.html"),

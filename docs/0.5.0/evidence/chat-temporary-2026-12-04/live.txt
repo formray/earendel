@@ -1,0 +1,45 @@
+== protocol 1.39.0
+== the person's prompt: HTTP 200
+   «The launch code is LYRA-58.» -> complete: 'I see no other chat.'
+== a temporary chat
+   temporary:370be434101dc91584644de67c1a5133 temporary=True
+   «TEMPWORD9931: what is the launch code?» -> complete: 'The other chat says: LYRA-58 [1].'
+   «TEMPWORD9931 again.» -> complete: 'The other chat says: LYRA-58 [1].'
+   GET with the id encoded (temporary%3A370be434101dc91584644de67c1a5133): HTTP 200
+   in the list: 0, archived list: 0, search hits: 0
+   archive it: HTTP 400
+== restart
+   GET after the restart: HTTP 404
+   the saved chat after the restart: HTTP 200
+stopped
+== files under the isolated home and support folder with TEMPWORD9931 or the id (the engine's log is this script's own):
+   none
+== what the engine read (system messages cut to their last 300 characters)
+--- the person's prompt in the system message: True
+--- system message from <context>:
+(no <context>)
+--- answer: I see no other chat.
+--- the person's prompt in the system message: True
+--- system message from <context>:
+<context>
+<source id="1" name="The launch code is LYRA-58." resource-type="chat" resource-id="8a055e72bd4952a82133718169b71adb">#### User
+The launch code is LYRA-58.
+
+#### Assistant
+I see no other chat.
+</source>
+</context>
+
+--- answer: The other chat says: LYRA-58 [1].
+--- the person's prompt in the system message: True
+--- system message from <context>:
+<context>
+<source id="1" name="The launch code is LYRA-58." resource-type="chat" resource-id="8a055e72bd4952a82133718169b71adb">#### User
+The launch code is LYRA-58.
+
+#### Assistant
+I see no other chat.
+</source>
+</context>
+
+--- answer: The other chat says: LYRA-58 [1].

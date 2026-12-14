@@ -1,0 +1,17 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "identifier": "quick-entry",
+  "description": "Quick Entry's panel (ui/quick-entry.html on tauri://localhost): its state, the text typed, send, close and the microphone's transcription; nothing else.",
+  "windows": [
+    "quick-entry"
+  ],
+  "permissions": [
+    "core:default",
+    "core:window:allow-start-dragging",
+    "allow-quick-entry-view",
+    "allow-quick-entry-typed",
+    "allow-quick-entry-send",
+    "allow-quick-entry-close",
+    "allow-quick-entry-transcribe"
+  ]
+}

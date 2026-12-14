@@ -33,7 +33,7 @@ impl Job {
         // (collaudo-unica 2026-11-25: sample.txt deleted, «./build/app --top 3 sample.txt» delivered).
         let history = Value::Array(self.with_state(|st| st.history.clone()));
         let shown = dt::example_from(&history).and_then(|e| e["command"].as_str().map(str::to_string));
-        if let Some(command) = shown.filter(|c| dt::file_arguments(c).iter().any(|f| *f == wanted)) {
+        if let Some(command) = shown.filter(|c| dt::file_arguments(c).iter().any(|f| *f == wanted) && self.rule(Family::EditRefusals)) {
             let first = self.tl(|t| t.kept_examples.insert(wanted.to_owned()));
             if first {
                 self.history_push(Value::from_iter([("step", json!(turn)), ("phase", s("delete")), ("path", path.clone()), ("ok", json!(false)), ("reason", Reason::FileOfTheShownRun.value())]));

@@ -146,3 +146,23 @@ fn run_folder() {
     r.join();
     assert!(std::fs::read_dir(&root).unwrap().count() == 1);
 }
+
+/// An isolated host (`EARENDEL_SUPPORT_DIR` set) keeps its verification reports in its own support
+/// folder, even with the person's real HOME: it neither writes the real reports folder nor stops at
+/// start on the guard.
+#[test]
+fn an_isolated_hosts_reports_stay_in_its_support_folder() {
+    let _env = isolated();
+    let saved = std::env::var_os("HOME");
+    std::env::set_var("HOME", pycompat::isolation::account_home().unwrap());
+    let support = scratch("support");
+    std::env::set_var("EARENDEL_SUPPORT_DIR", &support);
+    let dir = std::panic::catch_unwind(report::directory);
+    std::env::remove_var("EARENDEL_SUPPORT_DIR");
+    match saved {
+        Some(h) => std::env::set_var("HOME", h),
+        None => std::env::remove_var("HOME"),
+    }
+    assert_eq!(dir.ok(), Some(support.join("Verification")));
+    let _ = std::fs::remove_dir_all(&support);
+}

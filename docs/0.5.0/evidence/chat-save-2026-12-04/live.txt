@@ -1,0 +1,17 @@
+== protocol 1.41.0
+== a temporary chat: temporary:548d666dc4a47a4b71a185df62a8bd2f
+   «SAVEWORD4471: read the list» -> complete
+   «SAVEWORD4471 thanks» -> complete
+   on disk before saving: 1 files with its words
+== save it
+   HTTP 201: 90dccb82470845ff4913994a3abeba4d temporary=False title='SAVEWORD4471: read the list'
+   same message ids: True
+   in the list: 1; the temporary chat: HTTP 404
+   the file: True, content: SAVEWORD4471 milk and bread
+   saving a saved chat: HTTP 400
+   «SAVEWORD4471 and now?» -> complete
+== restart
+   the saved chat: HTTP 200, 6 messages; the file's content: SAVEWORD4471 milk and bread
+   search for SAVEWORD4471: 4 hits
+stopped
+== files under the isolated support folder with its words now: 2

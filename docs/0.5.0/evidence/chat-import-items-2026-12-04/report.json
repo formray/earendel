@@ -1,0 +1,14 @@
+{
+  "chats_in_source": 26,
+  "chats_imported": 26,
+  "chats_skipped": 0,
+  "messages_in_source": 54,
+  "messages_imported": 54,
+  "folders_in_source": 0,
+  "folders_imported": 0,
+  "files_referenced": 11,
+  "files_imported": 11,
+  "files_missing": [],
+  "failed": [],
+  "dry_run": false
+}

@@ -91,6 +91,7 @@ fn collect_blobs(fs: &Root) -> io::Result<()> {
                     Some("baseline") => add_manifest(&record["files"], &mut named),
                     Some("end") => add_manifest(&record["manifest"], &mut named),
                     Some("file") => named.extend(["before_sha256", "after_sha256"].iter().filter_map(|k| record[*k].as_str().map(str::to_string))),
+                    Some("memory") => named.extend(record["before"].as_str().map(str::to_string)),
                     _ => {}
                 }
             }
@@ -99,6 +100,7 @@ fn collect_blobs(fs: &Root) -> io::Result<()> {
             for row in marker["redo"].as_array().into_iter().flatten() {
                 named.extend(["after", "before"].iter().filter_map(|k| row[*k].as_str().map(str::to_string)));
             }
+            named.extend(marker["memory"]["now"].as_str().map(str::to_string));
         }
     }
     let blobs = fs.path().join(BLOBS);

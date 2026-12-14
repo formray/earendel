@@ -1,0 +1,6 @@
+qwen3.5:9b no-pass ['start_project', 'create_file', 'run_command', 'reply']
+cloud/anthropic/claude-sonnet-5-5 pass ['start_project', 'write_file', 'ask_person']
+qwen3.6:35b-coding no-pass []
+qwen3.6:35b-coding no-pass ['list_files', 'read_file', 'search_files', 'view_image', 'query_table', 'write_file', 'apply_edit', 'notebook_edit', 'delete_file', 'run_check', 'run_command', 'command_status', 'try_input_variants', 'update_plan', 'read_skill', 'finish', 'find_tools', 'use_tool', 'delegate', 'ask_person']
+qwen3.6:35b-coding no-pass ['list_files', 'read_file', 'search_files', 'view_image', 'query_table', 'write_file', 'apply_edit', 'notebook_edit', 'delete_file', 'run_check', 'run_command', 'command_status', 'try_input_variants', 'update_plan', 'read_skill', 'finish', 'find_tools', 'use_tool', 'delegate', 'ask_person']
+qwen3.6:35b-coding no-pass ['list_files', 'read_file', 'search_files', 'view_image', 'query_table', 'write_file', 'apply_edit', 'notebook_edit', 'delete_file', 'run_check', 'run_command', 'command_status', 'try_input_variants', 'update_plan', 'read_skill', 'finish', 'find_tools', 'use_tool', 'delegate', 'ask_person']

@@ -843,7 +843,9 @@ impl<'e> Rt<'e> {
                 None => self.delivery_parts(&contract, desktop_name.as_deref(), &example, project_dir.as_deref(), cargo_run, self.attr_or_none(workspace, "terminal_level")? == "open")?,
             };
             // A page job's answer opens its page again in the side panel's Browser tab.
-            let open = super::answer::page_link(&self.get(turn, "developer_receipt")?, &rows, &files, file_asked);
+            let root = project_dir.as_deref().filter(|d| !d.is_empty()).map(|d| super::local_dir(d, &std::env::var("HOME").unwrap_or_default()));
+            let level_open = self.attr_or_none(workspace, "terminal_level")? == "open";
+            let open = super::answer::page_link(&self.get(turn, "developer_receipt")?, &rows, &files, file_asked, root.as_deref(), level_open);
             let what = super::answer::with_open(&what, open.as_deref());
             // The ZIP leaves the chips only when a file asked for, or the project's one file, stands for it.
             let chips = (!made.is_empty() && file_asked) || !single.is_empty();
@@ -1065,9 +1067,13 @@ impl<'e> Rt<'e> {
         }
         let skill_error = self.get(&contract, Field::SkillError.name())?;
         if py::truthy(&skill_error) {
-            let detail = if self.is_rea(&contract)? {
-                let help = self.get(&contract, Field::Help.name())?;
-                if py::truthy(&help) { help } else { s(tr("Seleziona il progetto in Progetti locali e indica la caratteristica dopo i due punti.")) }
+            // The contract's own sentence first: a project placed in one of the person's folders says
+            // what to change (rc.18 walk 2026-12-09), not the generic help.
+            let help = self.get(&contract, Field::Help.name())?;
+            let detail = if py::truthy(&help) {
+                help
+            } else if self.is_rea(&contract)? {
+                s(tr("Seleziona il progetto in Progetti locali e indica la caratteristica dopo i due punti."))
             } else {
                 s(tr(di::DEVELOPER_INPUT_HELP))
             };
@@ -1237,7 +1243,7 @@ impl<'e> Rt<'e> {
                 || c("type")? != json!("file")
                 || !py::is_str(&c("id")?)
                 || !py::truthy(&py::ditem(&card, "id")?)
-                || !(c("name")? == json!("progetto.zip") || c("name")? == json!("sorgenti-incompleti.zip"))
+                || !(c("name")?.as_str().is_some_and(earendel_i18n::is_project_archive) || c("name")? == json!("sorgenti-incompleti.zip"))
                 || c("content_type")? != json!("application/zip")
                 || !py::is_int(&c("size")?)
                 || pyobj::int_i128(&py::ditem(&card, "size")?).is_none_or(|n| n <= 0)

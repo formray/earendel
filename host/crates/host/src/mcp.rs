@@ -218,10 +218,7 @@ fn now() -> f64 {
 pub fn projects_root() -> String {
     let base = match std::env::var("EARENDEL_PROJECTS_DIR") {
         Ok(dir) => dir,
-        Err(_) => {
-            let home = py_path(&rio::home().to_string_lossy());
-            py_join(&home, "Library/Application Support/Earendel/Projects")
-        }
+        Err(_) => py_join(&py_path(&rio::support_dir().to_string_lossy()), "Projects"),
     };
     py_join(&py_path(&base), "mcp")
 }
@@ -743,7 +740,7 @@ impl Write for NotifySink {
 
 impl JobRunner {
     /// `developer_settings.engine()` as `job_runner`'s loop name.
-    fn loop_name() -> Result<&'static str, (String, String)> {
+    pub(crate) fn loop_name() -> Result<&'static str, (String, String)> {
         use crate::resident_model::{io::Overrides, Config, Native, Resident};
         let exc = |e: rio::PyExc| (e.mro.first().cloned().unwrap_or_else(|| "Exception".into()), e.message.clone());
         let over = Overrides::none();
@@ -801,8 +798,14 @@ impl JobRunner {
             max_turns: earendel_job::developer_tools::MAX_TURNS,
             trace: None,
             board_log: None,
+            board: None,
             stop,
+            chat: None,
+            inbox: None,
             journal: false,
+            // An editor's job runs at the person's terminal level, as the chats' jobs do.
+            level: Some(crate::task_loop::project_server::terminal_level()),
+            extras: Default::default(),
         };
         let out = jr::Out::to(Box::new(NotifySink { buffer: Vec::new(), progress }));
         match earendel_job::bridge::block_on(jr::run(&spec, &out)) {

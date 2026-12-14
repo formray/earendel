@@ -36,19 +36,28 @@ def _engine_url(given, port):
 
 
 OLLAMA_URL = _engine_url(os.environ.get("OLLAMA_BASE_URL"), ENGINE_PORT)
-VISION_MODEL = "qwen3-vl:8b"
-# Chat models that accept an image themselves; the others get the dedicated
-# vision model's description. Since 2026-11-29 none of Arc's levels loads an
-# image projector (Light Gemma 4 E4B, Medium Qwen3.8 27B, Heavy Inkling 2 Mini
-# and the alternatives are pinned without theirs, engine catalog.rs), so every level gets the
-# description. Heavy, Qwen3.6 35B-A3B until then, saw images itself.
-VISION_CHAT = set()
+# Arc's local levels. Since 2026-12-11 (founder) each loads its own image projector and gets the photo itself,
+# on its message, in the request that answers (until then the images model qwen3-vl:8b described every photo).
+# Any other model (a cloud one, a Workspace model, a level whose projector has not arrived) has its photo read
+# first by Arc Light, so the picture stays on the Mac.
+LEVELS = ("qwen3.5:9b", "qwen3.8:27b", "qwen3.6:35b-coding")
+
+
+def straight(model):
+    """`model` gets the photos itself: one of Arc's levels the engine lists with its projector on disk."""
+    return model in LEVELS and reads_pictures(model)
+
+
 MARKER = "Foto allegata, letta sul Mac:"
 FAILURES = {
     "tempo": "La foto non si è potuta leggere: tempo scaduto.",
-    "ollama": "La foto non si è potuta leggere: il modello visivo non risponde.",
+    "ollama": "La foto non si è potuta leggere: il modello non risponde.",
     "risposta": "La foto non si è potuta leggere: risposta non valida.",
-    "vuota": "La foto non si è potuta leggere: il modello visivo non ha descritto nulla.",
+    "vuota": "La foto non si è potuta leggere: il modello non ha descritto nulla.",
+    # Founder, 2026-12-11: no other model stands in; the module's name and size, and it comes by itself.
+    "proiettore": "La foto non si è potuta leggere: per leggere le foto serve il modulo delle immagini di {}{}, che si scarica da sé appena c'è rete.",
+    # Founder, 2026-12-11: with the Ollama engine photos are not read, and nothing is promised.
+    "ollama_motore": "La foto non si è potuta leggere: con il motore Ollama Arc non legge le foto.",
 }
 MARKER_EN = "Photo attached, read on the Mac:"
 DESCRIBE = "Descrivi con precisione ciò che si vede, incluso ogni testo. Solo i fatti visibili."
@@ -57,9 +66,11 @@ QUESTION = "Domanda a cui rispondere con quei fatti:"
 ENGLISH = {
     MARKER: MARKER_EN,
     FAILURES["tempo"]: "The photo could not be read: time ran out.",
-    FAILURES["ollama"]: "The photo could not be read: the vision model does not answer.",
+    FAILURES["ollama"]: "The photo could not be read: the model does not answer.",
     FAILURES["risposta"]: "The photo could not be read: invalid answer.",
-    FAILURES["vuota"]: "The photo could not be read: the vision model described nothing.",
+    FAILURES["vuota"]: "The photo could not be read: the model described nothing.",
+    FAILURES["proiettore"]: "The photo could not be read: reading photos needs the picture module of {}{}, which downloads by itself once there is a network.",
+    FAILURES["ollama_motore"]: "The photo could not be read: with the Ollama engine Arc does not read photos.",
     DESCRIBE: "Describe precisely what can be seen, every text included. Only the visible facts.",
     QUESTION: "Question to answer with those facts:",
 }
@@ -120,11 +131,15 @@ class Filter:
         rid = f"{chat_id}:{message_id}"
         started = time.monotonic()
         model = str(body.get("model") or "")
-        continuation = bool(meta.get("assistant_message_id") or body.get("assistant_message_id"))
-        if model in VISION_CHAT:
-            if images and not read_already(message):
+        table = earendel_tabular is not None and earendel_tabular.is_table_turn(chat_id)
+        # Rule b (2026-12-11): a level that reads pictures gets every photo on its message. Beside a table the
+        # photo is still read first, so the table guard knows the figures it gave (gate A8).
+        photos = any(isinstance(item, dict) and item.get("role") == "user" and collect_images(item) for item in messages)
+        own = photos and straight(model)
+        if own and not table:
+            if images:
                 quiet_search(body, question)
-                trace(rid, "gia" if continuation else "diretta", images, started)
+                trace(rid, "diretta", images, started)
             return body
         # Every user turn with a photo, not only the last: Open WebUI sends earlier turns again with
         # their photo and without the reading, and a model without a projector refuses the request
@@ -136,9 +151,11 @@ class Filter:
             found = collect_images(item)
             if not found or read_already(item):
                 continue
-            description, how = await asyncio.to_thread(reading, found, text_of(item).strip())
+            reader = model if own else LEVELS[0]
+            waited = model if model in LEVELS else LEVELS[0]
+            description, how = await asyncio.to_thread(reading, found, text_of(item).strip(), reader, waited)
             attach(item, description)
-            if earendel_tabular is not None and earendel_tabular.is_table_turn(chat_id):
+            if table:
                 # A photo beside a table: the table guard lets the answer quote the reading's figures
                 # (gate A8 2026-12-05: the receipt's order number replaced the whole answer).
                 earendel_tabular.remember_figures(chat_id, description)
@@ -159,15 +176,38 @@ _READINGS: dict = {}
 _READINGS_MAX = 64
 
 
-def reading(images: list[str], question: str) -> tuple[str, str]:
-    """The reading of `images` for `question` and how it was had: «fallback» read now, «memoria» reused,
-    «errore» when the vision model failed (the failure's sentence is the reading, never kept)."""
+def missing_module(model: str) -> str:
+    """The sentence when no model can read the photo yet: `model`'s picture module, with its title and size
+    from the engine's `/earendel/downloads` when it gives them."""
+    title, size = model, ""
+    try:
+        with urllib.request.urlopen(f"{OLLAMA_URL}/earendel/downloads", timeout=3) as response:
+            rows = json.loads(response.read().decode()).get("models") or []
+        row = next((r for r in rows if isinstance(r, dict) and r.get("name") == model), {})
+        title = row.get("title") or model
+        if isinstance(row.get("projector_bytes"), int) and row["projector_bytes"] > 0:
+            size = f" ({round(row['projector_bytes'] / 1e6)} MB)"
+    except urllib.error.HTTPError as error:
+        # Ollama itself (model-engine.json): no such page, and no module arrives by itself.
+        if error.code == 404:
+            return say(FAILURES["ollama_motore"])
+    except Exception:
+        pass
+    return say(FAILURES["proiettore"]).format(title, size)
+
+
+def reading(images: list[str], question: str, model: str, waited: str = "") -> tuple[str, str]:
+    """The reading of `images` for `question` by `model` and how it was had: «fallback» read now, «memoria»
+    reused, «errore» when the reading failed (the failure's sentence is the reading, never kept). `waited`: the
+    level whose module is named when nobody can read the photo yet (`model` when not given)."""
     key = hashlib.sha256("\n".join([question, say(DESCRIBE), *images]).encode()).hexdigest()
     if key in _READINGS:
         return _READINGS[key], "memoria"
     try:
-        description = describe(images, question)
+        description = describe(images, question, model)
     except VisionError as error:
+        if error.kind == "proiettore":
+            return missing_module(waited or model), "errore"
         return say(FAILURES.get(error.kind, FAILURES["ollama"])), "errore"
     if len(_READINGS) >= _READINGS_MAX:
         _READINGS.pop(next(iter(_READINGS)))
@@ -265,16 +305,30 @@ def payload_of(url: str) -> str:
     return ""
 
 
-def describe(images: list[str], question: str) -> str:
+def reads_pictures(model: str) -> bool:
+    """The engine lists `model` with `earendel_vision` (its projector on disk). One listed without it (an install
+    from before 2026-12-11 whose projector has not arrived) is never asked: the engine's «not yet» would pass for
+    the reading."""
+    try:
+        with urllib.request.urlopen(f"{OLLAMA_URL}/api/tags", timeout=3) as response:
+            listed = json.loads(response.read().decode()).get("models") or []
+    except Exception:
+        return False
+    return any(isinstance(m, dict) and m.get("name") == model and m.get("earendel_vision") is True for m in listed)
+
+
+def describe(images: list[str], question: str, model: str) -> str:
+    if not reads_pictures(model):
+        raise VisionError("proiettore")
     prompt = say(DESCRIBE)
     if question:
         prompt = f"{prompt}\n{say(QUESTION)} {question}"
     body = {
-        "model": VISION_MODEL,
+        "model": model,
         "stream": False,
-        "keep_alive": "2m",
-        # 256K, the minimum for every service (founder decision 2026-10-29), the vision model too.
-        "options": {"num_ctx": 262144},
+        # A description, not an answer: no reasoning first. No window or keep_alive of its own: the loaded
+        # level serves it as it is and stays as long as it would.
+        "think": False,
         "messages": [
             {
                 "role": "user",
@@ -362,78 +416,35 @@ def _check():
     assert "EAR-4421" in sample["content"]
     assert sample["files"] == []
 
-    calls = {"n": 0}
+    calls = []
 
-    def blocked(images, question):
-        calls["n"] += 1
-        return "non doveva"
+    def blocked(images, question, model):
+        calls.append(model)
+        return "un cartello"
 
-    original = describe
+    original, listed = describe, reads_pictures
     globals()["describe"] = blocked
-    # A model that sees images itself gets them as they are. No shipped chat model does today
-    # (VISION_CHAT is empty), so a stand-in tries the path.
-    VISION_CHAT.add("sees-itself")
+    globals()["reads_pictures"] = lambda model: model == "qwen3.6:35b-coding"
+    # A level that reads pictures gets the photo itself (2026-12-11); any other model's photo is read by Arc
+    # Light. A picture is not a reason to search; a request to search still searches.
     try:
-        direct = {
-            "model": "sees-itself",
-            "features": {"web_search": True},
-            "messages": [
-                {
-                    "role": "user",
-                    "content": [
-                        {"type": "text", "text": "che colore è?"},
-                        {"type": "image_url", "image_url": {"url": "data:image/png;base64,QUJD"}},
-                    ],
-                }
-            ],
-        }
-        seen = asyncio.run(Filter().inlet(direct))
-        assert calls["n"] == 0
-        assert isinstance(seen["messages"][0]["content"], list)
-        assert seen["features"]["web_search"] is False
-
-        asked = {
-            "model": "sees-itself",
-            "features": {"web_search": True},
-            "messages": [
-                {
-                    "role": "user",
-                    "content": [
-                        {"type": "text", "text": "cerca sul web chi ha dipinto questo"},
-                        {"type": "image_url", "image_url": {"url": "data:image/png;base64,QUJD"}},
-                    ],
-                }
-            ],
-        }
-        kept = asyncio.run(Filter().inlet(asked))
-        assert kept["features"]["web_search"] is True
-        assert calls["n"] == 0
-
-        again = asyncio.run(
-            Filter().inlet(
-                {
-                    "model": "sees-itself",
-                    "messages": direct["messages"],
-                },
-                __metadata__={"assistant_message_id": "already"},
-            )
-        )
-        assert calls["n"] == 0
-        assert isinstance(again["messages"][0]["content"], list)
-
-        # No chat model has a projector of its own (Light and Medium 2026-11-25, Heavy Inkling 2 Mini
-        # 2026-11-29): the vision model reads the photo.
-        for model in ("qwen3.5:9b", "qwen3.8:27b", "qwen3.6:35b-coding"):
+        for model in ("qwen3.5:9b", "qwen3.8:27b", "qwen3.6:35b-coding", "cloud/anthropic/claude-sonnet-5-5"):
             _READINGS.clear()
-            read = asyncio.run(Filter().inlet({"model": model, "messages": [
+            read = asyncio.run(Filter().inlet({"model": model, "features": {"web_search": True}, "messages": [
                 {"role": "user", "content": [{"type": "text", "text": "che colore è?"},
                                              {"type": "image_url", "image_url": {"url": "data:image/png;base64,QUJD"}}]}]}))
-            assert MARKER in text_of(read["messages"][0]), model
-            assert not collect_images(read["messages"][0]), model
-        assert calls["n"] == 3
+            sees = model == "qwen3.6:35b-coding"
+            assert (MARKER in text_of(read["messages"][0])) is not sees, model
+            assert bool(collect_images(read["messages"][0])) is sees, model
+            assert read["features"]["web_search"] is False, model
+        assert calls == ["qwen3.5:9b", "qwen3.5:9b", "qwen3.5:9b"], calls
+        _READINGS.clear()
+        asked = asyncio.run(Filter().inlet({"model": "qwen3.5:9b", "features": {"web_search": True}, "messages": [
+            {"role": "user", "content": [{"type": "text", "text": "cerca sul web chi ha dipinto questo"},
+                                         {"type": "image_url", "image_url": {"url": "data:image/png;base64,QUJD"}}]}]}))
+        assert asked["features"]["web_search"] is True
     finally:
-        globals()["describe"] = original
-        VISION_CHAT.discard("sees-itself")
+        globals()["describe"], globals()["reads_pictures"] = original, listed
         _READINGS.clear()
 
     async def heartbeat():

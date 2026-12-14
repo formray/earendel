@@ -1,0 +1,13 @@
+== protocol 1.25.0 (renumbered 1.28.0 afterwards: the 1.25–1.27 band is host-workspace's)
+== new chat: personal_memory True
+answer: complete
+chat model=qwen3.5:9b pass=no carried={"memo-5521 in the system message": true, "memo-0000 (a proposal) in it": false}
+== PATCH personal_memory false: False
+answer: complete
+chat model=qwen3.5:9b pass=no carried={"memo-5521 in the system message": false, "memo-0000 (a proposal) in it": false}
+== host restarted: personal_memory False
+== PATCH a string: 400
+== PATCH personal_memory true: True
+answer: complete
+chat model=qwen3.5:9b pass=no carried={"memo-5521 in the system message": true, "memo-0000 (a proposal) in it": false}
+stopped

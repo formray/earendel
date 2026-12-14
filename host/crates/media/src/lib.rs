@@ -5,7 +5,7 @@
 //!   whisper.cpp (`POST /v1/audio/transcriptions`, `verbose_json`): segments with their times and the
 //!   language whisper detected.
 //! - Video (mp4, mov, m4v): its audio track the same way, plus up to [`MAX_FRAMES`] keyframes taken
-//!   where the picture changes, each described by the local vision model.
+//!   where the picture changes, each described by a chat model with its own projector (the loaded one).
 //! - Scanned pages and images: macOS Vision's text recognition (Italian and English).
 //!
 //! The helper `earendel-media` (swift/earendel-media.swift) does what needs Apple's frameworks; it
@@ -43,7 +43,6 @@ pub const MAX_OCR_PAGES: usize = 200;
 /// the compile fails every retry: the limit is about three times the slowest measured.
 pub const OCR_COLD_SECONDS: u64 = 300;
 pub const RATE: usize = 16_000;
-pub const VISION_MODEL: &str = "qwen3-vl:8b";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Kind {
@@ -195,6 +194,21 @@ pub fn ocr_image(path: &Path) -> Result<String, String> {
     Ok(v["pages"][0]["text"].as_str().unwrap_or("").to_string())
 }
 
+/// Warms the OCR once per process, in the background: a cold OCR compiles macOS Vision's text model for the
+/// Neural Engine first (45 to 67 s, live rc.20, 2026-12-11), which the first job's view_image would otherwise wait
+/// for. Returns at once; a failure says nothing (the next real OCR reports its own).
+pub fn warm_ocr_in_background() {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        let _ = std::thread::Builder::new().name("ocr-warm".into()).spawn(|| {
+            let start = std::time::Instant::now();
+            if ocr_image_bytes(include_bytes!("warm.png")).is_ok() {
+                eprintln!("[earendel-media] OCR warmed in {:.1} s", start.elapsed().as_secs_f64());
+            }
+        });
+    });
+}
+
 /// [`ocr_image`] of an image held in memory.
 pub fn ocr_image_bytes(bytes: &[u8]) -> Result<String, String> {
     let work = Work::new()?;
@@ -327,24 +341,47 @@ pub trait Sight: Sync {
     fn describe(&self, jpeg: &[u8]) -> Result<String, String>;
 }
 
-/// The engine on loopback: its whisper.cpp for speech, its vision model for frames.
+/// The engine on loopback: its whisper.cpp for speech, a chat model with its projector for frames.
 pub struct Engine {
     pub port: u16,
     pub timeout: Duration,
+    /// The model that describes keyframes (a job's own); `None`: [`seeing_model`] from the engine's lists.
+    pub model: Option<String>,
 }
 
 impl Default for Engine {
     fn default() -> Engine {
         let port = earendel_address::port();
-        Engine { port, timeout: Duration::from_secs(150) }
+        Engine { port, timeout: Duration::from_secs(150), model: None }
     }
+}
+
+/// The model that reads a keyframe when none is given (founder, 2026-12-11: every chat model reads pictures itself
+/// with its projector, no images model): of the engine's models that read pictures (`earendel_vision` in `/api/tags`),
+/// the one already in memory (`/api/ps`), so nothing loads beside it; none loaded: the first. None reads pictures: `None`.
+pub fn seeing_model(tags: &Value, ps: &Value) -> Option<String> {
+    let names = |v: &Value, seeing: bool| -> Vec<String> {
+        v["models"].as_array().into_iter().flatten().filter(|m| !seeing || m["earendel_vision"] == json!(true)).filter_map(|m| m["name"].as_str().map(str::to_string)).collect()
+    };
+    let seeing = names(tags, true);
+    let loaded = names(ps, false);
+    seeing.iter().find(|m| loaded.contains(m)).or(seeing.first()).cloned()
+}
+
+/// One HTTP/1.1 GET on loopback, as JSON (Null when it does not answer).
+fn get_json(port: u16, path: &str) -> Value {
+    request(port, "GET", path, "application/json", b"", Duration::from_secs(5)).ok().and_then(|(_, b)| serde_json::from_slice(&b).ok()).unwrap_or(Value::Null)
 }
 
 /// One HTTP/1.1 POST on loopback: (status, body).
 pub fn post(port: u16, path: &str, content_type: &str, body: &[u8], timeout: Duration) -> std::io::Result<(u16, Vec<u8>)> {
+    request(port, "POST", path, content_type, body, timeout)
+}
+
+fn request(port: u16, method: &str, path: &str, content_type: &str, body: &[u8], timeout: Duration) -> std::io::Result<(u16, Vec<u8>)> {
     let mut s = TcpStream::connect_timeout(&([127, 0, 0, 1], port).into(), Duration::from_secs(5))?;
     s.set_read_timeout(Some(timeout))?;
-    write!(s, "POST {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len())?;
+    write!(s, "{method} {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len())?;
     s.write_all(body)?;
     let mut r = BufReader::new(s);
     let mut status = String::new();
@@ -403,7 +440,7 @@ impl Speech for Engine {
     }
 }
 
-/// The vision model's request for one keyframe: short and generic (AGENTS.md §6).
+/// The request for one keyframe: short and generic (AGENTS.md §6).
 pub fn frame_prompt() -> &'static str {
     pick(
         "Descrivi in una o due frasi che cosa mostra questo fotogramma di un video e copia il testo leggibile.",
@@ -411,18 +448,27 @@ pub fn frame_prompt() -> &'static str {
     )
 }
 
+/// The engine request that describes one keyframe, by `model` with its projector.
+pub fn frame_request(model: &str, jpeg: &[u8]) -> Value {
+    json!({
+        "model": model,
+        "stream": false,
+        "think": false,
+        // No window and no keep_alive of its own: the loaded model serves the frame as it is and stays as long as
+        // it would (a duration would end a level kept in memory). No output cap: a model that thinks first ends
+        // inside its thinking with an empty answer under one (qwen3-vl, 2026-12-11).
+        "options": {"temperature": 0},
+        "messages": [{"role": "user", "content": frame_prompt(), "images": [base64::engine::general_purpose::STANDARD.encode(jpeg)]}],
+    })
+}
+
 impl Sight for Engine {
     fn describe(&self, jpeg: &[u8]) -> Result<String, String> {
-        let body = json!({
-            "model": VISION_MODEL,
-            "stream": false,
-            "think": false,
-            "keep_alive": "2m",
-            // The chat's image filter loads the vision model at 256K (founder decision 2026-10-29): the
-            // same size here, so a frame never reloads it.
-            "options": {"num_ctx": 262144, "num_predict": 200, "temperature": 0},
-            "messages": [{"role": "user", "content": frame_prompt(), "images": [base64::engine::general_purpose::STANDARD.encode(jpeg)]}],
-        });
+        let model = match &self.model {
+            Some(m) => m.clone(),
+            None => seeing_model(&get_json(self.port, "/api/tags"), &get_json(self.port, "/api/ps")).ok_or_else(|| "vision_unavailable".to_string())?,
+        };
+        let body = frame_request(&model, jpeg);
         let (code, payload) = post(self.port, "/api/chat", "application/json", body.to_string().as_bytes(), self.timeout).map_err(|_| "vision_unavailable".to_string())?;
         let v: Value = serde_json::from_slice(&payload).map_err(|_| "vision_unavailable".to_string())?;
         let text = v["message"]["content"].as_str().unwrap_or("").trim().to_string();
@@ -532,8 +578,8 @@ impl Reading {
         head.push_str(match self.kind {
             Kind::Audio => pick(". Trascrizione (whisper, sul Mac) con i tempi:", ". Transcript (whisper, on this Mac) with times:"),
             Kind::Video => pick(
-                ". Trascrizione (whisper) e fotogrammi chiave (descritti dal modello visivo), con i tempi:",
-                ". Transcript (whisper) and keyframes (described by the vision model), with times:",
+                ". Trascrizione (whisper) e fotogrammi chiave (descritti dal modello), con i tempi:",
+                ". Transcript (whisper) and keyframes (described by the model), with times:",
             ),
         });
         let mut lines: Vec<(f64, String)> = self.segments.iter().map(|s| (s.start, format!("[{}] {}", clock(s.start), s.text))).collect();
@@ -550,7 +596,7 @@ impl Reading {
                 "audio_cut" => pick("(trascritte solo le prime 4 ore)", "(only the first 4 hours transcribed)").to_string(),
                 "speech_unavailable" => pick("(trascrizione non riuscita: il motore vocale non ha risposto)", "(transcription failed: the speech engine did not answer)").to_string(),
                 "speech_partial" => pick("(alcuni tratti non sono stati trascritti)", "(some stretches could not be transcribed)").to_string(),
-                "vision_unavailable" => pick("(fotogrammi non descritti: il modello visivo non ha risposto)", "(frames not described: the vision model did not answer)").to_string(),
+                "vision_unavailable" => pick("(fotogrammi non descritti: il modello non ha risposto)", "(frames not described: the model did not answer)").to_string(),
                 "no_audio" => pick("(il video non ha audio)", "(the video has no sound)").to_string(),
                 other => format!("({other})"),
             });

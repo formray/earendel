@@ -60,6 +60,10 @@ struct Desk {
 /// Runs a monitor's command in a project folder: its output, or why it did not run.
 pub type Probe = std::sync::Arc<dyn Fn(&std::path::Path, &str) -> Result<String, String> + Send + Sync>;
 
+/// How a conversation of Earendel's own chat ended: the result word of `state::job_result` once its
+/// last answer ended, None while it is still at work (or when it is not one of the chat's).
+pub type Ended = std::sync::Arc<dyn Fn(&str) -> Option<String> + Send + Sync>;
+
 /// What the tick learns from the host: is a model job running, which jobs ended, which chats work.
 pub struct HostView {
     pub busy: bool,
@@ -68,12 +72,16 @@ pub struct HostView {
     pub working_chats: Vec<String>,
     /// How monitors run their command (the project's sandbox); None: monitors cannot run.
     pub probe: Option<Probe>,
+    /// Earendel's own chat: how a run's conversation ended (its turns are not the host's).
+    pub ended: Option<Ended>,
 }
 
 pub struct Service<Z> {
     root: PathBuf,
     zone: Z,
     desk: Mutex<Desk>,
+    /// The local person's owner folder name: only they reach the chat's projects (`chat/<name>`).
+    chat_owner: Option<String>,
 }
 
 /// The text the app sends: the saved request, naming its project as context, on the request's last
@@ -151,11 +159,12 @@ pub fn monitor_note(account: &Path, text: &str, cloud: bool) -> Option<String> {
     if !project_ok(project) {
         return None;
     }
-    let routine = store::load(&account.join(project)).ok()?.into_iter().find(|r| r.name == name)?;
+    let dir = account_folder(account, project)?;
+    let routine = store::load(&dir).ok()?.into_iter().find(|r| r.name == name)?;
     let monitor = routine.monitor.filter(|m| !m.output.trim().is_empty() && m.hash.is_some())?;
     // A cloud model reads the project's command and output only with its cloud consent
     // (cloud-models.md §5 rule 3, as a job's files): without it, only that the output changed.
-    if cloud && crate::cloud_projects::consent(&account.join(project)).is_none() {
+    if cloud && crate::cloud_projects::consent(&dir).is_none() {
         return Some(WITHHELD_NOTE.to_string());
     }
     let cap = |lines: Vec<&str>| -> String {
@@ -191,7 +200,14 @@ pub fn is_routine_text(text: &str) -> bool {
     let Some(line) = text.lines().last() else { return false };
     let Some(at) = line.rfind(ROUTINE_MARK) else { return false };
     let tail = &line[at..];
-    (tail.contains(&format!("{ON_PROJECT}progetto-")) || tail.contains(&format!("{ON_PROJECT_EN}progetto-"))) && tail.ends_with(')') && (at == 0 || line[..at].ends_with(' '))
+    let chat = split_project(tail).and_then(|(_, rest)| rest.strip_suffix(')')).is_some_and(|p| crate::developer_sessions::chat_projects::name_of(p).is_some());
+    (chat || tail.contains(&format!("{ON_PROJECT}progetto-")) || tail.contains(&format!("{ON_PROJECT_EN}progetto-"))) && tail.ends_with(')') && (at == 0 || line[..at].ends_with(' '))
+}
+
+/// A project's folder from the account folder (`<root>/<owner>`): its own `progetto-…`, or a chat
+/// project beside it (`<root>/chat/<name>`).
+fn account_folder(account: &Path, project: &str) -> Option<PathBuf> {
+    if is_chat_project(project) { Some(account.parent()?.join(project)) } else { Some(account.join(project)) }
 }
 
 fn outcome_of(result: &str) -> Outcome {
@@ -213,8 +229,22 @@ fn random_hex(bytes: usize) -> String {
     buf.iter().map(|b| format!("{b:02x}")).collect()
 }
 
+/// A project id a routine may name: an account folder's `progetto-<12 hex>`, or a project the new
+/// chat's jobs made, `chat/<name>` (`developer_sessions::chat_projects`; 0.6.0's projects, rc.9 live:
+/// Save answered «Choose an existing project» for every project the form offered).
 fn project_ok(id: &str) -> bool {
-    id.len() == 21 && id.starts_with("progetto-") && id[9..].chars().all(|c| matches!(c, '0'..='9' | 'a'..='f'))
+    (id.len() == 21 && id.starts_with("progetto-") && id[9..].chars().all(|c| matches!(c, '0'..='9' | 'a'..='f')))
+        || crate::developer_sessions::chat_projects::name_of(id).is_some()
+}
+
+fn is_chat_project(id: &str) -> bool {
+    crate::developer_sessions::chat_projects::is_chat_id(id)
+}
+
+/// A project's folder: `<root>/<owner>/<id>`, or for a chat project `<root>/chat/<name>` (the chat's
+/// projects are the local person's; callers check the owner).
+fn folder(root: &Path, owner: &str, project: &str) -> PathBuf {
+    if is_chat_project(project) { root.join(project) } else { root.join(owner).join(project) }
 }
 
 fn plain(text: &str, max: usize) -> Option<String> {
@@ -261,7 +291,7 @@ impl Runner for Gate<'_, '_> {
     fn probe(&self, routine: &Routine, command: &str) -> Result<String, String> {
         let probe = self.probe.ok_or("monitor_unavailable")?;
         let owner = self.owners.iter().find(|(id, _)| *id == routine.id).map(|(_, owner)| owner.clone()).ok_or("routine_missing")?;
-        probe(&self.root.join(owner).join(&routine.project), command)
+        probe(&folder(self.root, &owner, &routine.project), command)
     }
 }
 
@@ -298,7 +328,13 @@ type Res = Result<Value, (u16, &'static str)>;
 
 impl<Z: Zone> Service<Z> {
     pub fn new(root: PathBuf, zone: Z) -> Self {
-        Service { root, zone, desk: Mutex::new(Desk::default()) }
+        Service { root, zone, desk: Mutex::new(Desk::default()), chat_owner: None }
+    }
+
+    /// The same service, with the chat's projects reachable by `owner` (the local person's folder).
+    pub fn with_chat_owner(mut self, owner: String) -> Self {
+        self.chat_owner = Some(owner);
+        self
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, Desk> {
@@ -306,7 +342,13 @@ impl<Z: Zone> Service<Z> {
     }
 
     fn project_dir(&self, owner: &str, project: &str) -> PathBuf {
-        self.root.join(owner).join(project)
+        folder(&self.root, owner, project)
+    }
+
+    /// Whether `owner` may name `project`: an account's own folder, or a chat project for the local
+    /// person only.
+    fn reaches(&self, owner: &str, project: &str) -> bool {
+        !is_chat_project(project) || self.chat_owner.as_deref() == Some(owner)
     }
 
     /// The owner's project folders (`progetto-…`), sorted.
@@ -314,6 +356,20 @@ impl<Z: Zone> Service<Z> {
         let mut out: Vec<String> = std::fs::read_dir(self.root.join(owner))
             .map(|rd| rd.flatten().filter_map(|e| e.file_name().into_string().ok()).filter(|n| project_ok(n)).collect())
             .unwrap_or_default();
+        if self.chat_owner.as_deref() == Some(owner) {
+            let chat = self.root.join(crate::developer_sessions::chat_projects::FOLDER);
+            if let Ok(rd) = std::fs::read_dir(&chat) {
+                let mut named: Vec<String> = rd
+                    .flatten()
+                    .filter(|e| e.file_type().is_ok_and(|t| t.is_dir()))
+                    .filter_map(|e| e.file_name().into_string().ok())
+                    .map(|n| format!("{}{n}", crate::developer_sessions::chat_projects::PREFIX))
+                    .filter(|id| project_ok(id))
+                    .collect();
+                named.sort();
+                out.extend(named);
+            }
+        }
         out.sort();
         out
     }
@@ -327,6 +383,10 @@ impl<Z: Zone> Service<Z> {
                     .collect()
             })
             .unwrap_or_default();
+        // The local person's routines may all sit in the chat's projects, with no account folder.
+        if let Some(owner) = self.chat_owner.as_ref().filter(|o| !out.contains(o)) {
+            out.push(owner.clone());
+        }
         out.sort();
         out
     }
@@ -378,7 +438,7 @@ impl<Z: Zone> Service<Z> {
         let name = body["name"].as_str().and_then(|t| plain(t, 80)).ok_or((400, "invalid_routine_name"))?;
         let request = body["request"].as_str().and_then(|t| plain(t, 4000)).ok_or((400, "invalid_routine_request"))?;
         let project = body["project_id"].as_str().filter(|p| project_ok(p)).ok_or((400, "invalid_project"))?;
-        if !self.project_dir(owner, project).is_dir() {
+        if !self.reaches(owner, project) || !self.project_dir(owner, project).is_dir() {
             return Err((404, "project_missing"));
         }
         let schedule = Self::schedule_from(body)?;
@@ -523,9 +583,12 @@ impl<Z: Zone> Service<Z> {
         if let Some(flight) = desk.flight.clone() {
             let record = view.finished.iter().find(|(seq, chat, _)| *chat == flight.chat && *seq > flight.seq_floor);
             let working = view.working_chats.contains(&flight.chat);
+            let v1 = if working { None } else { view.ended.as_ref().and_then(|ended| ended(&flight.chat)) };
             let end = if let Some((_, _, result)) = record {
                 // A chat turn that expired has no answer (final26: it read «Risposto in chat»).
                 Some((outcome_of(result), (result == "timed_out").then_some("expired")))
+            } else if let Some(result) = v1 {
+                Some((outcome_of(&result), None))
             } else if now - flight.since > LONGEST {
                 Some((Outcome::Failed, Some("timeout")))
             } else if !working && flight.quiet_since.is_some_and(|q| now - q >= QUIET) {

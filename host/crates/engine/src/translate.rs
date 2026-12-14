@@ -133,6 +133,10 @@ fn sampling(out: &mut Map<String, Value>, body: &Value, defaults: &Map<String, V
     Ok(())
 }
 
+/// The reasoning an effort template with a floor (Inkling 2 Mini) gets on the router's compact call, measured
+/// live on b12977 (run13, 2026-12-09): 64 gave the route in 88-111 tokens; 0 and 1 ran to the cap, none took 772.
+pub const EFFORT_ROUTE_THINKING: u64 = 64;
+
 /// The host's compact classification call and its primer share this schema name in the slot cache.
 pub(crate) const ROUTE_SCHEMA: &str = "earendel_route";
 
@@ -196,7 +200,14 @@ fn common(out: &mut Map<String, Value>, body: &Value, defaults: &Map<String, Val
             out.insert("thinking_budget_tokens".into(), json!(tokens));
         }
         _ if applied.level == thinking::OFF => {
-            if !body["options"]["thinking_budget_tokens"].is_u64() {
+            // The router's zero (rc.13, for Gemma 4 E4B under a schema) is not Inkling's: its sampler at 0 (and 1)
+            // runs to the cap with no answer, and with no budget it reasoned 772 tokens before the JSON (run13,
+            // b12977, the router's real prompt). At 64 it gave the route in 88-111 tokens.
+            let effort_floor = matches!(control, Control::Effort { off_floor: 1.., .. });
+            let zero = body["options"]["thinking_budget_tokens"].as_u64() == Some(0);
+            if zero && effort_floor && compact_route(body) {
+                out.insert("thinking_budget_tokens".into(), json!(EFFORT_ROUTE_THINKING));
+            } else if !body["options"]["thinking_budget_tokens"].is_u64() {
                 out.remove("thinking_budget_tokens");
             }
         }

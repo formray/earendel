@@ -1,0 +1,17 @@
+{
+ "status": "delivered",
+ "open_url": "/earendel/artifacts/d7dac84f36fb8279f9b1ab5ade183532/live",
+ "live": [
+  200,
+  {
+   "url": "http://127.0.0.1:50486/f1d7e221a76f47feabe5eee85a1dbd31/index.html"
+  }
+ ],
+ "page_title_ok": true,
+ "stop": [
+  200,
+  {
+   "stopped": true
+  }
+ ]
+}

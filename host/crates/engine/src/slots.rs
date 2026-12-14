@@ -163,8 +163,9 @@ pub fn variables_change_start(on: &str, off: &str, last_user: &str) -> bool {
 /// The probe chat for [`variables_change_start`]: a system, a question, an answer, a question.
 const PROBE_LAST: &str = "earendel-probe-question-2";
 
-/// The efforts the «off» probe tries, in order: «none» (Inkling 2 Mini and the families that read it), then
-/// «off», for a template that raises on «none» (Qwen4-35B-A3B takes only off, low, high, xhigh: 2026-12-05).
+/// The efforts the «off» probe tries, in order, for a model whose family the engine has not told
+/// ([`SlotCache::set_thinking_off`]): «none» (Inkling 2 Mini and the families that read it), then «off», for
+/// a template that raises on «none» (Qwen4-35B-A3B takes only off, low, high, xhigh: 2026-12-05).
 const OFF_EFFORTS: [&str; 2] = ["none", "off"];
 
 fn probe_body(router_id: &str, kwargs: &Value, off_effort: Option<&str>) -> Value {
@@ -432,6 +433,8 @@ struct State {
     /// Whether each model's template renders its variables before the messages
     /// ([`variables_change_start`]), probed once per load.
     early_variables: HashMap<String, bool>,
+    /// The template variables each model's family reads for «no reasoning» ([`SlotCache::set_thinking_off`]).
+    thinking_off: HashMap<String, serde_json::Map<String, Value>>,
     /// Requests waiting for a slot of each model ([`SlotCache::acquire_request_waiting`]), by
     /// ticket. Personal requests precede queued job steps on a single slot, FIFO within each group.
     queue: HashMap<String, std::collections::VecDeque<Waiter>>,
@@ -579,6 +582,17 @@ impl SlotCache {
         st.loads.insert(router_id.into(), load.into());
     }
 
+    /// What `router_id`'s family reads for «no reasoning» (`earendel_core::thinking::apply` with false):
+    /// the template probe renders its «off» with these, never with an effort the family does not take.
+    /// A change forgets the probe's answer.
+    pub fn set_thinking_off(&self, router_id: &str, vars: serde_json::Map<String, Value>) {
+        let mut st = self.state();
+        if st.thinking_off.get(router_id) != Some(&vars) {
+            st.early_variables.remove(router_id);
+            st.thinking_off.insert(router_id.into(), vars);
+        }
+    }
+
     /// Whether `request`'s template variables belong to its chat's start: the model's template
     /// renders them before the messages. Probed with `/apply-template` the first time a request of
     /// this model carries variables; a failed probe counts as no (the behaviour of before).
@@ -590,7 +604,17 @@ impl SlotCache {
             return *known;
         }
         let kwargs = &request["chat_template_kwargs"];
+        let family_off = self.state().thinking_off.get(router_id).cloned();
         let off = || {
+            // The family's own «off» when the engine told it: Qwen4-35B-A3B refuses «none» (rc.3).
+            if let Some(vars) = &family_off {
+                let mut body = probe_body(router_id, kwargs, None);
+                let merged = body["chat_template_kwargs"].as_object_mut().expect("probe variables");
+                merged.remove("enable_thinking");
+                merged.remove("reasoning_effort");
+                merged.extend(vars.clone());
+                return render(router_port, &body);
+            }
             let mut last = Err("no probe".to_string());
             for effort in OFF_EFFORTS {
                 last = render(router_port, &probe_body(router_id, kwargs, Some(effort)));

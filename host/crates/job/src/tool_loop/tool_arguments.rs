@@ -1,8 +1,18 @@
 use super::*;
 
 impl Job {
+    /// A tool behind a switch (delegate, report_environment) is known only to a job that offers it.
+    pub(crate) fn offers_switched(&self, name: &str) -> bool {
+        match name {
+            "delegate" => self.a().delegate,
+            crate::env_report::NAME => self.a().env_report,
+            crate::app_use::NAME => self.a().use_app,
+            _ => true,
+        }
+    }
+
     pub fn tool_arguments(&self, name: &str, arguments: &Value) -> JR<Value> {
-        let Some((required, optional)) = dt::tool_contract(name).filter(|_| name != "delegate" || self.a().delegate) else {
+        let Some((required, optional)) = dt::tool_contract(name).filter(|_| self.offers_switched(name)) else {
             return Err(JobError::value(Reason::UnknownTool.as_str()));
         };
         let mut arguments = arguments.clone();
@@ -71,6 +81,31 @@ impl Job {
             };
             *value = Value::String(text);
         }
+        // A flag is true or false and an enum argument one of its values, in any case; anything else is
+        // refused with what is accepted, never taken as the other branch (founder review of take
+        // x050rc1: `"background":"True"` ran a server in the foreground for 10 minutes).
+        for (key, value) in arguments.as_object_mut().expect("validated tool arguments") {
+            let Some(values) = dt::argument_values(name, key) else { continue };
+            let sent = value.as_str().unwrap_or_default().to_string();
+            let (accepted, chosen) = match values {
+                dt::ArgumentValues::Flag => ("true or false".to_string(), py::flag_value(value).map(|b| b.to_string())),
+                dt::ArgumentValues::OneOf(choices) => (
+                    format!("one of {}", choices.join(", ")),
+                    choices.iter().find(|c| c.eq_ignore_ascii_case(sent.trim())).cloned(),
+                ),
+            };
+            let Some(chosen) = chosen else {
+                let accepted_list = match values {
+                    dt::ArgumentValues::Flag => json!([true, false]),
+                    dt::ArgumentValues::OneOf(choices) => json!(choices),
+                };
+                return Err(JobError::value(Reason::InvalidArgumentValue.as_str()).with("accepted", accepted_list).with(
+                    "detail",
+                    Value::String(format!("`{key}` is {accepted}; {} is not. Send the call again with one of those, or leave `{key}` out when it is optional.", serde_json::to_string(&sent).unwrap_or_default())),
+                ));
+            };
+            *value = Value::String(chosen);
+        }
         // «./src/main.py» names the same file as «src/main.py»: the leading ./ is dropped, not refused
         // as unsafe_path (audit 2026-11-29), before the repeat guard and the writer see the path.
         if matches!(name, "write_file" | "apply_edit" | "read_file" | "delete_file" | "notebook_edit") {
@@ -92,14 +127,13 @@ impl Job {
     /// (`detail`, the `unknown` and `missing` names) and the tool's arguments. The caller adds
     /// `tools`, the names it offers (the job's turn and a helper are offered different ones).
     pub fn argument_refusal(&self, name: &str, error: &JobError) -> Value {
-        let delegate = self.a().delegate;
         let mut result = Value::from_iter([("ok", json!(false)), ("reason", s(error.message()))]);
-        for key in ["detail", "unknown", "missing"] {
+        for key in ["detail", "unknown", "missing", "accepted"] {
             if let Some(value) = error.attr(key) {
                 result[key] = value.clone();
             }
         }
-        if let Some((required, optional)) = dt::tool_contract(name).filter(|_| name != "delegate" || delegate) {
+        if let Some((required, optional)) = dt::tool_contract(name).filter(|_| self.offers_switched(name)) {
             result["expected"] = json!({"required": required, "optional": optional});
         }
         result

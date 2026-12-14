@@ -595,7 +595,7 @@ pub fn main_with(args: &[String]) -> i32 {
 
 fn projects_base() -> String {
     std::env::var("EARENDEL_PROJECTS_DIR")
-        .unwrap_or_else(|_| crate::resident_model::io::home().join("Library/Application Support/Earendel/Projects").to_string_lossy().into_owned())
+        .unwrap_or_else(|_| crate::resident_model::io::support_dir().join("Projects").to_string_lossy().into_owned())
 }
 
 #[cfg(test)]

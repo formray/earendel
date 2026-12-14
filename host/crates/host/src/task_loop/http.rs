@@ -119,6 +119,20 @@ pub async fn read_body<R: AsyncRead + Unpin>(reader: &mut R, headers: &Headers, 
     Ok(web::head(&rest, length).to_vec())
 }
 
+/// Exactly `length` bytes of body (`rest` is what came with the head); fewer when the client stops.
+pub async fn read_exact_body<R: AsyncRead + Unpin>(reader: &mut R, rest: Vec<u8>, length: usize) -> Res<Vec<u8>> {
+    let mut body = rest;
+    while body.len() < length {
+        let chunk = read_some(reader, length - body.len()).await?;
+        if chunk.is_empty() {
+            break;
+        }
+        body.extend_from_slice(&chunk);
+    }
+    body.truncate(length);
+    Ok(body)
+}
+
 pub async fn read_response_body<R: AsyncRead + Unpin>(reader: &mut R, headers: &Headers, rest: Vec<u8>) -> Res<Vec<u8>> {
     if pycompat::text::lower(header(headers, "transfer-encoding")).contains("chunked") {
         return read_chunked(reader, rest).await;

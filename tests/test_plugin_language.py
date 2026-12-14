@@ -54,7 +54,7 @@ def lines():
         cb.say(cb.PROPOSED_SENTENCE), cb.say(cb.TOO_LONG), cb.say(cb.DEVELOPER_HOST_REQUIRED),
         cb.say(file_contract.SKILL_INPUT_ERROR), cb.say(file_contract.SKILL_UNAVAILABLE),
         cb.say(frontend_prototype.FRONTEND_INPUT_ERROR), cb.say(frontend_prototype.FRONTEND_UNAVAILABLE),
-        tab.say(tab.REFUSAL), tab.unverified_note(['12,5']), tab.query_line('vendite.csv', 'SELECT 1'),
+        tab.unverified_note(['12,5'], queried=False), tab.unverified_note(['12,5']), tab.query_line('vendite.csv', 'SELECT 1'),
         tab.weekday_note('scade lunedì 3 novembre 2026', None),
     ]
 
@@ -86,7 +86,7 @@ class PluginLanguage(unittest.TestCase):
             with Language(language):
                 self.assertEqual(cb.web_done_line(0), 'Ho cercato in rete.')
                 self.assertEqual(cb.say(cb.READING_LINE), cb.READING_LINE)
-                self.assertEqual(tab.say(tab.REFUSAL), tab.REFUSAL)
+                self.assertEqual(tab.say(tab.NOT_QUERIED_NOTE), tab.NOT_QUERIED_NOTE)
                 self.assertEqual(tab.query_line('t.csv', 'SELECT 1'), 'Query su t.csv: SELECT 1')
 
 

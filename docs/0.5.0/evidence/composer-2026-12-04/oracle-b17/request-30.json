@@ -1,0 +1,68 @@
+{
+ "stream": true,
+ "model": "qwen3.5:9b",
+ "messages": [
+  {
+   "role": "user",
+   "content": "What is the example domain for?"
+  }
+ ],
+ "params": {},
+ "features": {
+  "web_search": false
+ },
+ "variables": {
+  "{{USER_NAME}}": "Ada"
+ },
+ "session_id": "oracle-socket",
+ "chat_id": "local:oracle-30",
+ "id": "a30",
+ "parent_id": null,
+ "user_message": {
+  "id": "u30",
+  "role": "user",
+  "content": "What is the example domain for?",
+  "files": [
+   {
+    "type": "text",
+    "name": "https://example.com/",
+    "collection_name": null,
+    "status": "uploaded",
+    "context": "full",
+    "url": "https://example.com/",
+    "error": "",
+    "file": {
+     "data": {
+      "content": "Example DomainThis domain is for use in documentation examples without needing permission. This is not a service; avoid relying on it for testing and monitoring purposes.\n"
+     },
+     "meta": {
+      "name": "https://example.com/",
+      "source": "https://example.com/"
+     }
+    }
+   }
+  ],
+  "timestamp": null
+ },
+ "background_tasks": {},
+ "files": [
+  {
+   "type": "text",
+   "name": "https://example.com/",
+   "collection_name": null,
+   "status": "uploaded",
+   "context": "full",
+   "url": "https://example.com/",
+   "error": "",
+   "file": {
+    "data": {
+     "content": "Example DomainThis domain is for use in documentation examples without needing permission. This is not a service; avoid relying on it for testing and monitoring purposes.\n"
+    },
+    "meta": {
+     "name": "https://example.com/",
+     "source": "https://example.com/"
+    }
+   }
+  }
+ ]
+}

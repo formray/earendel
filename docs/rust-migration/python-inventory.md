@@ -32,6 +32,7 @@ person's projects.
 | portable_verification.py | b | Swift verification window, Export | ported: `earendel-host verification export --run-id ID --destination D` |
 | backup-state.py, backup-extract.py | b | `backup.sh`, `restore.sh`, `backup-common.sh` (the Docker stack's backup, run by hand; the window's backup is `earendel-setup backup`) | ported (branch `ai/python-rest`): `earendel-setup backup-state`, `backup-extract`, `check-backup`; removed from the bundle |
 | write_file_tool.py, see_image_filter.py, context_budget.py, reasoning.py, calculator.py, rea_intent.py, developer_intent.py, frontend_prototype.py, file_contract.py | c | pinned into Open WebUI as its tool and filters by the host (`pins.rs`) and by `earendel-setup pin-chat-models`; they import each other at top level | kept |
+| earendel_bridge.py | c | pinned into Open WebUI by `earendel-setup pin-chat-models` as an action on no model (`ensure_bridge`); the new chat's host calls it to run Open WebUI's own document search and built-in tools (contract 1.37.0) | kept while Open WebUI keeps those sections |
 | developer-support/leggi_dati.py | d | copied into the person's projects for Arc's programs | kept |
 
 Outside this list, the chat bundle keeps `open-webui/serve.py` and `earendel_tabular.py` in its

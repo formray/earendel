@@ -845,7 +845,8 @@ pub(crate) async fn make_brief_for_turn(model: &Value, request: &Value, runtime:
 /// What the brief is asked when its parts are not split by module.
 pub const SPLIT_BY_MODULE: &str = "Split parts by module: each part owns one module together with its own tests (a.py with tests/test_a.py). Never one part with all the code and another with all the tests; the entry point and the integration stay outside the parts. If the pieces depend on each other, return parts as an empty list. Return the whole brief again.";
 
-fn is_test_file(path: &str) -> bool {
+/// Whether a project path is a test file (`tests/…`, `test_x.py`, `x_test.go`, `x.test.js`, `x.spec.ts`).
+pub fn is_test_file(path: &str) -> bool {
     let lower = path.to_lowercase();
     let name = lower.rsplit('/').next().unwrap_or(&lower);
     lower.starts_with("tests/") || lower.starts_with("test/") || lower.contains("/tests/") || name.starts_with("test_") || name.contains("_test.") || name.contains(".test.") || name.contains(".spec.")

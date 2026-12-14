@@ -34,7 +34,11 @@ export EARENDEL_AGENT_OFF=1
 # Nor may a test run project commands in Docker because the founder turned the backend on.
 export EARENDEL_DOCKER_OFF=1
 FAILED=0
-LOG_DIR="$(mktemp -d)"
+# A template, so mktemp follows TMPDIR (BSD mktemp -d alone ignores it): a full run can go to another disk.
+# macOS's TMPDIR ends with «/»: without trimming it the test HOME is «…/T//earendel-check…/home», the shell
+# prints «…/T/earendel-check…/home», and a test comparing $HOME as text fails (rc.15 release check, 2026-12-09).
+CHECK_TMP="${TMPDIR:-/tmp}"
+LOG_DIR="$(mktemp -d "${CHECK_TMP%/}/earendel-check.XXXXXX")"
 # Tests never read the founder's learned skills (M1.24; LEARNINGS 2026-10-18: no real app state in tests).
 export EARENDEL_LEARNED_SKILLS_DIR="$LOG_DIR/learned-skills"
 # No test may touch the founder's real ~/Library/Application Support/Earendel (LEARNINGS 2026-10-27:
@@ -79,6 +83,15 @@ run python-suites tests "$PYTHON" -m unittest $MODULES
 for test in tests/test_*.cjs; do
   run "node-$(basename "$test" .cjs)" . node "$test"
 done
+# The web chat (0.5.0, chat-ui/): lint, type check and tests. Its packages come from package-lock.json,
+# installed again only when the lock is newer than the installed copy; npm's cache stays the real
+# home's (HOME is isolated above). A failed install is a failure, never a skip.
+if [ -f chat-ui/package.json ]; then
+  if [ ! -f chat-ui/node_modules/.package-lock.json ] || [ chat-ui/package-lock.json -nt chat-ui/node_modules/.package-lock.json ]; then
+    run chat-ui-install chat-ui env npm_config_cache="$REAL_HOME/.npm" npm ci --prefer-offline --no-audit --no-fund
+  fi
+  run chat-ui chat-ui env npm_config_update_notifier=false npm run check
+fi
 if command -v rustc >/dev/null 2>&1; then
   run rust-sdk "$LOG_DIR" bash -c "rustc --edition=2021 --test -o sdk-tests '$PWD/scripts/developer-support/earendel_macos.rs' && ./sdk-tests"
 fi
@@ -90,5 +103,15 @@ if [ -f host/Cargo.toml ] && ! command -v cargo >/dev/null 2>&1; then
 elif [ -f host/Cargo.toml ]; then
   # Failures of the parallel run are retried alone and named (tests/rust_port/cargo_tests.py).
   run rust-host . "$PYTHON" -B tests/rust_port/cargo_tests.py --log "$LOG_DIR/rust-workspace.log"
+fi
+# The Tauri shell's logic without Tauri (0.5.0): readiness, token, setup lines, quit sequence, against
+# a fake loopback host. Its own workspace and target (shell/), so the host's lock is never touched.
+if [ -f shell/Cargo.toml ] && command -v cargo >/dev/null 2>&1; then
+  run shell-core . cargo test --locked --manifest-path shell/Cargo.toml -p earendel-shell-core
+fi
+# The web chat's layout in WebKit and Chromium (chat-ui/dev/check-layout.sh): the window filled at 100, 110 and 125 %,
+# a menu beside its button. Needs the host (cargo) and Playwright's browsers from the real home.
+if [ -f chat-ui/dev/check-layout.sh ] && command -v cargo >/dev/null 2>&1; then
+  run chat-ui-layout . env PLAYWRIGHT_BROWSERS_PATH="${PLAYWRIGHT_BROWSERS_PATH:-$REAL_HOME/Library/Caches/ms-playwright}" bash chat-ui/dev/check-layout.sh
 fi
 exit "$FAILED"

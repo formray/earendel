@@ -32,8 +32,14 @@ rusqlite = { version = "=0.40.0", default-features = false, features = ["bundled
 earendel-web = { path = "../web" }
 # at_references: documents named with "@" in a chat are read as attachments are.
 earendel-documents = { path = "../documents" }
+# chat_v1: Earendel's own chat (storage, API, event stream), served under /earendel/chat/v1.
+earendel-chat = { path = "../chat" }
 # POST /earendel/tables: the chat's attached tables (docs/design/big-tables.md).
 earendel-tables = { path = "../tables" }
+# chat_v1::tools: the chat's own tools (search_document, query_table, write_file…).
+earendel-chat-tools = { path = "../chat_tools" }
+# chat_v1::tools: a table attached in Windows-1252 read as the Python tool read it.
+encoding_rs = "=0.8.35"
 earendel-media = { path = "../media" }
 url = "=2.5.8"
 pycompat = { path = "../pycompat" }
@@ -49,6 +55,8 @@ socket2.workspace = true
 # rustls-platform-verifier) and the PKCE challenge (sha2, the workspace pin).
 security-framework = "=3.7.0"
 sha2.workspace = true
+# open_webui_session: the chat's HS256 session (the ring rustls already uses, the setup crate's pin).
+ring = "=0.17.14"
 # connectors: a confirmation card never shows a combining mark as written.
 unicode-normalization.workspace = true
 

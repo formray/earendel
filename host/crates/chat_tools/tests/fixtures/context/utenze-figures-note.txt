@@ -1,0 +1,6 @@
+<earendel>Exact figures computed by Earendel from the attached tables. For any total, sum or count over a table use these numbers as they are: answer from them directly, without calling search_document, and do not add up rows yourself; quote each figure exactly as listed, never as more or less than it. For a total not listed here (rows over a number, before a date, with a value), call search_document once per total with the numeric column's name as text and `where` holding the conditions, and answer from its exact totals. For an average, a monthly figure or any other figure not listed here, call query_table with a SELECT over every row and answer from its result.
+Table 1 (72 rows; columns: data, voce, importo)
+- all rows: importo 6124,57 (72 rows)
+- by year of data: 2023: importo 2064,54 (24 rows); 2024: importo 1946,69 (24 rows); 2025: importo 2113,34 (24 rows)
+- by voce: acqua: importo 3032,90 (36 rows); rifiuti: importo 3091,67 (36 rows)
+- by year of data and voce: 2023 acqua: importo 973,61 (12 rows); 2023 rifiuti: importo 1090,93 (12 rows); 2024 acqua: importo 1074,66 (12 rows); 2024 rifiuti: importo 872,03 (12 rows); 2025 acqua: importo 984,63 (12 rows); 2025 rifiuti: importo 1128,71 (12 rows)</earendel>

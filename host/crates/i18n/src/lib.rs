@@ -93,6 +93,17 @@ pub fn pick(italian: &'static str, english: &'static str) -> &'static str {
     }
 }
 
+/// The name of a delivered project's archive, by Earendel's language (6a, 2026-12-04). A reader
+/// that looks for the archive among delivered files takes either name: `is_project_archive`.
+pub fn project_archive() -> &'static str {
+    pick("progetto.zip", "project.zip")
+}
+
+/// Whether `name` is a project archive's name in either language.
+pub fn is_project_archive(name: &str) -> bool {
+    name == "progetto.zip" || name == "project.zip"
+}
+
 /// The line Arc's Italian system prompt (`chat_context::ARC_SYSTEM`) gets when Earendel is in
 /// English, the same as `LANGUAGE_LINES` in scripts/context_budget.py: ARC_SYSTEM already answers
 /// in the message's language, this settles the messages that show none. "" in Italian. Written in
@@ -118,6 +129,19 @@ fn table() -> &'static HashMap<&'static str, &'static str> {
 /// The English of an Italian key, if the table has one.
 pub fn english_of(italian: &str) -> Option<&'static str> {
     table().get(italian).copied()
+}
+
+/// The Italian key of an English text of the table, if it has one.
+pub fn italian_of(english: &str) -> Option<&'static str> {
+    static REVERSE: OnceLock<HashMap<&'static str, &'static str>> = OnceLock::new();
+    REVERSE.get_or_init(|| en::EN.iter().map(|(it, en)| (*en, *it)).collect()).get(english).copied()
+}
+
+/// `text`, a whole entry of the table in either language, in the language asked; any other text as
+/// it is (a text made from a template with values is not an entry).
+pub fn said_in(text: &str, english: bool) -> String {
+    let other = if english { english_of(text) } else { italian_of(text) };
+    other.unwrap_or(text).to_string()
 }
 
 /// One text in Earendel's language: the English from the table, else the Italian as given.

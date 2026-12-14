@@ -317,7 +317,8 @@ class EndToEnd(unittest.TestCase):
         self.assertTrue(item['content'].startswith(cb.UNPREPARED_LINE + ': '), item)
         self.assertIn('fewer than two lines', item['content'])
         self.assertIn(cb.UNPREPARED_LINE, body['messages'][0]['content'])
-        self.assertEqual(self.outlet(body, 'Il totale è 1.234,56 €.'), tabular.REFUSAL)
+        self.assertEqual(self.outlet(body, 'Il totale è 1.234,56 €.'),
+                         'Il totale è 1.234,56 €.\n\n_' + tabular.unverified_note(['1.234,56'], queried=False) + '_')
         result = json.loads(asyncio.run(tool.Tools().query_table(sql='SELECT 1', __files__=body['metadata']['files'],
                                                                  __user__={'id': 'u1'}, __metadata__={'chat_id': body['chat_id']})))
         self.assertIn('Non riesco a preparare la tabella', result['error'])
@@ -331,12 +332,14 @@ class EndToEnd(unittest.TestCase):
         flagged = self.outlet(body, f'In totale {written} €, di cui 12.345,67 € oltre 90 giorni.')
         self.assertIn('12.345,67', flagged.split('\n')[-1], 'the figure no query gave is named')
         self.assertIn('Attenzione', flagged)
-        # The tool missing (no query ever answered in this chat): no figure reaches the person.
+        # The tool missing (no query ever answered in this chat): the answer stays and its figures are
+        # named as not from the table (A8, 0.6.0-rc.1: replacing it lost what a picture had given).
         body = self.filtered('fatture.xml', QUESTIONS['fatture.xml'][0])
         body['chat_id'] = 'chat-without-queries'
         tabular.table_turn('chat-without-queries', True)
-        self.assertEqual(self.outlet(body, 'Il totale è 98.765,43 €.'), tabular.REFUSAL)
-        self.assertNotIn(plain(ledger['total']), tabular.REFUSAL)
+        out = self.outlet(body, 'Il totale è 98.765,43 €.')
+        self.assertEqual(out, 'Il totale è 98.765,43 €.\n\n_' + tabular.unverified_note(['98.765,43'], queried=False) + '_')
+        self.assertNotIn(plain(ledger['total']), out)
 
 
 if __name__ == '__main__':

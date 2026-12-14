@@ -125,16 +125,24 @@ pub fn open_parts(relative: &str) -> Result<Vec<&str>, WorkspaceError> {
     Ok(pieces)
 }
 
-/// Hidden folders the tools of a project generate (a repository, a venv, caches): an open level's
+/// Hidden folders the tools of a project generate (a repository and its worktree lanes, a venv, caches): an open level's
 /// listing does not walk them, as it does not walk [`INTERNAL`].
 pub const GENERATED_HIDDEN: &[&str] = &[
-    ".git", ".hg", ".svn", ".venv", ".cache", ".next", ".nuxt", ".svelte-kit", ".turbo", ".parcel-cache",
+    ".git", ".worktrees", ".hg", ".svn", ".venv", ".cache", ".next", ".nuxt", ".svelte-kit", ".turbo", ".parcel-cache",
     ".pytest_cache", ".mypy_cache", ".ruff_cache", ".tox", ".gradle", ".idea", ".vercel", ".expo", ".yarn", ".pnpm-store",
 ];
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A main checkout's worktree lanes (`.worktrees/<slug>`, contract §4.9) are other folders with
+    /// their own jobs: never in its snapshot or its listing, as its `.git` is not.
+    #[test]
+    fn worktree_lanes_are_outside_the_main_checkouts_snapshot_and_listing() {
+        assert!(GENERATED_HIDDEN.contains(&".worktrees") && GENERATED_HIDDEN.contains(&".git"));
+        assert!(crate::files::outside_snapshot(".worktrees"));
+    }
 
     /// tests/test_developer_workspace.py::FileSafety::test_paths_secrets_and_internal_names_fail_without_touching_outside
     /// (the path half; the "outside unchanged" half is in fsops tests).

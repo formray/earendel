@@ -7,12 +7,15 @@
 //!    a model on the CPU by its own size (final27v: a growth of 0.9 GB caused earlier kept Heavy out
 //!    with 36.4 GB free; final28b: the documents model on the CPU was judged as 0 GB);
 //! 2. no model serving a running request is unloaded;
-//! 3. Light and Heavy swap roles at most once per change of memory, and Light's own calls (the
-//!    classifier) never send away the chat model the person is using;
+//! 3. Light and Heavy swap roles at most once per change of memory or of the level the person chose
+//!    (founder, 2026-12-11: Light leaves its room to the chosen level first and comes back beside it once
+//!    both fit), and Light's own calls (the classifier) never send away the chat model the person is
+//!    using;
 //! 4. every note's numbers are the decision's, and say why (needed > left, or swap growing);
 //! 5. every request is answered in the step it arrives; a resident waits at most `WAIT_MAX`, then the
 //!    note says the resident model answers until memory frees;
-//! 6. the person's explicit choice (Medium) loads whenever it fits once idle models but Light left;
+//! 6. the person's explicit choice (Medium) loads whenever it fits once idle models left, Light last
+//!    and only while swap is steady (founder, 2026-12-11; before, Light never left for it);
 //! 7. a request for Heavy never waits when, with the memory outside the engine unchanged for
 //!    `ROOM_WINDOW`, Heavy fits once the idle models leave: the engine's own unloads count at once;
 //!    while swap grows, by the strict figure;
@@ -135,6 +138,8 @@ struct Sim {
     last_used: HashMap<String, u64>,
     /// When the memory outside the engine last changed (invariant 7).
     mem_since: u64,
+    /// The chat level the person last chose (invariant 3 counts swaps per choice).
+    chosen: Option<Role>,
 }
 
 fn model(id: &str, role: Role, resident: bool, projector: bool) -> Model {
@@ -157,7 +162,6 @@ impl Sim {
                 model("light", Role::Light, true, true),
                 model("heavy", Role::Heavy, true, false),
                 model("medium", Role::Medium, false, false),
-                model("vision", Role::Vision, false, true),
                 model("embedding", Role::Embedding, false, false),
             ],
             policy: Policy::new(Duration::from_secs(300)),
@@ -171,6 +175,7 @@ impl Sim {
             yielded: false,
             last_used: HashMap::new(),
             mem_since: 0,
+            chosen: None,
         }
     }
 
@@ -308,9 +313,9 @@ impl Sim {
     fn request(&mut self, asked: Role, explicit: bool, preload: bool, hold_for: u64) -> Option<String> {
         let id = self.role_id(asked);
         let v = self.view();
-        // Invariant 6's oracle: Medium fits once idle models but Light leave.
+        // Invariant 6's oracle: Medium fits once idle models leave, Light among them (swap is steady here).
         let medium_fits = (asked == Role::Medium && explicit && v.reading.swap_growth_gb.is_none()).then(|| {
-            let idle: f64 = v.models.iter().filter(|m| m.loaded && !m.busy && m.role != Role::Light).map(|m| m.gb).sum();
+            let idle: f64 = v.models.iter().filter(|m| m.loaded && !m.busy).map(|m| m.gb).sum();
             let room = v.reading.strict_gb.unwrap().max(v.reading.macos_gb.unwrap());
             let need = memory_gb(Role::Medium, 1);
             need + LOAD_HEADROOM_GB <= room + idle && self.loaded_gb() - idle + need <= self.budget
@@ -448,10 +453,12 @@ impl Sim {
                     }
                 }
                 Ev::Chat(role) => {
+                    self.chose(role);
                     self.request(Role::Light, false, false, 0);
                     self.request(role, role == Role::Medium, false, 0);
                 }
                 Ev::Preload(role) => {
+                    self.chose(role);
                     self.request(role, true, true, 0);
                 }
                 Ev::Job(mins) => {
@@ -472,11 +479,11 @@ impl Sim {
                     assert!(by.is_some(), "[{}] a job got no model", self.name);
                     for i in 0..mins {
                         self.advance();
-                        // Chats during the job: the classifier, Medium chosen, an image.
+                        // Chats during the job: the classifier, Medium chosen, an image (read by the chat model itself).
                         self.request(Role::Light, false, false, 0);
                         match i % 3 {
                             0 => self.request(Role::Medium, true, false, 0),
-                            1 => self.request(Role::Vision, false, false, 0),
+                            1 => self.request(Role::Light, false, false, 0),
                             _ => self.request(Role::Heavy, false, false, 0),
                         };
                     }
@@ -506,7 +513,8 @@ impl Sim {
                     self.mem_since = self.t;
                 }
                 Ev::Image => {
-                    self.request(Role::Vision, false, false, 0);
+                    // Since 2026-12-11 the chat model reads the picture with its own projector: no other model loads.
+                    self.request(Role::Light, false, false, 0);
                 }
                 Ev::Cloud => {
                     let before: Vec<bool> = self.models.iter().map(|m| m.loaded).collect();
@@ -528,6 +536,15 @@ impl Sim {
                 }
             }
             self.advance();
+        }
+    }
+
+    /// The person picks a level in the chat or in Settings: a change of choice, like one of memory, may
+    /// move Light once more (invariant 3). The chats inside a job are not counted as a choice.
+    fn chose(&mut self, role: Role) {
+        if role != Role::Light && self.chosen != Some(role) {
+            self.chosen = Some(role);
+            self.swaps = 0;
         }
     }
 
@@ -568,7 +585,10 @@ fn the_founders_apps_keep_light_and_heavy_on_macos_s_figure() {
 fn tight_apps_keep_heavy_and_light_yields_once() {
     let s = scenario("apps tight", APPS_TIGHT, (18.0, 19.5), &[Wait(30)]);
     assert!(s.loaded(Role::Heavy), "Heavy first");
-    assert!(!s.loaded(Role::Light), "Light does not fit beside Heavy");
+    // Light and a two-slot Heavy do not fit together. Since 2026-12-11 Light comes back beside the
+    // person's Medium, and Heavy returns after it at the one slot that fits beside Light, by macOS's figure.
+    let heavy_gb = s.models.iter().find(|m| m.id == "heavy").unwrap().gb;
+    assert!(!s.loaded(Role::Light) || heavy_gb < memory_gb(Role::Heavy, 2) - 1e-6, "Light beside a two-slot Heavy ({heavy_gb:.1} GB)");
 }
 
 #[test]
@@ -677,4 +697,51 @@ fn swap_grown_earlier_does_not_hold_a_job_and_heavy_takes_one_slot() {
     s.run(&[SwapGrows(0.9), Job(4)]);
     s.run(&[SwapGrows(0.0), Wait(3), Job(2)]);
     s.run(&day());
+}
+
+/// rc.4 (2026-12-06): while a level waits with nothing loaded, room counts once a few readings held it
+/// ([`earendel_engine::policy::WAITING_WINDOW`]); a reading free for a moment still does not, and the
+/// whole window still decides any other load.
+#[test]
+fn a_waiting_level_counts_room_once_a_few_readings_held_it() {
+    let base = Instant::now();
+    let at = |s: u64| base + Duration::from_secs(s);
+    let read = |gb: f64| Reading { strict_gb: Some(gb), macos_gb: Some(gb), swap_growth_gb: None };
+    let mut settle = Settle::new(ROOM_WINDOW, ENGINE_SETTLE);
+    let waiting = earendel_engine::policy::WAITING_WINDOW;
+    // The engine holds nothing and the Mac is short for two minutes.
+    for s in (0..=120).step_by(5) {
+        settle.reading_within(at(s), read(7.6), 0.0, waiting);
+    }
+    // Memory frees: the first readings after it still see the short ones within the wait.
+    assert_eq!(settle.reading_within(at(125), read(52.0), 0.0, waiting).strict_gb, Some(7.6));
+    let mut s = 125;
+    while at(s).duration_since(at(120)) <= waiting {
+        s += 5;
+        settle.reading_within(at(s), read(52.0), 0.0, waiting);
+    }
+    assert_eq!(settle.reading_within(at(s + 5), read(52.0), 0.0, waiting).strict_gb, Some(52.0), "{} s after it freed", s + 5 - 120);
+    // The whole window still sees the short readings.
+    assert_eq!(settle.reading(at(s + 10), read(52.0), 0.0).strict_gb, Some(7.6));
+    // Free for one reading, short again: the wait does not count it.
+    let mut blip = Settle::new(ROOM_WINDOW, ENGINE_SETTLE);
+    for s in (0..=60).step_by(5) {
+        blip.reading_within(at(s), read(7.6), 0.0, waiting);
+    }
+    blip.reading_within(at(65), read(52.0), 0.0, waiting);
+    assert_eq!(blip.reading_within(at(70), read(7.6), 0.0, waiting).strict_gb, Some(7.6));
+}
+
+/// Invariant 3 still catches a flap: Light sent away for Heavy and back twice with nothing changed.
+#[test]
+#[should_panic(expected = "invariant 3")]
+fn invariant_three_catches_light_and_heavy_swapping_twice_under_the_same_memory_and_choice() {
+    let mut s = Sim::new("flap", IDLE, (1.0, 2.0));
+    s.run(&[Start, Wait(1)]);
+    for _ in 0..2 {
+        s.make_room("heavy", &["light".to_string()]);
+        s.yielded = true;
+        s.load("light", memory_gb(Role::Light, 1));
+        s.yielded = false;
+    }
 }

@@ -407,7 +407,7 @@ class Client:
 
 
 def project_sources(downloads, root):
-    for archive in (p for p in downloads if p.name in {"progetto.zip", "sorgenti-incompleti.zip"}):
+    for archive in (p for p in downloads if p.name in {"progetto.zip", "project.zip", "sorgenti-incompleti.zip"}):
         with zipfile.ZipFile(archive) as bundle:
             for info in bundle.infolist():
                 target = root / relative(info.filename.rstrip("/"))

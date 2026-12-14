@@ -1,0 +1,18 @@
+== protocol
+1.21.4
+== POST /earendel/projects/review/restore, no job of the new chat
+{"reason": "invalid_project", "detail": "Not done. Choose a valid local project and try again."} 400
+== POST /earendel/projects/review/redo, no job of the new chat
+{"reason": "invalid_project", "detail": "Not done. Choose a valid local project and try again."} 400
+== POST /earendel/projects/recipe/edit, no job
+{"reason": "invalid_project", "detail": "Not done. Choose a valid local project and try again."} 400
+== a job of the new chat is running: job-live|running
+== POST /earendel/projects/review/restore
+{"reason": "project_busy", "detail": "Not done. Choose a valid local project and try again."} 409
+== POST /earendel/projects/review/redo
+{"reason": "project_busy", "detail": "Not done. Choose a valid local project and try again."} 409
+== POST /earendel/projects/recipe/edit
+{"reason": "project_busy", "detail": "Not done. Choose a valid local project and try again."} 409
+== the job delivered: job-live|delivered
+{"reason": "invalid_project", "detail": "Not done. Choose a valid local project and try again."} 400
+stopped

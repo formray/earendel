@@ -26,6 +26,8 @@ struct Upstream {
     stays_dead: bool,
     /// `/models/load` and `/models/unload` calls, in order.
     calls: Vec<String>,
+    /// Unloaded and not loaded since: listed `unloaded`, as llama-server's router lists a model whose server exited.
+    unloaded: bool,
 }
 
 type Shared = Arc<Mutex<Upstream>>;
@@ -78,13 +80,15 @@ fn serve(mut stream: TcpStream, log: &Shared) {
         if path.starts_with("/models/load") && !l.stays_dead {
             l.dead = false;
         }
+        l.unloaded = path.starts_with("/models/unload");
         drop(l);
         let b = json!({"success": true}).to_string();
         let _ = write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{b}", b.len());
         return;
     }
     if path.starts_with("/models") {
-        let b = json!({"data": [{"id": "qwen3.6-35b-coding", "status": {"value": "loaded"}}]}).to_string();
+        let status = if log.lock().unwrap().unloaded { "unloaded" } else { "loaded" };
+        let b = json!({"data": [{"id": "qwen3.6-35b-coding", "status": {"value": status}}]}).to_string();
         let _ = write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{b}", b.len());
         return;
     }

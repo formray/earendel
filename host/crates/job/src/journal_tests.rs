@@ -1056,6 +1056,67 @@ fn a_picture_a_command_wrote_counts_at_finish_in_the_real_workspace() {
     assert_eq!(refused.expect("nothing made")["reason"], json!("media_file_required"));
 }
 
+/// The chat's workspace lists a job's commands from its journal, by the chat key its `job_start`
+/// names, and reads a command's saved output without following a link.
+#[test]
+fn a_chats_commands_and_their_output_come_from_its_journals() {
+    let tmp = Temp::new("chat-commands");
+    let root = &tmp.0;
+    let key = "earendel-chat:c1:m1:j1";
+    let empty = journal::Manifest::new();
+    assert!(journal::chat_commands(root, key).unwrap().is_empty(), "no journal folder yet");
+
+    let other = Journal::start(root, "20261204T100000000Z-aaaa", json!({"chat_id": "earendel-chat:c1:m0:j0"}), &empty).unwrap();
+    let call = other.intent(1, "run_shell", &json!({"command": "echo other"}));
+    other.command(json!({"line": "echo other"}).as_object().unwrap().clone(), "", &json!({"exit_code": 0, "ok": true, "stdout": "other\n"}), "2026-12-04T10:00:00.000Z");
+    other.result(&call, &json!({"ok": true}), None, None);
+
+    let mine = Journal::start(root, "20261204T100001000Z-bbbb", json!({"chat_id": key}), &empty).unwrap();
+    let test = mine.intent(1, "run_shell", &json!({"command": "npm test"}));
+    mine.command(json!({"line": "npm test"}).as_object().unwrap().clone(), "web", &json!({"exit_code": 1, "ok": false, "stdout": "1 failed\n", "stderr": "boom\n"}), "2026-12-04T10:00:01.250Z");
+    mine.result(&test, &json!({"ok": false}), None, None);
+    let check = mine.intent(2, "run_check", &json!({"profile": "python_test", "path": "tests"}));
+    mine.command(json!({"profile": "python_test", "path": "tests"}).as_object().unwrap().clone(), "", &json!({"exit_code": 0, "ok": true, "timed_out": true}), "2026-12-04T10:00:02.000Z");
+    mine.result(&check, &json!({"ok": true}), None, None);
+    mine.intent(3, "run_command", &json!({"command": ["python3", "main.py"]}));
+
+    let commands = journal::chat_commands(root, key).unwrap();
+    let shown: Vec<(&str, Option<i64>, bool, Option<u64>)> = commands.iter().map(|c| (c.line.as_str(), c.exit_code, c.running, c.stream)).collect();
+    assert_eq!(shown, [("npm test", Some(1), false, Some(1)), ("", Some(0), false, Some(2)), ("python3 main.py", None, true, None)]);
+    let first = &commands[0];
+    assert_eq!((first.job_id.as_str(), first.call_id.as_str(), first.cwd.as_deref()), ("20261204T100001000Z-bbbb", "1.1", Some("web")));
+    assert_eq!(first.started_ms, journal::parse_timestamp("2026-12-04T10:00:01.250Z"));
+    assert_eq!(first.started_ms, Some(1_796_378_401_250));
+    assert!(first.ended_ms.is_some(), "the journal records when it ended");
+    assert_eq!((commands[1].profile.as_deref(), commands[1].path.as_deref(), commands[1].timed_out), (Some("python_test"), Some("tests"), true));
+
+    let output = journal::command_output(root, "20261204T100001000Z-bbbb", 1).unwrap();
+    assert_eq!(String::from_utf8(output).unwrap(), "$ npm test\n1 failed\n[stderr]\nboom\n[exit 1]\n");
+    assert_eq!(journal::command_output(root, "20261204T100001000Z-bbbb", 9).unwrap_err().kind(), std::io::ErrorKind::NotFound);
+    assert!(journal::command_output(root, "../etc", 1).is_err());
+    // A saved output swapped for a link is not followed.
+    let log = root.join(journal::DIR).join("20261204T100001000Z-bbbb/streams/2.log");
+    std::fs::remove_file(&log).unwrap();
+    std::fs::write(root.join("secret.txt"), "secret\n").unwrap();
+    std::os::unix::fs::symlink(root.join("secret.txt"), &log).unwrap();
+    assert!(journal::command_output(root, "20261204T100001000Z-bbbb", 2).is_err());
+
+    // Once the job ended, a command left without a result is no longer running.
+    mine.end("cancelled", &Value::Null, None);
+    let commands = journal::chat_commands(root, key).unwrap();
+    assert_eq!(commands.len(), 2);
+}
+
+#[test]
+fn journal_times_read_back_to_the_millisecond() {
+    for ms in [0u128, 1_796_378_401_250, 951_782_400_000, 4_102_444_799_999] {
+        let text = journal::timestamp(ms);
+        assert_eq!(journal::parse_timestamp(&text), Some(ms as i64), "{text}");
+    }
+    assert_eq!(journal::parse_timestamp("2026-12-04 10:00:00.000Z"), None);
+    assert_eq!(journal::parse_timestamp("2026-13-04T10:00:00.000Z"), None);
+}
+
 /// 2026-12-03 (0.5.0 measurement): bench jobs ran without a journal, so their tool calls, file writes
 /// and model turns could not be timed and a declared archive was not exported as in the app. The
 /// runner now opens one as the app does, named as the bench's.

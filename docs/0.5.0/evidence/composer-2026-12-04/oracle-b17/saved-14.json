@@ -1,0 +1,250 @@
+{
+ "chat_id": "bd2f7144-18ab-425a-bbff-02dff40ffde1",
+ "question": {
+  "id": "u-a",
+  "role": "user",
+  "content": "What does the file say about BETA?",
+  "files": [
+   {
+    "type": "file",
+    "file": {
+     "id": "bb6978f3-b4f9-4e34-9832-053f0be5d969",
+     "user_id": "1068e27b-d03e-4659-ba66-0e56878be9c4",
+     "hash": "025ddf19d0e67ae45c5eb6b32a2208a93a7b5a6f9f69b3bf71ad4e3647756e0b",
+     "filename": "codes.txt",
+     "path": "/private/tmp/claude-501/s/344057003687/scratchpad/e2e/oracle/open-webui/uploads/bb6978f3-b4f9-4e34-9832-053f0be5d969_codes.txt",
+     "data": {
+      "status": "completed",
+      "content": "ALFA-1 is the code of the first warehouse, in Turin. It opens at seven in the morning and closes at six in the evening. The forklifts there are electric and are charged overnight; the team of twelve people handles incoming pallets from the northern suppliers and checks every delivery against its paper slip before it is shelved. Questions about stock in Turin go to the shift lead.\n\nBETA-2 is the code of the second warehouse, in Bologna. It works in two shifts and ships most of the orders for the south. Its loading bay has four doors; door three is reserved for refrigerated trucks, which must be unloaded within twenty minutes. The Bologna team keeps a daily log of temperatures and returns, and sends it to head office every Friday afternoon.\n\nGAMMA-3 is the code of the third site, a small depot in Bari used only in summer. It has no forklifts, so heavy items are never routed there. It stores seasonal goods, mostly garden furniture and fans, and closes at the end of September. Its keys are kept by the Bologna team, which sends one person down to open it each June and to close it again in autumn.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                            \n",
+      "error": null
+     },
+     "meta": {
+      "name": "codes.txt",
+      "content_type": "text/plain",
+      "size": 2001,
+      "file_hash": "025ddf19d0e67ae45c5eb6b32a2208a93a7b5a6f9f69b3bf71ad4e3647756e0b",
+      "data": {},
+      "collection_name": "file-bb6978f3-b4f9-4e34-9832-053f0be5d969"
+     },
+     "created_at": 1796409746,
+     "updated_at": 1796409746
+    },
+    "id": "bb6978f3-b4f9-4e34-9832-053f0be5d969",
+    "url": "bb6978f3-b4f9-4e34-9832-053f0be5d969",
+    "name": "codes.txt",
+    "collection_name": "file-bb6978f3-b4f9-4e34-9832-053f0be5d969",
+    "status": "uploaded",
+    "size": 2001,
+    "error": "",
+    "itemId": "item-1"
+   }
+  ],
+  "parentId": null,
+  "childrenIds": [
+   "a-a"
+  ],
+  "timestamp": 1796412301,
+  "models": [
+   "qwen3.5:9b"
+  ]
+ },
+ "answer": {
+  "id": "a-a",
+  "parentId": "u-a",
+  "childrenIds": [],
+  "role": "assistant",
+  "content": "Ok.",
+  "model": "qwen3.5:9b",
+  "modelName": "qwen3.5:9b",
+  "modelIdx": 0,
+  "timestamp": 1796412301,
+  "done": true,
+  "statusHistory": [
+   {
+    "action": "sources_retrieved",
+    "count": 1,
+    "done": true
+   }
+  ],
+  "sources": [
+   {
+    "source": {
+     "type": "file",
+     "file": {
+      "id": "bb6978f3-b4f9-4e34-9832-053f0be5d969",
+      "user_id": "1068e27b-d03e-4659-ba66-0e56878be9c4",
+      "hash": "025ddf19d0e67ae45c5eb6b32a2208a93a7b5a6f9f69b3bf71ad4e3647756e0b",
+      "filename": "codes.txt",
+      "path": "/private/tmp/claude-501/s/344057003687/scratchpad/e2e/oracle/open-webui/uploads/bb6978f3-b4f9-4e34-9832-053f0be5d969_codes.txt",
+      "data": {
+       "status": "completed",
+       "content": "ALFA-1 is the code of the first warehouse, in Turin. It opens at seven in the morning and closes at six in the evening. The forklifts there are electric and are charged overnight; the team of twelve people handles incoming pallets from the northern suppliers and checks every delivery against its paper slip before it is shelved. Questions about stock in Turin go to the shift lead.\n\nBETA-2 is the code of the second warehouse, in Bologna. It works in two shifts and ships most of the orders for the south. Its loading bay has four doors; door three is reserved for refrigerated trucks, which must be unloaded within twenty minutes. The Bologna team keeps a daily log of temperatures and returns, and sends it to head office every Friday afternoon.\n\nGAMMA-3 is the code of the third site, a small depot in Bari used only in summer. It has no forklifts, so heavy items are never routed there. It stores seasonal goods, mostly garden furniture and fans, and closes at the end of September. Its keys are kept by the Bologna team, which sends one person down to open it each June and to close it again in autumn.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                            \n",
+       "error": null
+      },
+      "meta": {
+       "name": "codes.txt",
+       "content_type": "text/plain",
+       "size": 2001,
+       "file_hash": "025ddf19d0e67ae45c5eb6b32a2208a93a7b5a6f9f69b3bf71ad4e3647756e0b",
+       "data": {},
+       "collection_name": "file-bb6978f3-b4f9-4e34-9832-053f0be5d969"
+      },
+      "created_at": 1796409746,
+      "updated_at": 1796409746
+     },
+     "id": "bb6978f3-b4f9-4e34-9832-053f0be5d969",
+     "url": "bb6978f3-b4f9-4e34-9832-053f0be5d969",
+     "name": "codes.txt",
+     "collection_name": "file-bb6978f3-b4f9-4e34-9832-053f0be5d969",
+     "status": "uploaded",
+     "size": 2001,
+     "error": "",
+     "itemId": "item-1",
+     "context": "full"
+    },
+    "document": [
+     "ALFA-1 is the code of the first warehouse, in Turin. It opens at seven in the morning and closes at six in the evening. The forklifts there are electric and are charged overnight; the team of twelve people handles incoming pallets from the northern suppliers and checks every delivery against its paper slip before it is shelved. Questions about stock in Turin go to the shift lead.\n\nBETA-2 is the code of the second warehouse, in Bologna. It works in two shifts and ships most of the orders for the south. Its loading bay has four doors; door three is reserved for refrigerated trucks, which must be unloaded within twenty minutes. The Bologna team keeps a daily log of temperatures and returns, and sends it to head office every Friday afternoon.\n\nGAMMA-3 is the code of the third site, a small depot in Bari used only in summer. It has no forklifts, so heavy items are never routed there. It stores seasonal goods, mostly garden furniture and fans, and closes at the end of September. Its keys are kept by the Bologna team, which sends one person down to open it each June and to close it again in autumn.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                            \n"
+    ],
+    "metadata": [
+     {
+      "file_id": "bb6978f3-b4f9-4e34-9832-053f0be5d969",
+      "name": "codes.txt"
+     }
+    ]
+   }
+  ],
+  "output": [
+   {
+    "type": "message",
+    "id": "msg_a0e51416a73b46e48ff79f9f",
+    "status": "completed",
+    "role": "assistant",
+    "content": [
+     {
+      "type": "output_text",
+      "text": "Ok."
+     }
+    ]
+   }
+  ],
+  "usage": {
+   "input_tokens": 10,
+   "output_tokens": 2,
+   "total_tokens": 12,
+   "prompt_tokens": 10,
+   "completion_tokens": 2,
+   "response_token/s": "N/A",
+   "prompt_token/s": "N/A",
+   "total_duration": 0,
+   "load_duration": 0,
+   "prompt_eval_count": 10,
+   "prompt_eval_duration": 0,
+   "eval_count": 2,
+   "eval_duration": 0,
+   "approximate_total": "0h0m0s",
+   "completion_tokens_details": {
+    "reasoning_tokens": 0,
+    "accepted_prediction_tokens": 0,
+    "rejected_prediction_tokens": 0
+   }
+  }
+ },
+ "chat_message": [
+  {
+   "id": "bd2f7144-18ab-425a-bbff-02dff40ffde1-u-a",
+   "role": "user",
+   "content": "\"What does the file say about BETA?\"",
+   "files": [
+    {
+     "type": "file",
+     "file": {
+      "id": "bb6978f3-b4f9-4e34-9832-053f0be5d969",
+      "user_id": "1068e27b-d03e-4659-ba66-0e56878be9c4",
+      "hash": "025ddf19d0e67ae45c5eb6b32a2208a93a7b5a6f9f69b3bf71ad4e3647756e0b",
+      "filename": "codes.txt",
+      "path": "/private/tmp/claude-501/s/344057003687/scratchpad/e2e/oracle/open-webui/uploads/bb6978f3-b4f9-4e34-9832-053f0be5d969_codes.txt",
+      "data": {
+       "status": "completed",
+       "content": "ALFA-1 is the code of the first warehouse, in Turin. It opens at seven in the morning and closes at six in the evening. The forklifts there are electric and are charged overnight; the team of twelve people handles incoming pallets from the northern suppliers and checks every delivery against its paper slip before it is shelved. Questions about stock in Turin go to the shift lead.\n\nBETA-2 is the code of the second warehouse, in Bologna. It works in two shifts and ships most of the orders for the south. Its loading bay has four doors; door three is reserved for refrigerated trucks, which must be unloaded within twenty minutes. The Bologna team keeps a daily log of temperatures and returns, and sends it to head office every Friday afternoon.\n\nGAMMA-3 is the code of the third site, a small depot in Bari used only in summer. It has no forklifts, so heavy items are never routed there. It stores seasonal goods, mostly garden furniture and fans, and closes at the end of September. Its keys are kept by the Bologna team, which sends one person down to open it each June and to close it again in autumn.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                            \n",
+       "error": null
+      },
+      "meta": {
+       "name": "codes.txt",
+       "content_type": "text/plain",
+       "size": 2001,
+       "file_hash": "025ddf19d0e67ae45c5eb6b32a2208a93a7b5a6f9f69b3bf71ad4e3647756e0b",
+       "data": {},
+       "collection_name": "file-bb6978f3-b4f9-4e34-9832-053f0be5d969"
+      },
+      "created_at": 1796409746,
+      "updated_at": 1796409746
+     },
+     "id": "bb6978f3-b4f9-4e34-9832-053f0be5d969",
+     "url": "bb6978f3-b4f9-4e34-9832-053f0be5d969",
+     "name": "codes.txt",
+     "collection_name": "file-bb6978f3-b4f9-4e34-9832-053f0be5d969",
+     "status": "uploaded",
+     "size": 2001,
+     "error": "",
+     "itemId": "item-1"
+    }
+   ],
+   "sources": null,
+   "done": 1
+  },
+  {
+   "id": "bd2f7144-18ab-425a-bbff-02dff40ffde1-a-a",
+   "role": "assistant",
+   "content": "\"Ok.\"",
+   "files": null,
+   "sources": [
+    {
+     "source": {
+      "type": "file",
+      "file": {
+       "id": "bb6978f3-b4f9-4e34-9832-053f0be5d969",
+       "user_id": "1068e27b-d03e-4659-ba66-0e56878be9c4",
+       "hash": "025ddf19d0e67ae45c5eb6b32a2208a93a7b5a6f9f69b3bf71ad4e3647756e0b",
+       "filename": "codes.txt",
+       "path": "/private/tmp/claude-501/s/344057003687/scratchpad/e2e/oracle/open-webui/uploads/bb6978f3-b4f9-4e34-9832-053f0be5d969_codes.txt",
+       "data": {
+        "status": "completed",
+        "content": "ALFA-1 is the code of the first warehouse, in Turin. It opens at seven in the morning and closes at six in the evening. The forklifts there are electric and are charged overnight; the team of twelve people handles incoming pallets from the northern suppliers and checks every delivery against its paper slip before it is shelved. Questions about stock in Turin go to the shift lead.\n\nBETA-2 is the code of the second warehouse, in Bologna. It works in two shifts and ships most of the orders for the south. Its loading bay has four doors; door three is reserved for refrigerated trucks, which must be unloaded within twenty minutes. The Bologna team keeps a daily log of temperatures and returns, and sends it to head office every Friday afternoon.\n\nGAMMA-3 is the code of the third site, a small depot in Bari used only in summer. It has no forklifts, so heavy items are never routed there. It stores seasonal goods, mostly garden furniture and fans, and closes at the end of September. Its keys are kept by the Bologna team, which sends one person down to open it each June and to close it again in autumn.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                            \n",
+        "error": null
+       },
+       "meta": {
+        "name": "codes.txt",
+        "content_type": "text/plain",
+        "size": 2001,
+        "file_hash": "025ddf19d0e67ae45c5eb6b32a2208a93a7b5a6f9f69b3bf71ad4e3647756e0b",
+        "data": {},
+        "collection_name": "file-bb6978f3-b4f9-4e34-9832-053f0be5d969"
+       },
+       "created_at": 1796409746,
+       "updated_at": 1796409746
+      },
+      "id": "bb6978f3-b4f9-4e34-9832-053f0be5d969",
+      "url": "bb6978f3-b4f9-4e34-9832-053f0be5d969",
+      "name": "codes.txt",
+      "collection_name": "file-bb6978f3-b4f9-4e34-9832-053f0be5d969",
+      "status": "uploaded",
+      "size": 2001,
+      "error": "",
+      "itemId": "item-1",
+      "context": "full"
+     },
+     "document": [
+      "ALFA-1 is the code of the first warehouse, in Turin. It opens at seven in the morning and closes at six in the evening. The forklifts there are electric and are charged overnight; the team of twelve people handles incoming pallets from the northern suppliers and checks every delivery against its paper slip before it is shelved. Questions about stock in Turin go to the shift lead.\n\nBETA-2 is the code of the second warehouse, in Bologna. It works in two shifts and ships most of the orders for the south. Its loading bay has four doors; door three is reserved for refrigerated trucks, which must be unloaded within twenty minutes. The Bologna team keeps a daily log of temperatures and returns, and sends it to head office every Friday afternoon.\n\nGAMMA-3 is the code of the third site, a small depot in Bari used only in summer. It has no forklifts, so heavy items are never routed there. It stores seasonal goods, mostly garden furniture and fans, and closes at the end of September. Its keys are kept by the Bologna team, which sends one person down to open it each June and to close it again in autumn.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                            \n"
+     ],
+     "metadata": [
+      {
+       "file_id": "bb6978f3-b4f9-4e34-9832-053f0be5d969",
+       "name": "codes.txt"
+      }
+     ]
+    }
+   ],
+   "done": 1
+  }
+ ]
+}

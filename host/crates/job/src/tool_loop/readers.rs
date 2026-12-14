@@ -20,8 +20,8 @@ fn attachment_bytes(data: Value) -> Vec<u8> {
 }
 
 impl Job {
-    /// `view_image`: an image under build/ through the checker's vision path (the host's vision
-    /// model, qwen3-vl). A vision failure is a result the model reads, never the job's error.
+    /// `view_image`: an image under build/, read by the job's own model with its projector (or, for a job on a
+    /// cloud model, the local model the host chose). A failed look is a result the model reads, never the job's error.
     pub(super) async fn view_image(&self, h: &Host<'_>, path: &str, question: &str) -> JR<Value> {
         let lower = path.to_lowercase();
         if !crate::developer_checker::IMAGE_SUFFIXES.iter().any(|x| lower.ends_with(x)) {
@@ -46,15 +46,21 @@ impl Job {
         let prompt = dt::VIEW_IMAGE_PROMPT.replace("{question}", text::head(asked, 500));
         // The exact text, by macOS Vision's OCR (docs/design/file-readers.md): a vision model's copy
         // of a figure or a code can be off by a character.
+        // It runs beside the model's look, not before it: Vision's first call compiles its model (live rc.20,
+        // 2026-12-11: 45 of a view_image's 49.5 s went to the OCR before the model was asked).
         let bytes = image.clone();
-        let ocr = tokio::task::spawn_blocking(move || earendel_media::ocr_image_bytes(&bytes)).await.ok().and_then(Result::ok).filter(|t| !t.trim().is_empty());
+        let ocr_task = tokio::task::spawn_blocking(move || earendel_media::ocr_image_bytes(&bytes));
+        let model = self.a().vision_model.unwrap_or_else(|| self.with_state(|st| py::str_of(&st.model)));
+        let num_ctx = self.with_state(|st| st.tl.cfg.num_ctx_for(&model));
+        let seen = crate::developer_checker::Vision::see(&CheckerVision { h, model, num_ctx }, prompt, image).await;
+        let ocr = ocr_task.await.ok().and_then(Result::ok).filter(|t| !t.trim().is_empty());
         let with_ocr = |mut out: Value| {
             if let Some(text) = &ocr {
                 out["text"] = s(text::head(text, 6_000));
             }
             out
         };
-        match crate::developer_checker::Vision::see(&CheckerVision { h }, prompt, image).await {
+        match seen {
             Ok(seen) => Ok(with_ocr(Value::from_iter([("ok", json!(true)), ("path", s(path)), ("saw", get(&seen, "saw").clone()), ("matches", get(&seen, "matches").clone())]))),
             Err(error) if error.is_exception() && !h.cancel.is_set() => {
                 self.tl(|t| t.vision_down = true);
@@ -79,8 +85,11 @@ impl Job {
             Some(doc) => doc,
             None => {
                 let name = path.rsplit('/').next().unwrap_or(path).to_string();
+                // A video's keyframes are read by the model view_image asks (the job's own, 2026-12-11).
+                let a = self.a();
+                let seer = a.vision.then(|| a.vision_model.clone().unwrap_or_else(|| self.with_state(|st| py::str_of(&st.model))));
                 let read = tokio::task::spawn_blocking(move || {
-                    let engine = earendel_media::Engine::default();
+                    let engine = earendel_media::Engine { model: seer, ..earendel_media::Engine::default() };
                     let sight = (kind == earendel_media::Kind::Video).then_some(&engine as &dyn earendel_media::Sight);
                     let progress = |step: earendel_media::Step| eprintln!("[earendel-job] media {name}: {step:?}");
                     earendel_media::read_cached(&file, kind, &engine, sight, &progress).map(|r| r.text(&name))

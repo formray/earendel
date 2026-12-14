@@ -573,7 +573,7 @@ impl<'a> Subagent<'a> {
             Err(error) => return Err(error),
         };
         // A background command belongs to Arc's own turns: a helper's would outlive its report.
-        if name == "run_command" && py::str_or_empty(get(&arguments, "background")) == "true" {
+        if name == "run_command" && py::flag(get(&arguments, "background")) {
             return Ok(Reason::BackgroundNotForSubagent.without_detail());
         }
         if let Some(part) = &self.part {

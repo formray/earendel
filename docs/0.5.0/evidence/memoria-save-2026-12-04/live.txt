@@ -1,0 +1,17 @@
+== protocol 1.30.0
+== «Salva in memoria che uso Zed (memo-7001)»
+answer: complete; chat tools=['start_project', 'write_file', 'ask_person', 'ricorda'] system_marks=['memo-7001'] proposal_note=False
+   Memoria page: {'confirmed': ['uso Zed (memo-7001)'], 'proposed': []}
+== «Ricorda che preferisco il tè (memo-7002)»
+answer: complete; chat tools=['start_project', 'write_file', 'ask_person', 'ricorda'] system_marks=['memo-7001', 'memo-7002'] proposal_note=True
+   Memoria page: {'confirmed': ['uso Zed (memo-7001)'], 'proposed': ['preferisco il tè (memo-7002)']}
+   card after the turn: ('pending', 'preferisco il tè (memo-7002)')
+== allow with «Preferisco il tè verde (memo-7002)»: answered
+   Memoria page: {'confirmed': ['uso Zed (memo-7001)', 'Preferisco il tè verde (memo-7002)'], 'proposed': []}
+== a new chat: «Ricorda che odio le riunioni (memo-7003)», then deny
+answer: complete; chat tools=['start_project', 'write_file', 'ask_person', 'ricorda'] system_marks=['memo-7001', 'memo-7002', 'memo-7003'] proposal_note=True
+   deny: answered; Memoria page: {'confirmed': ['uso Zed (memo-7001)', 'Preferisco il tè verde (memo-7002)'], 'proposed': []}
+== a chat with Memoria off: «Salva in memoria che uso Emacs (memo-7005)»
+answer: complete; chat tools=['start_project', 'write_file', 'ask_person'] system_marks=[] proposal_note=False
+   Memoria page: {'confirmed': ['uso Zed (memo-7001)', 'Preferisco il tè verde (memo-7002)'], 'proposed': []}
+stopped

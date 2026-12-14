@@ -1,0 +1,196 @@
+{
+ "chat_id": "e78a9f9f-686f-4354-b4bd-e4f458099479",
+ "question": {
+  "id": "u-g",
+  "role": "user",
+  "content": "What does the file say about BETA?",
+  "files": [
+   {
+    "type": "file",
+    "file": {
+     "id": "1fbdb310-c10b-4208-885f-5d128b466e0c",
+     "user_id": "1068e27b-d03e-4659-ba66-0e56878be9c4",
+     "hash": "d32677b3595ff363664a940df0d59b57cba1b666e2118d38fdf44c6da09bb290",
+     "filename": "small.csv",
+     "path": "/private/tmp/claude-501/s/344057003687/scratchpad/e2e/oracle/open-webui/uploads/1fbdb310-c10b-4208-885f-5d128b466e0c_small.csv",
+     "data": {
+      "status": "completed",
+      "content": "[A table; below, its first 3 rows as written. Earendel answers totals, counts and filters over all its rows with query_table.]\nwarehouse,city,doors,shifts\nALFA-1,Turin,2,1\nBETA-2,Bologna,4,2\nGAMMA-3,Bari,1,1",
+      "error": null
+     },
+     "meta": {
+      "name": "small.csv",
+      "content_type": "application/octet-stream",
+      "size": 81,
+      "file_hash": "cc60ff6ad3a590dedefde898d115b33e40eec3c9c7463b3430c5dd11e832fa1a",
+      "data": {},
+      "collection_name": "file-1fbdb310-c10b-4208-885f-5d128b466e0c"
+     },
+     "created_at": 1796412357,
+     "updated_at": 1796412357
+    },
+    "id": "1fbdb310-c10b-4208-885f-5d128b466e0c",
+    "url": "1fbdb310-c10b-4208-885f-5d128b466e0c",
+    "name": "small.csv",
+    "collection_name": "file-1fbdb310-c10b-4208-885f-5d128b466e0c",
+    "status": "uploaded",
+    "size": 81,
+    "error": "",
+    "itemId": "item-1"
+   }
+  ],
+  "parentId": null,
+  "childrenIds": [
+   "a-g"
+  ],
+  "timestamp": 1796412369,
+  "models": [
+   "qwen3.5:9b"
+  ]
+ },
+ "answer": {
+  "id": "a-g",
+  "parentId": "u-g",
+  "childrenIds": [],
+  "role": "assistant",
+  "content": "Ok.",
+  "model": "qwen3.5:9b",
+  "modelName": "qwen3.5:9b",
+  "modelIdx": 0,
+  "timestamp": 1796412369,
+  "done": true,
+  "statusHistory": [
+   {
+    "action": "sources_retrieved",
+    "count": 1,
+    "done": true
+   }
+  ],
+  "sources": [
+   {
+    "source": {
+     "type": "text",
+     "name": "small.csv",
+     "content": "warehouse,city,doors,shifts\nALFA-1,Turin,2,1\nBETA-2,Bologna,4,2\nGAMMA-3,Bari,1,1\n",
+     "context": "full",
+     "earendel_file_id": "1fbdb310-c10b-4208-885f-5d128b466e0c"
+    },
+    "document": [
+     "warehouse,city,doors,shifts\nALFA-1,Turin,2,1\nBETA-2,Bologna,4,2\nGAMMA-3,Bari,1,1\n"
+    ],
+    "metadata": [
+     {
+      "file_id": null,
+      "name": "small.csv"
+     }
+    ]
+   }
+  ],
+  "output": [
+   {
+    "type": "message",
+    "id": "msg_57621712913b48a9883777f9",
+    "status": "completed",
+    "role": "assistant",
+    "content": [
+     {
+      "type": "output_text",
+      "text": "Ok."
+     }
+    ]
+   }
+  ],
+  "usage": {
+   "input_tokens": 10,
+   "output_tokens": 2,
+   "total_tokens": 12,
+   "prompt_tokens": 10,
+   "completion_tokens": 2,
+   "response_token/s": "N/A",
+   "prompt_token/s": "N/A",
+   "total_duration": 0,
+   "load_duration": 0,
+   "prompt_eval_count": 10,
+   "prompt_eval_duration": 0,
+   "eval_count": 2,
+   "eval_duration": 0,
+   "approximate_total": "0h0m0s",
+   "completion_tokens_details": {
+    "reasoning_tokens": 0,
+    "accepted_prediction_tokens": 0,
+    "rejected_prediction_tokens": 0
+   }
+  }
+ },
+ "chat_message": [
+  {
+   "id": "e78a9f9f-686f-4354-b4bd-e4f458099479-u-g",
+   "role": "user",
+   "content": "\"What does the file say about BETA?\"",
+   "files": [
+    {
+     "type": "file",
+     "file": {
+      "id": "1fbdb310-c10b-4208-885f-5d128b466e0c",
+      "user_id": "1068e27b-d03e-4659-ba66-0e56878be9c4",
+      "hash": "d32677b3595ff363664a940df0d59b57cba1b666e2118d38fdf44c6da09bb290",
+      "filename": "small.csv",
+      "path": "/private/tmp/claude-501/s/344057003687/scratchpad/e2e/oracle/open-webui/uploads/1fbdb310-c10b-4208-885f-5d128b466e0c_small.csv",
+      "data": {
+       "status": "completed",
+       "content": "[A table; below, its first 3 rows as written. Earendel answers totals, counts and filters over all its rows with query_table.]\nwarehouse,city,doors,shifts\nALFA-1,Turin,2,1\nBETA-2,Bologna,4,2\nGAMMA-3,Bari,1,1",
+       "error": null
+      },
+      "meta": {
+       "name": "small.csv",
+       "content_type": "application/octet-stream",
+       "size": 81,
+       "file_hash": "cc60ff6ad3a590dedefde898d115b33e40eec3c9c7463b3430c5dd11e832fa1a",
+       "data": {},
+       "collection_name": "file-1fbdb310-c10b-4208-885f-5d128b466e0c"
+      },
+      "created_at": 1796412357,
+      "updated_at": 1796412357
+     },
+     "id": "1fbdb310-c10b-4208-885f-5d128b466e0c",
+     "url": "1fbdb310-c10b-4208-885f-5d128b466e0c",
+     "name": "small.csv",
+     "collection_name": "file-1fbdb310-c10b-4208-885f-5d128b466e0c",
+     "status": "uploaded",
+     "size": 81,
+     "error": "",
+     "itemId": "item-1"
+    }
+   ],
+   "sources": null,
+   "done": 1
+  },
+  {
+   "id": "e78a9f9f-686f-4354-b4bd-e4f458099479-a-g",
+   "role": "assistant",
+   "content": "\"Ok.\"",
+   "files": null,
+   "sources": [
+    {
+     "source": {
+      "type": "text",
+      "name": "small.csv",
+      "content": "warehouse,city,doors,shifts\nALFA-1,Turin,2,1\nBETA-2,Bologna,4,2\nGAMMA-3,Bari,1,1\n",
+      "context": "full",
+      "earendel_file_id": "1fbdb310-c10b-4208-885f-5d128b466e0c"
+     },
+     "document": [
+      "warehouse,city,doors,shifts\nALFA-1,Turin,2,1\nBETA-2,Bologna,4,2\nGAMMA-3,Bari,1,1\n"
+     ],
+     "metadata": [
+      {
+       "file_id": null,
+       "name": "small.csv"
+      }
+     ]
+    }
+   ],
+   "done": 1
+  }
+ ]
+}

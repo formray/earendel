@@ -1,0 +1,227 @@
+[
+[
+0.0,
+"conv",
+"event: hello"
+],
+[
+0.0,
+"conv",
+"data: {\"conversation_id\":\"d1c47c85459922be58403e379bbcd455\",\"at\":1796383015425,\"type\":\"hel"
+],
+[
+0.001,
+"app",
+"event: hello"
+],
+[
+0.001,
+"app",
+"data: {\"at\":1796383015425,\"type\":\"hello\",\"data\":{\"protocol\":\"1.15.2\",\"seq\":1}}"
+],
+[
+0.253,
+"app",
+": keep-alive"
+],
+[
+0.252,
+"conv",
+": keep-alive"
+],
+[
+2.256,
+"app",
+": keep-alive"
+],
+[
+2.255,
+"conv",
+": keep-alive"
+],
+[
+4.257,
+"app",
+": keep-alive"
+],
+[
+4.257,
+"conv",
+": keep-alive"
+],
+[
+5.008,
+"conv",
+"id: 1"
+],
+[
+5.008,
+"conv",
+"event: message.created"
+],
+[
+5.008,
+"conv",
+"data: {\"seq\":1,\"conversation_id\":\"d1c47c85459922be58403e379bbcd455\",\"at\":1796383020432,\"ty"
+],
+[
+5.008,
+"conv",
+"id: 2"
+],
+[
+5.008,
+"conv",
+"event: message.created"
+],
+[
+5.008,
+"conv",
+"data: {\"seq\":2,\"conversation_id\":\"d1c47c85459922be58403e379bbcd455\",\"at\":1796383020432,\"ty"
+],
+[
+5.008,
+"conv",
+"id: 3"
+],
+[
+5.008,
+"conv",
+"event: conversation.updated"
+],
+[
+5.008,
+"conv",
+"data: {\"seq\":3,\"conversation_id\":\"d1c47c85459922be58403e379bbcd455\",\"at\":1796383020432,\"ty"
+],
+[
+5.008,
+"conv",
+"id: 4"
+],
+[
+5.008,
+"conv",
+"event: turn.started"
+],
+[
+5.008,
+"conv",
+"data: {\"seq\":4,\"conversation_id\":\"d1c47c85459922be58403e379bbcd455\",\"at\":1796383020432,\"ty"
+],
+[
+5.008,
+"app",
+"id: 2"
+],
+[
+5.008,
+"app",
+"event: conversation.updated"
+],
+[
+5.008,
+"app",
+"data: {\"seq\":2,\"conversation_id\":\"d1c47c85459922be58403e379bbcd455\",\"at\":1796383020432,\"ty"
+],
+[
+5.008,
+"app",
+"id: 3"
+],
+[
+5.008,
+"app",
+"event: turn.started"
+],
+[
+5.008,
+"app",
+"data: {\"seq\":3,\"conversation_id\":\"d1c47c85459922be58403e379bbcd455\",\"at\":1796383020432,\"ty"
+],
+[
+5.171,
+"conv",
+"id: 5"
+],
+[
+5.171,
+"conv",
+"event: job.started"
+],
+[
+5.171,
+"conv",
+"data: {\"seq\":5,\"conversation_id\":\"d1c47c85459922be58403e379bbcd455\",\"at\":1796383020596,\"ty"
+],
+[
+5.172,
+"app",
+"id: 4"
+],
+[
+5.172,
+"app",
+"event: job.started"
+],
+[
+5.172,
+"app",
+"data: {\"seq\":4,\"conversation_id\":\"d1c47c85459922be58403e379bbcd455\",\"at\":1796383020596,\"ty"
+],
+[
+5.171,
+"conv",
+"id: 6"
+],
+[
+5.171,
+"conv",
+"event: part.added"
+],
+[
+5.171,
+"conv",
+"data: {\"seq\":6,\"conversation_id\":\"d1c47c85459922be58403e379bbcd455\",\"at\":1796383020597,\"ty"
+],
+[
+5.425,
+"app",
+": keep-alive"
+],
+[
+5.425,
+"conv",
+": keep-alive"
+],
+[
+7.426,
+"app",
+": keep-alive"
+],
+[
+7.425,
+"conv",
+": keep-alive"
+],
+[
+9.429,
+"app",
+": keep-alive"
+],
+[
+9.429,
+"conv",
+": keep-alive"
+],
+[
+11.431,
+"app",
+": keep-alive"
+],
+[
+11.43,
+"conv",
+": keep-alive"
+]
+]

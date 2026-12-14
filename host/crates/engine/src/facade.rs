@@ -9,7 +9,7 @@
 //! resident model never makes room for another, a model outside the set loads only when it fits
 //! beside them or by an explicit preload; `--models-memory-margin` on the router is a last guard.
 
-use earendel_i18n::{tr, trf};
+use earendel_i18n::{pick, tr, trf};
 use crate::catalog::{Catalog, Entry, Role};
 use crate::downloads::{Downloads, State};
 use crate::http::{self, Request, Response};
@@ -141,7 +141,8 @@ pub struct FacadeConfig {
     /// for this long (`POST /earendel/jobs/declare`, sent every minute): it crashed and nothing
     /// restarted it. However long a job runs, a host alive keeps its hold.
     pub job_declare_max: Duration,
-    /// Pressure in this long after a model's load is the load's own and does not count.
+    /// Pressure in this long after a model's load is the load's own and does not count; so is swap growth after the
+    /// engine's own load or unload ([`crate::policy::swap_growth`], coordinator's decision 2026-12-11).
     pub pressure_settle: Duration,
     /// Pressure below "warn" this long lifts the one-slot cap held pressure set: Heavy may load with
     /// its slots again.
@@ -164,12 +165,18 @@ pub struct FacadeConfig {
     /// Room outside the engine must have held this long before a load counts on it
     /// ([`crate::policy::Settle`]).
     pub room_window: Duration,
+    /// The same while the person's level waits for memory with no chat level loaded
+    /// ([`crate::policy::WAITING_WINDOW`]).
+    pub waiting_window: Duration,
     /// Readings wait this long after the engine's own memory changed ([`crate::policy::ENGINE_SETTLE`]).
     pub engine_settle: Duration,
+    /// After a load sent models away, how long [`window_after_unload`] reads macOS again until the planned
+    /// window fits (macOS shows the freed memory a moment after the process exits).
+    pub fresh_reading_wait: Duration,
 }
 
 /// Swap growth within [`FacadeConfig::swap_window`] that means the Mac is short of memory now.
-pub const SWAP_GROWTH_GB: f64 = 0.5;
+pub use crate::policy::SWAP_GROWTH_GB;
 
 impl FacadeConfig {
     pub fn new(catalog: Catalog, store: Store, router_port: u16) -> FacadeConfig {
@@ -229,7 +236,9 @@ impl FacadeConfig {
             swap_window: Duration::from_secs(60),
             light_return_after: Duration::from_secs(300),
             room_window: crate::policy::ROOM_WINDOW,
+            waiting_window: crate::policy::WAITING_WINDOW,
             engine_settle: crate::policy::ENGINE_SETTLE,
+            fresh_reading_wait: Duration::from_secs(3),
         }
     }
 }
@@ -267,6 +276,8 @@ struct Inner {
     /// request last gave up waiting for swap to settle.
     embedding: Mutex<Option<Instant>>,
     keep: Mutex<HashMap<String, Keep>>,
+    /// The chat level the person chose last ([`choose`]): kept loaded until they choose another.
+    chosen_level: Mutex<Option<String>>,
     /// A kept model whose reload failed is not tried again before this.
     rewarm_after: Mutex<HashMap<String, Instant>>,
     /// Slots each model (router id) has now: the catalog's, or fewer chosen at its last load.
@@ -283,6 +294,9 @@ struct Inner {
     room: Mutex<()>,
     /// Models this engine unloaded in the last seconds, which the router may still list as loaded.
     unloaded_at: Mutex<HashMap<String, Instant>>,
+    /// Whether each model with a picture projector was loaded with it: one loaded while its projector was not on
+    /// disk yet (an install from before 2026-12-11) is loaded again before a picture reaches it.
+    loaded_with_projector: Mutex<HashMap<String, bool>>,
     /// Since when macOS's memory pressure has been at "warn" or worse.
     pressure_since: Mutex<Option<Instant>>,
     /// Held pressure brought Heavy down to one slot, until the pressure has been normal for
@@ -298,6 +312,12 @@ struct Inner {
     calm_since: Mutex<Option<Instant>>,
     /// When a model last started or finished loading.
     last_load: Mutex<Option<Instant>>,
+    /// When the engine's own memory last changed: a model load started or ended, or a model unloaded. The swap
+    /// guard's window starts there ([`crate::policy::swap_growth`]).
+    own_change: Mutex<Option<Instant>>,
+    /// When [`widen_when_steady`] last unloaded each model to load it again at a larger window: once per steady
+    /// swap window.
+    widened_at: Mutex<HashMap<String, Instant>>,
     /// The router ids [`load_once`] is waiting for now, with how many waits each: what
     /// `GET /earendel/slots` names as `loading`, from memory (never a look at the router).
     loads_now: Mutex<HashMap<String, usize>>,
@@ -334,6 +354,13 @@ struct Inner {
     reading: crate::prewarm::Reading,
     /// The chat answers in progress, by message id (`/earendel/reading`'s `working`).
     working: crate::prewarm::Working,
+    /// What [`watch_external`] last saw of the external models folder: `None` before its first look,
+    /// then whether a folder is set and, if so, whether it is there.
+    external_seen: Mutex<Option<Option<bool>>>,
+    /// The external folder's files are being checked on their own thread.
+    external_checking: Arc<AtomicBool>,
+    /// Whether the chosen models folder (`models_dir`) was unplugged at the reaper's last look.
+    own_seen: Mutex<Option<bool>>,
 }
 
 pub struct Facade {
@@ -374,6 +401,7 @@ impl Facade {
             revived: Mutex::new(HashMap::new()),
             embedding: Mutex::new(None),
             keep: Mutex::new(HashMap::new()),
+            chosen_level: Mutex::new(None),
             rewarm_after: Mutex::new(HashMap::new()),
             slots_now: Mutex::new(HashMap::new()),
             window_now: Mutex::new(HashMap::new()),
@@ -381,12 +409,15 @@ impl Facade {
             on_cpu_now: Mutex::new(HashMap::new()),
             room: Mutex::new(()),
             unloaded_at: Mutex::new(HashMap::new()),
+            loaded_with_projector: Mutex::new(HashMap::new()),
             pressure_since: Mutex::new(None),
             pressure_capped: AtomicBool::new(false),
             step_down: Mutex::new(None),
             stand_in: Mutex::new(None),
             calm_since: Mutex::new(None),
             last_load: Mutex::new(None),
+            own_change: Mutex::new(None),
+            widened_at: Mutex::new(HashMap::new()),
             loads_now: Mutex::new(HashMap::new()),
             router_loading: Mutex::new(None),
             local_job_calls: Default::default(),
@@ -404,6 +435,9 @@ impl Facade {
             repairs: Default::default(),
             reading: Default::default(),
             working: Default::default(),
+            external_seen: Mutex::new(None),
+            own_seen: Mutex::new(None),
+            external_checking: Default::default(),
         });
         let stop = Arc::new(AtomicBool::new(false));
         let handler_inner = inner.clone();
@@ -424,6 +458,8 @@ impl Facade {
                 stand_in_leaves(&reaper_inner);
                 held_light_leaves(&reaper_inner);
                 apply_pending(&reaper_inner);
+                watch_external(&reaper_inner);
+                widen_when_steady(&reaper_inner);
                 rewarm(&reaper_inner);
                 if let Some(v) = &reaper_inner.cfg.voice {
                     v.reap();
@@ -672,14 +708,33 @@ fn router_unload(inner: &Inner, id: &str) -> Result<(), String> {
         Ok((status, body)) => Some(format!("llama-server answered HTTP {status}: {}", String::from_utf8_lossy(&body).chars().take(200).collect::<String>().trim())),
         Err(e) => Some(e),
     };
-    let gone = why.is_none() || router_models(inner).is_ok_and(|m| !m.iter().any(|(m, s)| m == id && in_memory(s)));
+    let gone = if why.is_none() { exited(inner, id); true } else { router_models(inner).is_ok_and(|m| !m.iter().any(|(m, s)| m == id && in_memory(s))) };
     if gone {
         inner.unloaded_at.lock().unwrap_or_else(|e| e.into_inner()).insert(id.to_string(), Instant::now());
+        own_change(inner);
         return Ok(());
     }
     let why = why.unwrap_or_default();
     eprintln!("[earendel-engine] {id} not unloaded: {why}; it still counts as loaded");
     Err(why)
+}
+
+/// After an unload the router accepted: waits until its server has exited, so a load sent next is not refused
+/// (bug060 A3). llama-server answers the unload at once and keeps listing the model `loaded` until its child
+/// exits (server-models.cpp `unload`), and an explicit load meanwhile fails with «model limit reached, try
+/// again later» (a Qwen4 → Inkling switch, 2026-12-09). The router kills a server that has not exited after the
+/// preset's `stop-timeout`; the wait ends at twice that, then goes on as before and says so.
+fn exited(inner: &Inner, id: &str) {
+    let running = |s: &str| s == "loaded" || s == "loading" || s == "sleeping";
+    let started = Instant::now();
+    let limit = Duration::from_secs(crate::preset::STOP_TIMEOUT_S * 2);
+    while started.elapsed() < limit {
+        match router_models(inner) {
+            Ok(models) if !models.iter().any(|(m, s)| m == id && running(s)) => return,
+            _ => std::thread::sleep(Duration::from_millis(100)),
+        }
+    }
+    eprintln!("[earendel-engine] {id}: the router still lists it {:.0} s after its unload", started.elapsed().as_secs_f64());
 }
 
 /// A refused unload of a model whose keep had ended ([`reap`], [`leave`]) is tried again this long
@@ -760,6 +815,44 @@ fn ctx_served(inner: &Inner, e: &Entry) -> u32 {
     }
 }
 
+/// Settings › Models, «adesso» (founder, 2026-12-11: the system tells the person the most it can work at on
+/// this Mac, and now): the window catalog model `e` would work at if the person chose it now, at most
+/// `max_ctx` (its row's «massimo su questo Mac»), by the policy's own decision tried on a copy (the level's
+/// model in the view replaced by `e`); nothing loads or changes. `None` when it would not load now at any
+/// measured window, or when the memory cannot be read.
+fn window_if_chosen(inner: &Inner, v: &crate::policy::View, e: &Entry, max_ctx: u32, max_gb: f64) -> Option<u32> {
+    let id = e.router_id();
+    let level = catalog_now(inner).entries.iter().find(|l| l.role == e.role).cloned();
+    let same = level.as_ref().is_some_and(|l| l.title() == e.title() && l.file.is_none());
+    if same && v.model(&id).is_some_and(|m| m.loaded) {
+        return Some(level.as_ref().map_or(max_ctx, |l| ctx_now(inner, l)));
+    }
+    let mut v = v.clone();
+    let windows: Vec<(u32, f64)> = e.costs.iter().filter(|(ctx, _, _)| *ctx < max_ctx && *ctx >= crate::catalog::JOB_MIN_CTX).map(|(ctx, gb, _)| (*ctx, *gb)).collect();
+    // Another model of the same level is loaded under the same router id (Qwen4 35B-A3B and Qwen3.6 35B-A3B MTP are
+    // both `qwen3.6:35b-coding`): choosing this one sends it away, so the trial keeps it, under an id of its own, as a
+    // loaded model that may leave (rc.20 gate: «adesso non entra» of a smaller Heavy choice beside a loaded Qwen4).
+    if let Some(now) = v.models.iter().find(|m| m.id == id && m.loaded).cloned() {
+        v.models.push(crate::policy::Model { id: format!("{id}#loaded-now"), ..now });
+    }
+    match v.models.iter_mut().find(|m| m.id == id) {
+        Some(m) => {
+            m.name = e.title();
+            m.ctx = max_ctx;
+            m.gb = max_gb;
+            m.windows = windows;
+            m.loaded = false;
+            m.busy = false;
+        }
+        None => return None,
+    }
+    let mut trial = inner.policy.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    match trial.admit_level(&v, &id, true, true, false, Instant::now()) {
+        crate::policy::Decision::Use { id: by, .. } if by == id => Some(trial.window(&id).map_or(max_ctx, |w| w.ctx)),
+        _ => None,
+    }
+}
+
 /// The smaller measured windows `e` may load at (policy `Model::windows`): its catalog costs below its
 /// planned window, never for a person's own file («Usa per»), whose costs are not the catalog's.
 fn windows_of(e: &Entry) -> Vec<(u32, f64)> {
@@ -784,7 +877,19 @@ fn apply_window(inner: &Inner, id: &str) {
             inner.window_untold.lock().unwrap_or_else(|e| e.into_inner()).insert(id.to_string(), w.note());
         }
         None => {
-            inner.window_untold.lock().unwrap_or_else(|e| e.into_inner()).remove(id);
+            let mut untold = inner.window_untold.lock().unwrap_or_else(|e| e.into_inner());
+            match before {
+                // Back at its planned window after a smaller one: the next answer says so.
+                Some((ctx, _)) if ctx < e.ctx => {
+                    let gb = crate::catalog::entry_memory_gb(e, slots_of(inner, e));
+                    let back = crate::policy::Window { role: e.role, name: e.title(), ctx: e.ctx, gb, planned_ctx: e.ctx, planned_need_gb: 0.0, free_gb: 0.0, guard: false };
+                    eprintln!("[earendel-engine] {id}: loads at its planned window of {} again (was {ctx})", e.ctx);
+                    untold.insert(id.to_string(), back.note());
+                }
+                _ => {
+                    untold.remove(id);
+                }
+            }
         }
     }
     if before.map(|w| w.0) == after.map(|w| w.0) {
@@ -928,17 +1033,31 @@ fn loaded_weights_gb(inner: &Inner) -> f64 {
 }
 
 /// Reads swap now and returns how much it grew within [`FacadeConfig::swap_window`] when that is more
-/// than [`SWAP_GROWTH_GB`]: the Mac is paging out now, whatever the reading says.
+/// than [`SWAP_GROWTH_GB`]: the Mac is paging out now, whatever the reading says. The window starts when
+/// the engine's own memory last changed, and a load running now counts nothing ([`crate::policy::swap_growth`]:
+/// rc.20 gate, Qwen4 loaded again with its projector at 64K on the swap its own first load pushed out).
 fn swap_growth(inner: &Inner) -> Option<f64> {
     let used = inner.cfg.swap.as_ref().and_then(|read| read())?.0;
+    let own = *inner.own_change.lock().unwrap_or_else(|e| e.into_inner());
+    let loading_now = inner.loads_now.lock().unwrap_or_else(|e| e.into_inner()).values().any(|n| *n > 0);
     let mut seen = inner.swap_seen.lock().unwrap_or_else(|e| e.into_inner());
     let now = Instant::now();
     seen.push_back((now, used));
     while seen.front().is_some_and(|(t, _)| now.duration_since(*t) > inner.cfg.swap_window) {
         seen.pop_front();
     }
-    let low = seen.iter().map(|(_, u)| *u).fold(f64::INFINITY, f64::min);
-    Some(used - low).filter(|g| *g > SWAP_GROWTH_GB)
+    crate::policy::swap_growth(seen.make_contiguous(), own, inner.cfg.pressure_settle, loading_now)
+}
+
+/// The engine's own memory changes now (a load starts or ends, a model unloads): the swap guard's window
+/// starts again.
+fn own_change(inner: &Inner) {
+    let now = Instant::now();
+    *inner.own_change.lock().unwrap_or_else(|e| e.into_inner()) = Some(now);
+    // Swap as it is at the change is where the new window starts: growth after it is measured from here.
+    if let Some((used, _)) = inner.cfg.swap.as_ref().and_then(|read| read()) {
+        inner.swap_seen.lock().unwrap_or_else(|e| e.into_inner()).push_back((now, used));
+    }
 }
 
 /// Whether `e` runs on the CPU now: a CPU model unless [`place_documents_model`] put it on the GPU.
@@ -961,7 +1080,13 @@ fn place_documents_model(inner: &Inner, e: &Entry) {
     }
     let used: f64 = models.iter().filter(|(m, s)| *m != id && in_memory(s)).filter_map(|(m, _)| memory_of(inner, m)).sum();
     let need = crate::catalog::entry_memory_gb(e, 1);
-    let gpu = fits(inner, available_now(inner), need, used, 0.0) == Some(true);
+    // The rule its load is judged by ([`crate::policy::fit`]), on the same view, with nothing leaving:
+    // macOS's own figure counts while swap is steady, the strict one while it grows, the budget is the
+    // ceiling. 0.5.0 beside Qwen4: judged by the strict figure alone («0.0 GB read, 58.4 by macOS») it
+    // went on the CPU and a 199 KB document took about 7 minutes to index.
+    let v = view(inner, &models);
+    let ruled = v.budget_gb.is_some() || v.reading.room().is_some();
+    let gpu = ruled && crate::policy::fit(&v, &id, need, false, |_: &crate::policy::Model| false).ok;
     if runs_on_cpu(inner, e) == !gpu {
         return;
     }
@@ -977,6 +1102,7 @@ fn place_documents_model(inner: &Inner, e: &Entry) {
 /// A model starts or finishes loading now (see [`FacadeConfig::pressure_settle`]).
 fn loading(inner: &Inner) {
     *inner.last_load.lock().unwrap_or_else(|e| e.into_inner()) = Some(Instant::now());
+    own_change(inner);
 }
 
 /// The memory plan for the catalog as it is now; `None` without a fixed budget.
@@ -1070,7 +1196,20 @@ fn settled_reading(inner: &Inner, models: &[(String, String)]) -> crate::policy:
     }
     let engine_gb: f64 = catalog_now(inner).entries.iter().map(|e| e.router_id()).filter(|id| loaded_now(inner, models, id)).filter_map(|id| memory_of(inner, &id)).sum();
     let now = crate::policy::Reading { strict_gb: available_now(inner), macos_gb: inner.cfg.macos_available.as_ref().and_then(|read| read()), swap_growth_gb: swap_growth(inner) };
-    inner.settle.lock().unwrap_or_else(|e| e.into_inner()).reading(Instant::now(), now, engine_gb)
+    let within = if level_waits(inner, models) { inner.cfg.waiting_window } else { inner.cfg.room_window };
+    inner.settle.lock().unwrap_or_else(|e| e.into_inner()).reading_within(Instant::now(), now, engine_gb, within)
+}
+
+/// No chat level is loaded and one kept to stay resident is not ([`keep_forever`]: a preload deferred
+/// for memory): nothing answers the person until it loads ([`crate::policy::WAITING_WINDOW`]).
+fn level_waits(inner: &Inner, models: &[(String, String)]) -> bool {
+    let cat = catalog_now(inner);
+    let chat: Vec<String> = cat.entries.iter().filter(|e| e.role.chat()).map(|e| e.router_id()).collect();
+    if chat.iter().any(|id| loaded_now(inner, models, id)) {
+        return false;
+    }
+    let keep = inner.keep.lock().unwrap_or_else(|e| e.into_inner());
+    chat.iter().any(|id| keep.get(id).is_some_and(|k| k.forever))
 }
 
 /// A call of the host's own (`options.earendel_internal`: the classifier, a warm-up), not the
@@ -1096,6 +1235,7 @@ fn level_switch(inner: &Inner, v: &crate::policy::View, by: &str, leave: &[Strin
     }
     let started = Instant::now();
     send_away(inner, v, by, leave)?;
+    window_after_unload(inner, by, leave);
     let unloaded = started.elapsed().as_secs_f64();
     choose_slots(inner, by);
     let loading_from = Instant::now();
@@ -1140,6 +1280,38 @@ fn send_away(inner: &Inner, v: &crate::policy::View, id: &str, unload_ids: &[Str
         }
     }
     Ok(())
+}
+
+/// Option A (Giuseppe, 2026-12-09, bug 060): once the models `left` left for `id`, the window is chosen
+/// again from a fresh reading of macOS ([`crate::policy::Policy::rewindow`]), so a level loads at its planned
+/// window whenever that fits then. Not the settled reading: it keeps the lowest of the last two minutes, taken
+/// while they still held their memory (rc.18 gate: Inkling at 128K from «0.0 GB read» with Qwen4 still loaded).
+/// macOS is read again for [`FacadeConfig::fresh_reading_wait`] while the planned window does not fit: memory
+/// a model left shows in macOS's reading only some time after the router says it is unloaded (rc.18 gate 2:
+/// «24.1 by macOS» 0.3 s after Qwen4's 41.4 GB left, and Inkling then ran at 256K).
+fn window_after_unload(inner: &Inner, id: &str, left: &[String]) {
+    if left.is_empty() || (inner.cfg.memory_budget_gb.is_none() && inner.cfg.available_memory.is_none()) {
+        return;
+    }
+    let start = Instant::now();
+    let deadline = start + inner.cfg.fresh_reading_wait;
+    let v = loop {
+        let Ok(models) = router_models(inner) else { return };
+        if loaded_now(inner, &models, id) {
+            return;
+        }
+        let mut v = view(inner, &models);
+        v.reading = crate::policy::Reading { strict_gb: available_now(inner), macos_gb: inner.cfg.macos_available.as_ref().and_then(|read| read()), swap_growth_gb: swap_growth(inner) };
+        let mut trial = inner.policy.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        // Only the planned window ends the wait: a smaller one, or none, may be the reading not caught up yet.
+        if trial.rewindow(&v, id, left, start.elapsed().as_secs_f64()) == crate::policy::Rewindow::Planned || Instant::now() >= deadline {
+            break v;
+        }
+        std::thread::sleep(Duration::from_millis(250));
+    };
+    inner.policy.lock().unwrap_or_else(|e| e.into_inner()).rewindow(&v, id, left, start.elapsed().as_secs_f64());
+    policy_log(inner);
+    apply_window(inner, id);
 }
 
 /// What the person calls the catalog model with router id `id` (its level), else the id.
@@ -1606,6 +1778,60 @@ fn job_reply(inner: &Inner) -> Response {
     Response::json(200, &json!({"jobs": open, "light_held": inner.light_held.load(Ordering::SeqCst), "light_yields": light_yields(inner), "models": models, "memory_limited": limited}))
 }
 
+/// A kept model loaded at a smaller window only because swap was growing ([`crate::policy::Window::guard`]) is
+/// unloaded once swap has been steady for [`FacadeConfig::swap_window`] since the engine's own last change, no job
+/// is open, nothing runs on it and no request started on it within that window; [`rewarm`] loads it again at the largest window that fits then, and its next
+/// answer says so (coordinator's decision, 2026-12-11: rc.20 gate, Qwen4 stayed at 64K after its projector arrived). Once per
+/// steady window, so it never unloads and loads in a loop.
+fn widen_when_steady(inner: &Inner) {
+    if inner.cfg.memory_budget_gb.is_none() && inner.cfg.available_memory.is_none() {
+        return;
+    }
+    let window = inner.cfg.swap_window;
+    // Steady for a whole window measured after the grace of the engine's own last change.
+    if inner.own_change.lock().unwrap_or_else(|e| e.into_inner()).is_some_and(|t| t.elapsed() < inner.cfg.pressure_settle + window) {
+        return;
+    }
+    if !inner.jobs.lock().unwrap_or_else(|e| e.into_inner()).is_empty() {
+        return;
+    }
+    let candidates: Vec<String> = {
+        let policy = inner.policy.lock().unwrap_or_else(|e| e.into_inner());
+        catalog_now(inner).entries.iter().map(|e| e.router_id()).filter(|id| policy.window(id).is_some_and(|w| w.guard)).collect()
+    };
+    if candidates.is_empty() {
+        return;
+    }
+    let _one = inner.room.lock().unwrap_or_else(|e| e.into_inner());
+    let Ok(models) = router_models(inner) else { return };
+    for id in candidates {
+        // Only a model something loads again: kept with no deadline, and idle: nothing running on it and no request
+        // started within the guard's window, so never between the rounds of an answer that calls tools.
+        let kept_idle = inner.keep.lock().unwrap_or_else(|e| e.into_inner()).get(&id).is_some_and(|k| k.forever && k.inflight == 0 && k.last_used.is_none_or(|t| t.elapsed() >= window));
+        if !kept_idle || !loaded_now(inner, &models, &id) {
+            continue;
+        }
+        if inner.widened_at.lock().unwrap_or_else(|e| e.into_inner()).get(&id).is_some_and(|t| t.elapsed() < window) {
+            continue;
+        }
+        let v = view(inner, &models);
+        let (now_ctx, to) = {
+            let policy = inner.policy.lock().unwrap_or_else(|e| e.into_inner());
+            (policy.window(&id).map(|w| w.ctx), policy.widen(&v, &id))
+        };
+        let (Some(now_ctx), Some(to)) = (now_ctx, to) else { continue };
+        let read = |g: Option<f64>| g.map_or("?".to_string(), |g| format!("{g:.1}"));
+        eprintln!(
+            "[earendel-engine] {id} unloaded to load again at {to} instead of {now_ctx}: swap steady for {:.0} s, idle, and its window was smaller only because swap was growing ({} GB read, {} by macOS)",
+            window.as_secs_f64(),
+            read(v.reading.strict_gb),
+            read(v.reading.macos_gb)
+        );
+        inner.widened_at.lock().unwrap_or_else(|e| e.into_inner()).insert(id.clone(), Instant::now());
+        let _ = unload(inner, &id);
+    }
+}
+
 /// Kept models (`keep_alive` forever: Light and Heavy) not loaded are loaded again once no request is
 /// running and they fit ([`crate::policy::Policy::tick`]: Light back beside Heavy, else the first
 /// kept resident that fits, Light first). A timer never loads while a request runs: the load would
@@ -1640,6 +1866,7 @@ fn rewarm(inner: &Inner) {
     }
     if v.model(&id).is_some_and(|m| !m.loaded) {
         apply_window(inner, &id);
+        window_after_unload(inner, &id, &leave);
     }
     choose_slots(inner, &id);
     let need = memory_of(inner, &id).unwrap_or_else(|| v.model(&id).map_or(0.0, |m| m.gb));
@@ -1733,6 +1960,23 @@ impl Drop for InFlight<'_> {
     }
 }
 
+/// The person chose `id` in the chat (founder, 2026-12-11: «rimane in memoria sempre il modello scelto dall'utente
+/// in quel momento»): it is kept until they choose another, whatever keep its chat asks ([`leave`]). The level
+/// chosen before, when not one the plan keeps anyway, gets the default keep from now, as any model not kept.
+fn choose(inner: &Inner, id: &str) {
+    let before = inner.chosen_level.lock().unwrap_or_else(|e| e.into_inner()).replace(id.to_string());
+    let Some(before) = before.filter(|b| b != id) else { return };
+    if plan(inner).is_some_and(|p| p.is_resident(&before)) {
+        return;
+    }
+    let mut keep = inner.keep.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(k) = keep.get_mut(&before) {
+        k.forever = false;
+        k.deadline = inner.cfg.keep_alive_default.and_then(|d| Instant::now().checked_add(d));
+        eprintln!("[earendel-engine] {before} is no longer the chosen level ({id} is): it may leave when idle");
+    }
+}
+
 /// A request on `id` ends: its deadline from `requested_keep` ([`keep_alive`]), unloaded at once
 /// for a zero one when no other request runs.
 fn leave(inner: &Inner, id: &str, requested_keep: Option<Option<Duration>>) {
@@ -1744,7 +1988,17 @@ fn leave(inner: &Inner, id: &str, requested_keep: Option<Option<Duration>>) {
             let mut keep = inner.keep.lock().unwrap_or_else(|e| e.into_inner());
             let k = keep.entry(id.to_string()).or_default();
             k.inflight = k.inflight.saturating_sub(1);
+            let chosen = inner.chosen_level.lock().unwrap_or_else(|e| e.into_inner()).as_deref() == Some(id);
             match requested_keep {
+                // The level the person chose stays until they choose another ([`choose`]); a zero keep still unloads.
+                Some(Some(d)) if chosen && !d.is_zero() => {
+                    k.forever = true;
+                    k.deadline = None;
+                }
+                None if chosen => {
+                    k.forever = true;
+                    k.deadline = None;
+                }
                 Some(None) => {
                     k.forever = true;
                     k.deadline = None;
@@ -1799,7 +2053,8 @@ fn parse(req: &Request) -> Result<Value, Response> {
 fn model(inner: &Inner, name: &str) -> Result<Resolved, Response> {
     let cat = catalog_now(inner);
     let e = inner.cfg.store.canonical(name, &cat).ok_or_else(|| not_found(name))?;
-    inner.cfg.store.resolve(e).map_err(|_| not_found(name))
+    // Kept on the external disk and that disk unplugged: say so, not «not found».
+    inner.cfg.store.resolve(e).map_err(|why| if inner.cfg.store.disconnected(e) { Response::error(404, &why) } else { not_found(name) })
 }
 
 /// A pinned model not on disk yet that downloads will bring (downloads on).
@@ -1894,8 +2149,47 @@ fn resume_chosen(inner: &Arc<Inner>) {
     }
 }
 
+/// Keeps [`Inner::loaded_with_projector`] for a model with a projector, from the requests that reach it: one
+/// loaded (or about to load) while its projector is missing is blind; one that loads with it on disk sees. A
+/// picture for a blind model, its projector now on disk, loads it again once nothing is answering on it, so it
+/// never reaches an instance that answers HTTP 500.
+fn reload_if_blind(inner: &Inner, id: &str, projector_now: bool, picture: bool) {
+    let known = inner.loaded_with_projector.lock().unwrap_or_else(|e| e.into_inner()).get(id).copied();
+    if !projector_now {
+        inner.loaded_with_projector.lock().unwrap_or_else(|e| e.into_inner()).insert(id.to_string(), false);
+        return;
+    }
+    if known == Some(true) {
+        return;
+    }
+    let loaded = models_at_a_glance(inner).is_some_and(|m| loaded_now(inner, &m, id));
+    if loaded && known == Some(false) {
+        if !picture {
+            return;
+        }
+        while inner.keep.lock().unwrap_or_else(|e| e.into_inner()).get(id).is_some_and(|k| k.inflight > 0) {
+            std::thread::sleep(Duration::from_millis(250));
+        }
+        eprintln!("[earendel-engine] {id} was loaded before its picture projector arrived: loaded again with it");
+        if unload(inner, id).is_err() {
+            return;
+        }
+    }
+    inner.loaded_with_projector.lock().unwrap_or_else(|e| e.into_inner()).insert(id.to_string(), true);
+}
+
+/// Whether the request carries a picture: Ollama's `images` on the prompt or on a message.
+fn carries_images(body: &Value) -> bool {
+    let some = |v: &Value| v.as_array().is_some_and(|i| !i.is_empty());
+    some(&body["images"]) || body["messages"].as_array().is_some_and(|m| m.iter().any(|m| some(&m["images"])))
+}
+
 /// "si sta ancora scaricando (45 %, circa 12 min)", "è in coda per il download", …
 fn waiting_text(inner: &Inner, e: &Entry) -> String {
+    // Kept on the external disk and that disk unplugged: nothing will download it.
+    if inner.cfg.store.disconnected(e) {
+        return tr("non è disponibile: disco non collegato").to_string();
+    }
     match inner.cfg.downloads.get(&e.name) {
         Some(p) if p.state == State::Downloading => earendel_host::heavy_model::downloading_text(p.percent(), p.eta_s),
         Some(p) if p.state == State::Failed => tr("non si è ancora scaricato: riprovo tra poco").to_string(),
@@ -1916,6 +2210,15 @@ fn stand_in(inner: &Inner, e: &Entry) -> Option<Resolved> {
         .filter(|r| *r != e.role)
         .filter_map(|r| cat.entries.iter().find(|x| x.role == r))
         .find_map(|x| inner.cfg.store.resolve(x).ok())
+}
+
+/// The slot cache's template probe renders «no reasoning» with what `id`'s family reads for it, never
+/// an effort the template refuses (Qwen4-35B-A3B and «none»: «Unexpected reasoning effort none» in
+/// llama-server.log at every load, rc.3).
+fn tell_thinking_off(inner: &Inner, id: &str, control: earendel_core::thinking::Control) {
+    if let Some(c) = &inner.cfg.slots {
+        c.set_thinking_off(id, earendel_core::thinking::apply(control, &json!(false), None).vars);
+    }
 }
 
 fn metadata(inner: &Inner, r: &Resolved) -> Option<Map<String, Value>> {
@@ -2070,6 +2373,11 @@ fn tag_of(inner: &Inner, name: &str, r: &Resolved) -> Value {
     if r.entry.role.chat() && r.entry.ctx > 0 {
         tag["earendel_prompt_preflight"] = json!(true);
     }
+    // The model reads pictures itself: its projector is on disk and loads with it (2026-12-11). The host
+    // offers a job's view_image and sends a chat's photo by this.
+    if r.projector.is_some() {
+        tag["earendel_vision"] = json!(true);
+    }
     tag
 }
 
@@ -2196,6 +2504,10 @@ fn load_once(inner: &Inner, id: &str) -> Result<(), String> {
     }
     let _named = LoadingNow::start(inner, id);
     loading(inner);
+    if let Some(e) = catalog_now(inner).entries.iter().find(|e| e.router_id() == id && e.mmproj.is_some()) {
+        let with = inner.cfg.store.resolve(e).is_ok_and(|r| r.projector.is_some());
+        inner.loaded_with_projector.lock().unwrap_or_else(|e| e.into_inner()).insert(id.to_string(), with);
+    }
     // A failure still listed from an earlier load is not this one's ([`LoadWatch`]).
     let failed_before = models_at_a_glance_raw(inner).and_then(|v| load_status(&v, id)).is_some_and(|(_, failed, _)| failed);
     let (status, body) = router_post(inner, "/models/load", &json!({"model": id}))?;
@@ -2737,10 +3049,6 @@ fn run_local(inner: &Arc<Inner>, body: Value, mode: Mode, peer: Option<Arc<std::
         Err(resp) if selected_router(&body) => return resp,
         Err(resp) => match pending(inner, &name) {
             None => return resp,
-            Some(e) if e.role == Role::Vision => {
-                let text = trf!("Non posso ancora guardare le immagini: il modello {} {}. Riprova appena il download è finito.", e.role.label(), waiting_text(inner, &e));
-                return text_answer(&name, mode, &body, &text);
-            }
             Some(e) => match stand_in(inner, &e) {
                 Some(r) => {
                     if on_request(inner, &e) {
@@ -2758,6 +3066,25 @@ fn run_local(inner: &Arc<Inner>, body: Value, mode: Mode, peer: Option<Arc<std::
             },
         },
     };
+    // A level usable without its picture projector (an install from before 2026-12-11) gets it now, beside the answer.
+    if let Some(e) = catalog_now(inner).entries.iter().find(|e| e.router_id() == r.entry.router_id()).filter(|e| !inner.cfg.registry.is_empty() && !inner.cfg.store.complete(e)) {
+        request_download_because(inner, e, "its picture projector is missing");
+    }
+    // A picture for a model that cannot read it (its projector still downloading, a file chosen without one): a
+    // sentence that says why, never llama-server's HTTP 500 «image input is not supported».
+    if r.projector.is_none() && carries_images(&body) {
+        let e = r.entry.clone();
+        let text = match &e.mmproj {
+            Some(_) => trf!("Non posso ancora guardare le immagini con {}: il suo proiettore delle immagini {}. Riprova appena il download è finito.", e.title(), waiting_text(inner, &e)),
+            None => trf!("{} non legge le immagini: non ha un proiettore delle immagini.", e.title()),
+        };
+        return text_answer(&name, mode, &body, &text);
+    }
+    // Loaded before its projector arrived: loaded again (the preset names the projector now) once nothing is
+    // answering on it, so the picture never reaches an instance that cannot read it.
+    if r.entry.mmproj.is_some() {
+        reload_if_blind(inner, &r.entry.router_id(), r.projector.is_some(), carries_images(&body));
+    }
     let stand_in_for_pending = note.is_some();
     if let Some(x) = extra {
         note = Some(format!("{x}{}", note.unwrap_or_default()));
@@ -2835,6 +3162,7 @@ fn run_local(inner: &Arc<Inner>, body: Value, mode: Mode, peer: Option<Arc<std::
                         if let Err(why) = send_away(inner, &v, &by, &leave) {
                             return Response::error(503, &why);
                         }
+                        window_after_unload(inner, &by, &leave);
                         says_it_loads(&v, &by);
                     }
                     Err(why) => return Response::error(503, &why),
@@ -2937,6 +3265,7 @@ fn run_local(inner: &Arc<Inner>, body: Value, mode: Mode, peer: Option<Arc<std::
     r.entry.ctx = ctx_now(inner, &r.entry);
     // What this model's template reads to think more or less (earendel_core::thinking), from its file.
     let family = earendel_core::thinking::family_of(metadata(inner, &r).as_ref());
+    tell_thinking_off(inner, &id, family.control);
     // Earendel's thinking budget, an option off by default (thinking_budget.rs).
     if let Some(why) = crate::thinking_budget::apply(&mut body, crate::thinking_budget::current(&inner.cfg.pieces_support), family.id) {
         eprintln!("[earendel-engine] {why}");
@@ -2993,6 +3322,15 @@ fn run_local(inner: &Arc<Inner>, body: Value, mode: Mode, peer: Option<Arc<std::
         Ok(g) => g,
         Err(why) => return Response::error(503, &why),
     };
+    // The person's own message to a chat level they chose (not a job's turn, not the host's own calls): that level
+    // stays loaded until they choose another (founder, 2026-12-11). The web chat's turn carries the job mark as a
+    // job's turns do (`ChatTurn` sends it on every turn), and its own mark, `options.earendel_person`; a job's turn
+    // may carry no job id (a plan job, a planning call, the bench), so the id does not tell them apart.
+    // With no memory plan (an engine run without one, as Ollama) a request's own keep_alive decides.
+    let person = !job_request(&body) || body["options"][earendel_job::ollama::PERSON_MARK] == json!(true);
+    if plan(inner).is_some() && r.entry.role.chat() && !internal_call(&body) && person && id == r.entry.router_id() {
+        choose(inner, &id);
+    }
     // The chat this request continues; its saved slot is restored if the model holds another one.
     // Every slot busy (a job's turn writing): it waits here for one, while the caller stays, so the
     // chat in that slot is saved before this one replaces it (collaudo 2026-11-25, `slots`).
@@ -3839,9 +4177,12 @@ fn models_disk_free_gb(inner: &Inner) -> Option<f64> {
 /// A Hugging Face level ([`Entry::hf`]): its GGUF (every part of a split one) and its MTP head, each resumed, hashed and marked
 /// as the offers' downloads are, with `/api/pull`'s events (`digest`, `total`, `completed`).
 fn pull_hf(inner: &Inner, e: &Entry, progress: &mut dyn FnMut(Value), stop: &AtomicBool, floor_gb: f64) -> Result<(), String> {
-    let models = &inner.cfg.store.own;
+    // The external models folder for a model kept there, else the internal one.
+    let root = inner.cfg.store.download_root(e)?;
+    let models = &root;
+    let store = &inner.cfg.store;
     let files: Vec<&crate::catalog::HfFile> = e.hf_files();
-    let missing: Vec<&&crate::catalog::HfFile> = files.iter().filter(|f| f.present(models).is_none()).collect();
+    let missing: Vec<&&crate::catalog::HfFile> = files.iter().filter(|f| store.hf_present(f).is_none()).collect();
     if missing.is_empty() {
         progress(json!({"status": "success"}));
         return Ok(());
@@ -3850,12 +4191,13 @@ fn pull_hf(inner: &Inner, e: &Entry, progress: &mut dyn FnMut(Value), stop: &Ato
         return Err(format!("{} is not on this Mac and downloads are off", e.name));
     }
     let need = missing.iter().map(|f| f.size).sum::<u64>() as f64 / 1e9;
-    if let Some(why) = crate::downloads::disk_short(&level_and_model(e), need, models_disk_free_gb(inner), floor_gb) {
+    let free = if root == store.own { models_disk_free_gb(inner) } else { disk_free_gb(&root) };
+    if let Some(why) = crate::downloads::disk_short(&level_and_model(e), need, free, floor_gb) {
         return Err(why);
     }
     for f in files {
         let digest = format!("sha256:{}", f.sha256);
-        if f.present(models).is_some() {
+        if store.hf_present(f).is_some() {
             progress(json!({"status": format!("pulling {}", &f.sha256[..12]), "digest": digest, "total": f.size, "completed": f.size}));
             continue;
         }
@@ -3951,7 +4293,11 @@ fn fetch_piece(inner: &Inner, p: &crate::pieces::Piece, stop: &AtomicBool) -> Re
 fn pull_tracked(inner: &Inner, e: &Entry, progress: &mut dyn FnMut(Value), stop: &AtomicBool, floor_gb: f64) -> Result<(), String> {
     let lock = inner.cfg.downloads.lock_for(&e.name);
     let _held = lock.lock().unwrap_or_else(|p| p.into_inner());
-    if inner.cfg.store.resolve(e).is_err() {
+    // Kept on an external disk that is not connected: nothing is downloaded onto the internal one.
+    if inner.cfg.store.disconnected(e) {
+        return Err(inner.cfg.store.resolve(e).err().unwrap_or_default());
+    }
+    if !inner.cfg.store.complete(e) {
         inner.cfg.downloads.set_state(&e.name, State::Downloading);
     }
     let d = inner.cfg.downloads.clone();
@@ -4126,7 +4472,7 @@ fn network_failure(err: &str) -> bool {
 fn background(inner: &Arc<Inner>, stop: &AtomicBool) {
     let entries: Vec<Entry> = inner.cfg.background.iter().filter_map(|n| catalog_now(inner).find(n).cloned()).collect();
     for e in &entries {
-        if inner.cfg.store.resolve(e).is_err() && inner.cfg.downloads.get(&e.name).is_none() {
+        if !inner.cfg.store.complete(e) && inner.cfg.downloads.get(&e.name).is_none() {
             inner.cfg.downloads.set_state(&e.name, State::Queued);
         }
     }
@@ -4141,7 +4487,7 @@ fn background(inner: &Arc<Inner>, stop: &AtomicBool) {
             return;
         }
         let missing = |n: &str| match entries.iter().find(|e| e.name == n) {
-            Some(e) => inner.cfg.store.resolve(e).is_err(),
+            Some(e) => !inner.cfg.store.complete(e),
             None => pieces.iter().find(|p| p.id == n).is_some_and(|p| p.missing(support)),
         };
         // A piece only while the person wants it (a fenced terminal level, the voice chosen): asked
@@ -4178,7 +4524,7 @@ fn background(inner: &Arc<Inner>, stop: &AtomicBool) {
         }
         let Some(e) = entries.iter().find(|e| e.name == name) else { return };
         match pull_tracked(inner, e, &mut |_| {}, &inner.cfg.downloads.pause, DOWNLOAD_DISK_FLOOR_GB) {
-            Ok(()) if inner.cfg.store.resolve(e).is_err() => {
+            Ok(()) if !inner.cfg.store.complete(e) => {
                 // Reported done but not on disk: wait as for a failure, never a loop without pause.
                 eprintln!("[earendel-engine] background download of {} ended but the model is not on disk; it is tried again in {} s", e.name, inner.cfg.retry_after.as_secs());
                 failed.insert(e.name.clone(), Instant::now());
@@ -4214,6 +4560,119 @@ fn background(inner: &Arc<Inner>, stop: &AtomicBool) {
 /// `POST /earendel/models/use` `{role, gguf, mmproj?}` or `{role, reset: true}`: «Usa per». The file
 /// is read as GGUF and must fit this Mac beside what the level keeps loaded; the choice is saved in
 /// model-engine.json and applies at the engine's next start.
+fn external_missing_text() -> String {
+    pick("La cartella dei modelli esterna non c'è: collega il disco o scegline un'altra.", "The external models folder is not there: connect the disk or choose another folder.").into()
+}
+
+/// Saves the external folder and the models kept there in model-engine.json.
+fn save_external(inner: &Inner) -> Result<(), String> {
+    let path = inner.cfg.settings_file.clone().ok_or(tr("le impostazioni del motore non sono disponibili"))?;
+    let x = inner.cfg.store.external();
+    crate::settings::save_external(&path, x.dir.as_deref(), &x.models).map_err(|e| trf!("non salvato: {}", e))
+}
+
+/// «Download to external disk»: `name` is kept on the external folder (its disk plugged in) from now on.
+fn keep_outside(inner: &Inner, name: &str) -> Result<(), String> {
+    if !inner.cfg.store.external_connected() {
+        return Err(external_missing_text());
+    }
+    if inner.cfg.store.remember_external(name) {
+        save_external(inner)?;
+    }
+    Ok(())
+}
+
+/// Settings › Models › External models folder: `{"path": "/Volumes/…"}` chooses it (an existing folder,
+/// absolute), `{"path": null}` removes it (the models kept there are forgotten: they are searched
+/// inside only). Saved in model-engine.json and applied at once; the router's preset follows.
+fn set_external_folder(inner: &Inner, body: &Value) -> Result<Value, String> {
+    let dir = match &body["path"] {
+        Value::Null => None,
+        Value::String(p) if !p.is_empty() => {
+            let p = std::path::PathBuf::from(p);
+            if !p.is_absolute() || !p.is_dir() {
+                return Err(pick("serve il percorso completo di una cartella che esiste", "a full path to an existing folder is needed").into());
+            }
+            Some(p)
+        }
+        _ => return Err(pick("serve il percorso completo di una cartella che esiste", "a full path to an existing folder is needed").into()),
+    };
+    let models = if dir.is_some() && dir == inner.cfg.store.external().dir { inner.cfg.store.external().models } else { Vec::new() };
+    inner.cfg.store.set_external(dir.clone(), models);
+    save_external(inner)?;
+    // Looked at again now: the models already there are found (and their files checked); the router's
+    // preset follows the folder that is gone.
+    *inner.external_seen.lock().unwrap_or_else(|p| p.into_inner()) = None;
+    watch_external(inner);
+    if dir.is_none() {
+        models_changed(inner);
+    }
+    Ok(json!({"path": dir, "connected": inner.cfg.store.external_connected()}))
+}
+
+/// Every reaper tick: when the external folder appears or goes (its disk plugged in or out, or a new
+/// folder chosen), the catalog's Hugging Face models found there are remembered as kept there, a file
+/// copied there by hand is checked against its SHA-256 (once, on its own thread: a 28 GB file takes a
+/// minute), and the router's preset is rewritten, so the model comes back or goes with no restart.
+fn watch_external(inner: &Inner) {
+    // The chosen models folder on a disk that went away or came back: the router's preset follows.
+    if inner.cfg.store.own_chosen {
+        let unplugged = inner.cfg.store.own_unplugged();
+        let previous = inner.own_seen.lock().unwrap_or_else(|p| p.into_inner()).replace(unplugged);
+        if previous.is_some_and(|was| was != unplugged) {
+            eprintln!("[earendel-engine] the models folder {} {}", inner.cfg.store.own.display(),
+                if unplugged { "is not there (disk not connected)" } else { "is back" });
+            models_changed(inner);
+        }
+    }
+    let connected = inner.cfg.store.external().dir.map(|d| d.is_dir());
+    let previous = inner.external_seen.lock().unwrap_or_else(|p| p.into_inner()).replace(connected);
+    if previous == Some(connected) {
+        return;
+    }
+    if connected != Some(true) {
+        // Unplugged while it was there: the models kept on it leave the router's preset. At the first
+        // look there is nothing to change: the start's preset was written without them.
+        if previous == Some(Some(true)) {
+            eprintln!("[earendel-engine] the external models folder is not there (disk not connected)");
+            models_changed(inner);
+        }
+        return;
+    }
+    if inner.external_checking.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    let store = inner.cfg.store.clone();
+    // The levels only: an alternative shares its level's name, so finding one there must not mark the level.
+    let entries: Vec<Entry> = inner.base.entries.iter().filter(|e| e.hf.is_some() && e.file.is_none()).cloned().collect();
+    let settings_file = inner.cfg.settings_file.clone();
+    let changed = inner.cfg.on_models_changed.clone();
+    let checking = inner.external_checking.clone();
+    let _ = std::thread::Builder::new().name("external models".into()).spawn(move || {
+        let mut remembered = false;
+        for e in &entries {
+            let on_disk = e.hf_files().iter().all(|f| store.adopt_external(f));
+            let inside = e.hf_files().iter().all(|f| f.present(&store.own).is_some());
+            if on_disk && !inside && store.remember_external(&e.name) {
+                eprintln!("[earendel-engine] {} found on the external models folder", e.name);
+                remembered = true;
+            }
+        }
+        if remembered {
+            if let Some(path) = &settings_file {
+                let x = store.external();
+                if let Err(err) = crate::settings::save_external(path, x.dir.as_deref(), &x.models) {
+                    eprintln!("[earendel-engine] external models not saved: {err}");
+                }
+            }
+        }
+        if let Some(f) = &changed {
+            f();
+        }
+        checking.store(false, Ordering::SeqCst);
+    });
+}
+
 fn use_for(inner: &Inner, body: &Value) -> Result<Value, String> {
     let role = match body["role"].as_str() {
         Some("light") => Role::Light,
@@ -4348,6 +4807,7 @@ fn protected_model_files(inner: &Inner) -> std::collections::HashSet<std::path::
     for entry in &inner.base.entries {
         for part in entry.hf_files() {
             paths.push(part.path(&inner.cfg.store.own));
+            paths.extend(inner.cfg.store.external().dir.map(|d| part.path(&d)));
         }
         if let Some(file) = &entry.file {
             paths.push(file.gguf.clone());
@@ -4418,6 +4878,8 @@ fn machine(inner: &Inner) -> Value {
         "roles": roles,
         "runtime": format!("llama.cpp {}", crate::LLAMA_CPP_RELEASE),
         "disk_free_gb": disk_free_gb(&inner.cfg.store.own),
+        // The free space above is the models folder's disk: «external» when that is not the Mac's own.
+        "models_disk": if inner.cfg.store.own_on_external_disk() { "external" } else { "mac" },
     })
 }
 
@@ -4498,6 +4960,8 @@ fn downloads_status(inner: &Inner, job_model: Option<&str>) -> Response {
             let on_disk = inner.cfg.store.resolve(e).ok();
             let mut p = inner.cfg.downloads.get(&e.name);
             let mut row = match (&on_disk, &mut p) {
+                // Usable, its picture projector still arriving (an install from before 2026-12-11): that download shows.
+                (Some(_), Some(p)) if !inner.cfg.store.complete(e) => p.to_json(&e.name, e.role.label(), e.role.as_str()),
                 (Some(r), _) => {
                     let mut v = json!({"name": e.name, "label": e.role.label(), "role": e.role.as_str(), "done_bytes": r.size, "total_bytes": r.size,
                         "percent": 100.0, "speed_bps": 0, "eta_s": null, "error": null});
@@ -4518,6 +4982,13 @@ fn downloads_status(inner: &Inner, job_model: Option<&str>) -> Response {
                 }
             };
             row["usable"] = json!(on_disk.is_some());
+            // Kept on an external disk that is not plugged in: not «missing», and nothing downloads it.
+            if inner.cfg.store.disconnected(e) {
+                row["state"] = json!("disconnected");
+                row["error"] = Value::Null;
+            }
+            row["location"] = json!(on_disk.as_ref().map(|r| inner.cfg.store.location(&r.model)));
+            row["disk"] = json!(on_disk.as_ref().map(|r| inner.cfg.store.disk(&r.model)));
             // The model the level uses now: Arc's own, or the file «Usa per» chose (a catalog
             // offer's name, else the file's name).
             row["model"] = json!(e.file.as_ref().map_or_else(|| e.name.clone(), crate::role_files::RoleFile::file_title));
@@ -4529,6 +5000,8 @@ fn downloads_status(inner: &Inner, job_model: Option<&str>) -> Response {
             row["slots"] = json!(slots_of(inner, e));
             row["path"] = json!(on_disk.as_ref().map(|r| r.model.display().to_string()));
             row["size_bytes"] = json!(on_disk.as_ref().map(|r| r.size));
+            // The picture module's size from the catalog, so the chat can name it while it has not arrived.
+            row["projector_bytes"] = json!(e.mmproj.as_ref().map(|m| m.size));
             row
         })
         .collect();
@@ -4621,6 +5094,7 @@ fn passthrough(inner: &Arc<Inner>, req: &Request) -> Response {
             match model(inner, &name) {
                 Ok(r) => {
                     let rid = r.entry.router_id();
+                    tell_thinking_off(inner, &rid, earendel_core::thinking::family_of(metadata(inner, &r).as_ref()).control);
                     v["model"] = json!(rid);
                     id = Some(rid);
                     if generates {
@@ -4987,12 +5461,46 @@ fn handle(inner: &Arc<Inner>, req: Request) -> Response {
             let own = |role: Role| catalog_now(inner).entries.iter().find(|e| e.role == role).and_then(|e| inner.cfg.store.resolve(e).ok()).map(|r| r.size);
             let mut v = crate::offers::catalog_for(inner.cfg.memory_budget_gb, &own, inner.cfg.one_model);
             // Settings › Models: every catalog model for this Mac, most capable first (catalog.rs `choices`).
-            v["choices"] = json!(Catalog::pinned().choices(inner.cfg.memory_budget_gb));
+            let pinned = Catalog::pinned();
+            let mut choices = pinned.choices(inner.cfg.memory_budget_gb);
+            // «Adesso»: the window each would work at if chosen now, with what macOS has free and what is loaded.
+            let ruled = plan(inner).is_some();
+            let now_view = ruled.then(|| models_at_a_glance(inner)).flatten().map(|models| view(inner, &models));
+            for (row, e) in choices.iter_mut().zip(pinned.chat_models()) {
+                let fits = row["fits"].as_bool().unwrap_or(false);
+                let (max_ctx, max_gb) = (row["window"].as_u64().unwrap_or(0) as u32, row["gb_exact"].as_f64().unwrap_or(0.0));
+                let now = now_view.as_ref().filter(|_| fits).and_then(|v| window_if_chosen(inner, v, e, max_ctx, max_gb));
+                row["window_now"] = json!(now);
+                row["now_known"] = json!(now_view.is_some());
+            }
+            // Whether each one's files are all on disk, and on which disk (bug060 A1: Qwen4 35B-A3B, Heavy's model,
+            // has no offer, and the page called it «Not downloaded» on the SSD whenever it was not in memory).
+            for (row, e) in choices.iter_mut().zip(pinned.chat_models()) {
+                let found = inner.cfg.store.resolve(e).ok();
+                row["on_disk"] = json!(found.is_some());
+                if let Some(r) = found {
+                    row["path"] = json!(r.model);
+                    row["location"] = json!(inner.cfg.store.location(&r.model));
+                    row["disk"] = json!(inner.cfg.store.disk(&r.model));
+                } else if inner.cfg.store.disconnected(e) {
+                    row["disconnected"] = json!(true);
+                }
+            }
+            v["choices"] = json!(choices);
+            // Settings › Models › External models folder: where it is and whether its disk is plugged in.
+            v["external"] = json!({"path": inner.cfg.store.external().dir, "connected": inner.cfg.store.external_connected()});
+            // The models folder chosen in model-engine.json (`models_dir`), and whether it is on another disk than
+            // the Mac's: the page names it instead of «models stay on this Mac's disk».
+            if inner.cfg.store.own_chosen {
+                v["models_folder"] = json!({"path": inner.cfg.store.own, "external_disk": inner.cfg.store.own_on_external_disk()});
+            }
             // Each offer's download and, once its bytes are verified, its files for «Usa per».
             if let Some(rows) = v["offers"].as_array_mut() {
                 for row in rows {
                     let Some(offer) = crate::offers::OFFERS.iter().find(|o| row["file"] == o.file) else { continue };
-                    let done = crate::offer_downloads::installed(&inner.cfg.store.own, offer);
+                    let external = inner.cfg.store.external().dir.filter(|d| d.is_dir());
+                    let done = crate::offer_downloads::installed(&inner.cfg.store.own, offer)
+                        .or_else(|| external.as_ref().and_then(|d| crate::offer_downloads::installed(d, offer)));
                     row["installed"] = json!(done.is_some());
                     if let Some((model, mmproj)) = &done {
                         row["path"] = json!(model);
@@ -5005,6 +5513,15 @@ fn handle(inner: &Arc<Inner>, req: Request) -> Response {
                     // Arc's own model for the level, in its own file: on the Mac, nothing to download;
                     // in use while «Usa per» has not given the level another file.
                     let own = inner.base.entries.iter().find(|e| offer.is_model_of(e));
+                    if let Some(e) = own {
+                        if inner.cfg.store.disconnected(e) {
+                            row["disconnected"] = json!(true);
+                        }
+                    }
+                    if let Some(at) = done.as_ref().map(|(m, _)| m.clone()).or_else(|| own.and_then(|e| inner.cfg.store.resolve(e).ok()).map(|r| r.model)) {
+                        row["location"] = json!(inner.cfg.store.location(&at));
+                        row["disk"] = json!(inner.cfg.store.disk(&at));
+                    }
                     if let Some(e) = own.filter(|e| inner.cfg.store.resolve(e).is_ok()) {
                         row["arc_level"] = json!(offer.role.as_str());
                         if catalog_now(inner).entries.iter().any(|c| c.name == e.name && c.role == e.role && c.file.is_none()) {
@@ -5024,6 +5541,15 @@ fn handle(inner: &Arc<Inner>, req: Request) -> Response {
                 crate::model_search::files(&inner.cfg.offers_base, query.get("repo").map(String::as_str).unwrap_or(""))
             };
             match answer {
+                Ok(v) => Response::json(200, &v),
+                Err(e) => Response::error(400, &e),
+            }
+        }
+        ("POST", "/earendel/models/external") => {
+            if !inner.cfg.cloud.as_ref().is_some_and(|c| c.admin(req.header(crate::cloud::ADMIN_HEADER))) {
+                return Response::error(403, "forbidden: Earendel's settings only");
+            }
+            match set_external_folder(inner, &body) {
                 Ok(v) => Response::json(200, &v),
                 Err(e) => Response::error(400, &e),
             }
@@ -5059,6 +5585,12 @@ fn handle(inner: &Arc<Inner>, req: Request) -> Response {
                 let Some(e) = cat.entries.iter().find(|e| e.role.chat() && (body["model"] == e.name || body["role"] == e.role.as_str())) else {
                     return Response::error(400, "unknown level");
                 };
+                // «Download to external disk»: the level is kept on the external folder from now on.
+                if body["external"] == json!(true) {
+                    if let Err(why) = keep_outside(inner, &e.name) {
+                        return Response::error(400, &why);
+                    }
+                }
                 let missing = pending(inner, &e.name).is_some();
                 let started = missing && (inner.cfg.background.contains(&e.name) || on_request(inner, e));
                 if started {
@@ -5078,10 +5610,29 @@ fn handle(inner: &Arc<Inner>, req: Request) -> Response {
             if req.path().ends_with("/cancel") {
                 return Response::json(200, &json!({"file": file, "cancelled": inner.offer_downloads.cancel(file)}));
             }
-            let started = if body["repo"].is_string() {
-                inner.offer_downloads.start_found(&body, &inner.cfg.store.own, &inner.cfg.offers_base)
+            let root = if body["external"] == json!(true) {
+                let Some(d) = inner.cfg.store.external().dir.filter(|d| d.is_dir()) else {
+                    return Response::error(400, &external_missing_text());
+                };
+                // Arc's own model of a level, downloaded outside: the level is kept there from now on.
+                if let Some(offer) = crate::offers::OFFERS.iter().find(|o| o.file == file.as_str()) {
+                    for e in inner.base.entries.iter().filter(|e| offer.is_model_of(e)) {
+                        if let Err(why) = keep_outside(inner, &e.name) {
+                            return Response::error(400, &why);
+                        }
+                    }
+                }
+                d
+            } else if inner.cfg.store.own_unplugged() {
+                // The chosen models folder is on a disk that is not connected: nothing is made in its place.
+                return Response::error(400, &crate::store::disk_not_connected(file, &inner.cfg.store.own));
             } else {
-                inner.offer_downloads.start(file, &inner.cfg.store.own, &inner.cfg.offers_base, &inner.cfg.registry)
+                inner.cfg.store.own.clone()
+            };
+            let started = if body["repo"].is_string() {
+                inner.offer_downloads.start_found(&body, &root, &inner.cfg.offers_base)
+            } else {
+                inner.offer_downloads.start(file, &root, &inner.cfg.offers_base, &inner.cfg.registry)
             };
             match started {
                 Ok(v) => Response::json(200, &v),

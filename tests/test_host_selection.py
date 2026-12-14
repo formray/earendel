@@ -167,10 +167,10 @@ class HostSelection(unittest.TestCase):
         """A new host or new plug-in sources: `earendel-host revision` and a host started now say so."""
         (self.scripts / 'fake-revision').write_text(hashlib.sha256(str(time.time_ns()).encode()).hexdigest())
 
-    def run_setup(self, host=None, code=0, chat=None):
+    def run_setup(self, host=None, code=0, chat=None, extra=None):
         self.assertNotIn(self.port, LIVE_PORTS)
         env = {'PATH': f'{self.fake_bin}:{Path(sys.executable).parent}:/usr/bin:/bin:/usr/sbin:/sbin',
-               'HOME': str(self.home), 'EARENDEL_TEST_TASK_LOOP_PORT': str(self.port)}
+               'HOME': str(self.home), 'EARENDEL_TEST_TASK_LOOP_PORT': str(self.port), **(extra or {})}
         if host is not None:
             env['EARENDEL_HOST'] = host
         if chat is not None:
@@ -312,6 +312,28 @@ class HostSelection(unittest.TestCase):
         result = self.run_setup(code=1)
         self.assertIn('Manca earendel-setup', result.stderr)
         self.assertEqual(self.starts(), [])
+
+    def test_when_the_shell_starts_the_host_the_setup_starts_none(self):
+        # 0.6.0 (N12.31): the Tauri shell starts earendel-host itself with its key on a pipe; the
+        # setup prepares the engine and the models only, and leaves a running host to the shell.
+        self.run_setup(extra={'EARENDEL_SHELL_STARTS_HOST': '1'})
+        self.assertEqual(self.starts(), [])
+        self.assertEqual(self.setup_calls(), [])
+        harness = self.tmp / 'shell.sh'
+        calls = self.tmp / 'shell-calls'
+        harness.write_text('\n'.join([
+            'set -euo pipefail',
+            f'ensure_ollama() {{ echo ensure_ollama >> {calls}; }}',
+            f'prepare_models() {{ echo prepare_models >> {calls}; }}',
+            'note() { :; }',
+            function('shell_setup'),
+            'shell_setup',
+        ]) + '\n')
+        subprocess.run(['/bin/bash', str(harness)], check=True, timeout=30)
+        self.assertEqual(calls.read_text().split(), ['ensure_ollama', 'prepare_models'])
+        # The script's own flow takes that branch before it starts or checks anything else.
+        branch = SETUP.index('if [ "${EARENDEL_SHELL_STARTS_HOST:-}" = "1" ]; then\n  shell_setup\n  exit 0\nfi')
+        self.assertLess(branch, SETUP.index('\nif stack_ready; then'))
 
     def test_the_start_is_not_a_python_heredoc_any_more(self):
         self.assertNotIn('RUSTLAUNCH', SETUP)

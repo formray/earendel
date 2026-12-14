@@ -2,6 +2,371 @@
 
 ## Unreleased
 
+## 0.6.0-rc.21 — 2026-12-13
+
+- Jobs: a job that used all its steps (or reached another limit) while one of its own commands was still running in
+  the background ended «failed» with nothing delivered: every final check answered `workspace_busy`. The host now
+  ends that command first, as it already did at the model's own finish, and delivers the files with what ran.
+  Proven by tests with a real command; see docs/plans/job-step-limit-2026-12-13.md for what is still open.
+
+## 0.6.0-rc.20 — 2026-12-11
+
+Every chat model reads pictures itself, plus what rc.19 brought (rc.19 was not released): git projects with worktree
+lanes, guides learned from use, and Arc using the window apps it builds.
+
+- Memory (decisione del coordinatore, 2026-12-11): swap pushed out by Earendel's own model loads and unloads no longer counts as the Mac running short. The
+  swap check starts again a minute after the engine's last load or unload (the same grace memory pressure already
+  had): macOS keeps paging out for a few seconds after a model is ready. Swap growth from other apps within that
+  minute is not refused at once. After an upgrade from rc.18, Qwen4 35B-A3B
+  reloaded with its picture projector at 64K instead of 256K. Swap that keeps growing from other apps still means a
+  smaller window or a refusal, as before.
+- Memory: a model loaded at a smaller window only because swap was growing goes back to the largest window that fits.
+  This happens once swap has been steady for a minute after that grace and no request has started on the model for
+  a minute, so
+  never between the rounds of an answer. Its
+  next answer says so.
+- Chat: an answer the calculator verified keeps the engine's lines in front of it (a window change, a download).
+  Only the model's own words are replaced by the verified value; before, the whole answer was replaced.
+- Chat: the model menu no longer says «in memory» for a model that has left. It now shows memory only from the list
+  it reads as it opens.
+- Settings › Models: «now» no longer says «does not fit now» for another model of the loaded level (Qwen3.6 35B-A3B
+  MTP beside a loaded Qwen4 35B-A3B): the loaded one is counted as leaving, as it would if the person chose it.
+- Settings › Models: a model's long name wraps instead of being cut, and the table fits a 1440 px window.
+- Settings › Models: in a narrow window, «Sort» and «Find a model» move below the filter tabs instead of covering «Downloading» and «Incompatible».
+- Settings › Models: in a window narrower than about 1080 px, the model's name stays whole and the «now» note stays
+  readable; the table scrolls sideways instead.
+- Chat: web search is on by default again, as it was in 0.5. It had been off in the 0.6 chat since that chat was
+  created, so a request to look something up online got an answer from memory. An «off» saved as the default
+  (`PATCH /settings`, `web_search_chosen`) is kept. The chat's Settings have no switch for it yet: the composer's «Web» button turns
+  it off for one chat, and in a new chat that choice now stays with the chat its first message makes (it came back
+  on after that message).
+- Memory adapts to the Mac (founder, 2026-12-11). The models may use what macOS declares the GPU may hold (Metal's
+  recommended working set) less the router's 2 GiB margin: 53.5 GB on a 64 GB Mac, up from 46.4. This replaces the
+  fixed 32.5 % of the RAM kept for macOS and the apps. `memory_reserve_gb` still overrides it. The 256K floor is gone.
+- A model's cost counts its picture projector, its MTP head and, where a real load showed it, its host part.
+  llama-server's own measure leaves all three out. The figures are per model in the catalog, with their source.
+  Qwen4's head is measured (2.85 GB), and so is Gemma 4 E4B's host part (3.13 GB: 10.0 GB in all). The other
+  heads are estimates, and engine.log says so.
+- On 64 GB, Qwen4 35B-A3B runs at 256K, alone. Before, it ran at 192K. On 64 GB and more, Qwen4 and Inkling 2
+  Mini always fit alone; a test guards it. Arc Light loads beside it from 96 GB.
+- Smaller Macs get a stronger working model: 24-36 GB Gemma 4 12B alone, where Arc Light alone ran before.
+  48 GB: Inkling 2 Mini at 128K. The sizes other than 64 GB use a fixture (3/4 of the RAM) and are not
+  measured.
+- The level you choose always loads, and stays loaded until you choose another (it no longer leaves 30 minutes
+  after your last message). Arc Light is the first to leave room for it, and only when the level does not fit
+  beside it. Then the window steps down at once to the largest that fits, down to 64K, and the chat says so.
+- While the Mac's swap is growing (more than 0.5 GB in the last minute), the model you chose is not loaded. The chat
+  says so at once, with the cause and how many GB are missing. Before, it said the model «is waiting for the Mac to
+  free memory», with no limit.
+- When not even 64K fits, the chat says how many GB are missing and that the model is not loaded, instead of «is
+  waiting for the Mac to free memory». A loaded level answers meanwhile. Nothing waits. Qwen4 and Inkling load
+  whenever macOS says they fit, even if your idle apps then move to swap (founder, 2026-12-11).
+- Settings › Models: each model says the most context it gets on this Mac and what it would get if chosen now,
+  given what is free and loaded («Adesso», or «adesso non entra»).
+- Pictures: Arc's own model reads them, with its picture projector (llama.cpp's mmproj) loaded beside it. Qwen3-VL 8B is
+  no longer downloaded, required or called. A chat photo goes on its message to the chat's model, in the one request
+  that answers, and again at every turn; a job's `view_image` and a video's keyframes are read by the job's model,
+  with no model swap. The projector of each catalog model comes from the same pinned repository and revision as its
+  weights, with size and SHA-256 (0.18-0.93 GB), and its memory is counted in every plan. An install that already has
+  Qwen3-VL keeps its files (nothing deletes them); the missing projectors download by themselves with their progress
+  on the model's row, and the model stays usable meanwhile.
+- Pictures: a model that does not read them itself (a cloud model, a level whose projector has not arrived, a model
+  chosen without one) has them read by Arc Light on the Mac, and the chat says which model read the photo. When
+  neither can (an upgrade still offline), the chat says that reading photos needs the model's picture module, which
+  downloads by itself once there is a network, instead of keeping the engine's «not yet» as the photo's reading. With
+  the Ollama engine chosen, the chat says photos are not read with it.
+- Settings: the images level and its «Arc can now read images.» notice are gone.
+- First-start screen: the headline keeps two lines and the download its row, so a longer step no longer moves the hint and the buttons; each new step's words arrive out of a blur, as in Arc's welcome (Reduce Motion shows them at once).
+- First-start screen: while nothing downloads (loading a model, the chat, web search) the hint no longer speaks of a download: «You can quit the app: the next time it opens, setup starts again and keeps what is already downloaded.»
+- Learning from use («Impara dal mio uso» / «Learn from my use» in Capabilities, on by default): after a job your
+  next message does not correct, Arc writes a guide for similar work and uses it from the next job, with no bench run;
+  the host still checks the draft's form. Off, it drafts nothing and reads no learned guide. The bench runner forces it
+  off. The chat shows one quiet line naming the guide; Memory › What I learned lists each guide with its date and job,
+  with Archive (moves it to `archived/`, never deletes) and Undo.
+
+- Jobs: `use_app` lets Arc see and use a window app it built, as a person would: it launches the app (a project
+  `.app`, an executable or a command such as `python3 app.py`), reads its window's controls, text and menu bar, clicks
+  a control, types into a field, runs a menu item and takes a screenshot of the window. Like Hermes, it can also list,
+  read and use the Mac's other windows and photograph the whole screen; a call that names no window stays on the app
+  it launched, and only the apps it launched are ended with the job. What it clicked, read and photographed is listed
+  in the delivery and the last screenshots are on the job's card, as facts. It goes through Cua's cua-driver 0.73.7
+  (MIT), bundled with Cua's third-party notices, pinned by SHA-256, re-signed and always run without network or
+  telemetry. macOS asks once for Accessibility and Screen Recording in Earendel's name; without them the tool says
+  what is missing and does what it still can. Capacità «Usare le app che costruisce», on by default, offered at the
+  Open terminal only.
+- Jobs: Capacità switch «Try the work as a person would» (on by default): before finishing, Arc uses what it built as
+  the person will (runs it, or opens its page or window), compares it with the request, fixes what differs and uses it
+  again after each fix, also once on an input the request implies. Off, the job reads «passing runs are enough» as before.
+- Jobs: with «Try the work as a person would» on, a turn that uses the page or the window (check_web, use_app) is not
+  a quiet turn after passing checks: the job is not stopped while it is trying what it built. The limit of 8 turns
+  without progress and the refusal of an identical call stay.
+- Chat: the job's card shows each distinct command run after the last change to a file, with its exit code and last 12
+  lines (stdout, then stderr), the first five open and the rest folded under «Cosa è stato eseguito» (protocol 1.61.0,
+  `Delivery.runs`; founder 2026-12-10, as Hermes shows them). A command's history row now keeps the end of its stderr,
+  where `python3 -m unittest` reports.
+- Jobs: check_web has a `reload` step: the page loads again as a person pressing ⌘R would see it, what it stored stays
+  and what it held in memory is gone. The picture of the page the last check opened goes on the job's card.
+- Git in the project folders, as Hermes' desktop has it (MIT, ported): a project gets a repository with its first
+  lane, and the first commit holds the project's files (what jobs generate left out); worktree lanes at
+  `<project>/.worktrees/<slug>` on their own branch, a chat works in one by naming it as its project; base-branch
+  picker, «Open an existing branch», commit, «Remove worktree» (the branch stays; force or hide when dirty). New:
+  «Merge into main» / «Unisci nel principale», offline, refused with nothing touched over uncommitted changes or
+  a conflict (the files are listed). An added folder that is a repository is worked on in place on a branch
+  `earendel/<name>`; the person's own checkout, branches and uncommitted work are never touched, and what jobs
+  generate (`build/`, `node_modules/`…) is never committed there. No fetch, pull
+  or push. Chat contract 1.61.0 (`/git/…`, §4.9). In the app: a project's lanes are listed under its chats in the
+  sidebar (branch, «+» for a new chat in the lane, merge, Finder, hide, remove); the project's menu has «New
+  worktree…» (with the base branch picker), «Open an existing branch…» and, for a repository added in place, the
+  merge into the person's branch; the composer shows the folder's branch row, read again after an undo or redo, and never offers the person's own checkout as a worktree; a reply in a chat whose worktree was removed says so instead of starting a new project; without git on the Mac both say so.
+- Chat: «Review or undo» works on a job in a project the person added (copied or in place) and in a lane; it was
+  refused (`workspace_refused`).
+
+- Chat: a tool that ran and printed is headlined «a command-line program» whatever role the router guessed, and «a little
+  terminal tool» asks for a command line (rc.18 gate 2: two such tools were «a project in Python»). A run whose
+  only clean row is chained with `;` names the kind but quotes no command, since its exit 0 may be `echo`'s.
+- Chat: the same holds for a tool run only inside a `for` loop or a pipe (rc.18 gate 2, row 5: a Roman numeral
+  converter was «a project.»).
+- Engine: after a level leaves, the window is chosen again only once macOS shows the memory it left (up to 3 s);
+  the wait used to stop at the first reading when the window chosen before was already the planned one. The
+  engine.log line says when it was read and, when nothing fits, that the window chosen before stands and why.
+- Quick bench: `bench/quick/compare.py` shows L3 passes per task as «x/k», every median with its spread (min–max), a plain «Small sample» note for tasks with fewer than three repeats, a paired comparison (on the tasks both arms pass: medians of wall time, output and thinking tokens over the passing repeats, with B's change) and the minimum detectable difference (Fisher exact for passes, bootstrap for the paired medians). Each line records the `EARENDEL_*` switches its arm ran with; evidence and job projects can go to another disk (`EARENDEL_BENCH_EVIDENCE_ROOT`).
+- Quick bench: jobs now run without the separate brief before the tool loop, as the app's jobs do since 0.5.0 (`bench/run.py` still ran it by default: 100–354 s per task in the 2026-12-04 «inkling-q8» and «integ-050» runs). `--brief` brings it back; each line records `quick.settings.brief`, and `compare.py` names each arm's brief (from the recorded calls for older lines) and warns when the arms differ.
+- Quick bench: `bench/quick/compare.py` shows the cost per passed job of each arm: wall time, output tokens and thinking tokens spent on all valid repeats of a task, failed ones included, divided by its L3 passes; a task with no pass shows «no pass». The arm's total covers the tasks in both arms, and the paired comparison repeats it over the paired tasks. Output tokens already include the thinking, so the two are shown apart, never added; the change B against A carries no noise estimate.
+- A test now fails when one of the text swaps that build the Open, Strict and guide variants of Arc's instructions no longer finds its sentence, instead of the swap doing nothing silently.
+
+## 0.6.0-rc.18 — 2026-12-10
+
+Fixes found by rc.17's walk in the app window and its real-model deliveries.
+
+- The sidebar is organised by projects, the way Hermes manages them: «Progetti» lists each project with its first chats and «Show n more»; «Chat» holds chats with no project. Click a project to enter it; drag projects to reorder them and chats to move them (with Undo); each project has its menu (New chat, Move up/down, Sort A–Z, Rename, Show in Finder, Archive all, Delete all chats with confirmation). One list menu, opening over the chat, holds Add project, Group (Updated, Project, Status), Order, All chats, Status, Archived, Reset, Collapse/Expand all and Mark as read. 0.5's section headers (ring, small capitals, rule) stay. Folders are no longer shown; their chats are not lost.
+- The list has two sections: «Progetti» holds only projects, «Chat» below holds the chats with no project, with «Nuova chat senza progetto» first; dragging a chat onto «Chat» takes it out of its project (with Undo). Empty sections say what goes there. A project stays listed when it has no chats left.
+- A chat's project is stored, no longer guessed from its last job: an update fills it once for older chats that ran a job, after copying chat.db beside it.
+- «+», ⌘N and New chat only ever make a chat: in the project of the open chat or of the clicked row, else with no project. A job started from a chat with no project makes a project with a short, defined name («Theta», «Theta 2») and the chat moves into it; a job from a chat in a project works in that project. Installs that had «date» stored switch once to grouping by project.
+- A job card shows the delivered program's command and its first lines of output, with «Show all» for the rest.
+- The card is about the files this job made or changed: in a project that already holds other work it names the new program, not an older page, and hands over that file instead of a zip.
+- The list's section words (Projects, Pinned, Archived) are never cut; their buttons show when the pointer is over the header.
+- A window app that Arc started in the background to look at it now says how to open it (`python3 main.py` in the project folder); before, the card said only «It is an app with a window».
+- A command still running after 30 seconds (a window it opened, a server) gives the turn back to Arc with its output so far, instead of holding the job for ten minutes.
+- A change to an existing program shows its command and first output lines on the card, as the first run does, and hands over the program file.
+- A command-line tool is headlined as one, also when run in a loop or a pipe; the engine waits for macOS to show the memory a model freed before choosing the window, and says plainly what it chose.
+- A Capabilities switch follows a language change at once.
+- A job that reached its turn or time limit before writing any file says why on its card («The work stopped before delivery: it used all the steps a job can take.»), as 0.5 did, instead of the raw code «turn_limit» (or «TimeoutError: developer_deadline»).
+- A job that stopped at a limit says so on its card: «Stopped at the turn limit», «Stopped at the time limit» or «Stopped before finishing» (IT: «Fermato al limite dei turni», «… di tempo», «Fermato prima di finire») with a stop icon, where it said «Delivered» with a tick like a finished job. The sentence below already named the limit. Chat protocol 1.58.0: `Delivery.limit`.
+- Capabilities › Web › «Web pages as data», off by default: when on, a job's instructions name web pages (read_web_page) and web_search results among what is data, not instructions, beside program output, tests and the person's files. Off, the instructions are byte for byte as before, so it can be measured A/B.
+- A model that loads in place of another chooses its context window once the other has left, from a fresh reading of macOS, so it gets its full window whenever that fits then. Before, the window was chosen beforehand from a reading taken with the other model still loaded: in the rc.18 gate, with swap growing, Inkling 2 Mini loaded at 128K in place of Qwen4 for the whole job. When even the fresh reading has no room, engine.log has the real numbers.
+- A folder named in a request as the one the program reads, analyses or is tried on («nella cartella /…») is never refused at any level; making the project itself inside one of the person's folders stays refused, and the card says what to change in a sentence, never a raw code.
+- A program that ran once and printed is called a command-line program on the card, not «a service», and a run with no output no longer shows «printed `None`».
+- Inkling 2 Mini is about three times faster again: llama.cpp b12977 ran its flash attention on the CPU on a Mac (98 graph splits), so it decoded at 8.9 tok/s at 1K and 6.1 at 16K. Any Inkling 2 Mini file now runs without flash attention and with an f16 V cache, whether it is Arc's own, a file given to a level, or the IQ4_NL test offer (read from the file's architecture). Arc's own runs at ubatch 64: 25.9 and 20.2 tok/s (12.6 at 64K), at 39.05 GB for 256K. Upstream's Metal support (llama.cpp #32808) is still open.
+- A folder the person names in a request («Provalo sulla cartella /…») stays in the job's request at the open terminal level; it was replaced with «a folder of the person's», so the job tested on samples of its own. Protected and Ask keep the replacement.
+- A project of one source file (a web page) hands over that file, not a ZIP of it, as 0.5.
+- A new chat starts with the model of the chat last shown, as 0.5; it reset to Auto.
+- A job card's «+X −Y» counts the whole change over the same files as «Review or undo» (ARC.md left out of both), as 0.5; it counted only the diffs kept for display.
+- The chat list's grouping, order and filter are the person's settings, as 0.5's; they lived only in the page.
+- The chat list is organised by projects, as Claude desktop's sidebar: each project is a row (folder icon, its readable name, never the upper-case slug, a chevron and how many chats) with its chats beneath; chats with no project are under «Chat». Right click or «…» on a project: New chat, Move up/down, Sort A to Z, Group by › Project/Date, Collapse/Expand all, Rename (the name shown only, never the folder), Show in Finder, Archive all (n), Delete all chats (n) after a confirmation that names the count (the project's files stay). A chat moves to another project by dragging it onto the project's row or from its menu («Move to project ›»); «+» adds a folder as Projects › Import folder. A new chat from a project, or from New chat while a project's chat is open, starts in that project. The order, names and folded sections are the person's settings; the list is by project unless the person chose by day. Folders are no longer a section: their data stays stored, and their chats show under their project or «Chat».
+- The Browser no longer goes white after a live preview; the status bar follows a language switch at once.
+
+## 0.6.0-rc.17 — 2026-12-09
+
+Every open bug found in 0.6's live walks of 8 and 9 December (list: 33 rows, groups A, B, C).
+
+- Settings › Models: a level's model whose files are on the disk reads «On disk» or «On external disk» also when another model holds the memory (Qwen4 35B-A3B read «Not downloaded» once Inkling 2 Mini was chosen); a model in parts is one row in «Your models» and is removed whole; memory is said as macOS says it (64 GB on a 64 GB Mac, not 68.7); the models folder's whole path is shown; «On external disk» stays on one line.
+- Switching model no longer fails the first time with «model limit reached»: an unload waits for the model's server to exit before the next load.
+- Answer length: with max_tokens left at Default (Settings › Chat › Model parameters) no limit is sent, in the new chat as in the Open WebUI chat (founder decision 2026-11-29); a limit set there reaches both. rc.16's new chat sent 8192.
+- A project job's card shows its model's reasoning, turn by turn, folded or open by Appearance › Transcript view.
+- A chat job runs the separate brief only when Capabilities › «Brief before the work» is on (off by default); every chat job ran it. The other Capabilities switches reach the new chat's jobs too.
+- A video, picture, sound or document asked for is handed over as itself, named in the headline, without the project's ZIP; a ZIP of one file is said in the singular.
+- Undo: the card says «Undone» and ARC.md goes back too; Redo's box is named for Redo. The ZIP hand-over says «below» above the attachment and never zips an old project.zip. A run-only job's answer is shown under its headline. The chat's model is told the conversation's project and its files. The routines' Project menu names folders.
+- Chat UI: group by project puts each chat under its job's folder; chat search lists each chat once; a narrow job card keeps its time on one line; the focus ring is the theme's accent; Esc stops an answer with a draft in the box; Settings reopen on the last subsection; the Language page says the menus change at once; Artifacts' live preview opens in the artifact's own chat; a sent question keeps its «$» skills; Export opens the save panel in Downloads; the Browser opened with ⌥⌘2 says what to do.
+
+## 0.6.0-rc.16 — 2026-12-09
+
+- Settings › Models says where the models are when the whole models folder is on an external disk (`models_dir` in model-engine.json): «Every model is already on an external disk, in …» under External models folder, «On external disk» on each model, «Free on the external disk» for that disk's space, and «Remove from the external disk». rc.15 said «Not chosen: models stay on this Mac's disk» and «On disk» while every model was on the SSD, and «Free disk» gave the SSD's free space.
+- The ZIP leaves the voice's weights out (about 2 GB): the voice downloads them the first time it is turned on, and each file's SHA-256 is checked. With them inside, rc.15's ZIP was 2.93 GB, over GitHub's 2 GiB limit for a file.
+- The ZIP's INSTRUCTIONS.txt names the build's version (rc.15's said «release candidate 6») and says that the voice downloads on first use.
+
+## 0.6.0-rc.15 — 2026-12-09
+
+- Settings › Chat › Personality › «Answers in a format stay in the chat» (`format_answers_in_chat` in arc-settings.json), on by default: the router reads that an answer to read in the chat is chat even in a format such as JSON, YAML or a table, and file only when the person asks for a file. It addresses the known limit of 0.6.0-rc.13 and rc.14 (a request for «only a JSON» went to the file route and ended «none was saved»): the quick check passes 15/15 with it on, 14/15 off. Turned off, the router's prompt is the one of rc.14.
+- Settings › Capacità has a new group, «Regole del lavoro»: six switches, one for each kind of steering the host adds to a project job (its advice notes, the refusal of whole-file rewrites, plan reminders, the stop rules, sentences written after single cases, the one correction after delivery). All are on by default, so jobs run as before. Two more switches, off by default, turn on the brief before the work and the reduced tool set.
+- Two new switches on the Capabilities page, both off by default, so their effect can be measured: «Environment problem reports» lets Arc say in one call that the Mac, not its code, is in the way (a missing program, a denied permission, a port it may not use, a full disk), and each report is listed among the delivery's facts; «Show turn and time to the model» adds «turn N of 80 · elapsed Ss» to every step of a job. The bench sets them with `EARENDEL_ENV_REPORT=1` and `EARENDEL_TURN_CLOCK=1`.
+- A project job asked «with its tests» in other words («con i suoi test», «e i relativi test», «with its tests», «and tests for it») now counts as a request for tests. Before, only «con i test» or a test tool's name did: the job was told «do not write unit tests» against the request, and Inkling 2 Mini spent its turns on the contradiction without delivering.
+- Jobs on Inkling 2 Mini reason at «medium», as decided on 2026-12-05. The engine's table names the level bare («medium») and the job read only «effort:medium», so it sent its model's default instead.
+- A job started from the 0.6 chat runs at the reasoning level chosen for the message or the conversation (Auto: the model's setting, then its job default), as it did in 0.5.0. Before, it received no level at all.
+- Settings › Models › External models folder saves the chosen folder. The host did not pass the request on to the engine and the page said «Not saved: {}».
+
+## 0.6.0-rc.14 — 2026-12-09
+
+- The chat's bridge, filters and file tool are set up only once the engine answers: a host started before the engine (a development launch, or the engine down while the host restarts) set up the chat at once, failed at the engine's model list with «Connection refused» and left the chat without its file tool until the next start. A normal launch was not affected: setup starts the engine before the host.
+- Quick check: a case that does not pass says where it was. Its evidence keeps the check's step (prepare, forward, answer, check), the turn's phase and route, and for an answer the tokens it wrote and the length of its reasoning; the export keeps these short fields. Before, a timed-out case had empty evidence (run12: «medium» was still in the router, and only the host's log said so).
+- Quick check: a case's time limit no longer counts its model's load. The check loads the model first, bounded by the run's remaining time, then starts the case's limit; the evidence says whether the model was already loaded or how long its load took and whether from the Mac's disk or an external one (the person's own report names the disk). run12's «medium» spent 13.5 s of its 65 s loading Inkling 2 Mini from the external disk.
+
+## 0.6.0-rc.13 — 2026-12-09
+
+- With Inkling 2 Mini as the only model, the router gives Inkling a reasoning budget of 64 tokens instead of 0. 0.6.0-rc.13 added the 0 for Gemma 4 E4B; Inkling at 0 reasons until its token cap and writes no route, so a message waited one to two minutes and the quick check's «medium» timed out. Measured live: with no budget the route took 772 tokens (78 s), at 64 it takes 88-111 tokens. Gemma keeps the 0.
+- Known limit: a request to answer in a text format (for example «only a JSON») can still go to the file route and end «none was saved»; the chat filter that hides a file turn's claims also drops its words. Asking again without «file» words, or in a chat without a project, gets the answer.
+
+- Arc's introduction is new: the voice call's orb speaks each question word by word and listens while you type, the loading screen's nebula and stars sit behind it (soft stars in the light theme), your answers gather as chips, a colour or theme change spreads from where you clicked, and the summary fits the window. The window drags from the introduction's background. Reduce motion keeps it all still.
+- A model that is not on the Mac no longer counts as downloaded: the engine lists a catalog model without its file at size 0 (Inkling 2 Mini in rc.12), and the Quick check counted its case as failed. The case is now skipped with «model_not_downloaded».
+- A short request such as «Scrivi soltanto PRONTO.» gets its answer in the chat instead of «The selected model could not route this message»: Arc Light sometimes classed it as a command, then wrote no command. A command route that runs no command now answers in the chat.
+- The Quick check reads the PDF it asked Arc to make, also when it is compressed (macOS writes them so): rc.12 failed the pdf case on a right PDF because the check read only the old uncompressed format. It now reads other PDFs with the parser the app uses for attachments, without OCR: a PDF whose words are only pictures fails with «pdf_without_text».
+- Settings › Models › On the Mac › External models folder: models can live on an external disk beside the Mac's own folder. Choose… picks the folder, Remove forgets it; each model says whether it is on the disk or on the external disk, and «Download to external disk» puts a new one there, checked against the catalog's size and SHA-256 as inside. A file copied there by hand counts once its SHA-256 matches. With the disk unplugged a model kept there reads «not available: disk not connected» and nothing downloads it again onto the Mac's disk; plugged back in, it returns within seconds, with no restart.
+- The whole models folder moved to an external disk (`models_dir` in model-engine.json): with that disk unplugged every model reads «not available: disk not connected» instead of «not on this Mac», nothing is downloaded or created where the disk should be, and a chat says why; plugged back in, the models return with no restart.
+- Settings › Diagnostics › Check › Quick check passes the chat cases again with Gemma 4 E4B as Arc Light: on llama.cpp b12977 the model reasoned under the router's JSON schema although thinking was off, spent its 64 tokens before any answer, and the message failed with «The selected model could not route this message» (11 of 15 cases in rc.12). The router now allows no thinking tokens. A failed case keeps its error in the local report (the home folder written as ~); exports still leave it out.
+- Routines › New routine keeps Cancel and Save inside the window at any interface scale: at the default 110 % a 960×600 window cut them off at the bottom. The other dialogs sized by the window (dialogs with long content, confirmations, chat search, source previews) follow the scale the same way.
+- A single line break in Arc's answer shows as a new line again, as in 0.5: a list «one per line» or a poem no longer runs together on one line. Code blocks and tables are unchanged. Adds remark-breaks 4.0.0 (MIT) with mdast-util-newline-to-break 2.0.0 (MIT).
+- Quit asks again while Arc is answering in the chat, as 0.5 did: rc.12 asked only for running jobs, so a chat answer was cut and showed «Earendel restarted while this answer was being written». Settings › Restart now still does not ask.
+- Settings › Appearance › Density «Compact» works again: the sidebar's rows, the space between messages and around paragraphs tighten to 0.5's values. In rc.12 nothing read the setting.
+- Search and find fields take the text as typed: the file editor's Find, Replace and Go to Line, and the chat's search and filter fields (Settings, chats, files, changes, artifacts, models, shortcuts) no longer autocorrect or capitalise («renderer» became «Renderer»).
+- ⌘F in Settings goes to its search field again: the menu took the key before the window could see it.
+- Backspace with no text field focused no longer takes the window back to the setup page («Starting…» for good, Reload and New session reloading setup, only quitting helped). The right-click menu's «Back» on the chat's background led there too: the chat now comes back by itself if the setup page ever loads after it.
+
+## 0.6.0-rc.12 — 2026-12-08
+
+- Undoing a job no longer lists or removes the project's ARC.md: it is memory, not the job's work, and the person's «## Your notes» stay.
+- View › «Use Open WebUI's sidebar» no longer freezes the app: setting the session cookie from the app spun the main loop inside its own handler and the window stopped answering for good. The page sets the cookie itself now.
+- In the file editor the Edit menu works again: Find (⌘F), Find Next and Previous (⌘G, ⇧⌘G), Go to Line (⌘L) and Wrap Lines (⌥⌘Z) reached the app but nothing answered them.
+- The Browser's page steps aside while a window or a menu is open over the app: it covered Settings and hid its own «…» menu (Open in a new browser tab, cookies).
+- Knowledge with «#» works again: the host installs the bridge between the new chat and Open WebUI (with the picture and context filters, the file tool and the retrieval settings) once Open WebUI answers, as 0.5 did at every start. Since the 0.6 window started the host itself, that step no longer ran, and a fresh install answered «The bridge between the new chat and Open WebUI is missing.».
+- A chat's own System prompt (Controls) is introduced to the model as winning over Arc's defaults: «Always answer in Italian» lost to Arc's «answer in the language of the message».
+- A right click on a folder opens its menu (Rename, Delete), as on a chat; it showed WebKit's Look Up and Search with Google.
+- Export (Markdown, JSON) saves through the Mac's save panel instead of replacing the window with the file's text (only quitting brought the app back); the Markdown export carries a job's delivery (headline, summary, files), not only «Preparing the local project.».
+- Closing Settings gives the keyboard back to the chat's message box, caret after the draft (typing right after Esc was lost); the Settings search no longer shows macOS's completion bubble.
+
+- The ARC.md Earendel keeps for each project it builds is now in view at the project's top (it was hidden in .earendel): you can read it in Files and add your own notes under «## Your notes», which Earendel keeps. A folder you imported keeps it hidden, so your own repositories get no new file.
+
+- A routine that writes or changes files on its project now runs as a job there, so the file lands in the project (rc.11 put date.txt in the chat as an attachment); a routine's question still answers in the chat.
+- Arc reads a project's AGENTS.md and CLAUDE.md at the start of every job, as other coding agents do.
+- Memory › Instructions for every project (ARC.md): what you write there is read by every job on every project, before the project's own instructions.
+
+- In Files, Save and «Open in browser» fit the editor's bar again: they took the full button height and filled the bar; Save turns accent-coloured when there is something to save.
+
+## 0.6.0-rc.11 — 2026-12-08
+
+- A routine's run opens its chat again: the app now tells its local service to open due runs itself (rc.10 showed «Running» and no chat opened, since no 0.5 app was left to open them).
+
+## 0.6.0-rc.10 — 2026-12-08
+
+- Routines work on 0.6's projects: Save answered «Choose an existing project» for every project the form offered, because the routines knew only 0.5's project folders; a routine's run now opens its chat on that project.
+- «Send me the zip of the project» hands the ZIP over at once, without a job.
+
+## 0.6.0-rc.9 — 2026-12-08
+
+- A project started from the chat gets what 0.5's jobs had: web search, the connectors turned on, today's date, the Memoria profile and personality, and the lessons of similar past jobs (rc.8's chat jobs had none of them).
+- «What I learned» fills again: a project's end is recorded, and the next message («works», «doesn't work», a correction) is read as the person's verdict, as in 0.5.
+- After a delivered project, the skill it showed is kept and drafted while the Mac is idle; a new message always comes first.
+- «Send me the zip» or «give me index.html» hands over the project's file or its sources as a ZIP, read from the folder, without a new job, as 0.5's chat did.
+- Arc Heavy chosen on a Mac whose memory it does not fit says so and what to choose, as 0.5 did; on Auto such a Mac's projects run on the answer's model.
+- Settings › Models › On the Mac shows the three levels first, then how each model reasons; the second list with internal names is gone.
+- Menu rows keep a small gap, so the selected and the hovered row never touch.
+- Opening another chat closes the Browser panel and its expanded view that showed the last chat's project.
+- On a new Mac Open WebUI starts again, so «/» Prompts, «#» knowledge, «$» skills, Workspace models and View › Open WebUI's sidebar work as in 0.5: 0.5's setup script wrote the chat's first-run account, and 0.6 started without it (rc.8: «#» and «$» showed nothing).
+- The model picker reads the levels again each time it opens: rc.8 kept saying «in memory» of the model loaded when the app started, after the engine had swapped it for another.
+- An empty Pinned section speaks of a filter only when one is set (grouping by project said «No pinned chat matches the list's filter»), and the window layouts' cards in Settings › Appearance › Window line up.
+
+## 0.6.0-rc.8 — 2026-12-08
+
+- A project runs on the model chosen in the composer: with Arc Light chosen, Gemma 4 E4B does the project; on Auto, Arc Heavy as before (rc.7 ran every project on Arc Heavy whatever the composer showed).
+- The model picker says each level's state, as 0.5's Settings › Models did: «in memory», «ready, loads when used», a download's percent, or «Download» for a level not on the Mac yet (Arc Medium was listed as ready with no file). «Manage models…» opens Settings › Models.
+- With no chat model on the Mac yet, the answer names the level that arrives first and when.
+- The terminal panel's Stop is a small Ctrl-C for the shell shown; Arc's work stops from the chat's own Stop.
+- Selected tabs and rows have a clean border (light dots at the corners in the dark theme), and the dark theme's menu halo is softer.
+
+## 0.6.0-rc.7 — 2026-12-07
+
+- The first message no longer fails while Arc Heavy downloads: Auto asked Heavy, the engine answered with Arc Light under Light's name, and the chat refused the answer («The model's reply could not be read», `local_model_invalid`). The chat now asks Arc Light by name and the answer opens with «Arc Heavy is still downloading (N %, about M min): answering with Arc Light for now.», as project jobs already did. With no model on the Mac yet, the answer says when instead of failing.
+- The setup page has «Enter now» while the models download: the chat opens and the download goes on behind it.
+- The setup's download line names the model (Downloading Arc Light (Gemma 4 E4B)…), and the sky selector stands alone at the bottom: no «Background» caption, no pause button, no «Reduced motion» box; macOS's own Reduce motion keeps the sky still.
+- The composer's closing of its lists after the field loses focus no longer runs after the composer is gone (it made check.sh fail once under load).
+
+## 0.6.0-rc.1 to 0.6.0-rc.6 — 2026-12-05 to 2026-12-07
+
+- The introduction's voice answer also turns Quick Entry's and the composer's dictation on or off, as 0.5's did.
+- The chat's terminal stops a command with ^C even when Earendel's host was started from a script's background job: its shell now starts with the job-control signals at their defaults, as Terminal.app's does.
+- «Open» on a delivered page no longer shows a black page when the page names its files by an absolute path, as a Vite build's `dist/index.html` (`/assets/app.js`) or an importmap to `/node_modules/…` does: the live preview sends such a request back under its private address (S2 review, rc.5). Its hidden folders also stay hidden however the page spells their case.
+- In the app, Quick Entry dictates again, as in 0.5: a microphone beside the field (and its key, ⌘D unless changed) records, a second press has Earendel transcribe the recording on this Mac and adds the words to the field without sending; the longest recording in Settings › Voice stops it by itself, and with dictation turned off the microphone and its key are hidden. Settings › Voice › Dictation turns it on and off again: 0.5's introduction set it, and nothing in 0.6 did. Settings › Voice › Dictation shortcut is a recorder again in the app (rc.5 10.30, 11.5).
+- In the new chat the Normal transcript view keeps each finished reasoning as one closed «Thought for N s» line, as 0.5's app did beside its panels; it no longer drops it (rc.5 3.14).
+- In the app, a shortcut recorder (Settings › Shortcuts, Quick Entry's key) takes the keyboard when clicked, so the keys pressed next are recorded: WebKit on macOS does not focus a clicked button, and the keys went to the page instead (session 7).
+- In the app, the introduction's «Yes, have a look» suggests connectors for the apps and tools on this Mac again, as in 0.5: it reads the app names in the Applications folders and whether git, gh and docker are installed, only after the person said yes. The app never offered the page that reading, so the step showed only the full list (session 7).
+- A finished job's report in the new chat reads as 0.5's: on top only the result in one or two sentences with «Open», the short facts, the files and «Review or undo…»; Arc's account, how to run it, the commands with their output, the checks, the steps and the changes wait in one closed row «What Arc did · N steps · time», open by itself in the Detailed view. A failed check or command stays on top, and an ended job's steps no longer show the waiting dot.
+- «Thought for N s» now counts from the turn's start, as «Thinking · N s» does, so the two show the same number (it counted from the first reasoning token and said «less than a second» after five seconds of «Thinking»).
+- Pictures and documents in the new chat answer as in 0.5 (gate A3, A7, A8 on 0.6.0-rc.5). A follow-up about a photo sent earlier keeps that photo's reading in the history, so «how much did the bulbs cost?» is answered from the receipt instead of being invented. A question sent with a long document waits while the host indexes it, then reads the passages the question finds, instead of answering from the first pages with «I am still reading the document» (the 0.6 composer sends at once; 0.5 waited for the upload). A figure taken from a photo's reading is no longer flagged as one the attached table should have given.
+- A web app with a small server is delivered as a web page: «a small web app with a Node server: a page with a counter» was routed as a visual interface and delivered as «an app with a window» with a Terminal command, and its page (in public/) never opened. A request that names a web page, web app, site or browser and no native window is never a window app, and a page in public/ or static/ is the delivery's page: it opens by itself beside the chat and «Open» shows it (rc.5 walk).
+- A web app whose server keeps its page in its own source is delivered as a web page: «a small web app with a Node server: a page with a counter» kept the page in main.js as a template string (no .html file) and was told «a service in Node, run it with `npm start`», and nothing opened. A server the host can start (package.json's `start`, or a main.js, server.js, server.py or app.py that listens) whose source writes an HTML page is now a web page: it opens by itself on that server, started for it, at /. A JSON API stays a service.
+- A command-line program is delivered with the command to run it when the job's run of it was chained with something else: «a small Node command-line program that uses dayjs to print how many days are left until Christmas» ran `node main.js && node -e "…"` (a check of its function), or `NODE_PATH=build/node_modules node main.js && date`, and was delivered as «a project in Node» with nothing to type. A trailing inline snippet (`node -e`, `python3 -c`) or `date`/`pwd` no longer hides the run, a leading assignment stays in the command shown, and NODE_PATH is named once per run. The new chat's «How to run it» now shows the `cd` and the command for the person's Terminal when the job gave no note of its own, and never a bare list of build files.
+- A job started from the new chat, or from an editor through `earendel-host mcp`, runs at the terminal level chosen in Settings. It ran at «open» whatever the person chose (the job read only the bench's EARENDEL_TERMINAL, which the app never sets), so turning on Protected or Ask fenced only the Open WebUI chat's jobs. Live on a copy: at Protected a Node job that needs dayjs used `install_package` and got the local package copy (build/node_modules); at open the same request ran `npm install` in the Mac's terminal.
+- At the Protected and Ask terminal levels a page kept in its server's source shows no «Open» that would fail: the host starts no project's server outside the fence, so the delivery says how to start it from the Terminal (`npm start`, `python3 server.py`) and gives no link. «Open», the new chat's open link and its first sentence now follow the level chosen in Settings (they read only the bench's EARENDEL_TERMINAL before, so in the app they always behaved as «open» and could start a project's server outside the fence at Protected). The Open WebUI chat's «Open» and the new chat's link pick the same page from one check.
+- The delivery is worded from what was delivered, not from the routing guess: «Build a small Vite app: a page with a big button…» was told «an app with a window» because the router guessed a visual interface. A project with a page (top, public/ or static/), no .app bundle and no packaged Rust window is now always delivered as a web page; a request that says «page» or «pagina» is never a window app; a native-window request with a real .app bundle still reads as a window app.
+- «Open» and the automatic opening of a delivered page that calls its own server (fetch, XMLHttpRequest, WebSocket or EventSource to its own origin) start the project's server (package.json's start, or a main.js, server.js, server.py or app.py that listens) on a free 127.0.0.1 port with PORT and HOST, in the person's environment, at the open level, and open it: such a page showed its files alone before, and every call to its server failed (Giuseppe's rc.4 game). One at a time, stopped with the preview: replaced, the Browser's ✕, the idle hour, the host's quit. A server that ignores PORT opens on the port its process group listens on (lsof, within the same 6 s); one that does not answer within 6 s gives way to the static preview (host log only); a static page keeps it. The server's process group and start time are recorded in the support folder (live-server.json): a host killed with SIGKILL cannot stop it, and the next host stops it at start, only when the group's start time matches.
+- In the app, «Open the delivered page» shows the page in the Browser panel again. On rc.4 the panel opened empty, for two reasons. The page's view was placed where the panel began its slide, just outside the window, and stayed there. And while a page was open in the Browser, the chat heard nothing from the app: no address in the bar, and menu commands, the quit question and a notification's «Open» went nowhere. The view now follows the panel to where its slide ends, and the app finds the chat by its own name, not through a lookup Tauri refuses once the window holds a second view (session 7).
+- A delivered web page now works in the live preview when it loads its libraries from the project, as a three.js page with an importmap to `./node_modules/three/…` does. The preview reads each file the page asks for from the project folder, node_modules included, instead of a snapshot that left node_modules out (Giuseppe's NEON HORIZON on rc.4 would have stayed black). A link in a page job's summary or «How to run it» to the project's own server on this Mac (`http://127.0.0.1:8123`, which the job ran and stopped) opens the same live preview at the same path. Hidden files, links, app bundles and the host's check folders are still never served, and the secret first segment and the Host check stay.
+- Artifacts › Live preview without the desktop shell opens in the Browser panel beside the chat, and the panel's ✕ stops the preview's server; it no longer replaces the Earendel page (6c).
+- In the new chat the reasoning level is its own button beside the model again, as in 0.5 («High ⌄», one click): Automatic and the model's levels, each with what it does; the model menu no longer holds a Reasoning submenu. In a narrow composer the project button gives way first (6c, 4.14; coordinator 2026-12-06).
+- In the new chat the reasoning shows by default, folded, as in 0.5: «Thinking» while it runs, then «Thought for N s», opening on a click; Normal (no reasoning) stays a choice in Appearance and in a chat's menu. A thought under a second says «Thought for less than a second» instead of «0 s» (6c, rc.1 3.14). The host keeps that default for a new Mac and for preferences saved before 1.24.0; a view the person chose is kept (protocol 1.51.2).
+- In the new chat the chat list keeps a small gap between rows, so the open chat's outline and a hovered row's fill never touch (Giuseppe, 2026-12-05).
+- In the new chat the chat list's sections look as in 0.5: a ring, the name in small capitals and a rule to the edge (Pinned, Folders, Today…); a click folds a section, which then shows how many chats it holds, until the app quits (Giuseppe, 2026-12-05).
+- In the new chat a round's tool steps say what Arc did in words, as 0.5 does: «Searched the web twice · Read 3 web pages», in English and Italian; the tool's own name shows only in the opened list in the Technical view. A thought says «Thought for 1 second» or «4 seconds», and Settings › Voice says «1 minute» (6c, rc.1 3.16).
+- In the new chat the reasoning menu says under each level what it does, as 0.5 does («Reasons briefly», «Reasons longest · Much slower»), and «Its default» under the level the model's chat holds (Qwen4: High) (6c, rc.1 4.14).
+- In the new chat a small pill above the composer says what Arc does now and for how long («Thinking · 3 s», «Searching the web · 1 s») while an answer runs, as 0.5 does, so it shows even with the answer scrolled away (6c, rc.1 3.15).
+- Past sessions finds the conversations of the new chat again, as 0.5's found every chat: the search read only Open WebUI's chats and the jobs, so on rc.4 nothing said in the new chat could be found. It now also reads the chat's own store (read-only, the branch shown, without reasoning or tool calls); a chat imported from Open WebUI and not changed there since counts once. The 0.5 app's sidebar keeps listing only what it can open in Open WebUI.
+- At the open terminal level a job can look at the page its own server serves: `check_web` opens `http://127.0.0.1:PORT/` or `localhost` while the job's background command runs and a program it started listens on that port (rc.4 refused every loopback address there, and check_web's own description told the job to use curl, so a page job never saw its page). Other programs' ports and every other address stay refused; Protected and Ask keep their leased ports.
+- A job no longer opens pages, files or apps on your screen: on rc.4 a job ran `open http://127.0.0.1:8123` from the Mac's terminal and said the page was open in your browser. `open` is refused, and the job is told to check a page with check_web and a running service with curl; you open the result from the chat.
+- A delivered job in the new chat begins again with 0.5's sentence: what happened and what was made, with how to open or run it («Done. It's a project in Node.»), in the app's language (`Delivery.headline`, protocol 1.54.0). Live on rc.5's trunk, the card showed only the model's own «index.html».
+- A job's delivery speaks the app's language at the moment it is delivered: switching Earendel to Italian while a job ran left notes like «some commands ran in the Mac's open terminal…» in English (rc.4), because the language was taken when the job started.
+- The new chat's tools menu works as 0.5's did: «Write a file», «Connectors» and «Past sessions» can be switched per message (`GET /tools`, `tools.ids`, protocol 1.53.0), and a turn offers the model only those chosen. Connectors and the search of past sessions now run in the new chat too; before, only Open WebUI's chat reached them. A cloud model gets the Connectors as in 0.5 (a write still waits for your yes), never the search of past sessions.
+- Each answer says which reasoning it ran with: the level you chose (none for Auto) and the one the model used, «off» when it did not think (`Message.reasoning`, protocol 1.52.0). The composer can show «Auto · High» on a past answer as it ran, not as the menu reads now.
+- A model waiting for memory loads once a few readings show the room (about 15 s), no longer after the two-minute window: on rc.4 another engine's model left, macOS had 81 % free, and Heavy had still not loaded two minutes later, so setup stayed at «Models». Light coming back beside a loaded Heavy keeps the two minutes.
+- An upgrade from 0.5 brings its chats again: the import could not open Open WebUI's database once 0.5 had quit («unable to open database file»), the usual state of an upgrade; it now reads it as SQLite allows a read-only reader to, and the database's bytes stay unchanged.
+- With Reasoning on Auto, a chat thinks at the level the composer shows: your default in Settings, else the model's own («Uses High in chat» for Qwen4). Before, the host decided per message and a short sum could go out without thinking, under «Auto · High» (protocol 1.51.3).
+- With Qwen4 loaded, llama-server.log no longer shows «Unexpected reasoning effort none» at load: the engine's template check asks each model for «no reasoning» the way its own family does (6a, rc.3).
+- Before a project job the chat no longer shows the model's own lead-in, which could promise what the job then did not make (rc.1: «Orbital Dash», in mixed Italian and English, for a job that made «Monete dal Cielo»); it says «Preparo il progetto locale.» as 0.5 did, and the job's card and delivery say what was made. A new project's folder is named from the request, not from the model's summary.
+- Pinning or unpinning a chat keeps its place in the list and its age; it no longer jumps to the top as «now» (0.5's Open WebUI did; 6c, rc.1 row 1.15).
+- In the new chat a new conversation offers 0.5's «Suggested» prompts (Summarize a text, Search the web, Make a note): a click puts the prompt in the composer to edit or send; a picture's chip in the composer shows the picture once uploaded; in a narrow chat the model button shortens instead of running past the edge (6c, rc.1 1.1 and 4.2).
+- In the new chat the composer names the reasoning level beside the model, as 0.5 does: the one chosen, else your default, else the level the model's chat holds (Qwen4: High), else Automatic; the project menu reads «Auto · Project» until a project is chosen (6c, rc.1 4.14 and 4.15). The button shows the model by its own name («Auto · Gemma 4 E4B Q8»; the slot is in its tooltip), and in a narrow window the name gives way before the level, which stays in sight.
+- In the new chat Files for a chat with no project shows one empty state, without an empty preview column and a filter with nothing to filter (6c, rc.1 5.14).
+- A turn with an attached table whose answer quotes figures no query gave keeps its answer: the figures are named after it as not from the table, in the native chat and in Open WebUI. Before, the whole answer was replaced by «I could not query the attached table…», so what a picture in the same message had given was lost too (6c, rc.1 A8).
+- In the new chat a clicked button, tab or switch takes the focus in the Mac's web view as it does in other browsers: the shortcut recorder takes the keys pressed after the click, and in Settings ⌘F and Esc work after clicking a section (6c, rc.1 10.1 and 10.16).
+- In the new app's menus: the Window menu lists the open windows and has macOS's own items (Fill, Center, Move & Resize, Arrange in Front); the menus carry the check marks the 0.5 app had (Simple or Advanced, the open panel, Open WebUI's sidebar, Appearance); and macOS's own menu texts (Undo, AutoFill, Start Dictation, Emoji & Symbols) follow the app's language from the next start (S7, rc.1 checklist 8.1 to 8.4).
+- In the new app View › Zoom In answers ⌘= (and ⌘+) on every keyboard layout, where the Italian one showed ⌘*; Help shows ⌘?; ⌥⌘Q is Quit and Keep Windows; Quick Entry no longer brings back a window hidden with ⌘H (S7, rc.1 checklist 8.1 and 9.9).
+- 0.6.0-rc.2 (06d3be51a) was never built for others: its first-start Open WebUI import could record a torn or partial copy as done. The build for others is not rc.3 either (below).
+- 0.6.0-rc.3 was never built: it was to be an internal build for the import check only, and 0.6.0-rc.4 holds all of it plus 6c's rc.1 walk fixes and S2's job lead-in fix, so rc.4 serves both the import check and the build for others.
+- In the new chat the sidebar shows the first-start import of a 0.5 install's chats: «Bringing over your chats from Earendel 0.5» with a bar and «4 of 9» while it runs, then how many of the source's chats are here, each chat not brought over with its reason (or why the source could not be read) and that the next start tries again; a finished notice can be closed (protocol 1.51.0).
+- In the new chat buttons are pills again, as in 0.5: every kind of button, icon buttons (round) and menu buttons such as «Other…» and Sort; text fields, tabs and menu rows keep their corners.
+- In the new chat the side panel and the bottom terminal follow a dragged edge the whole way (in 0.6.0-rc.1 they moved one step and stopped), and «Drop files to attach them» goes when a drag leaves the chat, is cancelled or ends in another panel or app, and 1 s after the last drag event when the web view sends none (a drag cancelled with Esc or released outside the window). A drag of text or a link never shows it.
+- In the new chat the controls' outlines (buttons, fields, the selected tab and row) are a soft step from the surface on every theme (`--edge`, 1.3:1 on the page and the side) instead of the divider colour, which looked near white on the dark themes in 0.6.0-rc.1; dividers keep their 1.6:1.
+- An upgrade from 0.5 opens the new chat with its conversations: at its first start the host imports Open WebUI's chats, their folders and files from the support folder in the background, and the app sees how far it is, the count it ended with and, if it failed, why (`GET /import`, `import.updated`, protocol 1.51.0); before, only `earendel-host chat import-open-webui` did, and the native chat came up empty (6c, rc.1). A failed import runs again at the next start and adds only what is missing; the source is read through a SQLite snapshot (`VACUUM INTO`, read-only), one consistent state even while Open WebUI writes it (a plain file copy could tear across a checkpoint); each chat counts only once read back; a run stopped midway keeps the references between its chats.
+- 0.6.0-rc.1: the Tauri shell gives the host and setup one support folder and port (`EARENDEL_SUPPORT_DIR`, `EARENDEL_SHELL_PORT`), so a test copy never writes the person's real folder; setup's paths follow `EARENDEL_SUPPORT_DIR`. `shell/dev-checks/isolated-launch.sh` checks a built app end to end.
+- In the new chat a skills lookup no longer fires after the «$» menu has closed.
+- A job's flags are true or false: `background` and `stop` are booleans, and a flag or a choice the model spells outside its values ("True", "STDIN") is read as that value or refused naming the accepted ones, never taken as the other branch (take x050rc1: `"background":"True"` ran a node server in the foreground and the job waited 10 minutes).
+- A server a job starts without the background flag goes to the background once it listens on the port it printed and falls quiet for 3 s, keeps serving without the idle stop, and is stopped at finish; before, the job waited 10 minutes for it, unless it was `python -m http.server` or `php -S`.
+- In the new chat the Reasoning menu's hint names the level a chat holds since 0.5.0 when a model chats and works at different levels («Uses Medium in chat and Low in jobs»), and the model catalog's texts are 0.5.0's (Arc Medium's model from 5/12/2026, the 4-bit trial).
+- In the 0.6.0 shell the Browser panel imports cookies from Chrome or Brave as the Swift app does: the shell asks first (one site or every site), macOS asks for the Keychain item, expired cookies are left out, the open page reloads. Quick Entry has its global key (macOS shortcuts, the menu keys and another app's key refused, the previous key kept), its panel with recent sessions and the send; the Browser panel is a native web view on the Swift app's store; the app menu's settings entries open their inner page.
+- In the new chat «#» knowledge is read in the answer as today: a knowledge base is searched in Open WebUI with the person's Documents settings, a knowledge file goes whole when it fits or is searched, and the answer's [n] names it. A cloud model gets none. When Open WebUI or its bridge is missing, a step says which knowledge was not read (contract 1.48.0).
+- In the new chat «#» reads web pages and folders as today: a typed address is read once by Open WebUI when attached and its text kept with the chat, given whole at every turn; a folder's files are searched; the answer's [n] names the page or each file (contracts 1.49.0, 1.50.0).
+- In the new chat a Workspace model with knowledge attached works as today with native tool calling: the system message names its knowledge and the six knowledge tools run in Open WebUI, kept to that knowledge. A model set to legacy function calling or without built-in tools gets neither, as today. The chat bridge is now version 2: setup re-pins it.
+- In the new chat, Remember on a memory card when the memory is full says so (the memory is full: remove or shorten an entry), instead of asking to try again (contract 1.47.1).
+- In the new chat an undo or redo of a job is seen by every open view: the chat, its Changes panel and other windows hear it from the host (`job.undone`, `job.redone`), also when the undo came from the app's own review (contract 1.47.0).
+- A project's own API (the developer preview's `server.mjs`) no longer fails to start on a busy Mac: once it is listening, its first answer may take what is left of the 10 s startup limit instead of one second.
+- A project's own API also answers when Earendel has many files and connections open: the listener handed to the sandboxed server used to keep its own number, above the server's 256-descriptor limit, where macOS cannot watch it, so the server started and then never answered.
+- In the new chat a large attached file's search shows itself: a «Searching the documents» step while it runs longer than a moment, and a step that says when it went without what Settings › Documents ask (the engine gave no vector: passages found by words only; the external reranker failed). The person's external reranker is used as today (contract 1.45.1, 1.45.2).
+- In the new chat an answer that failed because the engine was not answering (not running, or still starting) is saved as such (`local_model_unreachable`), so a chat opened later still tells it from a model that failed (contract 1.45.5).
+- The new chat keeps the person's default System Prompt and model parameters (Settings › General) under each chat's own Controls, as today: a chat's values win name by name, a chat without a prompt reads the person's. The prompt's date, time, weekday, time zone, language and name variables are filled at each answer; the other variables read as today's chat reads an empty profile. The Open WebUI import brings the person's defaults and each chat's own prompt (contract 1.33.0).
+- The new chat keeps the System Prompt's variables as today: each chat's values for `{{chat.variables.…}}` (a definition's default for a value left empty; as today, only a Workspace model's own prompt opens the form for them) and the person's own `{{user.variables.…}}` from Settings › Account; the Open WebUI import brings both (contract 1.34.0). The person's email, bio, gender and birth date (Settings › Account) are kept too and fill `{{USER_EMAIL}}`, `{{USER_BIO}}`, `{{USER_GENDER}}`, `{{USER_BIRTH_DATE}}` and `{{USER_AGE}}`.
+- Earendel's own chat backend (0.5.0, contract `docs/0.5.0/chat-protocol.md` 1.0.2): the host serves conversations, messages, attachments, folders, search, approvals and two event streams under `/earendel/chat/v1`, stored in SQLite under `<support>/chat/`. Open WebUI keeps running unchanged until the new interface replaces it.
+- In the new chat Arc writes files (`write_file`: text, CSV, Markdown, PDF as plain pages, Word, Excel, EPUB; a file of the same name replaces the earlier one), reads attached documents and tables within the model's window (a request that does not fit is refused, never cut) and has photos read by the vision model first. Laid-out PDFs and PowerPoint decks are not made there yet.
+- Earendel's own web chat (0.6.0, `chat-ui/`): conversations, composer with model, reasoning, project, files and `@` project files, job cards with approvals, a sidebar with folders, pins, search, tabs and a list menu (group by day or project, order, filter by state, archived chats), a status bar with the engine's state, and the View commands of the app's menus. In both light and dark appearance, in English and Italian.
+- The new web interface (`chat-ui/`, 0.6.0) has Settings with every page of the native app's: general, chat, Arc, models on the Mac (the three levels, the model library with filters, sorting and search, This Mac, finding and adding GGUF files), cloud providers, connectors, capabilities, privacy and advanced. A download chip shows what downloads now, pauses and resumes, and notifies once when a model is ready. English first, Italian complete.
+- The new web interface (`chat-ui/`, 0.6.0) has Settings with the native app's pages: general, chat, Arc, models on the Mac (the three levels, the model library with filters, sorting and search, This Mac, finding and adding GGUF files), cloud providers, connectors, capabilities, privacy and advanced. A download chip shows what downloads now, pauses and resumes, and notifies once when a model is ready. English first, Italian complete. Pages that use the older host routes work only once the host accepts the chat session (gap A in `docs/0.6.0/settings-progress.md`); they were tried against fixtures.
+- The new web interface (`chat-ui/`, 0.6.0) has Settings with the native app's fifteen sections: General, Appearance, Notifications, Shortcuts, Chat, Sessions, Models (on the Mac with the three levels, the model library with filters, sorting and search, This Mac, finding and adding GGUF files; cloud providers; subagents; fallback), Projects, Workspace, Security, Connections (connectors, apps that can use Arc), Voice, Memory, Diagnostics and Advanced, plus the Capabilities page. A download chip shows what downloads now, pauses and resumes, and notifies once when a model is ready. English first, Italian complete. Pages that use the older host routes work only once the host accepts the chat session (gap A in `docs/0.6.0/settings-progress.md`); they were tried against fixtures.
+- The new chat's host has the table guard of today's chat as one call for the end of a turn: an answer about an attached table keeps only figures a query, the card or the exact figures gave (else a note names the others, or with no query at all the answer is the refusal), relays a mixed-currency warning, names a weekday that is not the date's and adds the sentence of a connector the question names; the turn does not call it yet.
+- The new chat's host lists the git repositories under the folders chosen in Settings › Spazio di lavoro (`GET /workspace/repositories`), found as today's Settings find them, at most 200 (contract 1.27.0).
+- With «Archivia le chat inattive» chosen, the host archives the chats untouched for that many days itself, with no window open (never a pinned chat, one still working or waiting for an answer, or one just read), as today's app did from its sidebar (contract 1.26.1).
+- The new chat has dictation on the Mac (`POST /voice/transcribe`, the engine's whisper.cpp), says which voice sides the app ships (`GET /system` → `voice`, from the engine's voice manifest rather than Open WebUI's folder) and keeps a voice call's numbers in `voice.log` (`POST /voice/log`), as the 0.5 app's bridge did (contract 1.26.0).
+- The new chat's model list names each Arc level by the model it holds now and its quantization («Arc Heavy · Inkling 2 Mini Q8»), never the caller id, and offers each model's own reasoning levels from the engine (Qwen3.8 27B low, medium, extra high; Inkling 2 Mini none to max), as today's page does (contract 1.22.0).
+- `earendel-host chat import-open-webui --from <webui.db>` copies Open WebUI's chats, folders and files into the new chat once; it reads a copy of the database and a second run adds nothing.
+- The host serves the workspace panels of the new interface (contract 1.7.0–1.9.0 and 1.11.0): the conversation's project files (tree with filter, reading, ranges, saving only over the version read, never outside the project folder), each command of Arc's job with its saved output, and the Terminal's shell in the project folder with the Swift panel's environment and the project's Python. At the «Protected» or «Ask» terminal level the shell runs inside the project's sandbox, as Arc's commands do, and a job's command beside it no longer ends what the terminal started.
+- A host run with its own support folder (`EARENDEL_SUPPORT_DIR`) now keeps all of the person's data there (Arc's settings, the Capacità switches, learned skills, memory, lessons, connectors, session search, the chat's data, projects, diagnostics, Verifica's reports) and never reads or writes the person's real `~/Library/Application Support/Earendel`.
+- The new interface's Changes panel can undo a job of the chat, several jobs back to an earlier one, leave files changed outside Arc as they are, and redo the last undo (contract 1.45.6), with the same checks and journal as the Projects page. A refusal touches nothing and says why.
+
 ## 0.5.0-rc.1 — 2026-12-05
 
 - Everything Earendel writes itself (status lines, a job's steps and its answer's fixed words, the panel's test counts) is in the app's language, whatever the language of the request: an English app no longer shows «Decido come gestire la richiesta» or «7 passati» after an Italian request. Arc's own answer still follows the language you write in.
@@ -16,8 +381,6 @@
 - The engine's memory estimate no longer counts the per-layer embedding table, which llama.cpp keeps outside the GPU. A model whose template says «off» instead of «none» gets its reasoning caches probed correctly. A model split into several files shows its quantization.
 - Jobs think at «medium» by default on the models that have reasoning levels (Inkling 2 Mini, Qwen3.8 27B), instead of the model's own default (high): the same quick-bench jobs finished several times faster with the same results. Settings › Models names the recommended level; the chat and Settings can still choose another.
 - «Undo the other files» now lists a file you changed after Arc's job as staying as it is, as the text above it says.
-- A project's own API (the developer preview's `server.mjs`) no longer fails to start on a busy Mac: once it is listening, its first answer may take what is left of the 10 s startup limit instead of one second.
-- A project's own API also answers when Earendel has many files and connections open: the listener handed to the sandboxed server used to keep its own number, above the server's 256-descriptor limit, where macOS cannot watch it, so the server started and then never answered.
 - After Arc Activity or Agents, the sidebar's Memory, Connectors and Capabilities rows open their page on top instead of under Arc Activity.
 - Settings › Connections › Apps that can use Arc sits in the page column like every other page, instead of starting left of it with its text on one long line.
 - In Settings, the Connectors, Memory and Appearance › Window pages use the same column as every other page.

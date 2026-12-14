@@ -32,7 +32,7 @@ pub fn shared() -> Option<&'static Web> {
 }
 
 /// The key Open WebUI sends to `POST /earendel/web/search`: `EARENDEL_WEB_SEARCH_KEY` when set,
-/// else the one in `~/Library/Application Support/Earendel/web-search-key` (or
+/// else the one in the support folder's `web-search-key` (or
 /// `EARENDEL_WEB_KEY_FILE`), made from 32 random bytes, mode 0600. The host makes it at startup,
 /// before it listens ([`prepare`]), so the chat server finds it on a fresh Mac; the chat server
 /// passes it to its child as `EXTERNAL_WEB_SEARCH_API_KEY`.
@@ -44,7 +44,7 @@ pub fn local_key() -> Option<&'static str> {
         }
         let path = std::env::var("EARENDEL_WEB_KEY_FILE")
             .map(std::path::PathBuf::from)
-            .unwrap_or_else(|_| key_path(std::path::Path::new(&earendel_sandbox::workspace::home())));
+            .unwrap_or_else(|_| crate::resident_model::io::support_dir().join("web-search-key"));
         key_in(&path)
     })
     .as_deref()

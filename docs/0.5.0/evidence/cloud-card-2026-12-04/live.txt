@@ -1,0 +1,40 @@
+host 8c0077cd5446b6b4800868c135411d63042cc9f6
+== 1. Consenti (new project)
+   card: kind=cloud_consent status=pending text='claude-sonnet-5-5 (Anthropic) will receive the request and the files it produces for this job, in the folder <run>/projects/25bf8e1a2393f1108d37029b/progetto-fb2cc22eaff6. Do you allow it, for this job only? If you answer No, the job runs on this Mac and its files do not leave it.' | before the answer: holds=0 job calls=0 | POST /approvals -> 200
+   answer: status=complete jobs=[(None, '56db21f2')]
+   text: '_Risposta da Claude Sonnet 5.5 (Anthropic): la conversazione è uscita dal Mac._\n\n\n\n_Cloud model authorized for this job: cloud/anthropic/claude-sonnet-5-5 · <run>/projects/25bf8e1a2393f1108d37029b/progetto-fb2cc22eaff6._'
+   engine: holds=['hold-1 cloud/anthropic/claude-sonnet-5-5'] refused=[] releases=['hold-1'] job models=['cloud/anthropic/claude-sonnet-5-5']
+== 2. No
+   card: kind=cloud_consent status=pending text='claude-sonnet-5-5 (Anthropic) will receive the request and the files it produces for this job, in the folder <run>/projects/25bf8e1a2393f1108d37029b/progetto-8c33b9aa85b1. Do you allow it, for this job only? If you answer No, the job runs on this Mac and its files do not leave it.' | before the answer: holds=0 job calls=0 | POST /approvals -> 200
+   answer: status=complete jobs=[(None, '55441732')]
+   text: '_Risposta da Claude Sonnet 5.5 (Anthropic): la conversazione è uscita dal Mac._\n\n\n\n_Without your confirmation this job runs on this Mac: its files do not leave it._'
+   engine: holds=[] refused=[] releases=[] job models=['qwen3.6:35b-coding']
+== Projects before: 200 {"projects": [{"project": "progetto-8c33b9aa85b1", "folder": "<run>/projects/25bf8e1a2393f1108d37029b/progetto-8c33b9aa85b1", "cloud_consent": false}, {"project": "progetto-fb2cc22eaff6", "folder": "<run>/projects/25bf8e1a2393f1108d37029b/progetto-fb2cc22eaff6", "cloud_cons
+   POST /earendel/cloud/projects allow -> 200 {'project': 'progetto-8c33b9aa85b1', 'folder': '<run>/projects/25bf8e1a2393f1108d37029b/progetto-8c33b9aa85b1', 'cloud_consent': True}
+== 3. Lasting consent, no card
+   card: none
+   answer: status=complete jobs=[(None, 'ad2e8a6a')]
+   text: "_Risposta da Claude Sonnet 5.5 (Anthropic): la conversazione è uscita dal Mac._\n\n\n\n_claude-sonnet-5-5 did this project in the cloud, with your consent for <run>/projects/25bf8e1a2393f1108d37029b/progetto-8c33b9aa85b1: the files it read left the Mac (estimate reserved on today's budget: $0.12)._"
+   engine: holds=['hold-2 cloud/anthropic/claude-sonnet-5-5'] refused=[] releases=['hold-2'] job models=['cloud/anthropic/claude-sonnet-5-5']
+   approvals in the snapshot: 0
+== 4. Consenti, hold refused
+   card: kind=cloud_consent status=pending text='claude-sonnet-5-5 (Anthropic) will receive the request and the files it produces for this job, in the folder <run>/projects/25bf8e1a2393f1108d37029b/progetto-444b7a43fc9d. Do you allow it, for this job only? If you answer No, the job runs on this Mac and its files do not leave it.' | before the answer: holds=0 job calls=0 | POST /approvals -> 200
+   answer: status=complete jobs=[]
+   text: '_Risposta da Claude Sonnet 5.5 (Anthropic): la conversazione è uscita dal Mac._\n\n\n\n_The job did not start: Budget cloud di oggi esaurito_'
+   engine: holds=[] refused=['Budget cloud di oggi esaurito'] releases=[] job models=[]
+== 5. Temporary chat, Consenti
+   card: id=temporary:e56e9f093a1dafafc8d65529c8856870 kind=cloud_consent status=pending text='claude-sonnet-5-5 (Anthropic) will receive the request and the files it produces for this job, in the folder <run>/projects/25bf8e1a2393f1108d37029b/progetto-14c16bd1c93f. Do you allow it, for this job only? If you answer No, the job runs on this Mac and its files do not leave it.' | before the answer: holds=0 job calls=0 | POST /approvals -> 200
+   answer: status=complete jobs=[(None, '88609bf1')]
+   text: '_Risposta da Claude Sonnet 5.5 (Anthropic): la conversazione è uscita dal Mac._\n\n\n\n_Cloud model authorized for this job: cloud/anthropic/claude-sonnet-5-5 · <run>/projects/25bf8e1a2393f1108d37029b/progetto-14c16bd1c93f._'
+   engine: holds=['hold-3 cloud/anthropic/claude-sonnet-5-5'] refused=[] releases=['hold-3'] job models=['cloud/anthropic/claude-sonnet-5-5']
+   listed in GET /conversations: False
+== PATCH /arc-settings approval_minutes=2 -> 200 2
+== 6. Card left to expire
+   card: kind=cloud_consent status=pending text='claude-sonnet-5-5 (Anthropic) will receive the request and the files it produces for this job, in the folder <run>/projects/25bf8e1a2393f1108d37029b/progetto-0a727a96af68. Do you allow it, for this job only? If you answer No, the job runs on this Mac and its files do not leave it.' | before the answer: holds=0 job calls=0 | expires in 120 s
+   answer: status=complete jobs=[(None, 'a1142256')]
+   text: '_Risposta da Claude Sonnet 5.5 (Anthropic): la conversazione è uscita dal Mac._\n\n\n\n_Without your confirmation this job runs on this Mac: its files do not leave it._'
+   engine: holds=[] refused=[] releases=[] job models=['qwen3.6:35b-coding']
+   ended after 122 s; GET /approvals/{id} -> 405 status=None
+stopped
+
+[exited with code 0]

@@ -24,6 +24,74 @@ fn a_job_at_its_turn_limit_delivers_the_files_with_the_facts() {
     assert!(facts.contains("test del progetto: uscita 1"), "the failing check is among the facts: {facts} {:?}", result["history"]);
 }
 
+/// rc.20 game job (2026-12-13, journal 20261213T012031027Z-41b4f3b5): at the step limit the job's own
+/// background command was still running, every final check answered `workspace_busy` in the same
+/// millisecond, the command was killed only after them, and the job ended «failed / turn_limit» with the
+/// game in the folder. The limit pass ends the job's commands first, as `finish` does, so the checks run
+/// on a quiet workspace and the files go out with what really ran.
+#[test]
+fn a_job_at_its_turn_limit_ends_its_background_command_before_the_final_checks() {
+    let temp = std::env::temp_dir().join(format!("earendel-limit-background-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&temp);
+    let config = earendel_sandbox::workspace::HostConfig { python: "/usr/bin/python3".into(), support_dir: None };
+    let ws = crate::job_runner::RustWs::open_at(&temp, &config, None, Default::default(), "open").unwrap();
+    let cancel = Flag::default();
+    let chat = Script::new(vec![
+        turn(vec![call("write_file", json!({"path": "main.py", "content": "print(2)\n"}))]),
+        turn(vec![call("run_command", json!({"command": "sleep 60", "background": "true"}))]),
+    ]);
+    let h = host(&ws, &cancel, Some(&chat), None, None);
+    let job = tool_job(contract("python"));
+    block(job.init(&h, Value::Null)).unwrap();
+    job.init_tool_loop(2);
+    let started = std::time::Instant::now();
+    let result = block(job.run_tool_loop(&h)).unwrap();
+    job.stop_background(&h);
+    let _ = std::fs::remove_dir_all(&temp);
+    assert!(started.elapsed() < std::time::Duration::from_secs(30), "the job waited for its own command to end");
+    assert_eq!(result["ok"], json!(true), "delivered at the limit, not failed: {} {:?}", result["reason"], result["history"]);
+    let first = crate::developer_checker::headline("", &Value::Null, &result["acceptance"]).unwrap();
+    assert!(first.contains("limite dei turni"), "the delivery says first that it stopped at the limit: {first}");
+    assert!(!result.to_string().contains("workspace_busy"), "the final checks ran beside the job's own command: {}", result["acceptance"]);
+}
+
+/// The quiet-turns delivery (checks green, turns that change no file) runs the same final checks: a server the
+/// job started in the background must not leave them all `workspace_busy` and the job without its delivery
+/// (the model's own finish stops it first too).
+#[test]
+fn quiet_turns_after_green_checks_end_the_background_command_before_delivering() {
+    let temp = std::env::temp_dir().join(format!("earendel-quiet-background-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&temp);
+    let config = earendel_sandbox::workspace::HostConfig { python: "/usr/bin/python3".into(), support_dir: None };
+    let ws = crate::job_runner::RustWs::open_at(&temp, &config, None, Default::default(), "open").unwrap();
+    let cancel = Flag::default();
+    let mut replies = vec![
+        turn(vec![call("write_file", json!({"path": "main.py", "content": "print(2)\n"}))]),
+        turn(vec![call("run_check", json!({"profile": "python_check", "path": "main.py"}))]),
+        turn(vec![call("run_command", json!({"command": "sleep 60", "background": "true"}))]),
+    ];
+    // Distinct reads, so no call is refused as a repeat: only the quiet-turn rule ends the job here.
+    for (name, args) in [("list_files", json!({})), ("read_file", json!({"path": "main.py"})), ("search_files", json!({"pattern": "print"})),
+        ("list_files", json!({"path": "."})), ("read_file", json!({"path": "main.py", "page": "1"}))] {
+        replies.push(turn(vec![call(name, args)]));
+    }
+    let count = replies.len() as i64;
+    let chat = Script::new(replies);
+    let h = host(&ws, &cancel, Some(&chat), None, None);
+    let job = tool_job(contract("python"));
+    block(job.init(&h, Value::Null)).unwrap();
+    job.init_tool_loop(count + 5);
+    let result = block(job.run_tool_loop(&h)).unwrap();
+    job.stop_background(&h);
+    let _ = std::fs::remove_dir_all(&temp);
+    let history = job.history();
+    assert!(history.iter().any(|r| r["phase"] == "checks_passed_quiet"), "the quiet turns were counted: {history:?}");
+    assert_eq!(result["ok"], json!(true), "delivered after the quiet turns: {} {history:?}", result["reason"]);
+    let passes: Vec<&Value> = history.iter().filter(|r| r["phase"] == "limit_finish").collect();
+    assert_eq!(result["acceptance"]["limit"], json!("checks_passed_quiet"), "delivered by the quiet turns, not at a later limit: {passes:?}");
+    assert!(!result.to_string().contains("workspace_busy"), "{}", result["acceptance"]);
+}
+
 /// The same at the time limit: the job keeps a reserve before its deadline for the final pass, so a
 /// job whose turns used up its time delivers its files with the facts instead of «developer_deadline».
 #[test]

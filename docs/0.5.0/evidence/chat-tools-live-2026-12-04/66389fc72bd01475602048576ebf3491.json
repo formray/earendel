@@ -1,0 +1,83 @@
+{
+ "conversation": {
+  "id": "66389fc72bd01475602048576ebf3491",
+  "title": "Write me a short Word document called priorities.docx listing this week's three…",
+  "created_at": 1796368220331,
+  "updated_at": 1796368238778,
+  "pinned": false,
+  "archived": false,
+  "model": "qwen3.6:35b-coding",
+  "current_message_id": "a6f47f176fbbd2a60c9f3a264b0a045a",
+  "seq": 258
+ },
+ "messages": [
+  {
+   "id": "30d501e461de0f11cf1ce4b7ebf8aff6",
+   "conversation_id": "66389fc72bd01475602048576ebf3491",
+   "role": "user",
+   "status": "complete",
+   "created_at": 1796368220332,
+   "updated_at": 1796368220332,
+   "parts": [
+    {
+     "type": "text",
+     "text": "Write me a short Word document called priorities.docx listing this week's three priorities: finish the tests, update the docs, prepare the release."
+    }
+   ],
+   "attachments": [],
+   "client_message_id": "1c67c4f9dbad42c384866c07ffc3ff98"
+  },
+  {
+   "id": "a6f47f176fbbd2a60c9f3a264b0a045a",
+   "conversation_id": "66389fc72bd01475602048576ebf3491",
+   "parent_id": "30d501e461de0f11cf1ce4b7ebf8aff6",
+   "role": "assistant",
+   "status": "complete",
+   "created_at": 1796368220332,
+   "updated_at": 1796368238778,
+   "model": "qwen3.5:9b",
+   "parts": [
+    {
+     "type": "thinking",
+     "text": "The user wants a short Word document named `priorities.docx` containing a list of three priorities: \"finish the tests\", \"update the docs\", and \"prepare the release\".\nI need to use the `write_file` tool.\nThe content should be formatted appropriately for a document, listing the priorities.\nThe path will be `priorities.docx`.\n\nTool call: `write_file`\nPath: `priorities.docx`\nContent: A structured list of the three priorities.",
+     "duration_ms": 1803
+    },
+    {
+     "type": "tool_call",
+     "call_id": "7281E2v9CChfDOcQKkNHan3LulvZHDHs",
+     "name": "write_file",
+     "arguments": {
+      "content": "# This Week's Priorities\n\n1. Finish the tests\n2. Update the docs\n3. Prepare the release",
+      "path": "priorities.docx"
+     },
+     "status": "ok",
+     "output": "{\"ok\":true,\"operation\":\"write_file\",\"file\":{\"type\":\"file\",\"id\":\"b57ae68a9f54a1b317db837e69752677\",\"name\":\"priorities.docx\",\"size\":3743,\"content_type\":\"application/vnd.openxmlformats-officedocument.wordprocessingml.document\"},\"sha256\":\"c90741dd475920118373a2383fb871cb0ac0c58e27bba62562e40d591e42097c\",\"link\":\"/earendel/chat/v1/attachments/b57ae68a9f54a1b317db837e69752677/content\",\"note\":\"Il file priorities.docx esiste ed è allegato alla risposta: non chiamare di nuovo write_file per questo file. Nella risposta metti questo link, che lo apre: [priorities.docx](/earendel/chat/v1/attachments/b57ae68a9f54a1b317db837e69752677/content)\"}",
+     "started_at": 1796368236785,
+     "finished_at": 1796368236843
+    },
+    {
+     "type": "file",
+     "attachment_id": "b57ae68a9f54a1b317db837e69752677"
+    },
+    {
+     "type": "thinking",
+     "text": "The user asked for a short Word document named \"priorities.docx\" listing three priorities: finish the tests, update the docs, and prepare the release.\nI used the `write_file` tool to create this file.\nThe tool response confirms the file was created and provides a link/note about the attachment.\nI should now present the file to the user.",
+     "duration_ms": 987
+    },
+    {
+     "type": "text",
+     "text": "Here is the Word document with this week's priorities.\n\n[priorities.docx](/earendel/chat/v1/attachments/b57ae68a9f54a1b317db837e69752677/content)"
+    }
+   ],
+   "attachments": [],
+   "usage": {
+    "prompt_tokens": 350,
+    "completion_tokens": 142,
+    "duration_ms": 1928
+   }
+  }
+ ],
+ "jobs": [],
+ "approvals": [],
+ "seq": 258
+}

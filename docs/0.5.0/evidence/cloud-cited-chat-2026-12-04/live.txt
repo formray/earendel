@@ -1,0 +1,20 @@
+host 947d2ef3f4d8980fc4e5830de2117755cacac9a0
+== 1. A local chat to cite
+   chat f125a2ed22dcddcfeb1f9cb52f40fb12 title='Remember this: the launch code is PELICAN-4.' answer=complete
+== 2. A cloud chat whose question cites it
+   answer status=complete chat requests=[('cloud/anthropic/claude-sonnet-5-5', True)]
+   ok   the turn reached the cloud model through the engine
+   system tail: "Provide a clear and direct response to the user's query, including inline citations in the format [id] only when the <source> tag with id attribute is present in the context.\n\n<context>\n<source id=\"1\" name=\"Remember this: the launch code is PELICAN-4.\" resource-type=\"chat\" resource-id=\"f125a2ed22dcddcfeb1f9cb52f40fb12\">#### User\nRemember this: the launch code is PELICAN-4.\n\n#### Assistant\nNoted.\n</source>\n</context>\n"
+   user: "<attached_files>\n<file type=\"chat\" id=\"f125a2ed22dcddcfeb1f9cb52f40fb12\" name=\"Remember this: the launch code is PELICAN-4.\"/>\n</attached_files>\n\nWhat is the launch code in that chat?\n\n[Earendel: answer in English.]"
+   ok   sent with the engine's cloud pass header
+   ok   the cited chat is <source id="1"> of the RAG template
+   ok   its text is in the template
+   ok   the question opens with b17's list of what it carries
+   ok   then the person's words
+   ok   the answer's [1] names the chat: [{'type': 'sources', 'sources': [{'index': 1, 'kind': 'chat', 'conversation_id': 'f125a2ed22dcddcfeb1f9cb52f40fb12', 'title': 'Remember this: the launch code is PELICAN-4.'}]}]
+   ok   no consent card: a chat turn, not a project (cloud-models.md §5 rule 3)
+   ok   the answer completed
+== 3. A later cloud turn of the branch reads it again
+   ok   the chat is still a source of the template
+RESULT all ok
+stopped

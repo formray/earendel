@@ -14,6 +14,8 @@ earendel-i18n = { path = "../i18n" }
 earendel-core = { path = "../core" }
 pycompat = { path = "../pycompat" }
 earendel-sandbox = { path = "../sandbox" }
+# Programs the host process starts inherit no stray descriptor (earendel-child).
+earendel-child = { path = "../child" }
 # earendel-job-runner: the Rust copied-data store behind the Rust Workspace (job_runner.rs).
 earendel-data = { path = "../data" }
 # web_search / read_web_page, offered only when the host passes its Web (the app, never the bench).
@@ -27,6 +29,8 @@ serde_json.workspace = true
 # notebook_edit writes nbformat's 1-space indent (serde_json's PrettyFormatter).
 serde.workspace = true
 libc.workspace = true
+# use_app: the screenshots cua-driver sends (already in Cargo.lock).
+base64 = "=0.22.1"
 # The journal names a cloned blob through its folder's descriptor (renameat).
 rustix.workspace = true
 tokio = { version = "=1.54.1", features = ["rt", "time", "net", "io-util", "sync", "macros"] }

@@ -190,6 +190,9 @@ impl Workspace for Traced<'_> {
     fn read_recipe(&self) -> JR<Option<Value>> {
         self.inner.read_recipe()
     }
+    fn agent_instructions(&self) -> Vec<(&'static str, String)> {
+        self.inner.agent_instructions()
+    }
     fn run_recipe<'a>(&'a self, step: Value, cancel: Value, timeout: Value) -> Fut<'a, JR<Value>> {
         Box::pin(async move {
             let key = step.clone();

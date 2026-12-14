@@ -521,9 +521,10 @@ fn fake_template_router(dir: std::path::PathBuf, tokens: i64, early: bool) -> (u
     fake_template_router_with(dir, tokens, early, None)
 }
 
-/// [`fake_template_router`] whose template reads only `reasoning_effort` and raises on any value but
-/// `efforts` (Qwen4-35B-A3B's: off, low, high, xhigh): `/apply-template` answers 500, as llama-server
-/// does when the template raises; `off` turns reasoning off.
+/// [`fake_template_router`] whose template is Qwen4-35B-A3B's: it raises on any `reasoning_effort` but
+/// `efforts` (off, low, high, xhigh) and on `enable_thinking` true with effort off (`/apply-template`
+/// answers 500, as llama-server does when the template raises); `enable_thinking` false or effort off
+/// turns reasoning off. Each probe is logged as `apply-template <its template variables>`.
 fn fake_template_router_with(dir: std::path::PathBuf, tokens: i64, early: bool, efforts: Option<&'static [&'static str]>) -> (u16, std::sync::Arc<std::sync::Mutex<Vec<String>>>) {
     use std::io::{BufRead, BufReader, Read, Write};
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
@@ -551,18 +552,21 @@ fn fake_template_router_with(dir: std::path::PathBuf, tokens: i64, early: bool, 
             reader.read_exact(&mut body).unwrap();
             let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
             let reply = if path.starts_with("/apply-template") {
-                log.lock().unwrap().push("apply-template".to_string());
-                let effort = body["chat_template_kwargs"]["reasoning_effort"].as_str().map(str::to_string);
-                if let (Some(allowed), Some(e)) = (efforts, &effort) {
-                    if !allowed.contains(&e.as_str()) {
+                let kwargs = &body["chat_template_kwargs"];
+                log.lock().unwrap().push(if efforts.is_some() { format!("apply-template {kwargs}") } else { "apply-template".to_string() });
+                let effort = kwargs["reasoning_effort"].as_str().map(str::to_string);
+                let switched_on = kwargs["enable_thinking"] != json!(false);
+                if let Some(allowed) = efforts {
+                    let refused = effort.as_deref().is_some_and(|e| !allowed.contains(&e) || (e == "off" && kwargs["enable_thinking"] == json!(true)));
+                    if refused {
                         let b = r#"{"error":{"code":500,"message":"reasoning_effort must be one of off, low, high, xhigh"}}"#;
                         write!(stream, "HTTP/1.1 500 Internal Server Error\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{b}", b.len()).unwrap();
                         continue;
                     }
                 }
                 let think = match efforts {
-                    Some(_) => effort.as_deref() != Some("off"),
-                    None => body["chat_template_kwargs"]["enable_thinking"] != json!(false),
+                    Some(_) => switched_on && effort.as_deref() != Some("off"),
+                    None => switched_on,
                 };
                 let text: String = body["messages"].as_array().unwrap().iter().map(|m| format!("<{}>{}", m["role"].as_str().unwrap(), m["content"].as_str().unwrap())).collect();
                 let switch = if think { "[think]" } else { "[no-think]" };
@@ -647,6 +651,28 @@ fn a_template_that_refuses_none_is_probed_with_off() {
     let cache = SlotCache::new(dir.clone(), 1 << 30, 4096);
     let request = with_thinking(chat("Sei Arc, il costruttore.", &["passo 0"]), true);
     assert!(cache.variables_in_start(port, "heavy", &request), "the early switch is found: {:?}", calls.lock().unwrap());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// rc.3 (6a, 2026-12-05): with Qwen4-35B-A3B loaded, llama-server.log showed «Unexpected reasoning effort
+/// none» at every load: the probe tried «none» before «off» whatever the model. The engine now tells the
+/// cache the family's own «off» (what a request without reasoning sends it: `enable_thinking` false), and
+/// the probe sends only that: no rendering of Qwen4's template ever carries «none», and the early switch is
+/// still found.
+#[test]
+fn a_qwen4_probe_never_carries_none() {
+    use earendel_core::thinking;
+    let dir = scratch("slot-probe-qwen4");
+    let (port, calls) = fake_template_router_with(dir.clone(), 8_000, true, Some(&["off", "low", "high", "xhigh"]));
+    let cache = SlotCache::new(dir.clone(), 1 << 30, 4096);
+    let qwen4 = thinking::FAMILIES.iter().find(|f| f.id == "qwen4").unwrap().control;
+    cache.set_thinking_off("heavy", thinking::apply(qwen4, &json!(false), None).vars);
+    let mut request = chat("Sei Arc, il costruttore.", &["passo 0"]);
+    request["chat_template_kwargs"] = thinking::apply(qwen4, &json!("high"), None).vars.into();
+    assert!(cache.variables_in_start(port, "heavy", &request), "the early switch is found: {:?}", calls.lock().unwrap());
+    let probes = calls.lock().unwrap().clone();
+    assert_eq!(probes.len(), 2, "one rendering on, one off: {probes:?}");
+    assert!(probes.iter().all(|p| !p.contains("\"none\"")), "no probe sends «none» to Qwen4: {probes:?}");
     let _ = std::fs::remove_dir_all(&dir);
 }
 

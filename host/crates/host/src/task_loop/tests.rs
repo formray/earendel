@@ -1763,7 +1763,7 @@ fn test_the_session_search_routes_answer_their_own_callers() {
              INSERT INTO chat VALUES ('c-pane', 'user-http', 'Ricetta', 10, 0, '{\"messages\": [{\"role\": \"user\", \"content\": \"il lievito madre\"}]}');",
         )
         .unwrap();
-    *ss::TEST_SOURCES.lock().unwrap() = Some(ss::Sources { webui_db: dir.join("webui.db"), projects: dir.join("Projects"), memory: dir.join("memory") });
+    *ss::TEST_SOURCES.lock().unwrap() = Some(ss::Sources { webui_db: dir.join("webui.db"), projects: dir.join("Projects"), memory: dir.join("memory"), chat_db: dir.join("chat").join("chat.db"), chat_owner: None });
     let local = "Host: 127.0.0.1:47321\r\n";
     let found = ask_raw(&host, format!("GET /earendel/sessions/search?q=lievito HTTP/1.1\r\n{local}Authorization: Bearer fixture\r\n\r\n").into_bytes());
     assert!(found.starts_with("HTTP/1.1 200") && found.contains("\"chat_id\": \"c-pane\""), "{found}");
@@ -1972,6 +1972,57 @@ fn test_verification_status_is_shown_only_to_the_account_that_started_it() {
     let bob = native(&host, "GET", "/earendel/verification", Some("bob"), WINDOW_B);
     assert!(bob.starts_with("HTTP/1.1 200"), "{bob}");
     assert!(bob.ends_with(r#"{"state": "busy"}"#), "{bob}");
+}
+
+/// No run since the host started: the latest saved report (V.2), which only the Mac's admin reads.
+struct Restored;
+
+impl Verification for Restored {
+    fn unsafe_backend(&self) -> bool {
+        false
+    }
+    fn backend_stop<'a>(&'a self) -> LocalFuture<'a, bool> {
+        Box::pin(async { true })
+    }
+    fn busy(&self) -> bool {
+        false
+    }
+    fn stop<'a>(&'a self, _reason: &'a str) -> LocalFuture<'a, bool> {
+        Box::pin(async { true })
+    }
+    fn wait_task<'a>(&'a self, _seconds: f64) -> LocalFuture<'a, bool> {
+        Box::pin(async { true })
+    }
+    fn owner(&self) -> Value {
+        Value::Null
+    }
+    fn status(&self) -> Value {
+        json!({"state": "finished", "run_id": "saved-run", "restored": true})
+    }
+    fn start<'a>(&'a self, _host: &'a Arc<Host>, _auth: &'a Headers, _window: &'a str, _profile: &'a Value) -> LocalFuture<'a, (i64, Value)> {
+        Box::pin(async { (202, json!({"state": "running"})) })
+    }
+}
+
+/// V.2 (6b): after a restart the Verification page reads the Mac's latest saved report; it holds the
+/// Mac's diagnostics, so another Open WebUI account still reads idle.
+#[test]
+fn test_a_restored_verification_report_is_the_admins_only() {
+    let mut services = quiet_services();
+    services.verification = Box::new(Restored);
+    let (host, _calls) = host_with(&scratch("verify-restored"), services, Box::new(|call: &Call| {
+        let who = call.headers.get("authorization").and_then(|v| v.as_str()).unwrap_or("").to_string();
+        match (call.path.as_str(), who.as_str()) {
+            ("/api/v1/auths/", "Bearer alice") => ok(200, br#"{"id": "alice", "role": "admin"}"#),
+            ("/api/v1/auths/", "Bearer bob") => ok(200, br#"{"id": "bob", "role": "user"}"#),
+            ("/api/v1/auths/", _) => ok(401, b"{}"),
+            _ => ok(200, b"{}"),
+        }
+    }));
+    let alice = native(&host, "GET", "/earendel/verification", Some("alice"), WINDOW_A);
+    assert!(alice.contains("saved-run"), "{alice}");
+    let bob = native(&host, "GET", "/earendel/verification", Some("bob"), WINDOW_B);
+    assert!(bob.ends_with(r#"{"state": "idle"}"#), "{bob}");
 }
 
 #[test]
@@ -2911,4 +2962,21 @@ fn observed_chat_content_does_not_hide_a_disconnected_watcher() {
         assert_eq!(turn.str("phase"), "fallita");
         assert!(turn.truthy("settled") && turn.truthy("notice"));
     });
+}
+
+/// The real support folder under a path whose parent is a file there (`connectors-chat.json`, made at
+/// every start): nothing can be created at it, so a missing guard fails with ENOTDIR instead of
+/// writing into the founder's data, and a present guard refuses it first with EPERM.
+fn under_a_real_file() -> std::path::PathBuf {
+    pycompat::isolation::account_home().expect("account home").join("Library/Application Support/Earendel/connectors-chat.json/never")
+}
+
+/// 2026-12-08/09: `cargo test` run with the real HOME wrote this crate's own test reasoning («Devo
+/// scrivere il programma...», message id `asst`) into the founder's RuntimeDiagnostics/failed-reasoning
+/// four times, and could have pruned real files past the newest 30. Under test isolation the real
+/// support folder is refused before any file operation.
+#[test]
+fn failed_reasoning_is_never_kept_in_the_real_support_folder() {
+    let refused = super::recall::keep_failed_reasoning(&under_a_real_file(), "asst", "scaduta", "x").unwrap_err();
+    assert_eq!(refused.raw_os_error(), Some(libc::EPERM), "{refused}");
 }

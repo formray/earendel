@@ -155,6 +155,10 @@ reasons! {
     NotAWindowApp => "not_a_window_app",
     /// Install into the project environment selected by the terminal policy.
     PipInstallElsewhere => "pip_install_elsewhere",
+    /// `run_command` with macOS's `open` (a page, a file, an app): the job never shows its work on the
+    /// person's screen (rc.4, job e7e91c21). Not bounded: nothing runs; the detail names check_web and
+    /// curl.
+    OpensOnScreen => "opens_on_screen",
     /// Use the package tool at the fenced terminal level.
     UseInstallPackage => "use_install_package",
     /// The variant could not be written. The detail carries the underlying error.
@@ -249,6 +253,8 @@ reasons! {
     ArgumentsMismatch => "arguments_mismatch",
     /// Supply strings for the named arguments.
     ArgumentsMustBeStrings => "arguments_must_be_strings",
+    /// A flag is true or false and an enum argument one of its values; the detail names them.
+    InvalidArgumentValue => "invalid_argument_value",
     /// The command was denied. Find an allowed alternative.
     CommandDenied => "command_denied",
     /// An ineligible rewrite was stopped before the engine generated the file.
@@ -316,7 +322,7 @@ mod tests {
             "arguments_not_an_object", "too_many_writes", "write_denied", "write_not_allowed",
             "source_preservation_required", "not_a_source", "invalid_plan", "unknown_skill",
             "person_wrote", "web_after_connector", "no_previous_source", "restore_failed",
-            "not_a_web_page", "observation_unavailable", "not_a_window_app", "pip_install_elsewhere",
+            "not_a_web_page", "observation_unavailable", "not_a_window_app", "pip_install_elsewhere", "opens_on_screen",
             "use_install_package", "variants_not_written", "source_creation_required", "media_file_required",
             "media_unchanged", "host_prerequisite", "migration_not_verified", "needs_clarification",
             "turn_timeout", "thinking_budget", "cut_off", "no_image_text",
@@ -328,7 +334,7 @@ mod tests {
             "part_check_required", "outside_part", "part_check_failed", "builder_unavailable",
             "merge_conflict", "subagent_failed", "stopped_by_person", "invalid_cell",
             "invalid_cell_type", "cell_out_of_range", "source_required", "invalid_mode",
-            "invalid_arguments", "arguments_mismatch", "arguments_must_be_strings", "command_denied",
+            "invalid_arguments", "arguments_mismatch", "arguments_must_be_strings", "invalid_argument_value", "command_denied",
             "rewrite_refused_early", "correction_limit", "no_tool_calls", "turn_limit",
         ];
         let got: Vec<&str> = Reason::ALL.iter().map(|r| r.as_str()).collect();

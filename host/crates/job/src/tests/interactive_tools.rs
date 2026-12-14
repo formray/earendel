@@ -304,9 +304,12 @@ fn waiting_for_the_person_is_given_back_and_has_its_own_limit() {
     assert!(left["answer"].is_null() && started.elapsed().as_secs_f64() < 5.0, "{left}");
 }
 
-/// The vision model as the job's chat callable sees it: records (model, messages), answers `saw`.
+/// One call to the vision model: (model, messages, options).
+type SeeCall = (Value, Value, Map<String, Value>);
+
+/// The vision model as the job's chat callable sees it: records each call, answers `saw`.
 struct SeeFake {
-    calls: Mutex<Vec<(Value, Value)>>,
+    calls: Mutex<Vec<SeeCall>>,
     fail: bool,
 }
 
@@ -314,9 +317,9 @@ impl Callable for SeeFake {
     fn identity(&self) -> u64 {
         self as *const SeeFake as u64
     }
-    fn call<'a>(&'a self, args: Vec<Value>, _kwargs: Map<String, Value>, _scope: Scope) -> Fut<'a, JR<Value>> {
+    fn call<'a>(&'a self, args: Vec<Value>, kwargs: Map<String, Value>, _scope: Scope) -> Fut<'a, JR<Value>> {
         Box::pin(async move {
-            self.calls.lock().unwrap().push((args[0].clone(), args[1].clone()));
+            self.calls.lock().unwrap().push((args[0].clone(), args[1].clone(), kwargs));
             if self.fail {
                 return Err(JobError::value("local_model_failed"));
             }
@@ -329,8 +332,67 @@ impl Callable for SeeFake {
     }
 }
 
+/// A look that records whether the OCR running beside it had already finished.
+struct SeeWhileOcr {
+    done: std::path::PathBuf,
+    finished_first: Mutex<Option<bool>>,
+}
+
+impl Callable for SeeWhileOcr {
+    fn identity(&self) -> u64 {
+        self as *const SeeWhileOcr as u64
+    }
+    fn call<'a>(&'a self, _args: Vec<Value>, _kwargs: Map<String, Value>, _scope: Scope) -> Fut<'a, JR<Value>> {
+        Box::pin(async move {
+            *self.finished_first.lock().unwrap() = Some(self.done.exists());
+            let content = json!({"saw": "A label.", "matches": true}).to_string();
+            Ok(py::tuple(vec![json!({"content": content}), json!({})]))
+        })
+    }
+    fn call_sync(&self, _args: Vec<Value>, _kwargs: Map<String, Value>) -> JR<Value> {
+        Ok(Value::Null)
+    }
+}
+
+/// view_image asks the model while macOS Vision's OCR runs, not after it: a cold OCR compiles Vision's text model
+/// first (live rc.20, 2026-12-11: 45 of a view_image's 49.5 s went to it before the model was asked). The OCR's
+/// text still reaches the result.
 #[test]
-fn view_image_asks_the_local_vision_model_about_an_image_under_build() {
+fn view_image_asks_the_model_while_the_ocr_runs() {
+    // Configure the native helper only in a child test process: parallel jobs keep theirs.
+    use std::{fs, os::unix::fs::PermissionsExt, process::Command};
+    const CHILD: &str = "EARENDEL_TEST_OCR_BESIDE_LOOK";
+    let Some(dir) = std::env::var_os(CHILD).map(std::path::PathBuf::from) else {
+        let dir = std::env::temp_dir().join(format!("earendel-ocr-beside-{}", crate::journal::new_job_id()));
+        fs::create_dir(&dir).unwrap();
+        let helper = dir.join("earendel-media");
+        fs::write(&helper, format!("#!/bin/sh\nsleep 2\ntouch '{}'\necho '{{\"pages\":[{{\"page\":1,\"text\":\"Label 7\"}}]}}'\n", dir.join("done").display())).unwrap();
+        fs::set_permissions(&helper, fs::Permissions::from_mode(0o700)).unwrap();
+        let name = "job_tests::view_image_asks_the_model_while_the_ocr_runs";
+        let result = Command::new(std::env::current_exe().unwrap()).args(["--exact", name])
+            .env(CHILD, &dir).env("EARENDEL_MEDIA_BIN", helper).env("EARENDEL_MEDIA_CACHE", dir.join("cache")).output();
+        fs::remove_dir_all(&dir).unwrap();
+        let result = result.unwrap();
+        let log = String::from_utf8_lossy(&result.stdout);
+        assert!(result.status.success() && log.contains("1 passed"), "{log}\n{}", String::from_utf8_lossy(&result.stderr));
+        return;
+    };
+    let ws = MemWs::with(&[]);
+    ws.outputs.lock().unwrap().insert("build/label.png".into(), b"\x89PNG fake".to_vec());
+    let cancel = Flag::default();
+    let see = SeeWhileOcr { done: dir.join("done"), finished_first: Mutex::new(None) };
+    let h = host(&ws, &cancel, Some(&see), None, None);
+    let job = tool_job(contract("python"));
+    block(job.init(&h, Value::Null)).unwrap();
+    job.init_tool_loop(8);
+    let arguments = job.tool_arguments("view_image", &json!({"path": "build/label.png"})).unwrap();
+    let seen = block(job.call_tool(&h, "view_image", &arguments, 1)).unwrap().0.unwrap();
+    assert_eq!(*see.finished_first.lock().unwrap(), Some(false), "the model was asked only after the OCR ended");
+    assert_eq!(seen["text"], json!("Label 7"), "{seen}");
+}
+
+#[test]
+fn view_image_asks_the_jobs_own_model_about_an_image_under_build() {
     let ws = MemWs::with(&[("plot.py", "print('chart')\n")]);
     ws.outputs.lock().unwrap().insert("build/chart.png".into(), b"\x89PNG fake".to_vec());
     let cancel = Flag::default();
@@ -348,10 +410,20 @@ fn view_image_asks_the_local_vision_model_about_an_image_under_build() {
     assert!(seen["saw"].as_str().unwrap().contains("three bars"));
     let calls = see.calls.lock().unwrap().clone();
     assert_eq!(calls.len(), 1);
-    assert_eq!(calls[0].0, json!(crate::developer_checker::VISION_MODEL), "the local vision model, whatever the job model");
+    // Since 2026-12-11 (founder) the job's own model reads the picture with its projector: no other model loads
+    // (until then the local images model qwen3-vl:8b, whatever the job model). Its own window, never a smaller one.
+    let model = job.with_state(|st| st.model.clone());
+    assert!(model.as_str().is_some_and(|m| !m.is_empty() && m != "qwen3-vl:8b"), "{model}");
+    assert_eq!(calls[0].0, model, "the job's model");
+    let window = job.with_state(|st| st.tl.cfg.num_ctx_for(st.model.as_str().unwrap()));
+    assert_eq!(calls[0].2.get("num_ctx"), Some(&json!(window)), "{:?}", calls[0].2);
+    assert_eq!(calls[0].2.get("look"), Some(&json!(true)), "a look, not the job's answer: {:?}", calls[0].2);
     let message = &calls[0].1[0];
     assert!(message["content"].as_str().unwrap().ends_with("(matches): three bars labelled by year"), "{message}");
     assert_eq!(message["images"].as_array().unwrap().len(), 1);
+    // A model that thinks first (qwen3-vl did) ends inside its thinking with no answer under an output cap, and
+    // the job reads «vision_unavailable» (night trial 2026-12-11, 600 tokens all thinking). Null sends no cap.
+    assert_eq!(calls[0].2.get("num_predict"), Some(&Value::Null), "no output cap: {:?}", calls[0].2);
     // Refusals the model can act on; none reaches the vision model.
     assert_eq!(call(json!({"path": "plot.py"})).to_string(),
         r#"{"ok":false,"reason":"not_an_image","path":"plot.py","detail":"Give a .png, .jpg, .jpeg, .gif, .webp, .bmp or .tif file."}"#);
@@ -361,7 +433,7 @@ fn view_image_asks_the_local_vision_model_about_an_image_under_build() {
     );
     assert_eq!(call(json!({"path": "build/other.png"}))["reason"], json!("file_missing"));
     assert_eq!(see.calls.lock().unwrap().len(), 1);
-    // A vision model that fails is a result, not the job's error.
+    // A failed look is a result, not the job's error.
     let broken = SeeFake { calls: Mutex::new(vec![]), fail: true };
     let h = host(&ws, &cancel, Some(&broken), None, None);
     let arguments = job.tool_arguments("view_image", &json!({"path": "build/chart.png"})).unwrap();
@@ -644,7 +716,7 @@ fn a_web_job_can_open_its_page_and_other_jobs_never_see_the_tool() {
     assert_eq!(chat.tools.lock().unwrap()[0], *crate::developer_tools::tools());
     let refused = tool_results(&chat.seen.lock().unwrap()[1]).last().unwrap().clone();
     assert_eq!(refused.to_string(),
-        r#"{"ok":false,"reason":"not_a_web_page","detail":"When no page was known when the job started, give the explicit project HTML path once written. Its default can also be used from the next request."}"#);
+        r#"{"ok":false,"reason":"not_a_web_page","detail":"When no page was known when the job started, give the explicit project HTML path once written, or http://127.0.0.1:PORT/ for the page your background command serves. Its default can also be used from the next request."}"#);
 }
 
 /// Compaction (0.5.0 session 4) is triggered by the turn's own metrics: a turn that read 7,200 of the

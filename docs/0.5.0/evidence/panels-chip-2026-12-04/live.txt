@@ -1,0 +1,27 @@
+== protocol 1.23.0
+== send: a request that starts a job (no project named)
+202
+answer: complete
+jobs: [('hello-script', 'failed', 'chat/hello-script-466e5b')]
+== before the chip: the panels show the job's folder
+{'name': 'hello-script', 'dir': '/private/tmp/claude-501/s/382723827575/scratchpad/e2e/panels/run/projects/chat/hello-script-466e5b', 'exists': True, 'busy': False}
+== the chip names progetto-5e6f7a
+200
+-- /project
+{'name': 'progetto-5e6f7a', 'dir': '/private/tmp/claude-501/s/382723827575/scratchpad/e2e/panels/run/projects/25bf8e1a2393f1108d37029b/progetto-5e6f7a', 'exists': True, 'busy': False}
+-- /project/tree
+['src']
+-- /project/files (@)
+{'project_dir': '/private/tmp/claude-501/s/382723827575/scratchpad/e2e/panels/run/projects/25bf8e1a2393f1108d37029b/progetto-5e6f7a', 'files': ['src/imported.py'], 'truncated': False}
+-- /terminals
+/private/tmp/claude-501/s/382723827575/scratchpad/e2e/panels/run/projects/25bf8e1a2393f1108d37029b/progetto-5e6f7a
+== the chip back on Auto (no project): the last job's folder again
+200
+/private/tmp/claude-501/s/382723827575/scratchpad/e2e/panels/run/projects/chat/hello-script-466e5b
+stopped
+== engine requests
+chat tools=['start_project', 'write_file', 'ask_person'] -> start_project
+chat tools=[] -> text
+chat tools=['list_files', 'read_file', 'search_files', 'view_image'] -> text
+chat tools=['list_files', 'read_file', 'search_files', 'view_image'] -> text
+chat tools=['list_files', 'read_file', 'search_files', 'view_image'] -> text

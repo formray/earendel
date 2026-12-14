@@ -73,7 +73,6 @@ KEEP = [
     ('see_image_filter.py', "che testo c'è?", 'the self-check\'s own sample input'),
     ('see_image_filter.py', 'che colore è?', 'the self-check\'s own sample input'),
     ('see_image_filter.py', 'cerca sul web chi', 'the self-check\'s own sample input'),
-    ('see_image_filter.py', 'non doveva', 'the self-check\'s own message'),
     ('write_file_tool.py', 'ciao àèé', 'the self-check\'s own sample content'),
     ('write_file_tool.py', 'Titolo\n\nUna riga', 'the self-check\'s own sample content'),
     ('write_file_tool.py', 'nome di file', 'the self-check\'s own expected text'),

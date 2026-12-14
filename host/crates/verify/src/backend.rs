@@ -81,6 +81,8 @@ pub trait BackendEnv: Send + Sync {
     /// `self.forward = asyncio.create_task(self.loop.complete_traced(sink, path, headers, raw,
     /// diagnostics.Trace(body, validation_run_id=run)))`: the forward and the trace's request id.
     fn start_forward(&self, path: &str, headers: &Val, raw: &[u8], body: &Val, run_id: &Val) -> PyResult<(Ref, Val)>;
+    /// `request` sent on its own thread: its answer arrives on the receiver (the check polls for a cancel meanwhile).
+    fn urlopen_background(&self, request: HttpRequest) -> std::sync::mpsc::Receiver<PyResult<Vec<u8>>>;
 }
 
 /// The attribute values `Backend.__init__` sets (besides `loop` and `stop_lock`).
@@ -101,6 +103,7 @@ pub fn initial() -> Vec<(&'static str, Val)> {
         ("unsafe", Val::Bool(false)),
         ("touched", set_val(vec![])),
         ("defer_lease", Val::Bool(false)),
+        ("case_step", Val::Null),
     ]
 }
 
@@ -621,6 +624,9 @@ fn artifact_valid(case: &Val, contract: &Val, payload: &[u8]) -> Res<bool> {
             Ok(t) => t,
             Err(_) => return Err(PyExc::new("ValueError", "pdf").into()),
         };
+        if text.trim().is_empty() {
+            return Err(Raise::case("failed", "pdf_without_text"));
+        }
         for wanted in expected {
             let Val::Str(w) = &wanted else { return Err(PyExc::new("TypeError", "'in <string>' requires string as left operand").into()) };
             if !text.contains(w.as_str()) {
@@ -668,6 +674,8 @@ fn artifact_valid(case: &Val, contract: &Val, payload: &[u8]) -> Res<bool> {
 pub fn execute(env: &dyn BackendEnv, case: &Val, runner: &dyn RunnerRef, t: &mut Turn) -> Res<Val> {
     let a = env.attrs();
     let chat = env.chat();
+    // The check's own step, kept for a case that does not pass (`case_evidence`).
+    a.set("case_step", s("prepare"))?;
     cancelled(runner)?;
     let mut memory = t.awaited(|| env.memory_admission().map_err(Raise::from))?;
     // A runner-loaded model has a five-second lease. Give macOS a bounded chance to reclaim it
@@ -723,7 +731,7 @@ pub fn execute(env: &dyn BackendEnv, case: &Val, runner: &dyn RunnerRef, t: &mut
         ]));
     }
     if !matches!(get(&observation, "model_downloaded")?, Val::Bool(true)) {
-        return Err(Raise::case("skipped", "model_unavailable"));
+        return Err(Raise::case("skipped", "model_not_downloaded"));
     }
     let artifact = truthy(&get(case, "artifact")?);
     if artifact {
@@ -793,16 +801,19 @@ pub fn execute(env: &dyn BackendEnv, case: &Val, runner: &dyn RunnerRef, t: &mut
     let headers = a.get("headers")?;
     let run_id = a.get("run_id")?;
     let (forward, request_id) = env.start_forward("/api/chat/completions", &headers, &raw, &body, &run_id)?;
+    // Until the host takes the message: its routing included.
+    a.set("case_step", s("forward"))?;
     // await asyncio.shield(self.forward)
     while !chat.forward_done(&forward)? {
         t.sleep(0.02)?;
     }
     let sink = chat.forward_result(&forward)?;
     if !sink.starts_with(b"HTTP/1.1 200") {
-        return Err(PyExc::new("RuntimeError", "forward").into());
+        return Err(PyExc::new("RuntimeError", &forward_refusal(&sink)).into());
     }
     let assistant = s(&assistant_id);
     env.set_turn(&assistant)?;
+    a.set("case_step", s("answer"))?;
     if truthy(&get(case, "cancel")?) {
         let busy = match env.turn()? {
             Some(turn) => chat.turn_busy(&turn)?,
@@ -842,6 +853,7 @@ pub fn execute(env: &dyn BackendEnv, case: &Val, runner: &dyn RunnerRef, t: &mut
         t.sleep(0.15)?;
     }
     cancelled(runner)?;
+    a.set("case_step", s("check"))?;
     let chat_id = a.get("chat_id")?;
     let message = chat.fetch_message(&chat_id, &assistant, &headers, t)?;
     if !truthy(&message) {
@@ -862,6 +874,14 @@ pub fn execute(env: &dyn BackendEnv, case: &Val, runner: &dyn RunnerRef, t: &mut
     a.set("history", concat(&messages, vec![dict(vec![("role", s("assistant")), ("content", text.clone())])])?)?;
     a.set("parent", assistant.clone())?;
     let mut evidence = dict(vec![("request_id", request_id), ("model", s(model))]);
+    for (key, value) in val::items(&usage_evidence(&message))? {
+        evidence.set(&key, value);
+    }
+    if let Val::Dict(seen) = &case_evidence(env)? {
+        for (key, value) in seen.iter().filter(|(k, _)| k == "route") {
+            evidence.set(key, value.clone());
+        }
+    }
     if image {
         let png = red_png();
         evidence.set("fixture_sha256", s(&pycompat::text::sha256_hex(&png)));
@@ -928,4 +948,299 @@ pub fn execute(env: &dyn BackendEnv, case: &Val, runner: &dyn RunnerRef, t: &mut
     let after = t.awaited(|| diagnostics.sample(model).map_err(Raise::from))?;
     runner.sample(after)?;
     Ok(evidence)
+}
+
+/// The case's model loaded before the case's time starts (founder, 2026-12-09): run12's Inkling 2 Mini took 13.5 s
+/// of «medium»'s 65 s to load cold from the external disk. `bound` is the run's remaining time. Nothing here
+/// fails the case: a check that cannot load (memory, a person's task, a model not downloaded, a stop) leaves
+/// it to `execute`, which says why. Evidence: `model_ready` («resident», «loaded», «not_loaded»), `load_ms`, and the
+/// disk the model's file is on (`load_disk` «internal» or «external»; `load_volume` names it, kept out of exports).
+pub fn load_case_model(env: &dyn BackendEnv, case: &Val, runner: &dyn RunnerRef, bound: f64, t: &mut Turn) -> Res<Val> {
+    let mut found = Val::Dict(vec![]);
+    if truthy(&get(case, "idle")?) || bound <= 0.0 || truthy(&runner.stop_reason()?) {
+        return Ok(found);
+    }
+    // Memory first, with the same bounded wait as `execute` (else that wait, and the load after it, fall
+    // inside the case's limit).
+    let mut memory = t.awaited(|| env.memory_admission().map_err(Raise::from))?;
+    let half = val::to_float(&item(case, "timeout")?)? / 2.0;
+    let until = io::monotonic() + half.min(15.0).min(bound);
+    while !truthy(&item(&memory, "allowed")?) && io::monotonic() < until && !truthy(&runner.stop_reason()?) {
+        t.sleep(0.5)?;
+        memory = t.awaited(|| env.memory_admission().map_err(Raise::from))?;
+    }
+    if !truthy(&item(&memory, "allowed")?) || !truthy(&env.me().available(&env.attrs().get("headers")?, t)?) {
+        return Ok(found);
+    }
+    let model = if truthy(&get(case, "medium")?) { CHAT_MODELS[1] } else { CHAT_MODELS[0] };
+    let diagnostics = env.diagnostics();
+    let before = t.awaited(|| diagnostics.sample(model).map_err(Raise::from))?;
+    if !matches!(get(&before, "model_downloaded")?, Val::Bool(true)) {
+        return Ok(found);
+    }
+    if matches!(get(&before, "model_resident")?, Val::Bool(true)) {
+        found.set("model_ready", s("resident"));
+        return Ok(found);
+    }
+    let engine = earendel_address::url();
+    if let Some(path) = model_file(env, &engine, model) {
+        let path = std::fs::canonicalize(&path).map(|p| p.to_string_lossy().into_owned()).unwrap_or(path);
+        let (disk, volume) = disk_of(&path);
+        found.set("load_disk", s(disk));
+        found.set("load_volume", s(&volume));
+    }
+    // A one-token chat, not an empty preload: the engine defers an empty preload of a level its one-model
+    // plan does not hold (run14: «it yields its room to Heavy»), while a chat that names the model is the
+    // person's pick and loads it, as the case's own message would. No `think`: the model's default level
+    // with a one-token bound (at «off» Inkling's reasoning floor would be added to it).
+    let request = |left: f64| HttpRequest {
+        url: format!("{engine}/api/chat"),
+        method: None,
+        data: Some(
+            dumps(&dict(vec![
+                ("model", s(model)),
+                ("messages", Val::List(vec![dict(vec![("role", s("user")), ("content", s("ok"))])])),
+                ("stream", Val::Bool(false)),
+                ("options", dict(vec![("num_predict", int(1))])),
+            ]))
+            .into_bytes(),
+        ),
+        headers: vec![("Content-Type".into(), "application/json".into())],
+        timeout: Some(left.max(1.0)),
+        as_request: true,
+        read_limit: None,
+    };
+    // The run's release gives it the five-second lease, whatever the case does next.
+    let a = env.attrs();
+    let mut touched = set_items(&a.get("touched")?);
+    if !touched.iter().any(|m| eq(m, &s(model))) {
+        touched.push(s(model));
+    }
+    a.set("touched", set_val(touched))?;
+    let started = io::monotonic();
+    let attempts = std::cell::Cell::new(0i64);
+    let ready = until_loaded(
+        t,
+        bound,
+        1.0,
+        &|| Ok(truthy(&runner.stop_reason()?)),
+        &mut || {
+            attempts.set(attempts.get() + 1);
+            env.urlopen_background(request(bound - (io::monotonic() - started)))
+        },
+        &mut |t| {
+            let after = t.awaited(|| diagnostics.sample(model).map_err(Raise::from))?;
+            Ok(matches!(get(&after, "model_resident")?, Val::Bool(true)))
+        },
+    )?;
+    found.set("load_ms", int(((io::monotonic() - started) * 1000.0).round() as i64));
+    found.set("load_attempts", int(attempts.get()));
+    found.set("model_ready", s(if ready { "loaded" } else { "not_loaded" }));
+    Ok(found)
+}
+
+/// How many times the check sends its load: enough for a passing «model limit reached» (run13: Qwen3-VL still
+/// leaving), not the whole run when the engine refuses the model or answers with another in its place.
+pub const LOAD_ATTEMPTS: i64 = 3;
+
+/// Sends the load (`start`) and waits for its answer, then looks whether the model is resident; until it is,
+/// sends it again after `pause`, at most [`LOAD_ATTEMPTS`] times, while `bound` seconds last and no stop came.
+/// True once resident.
+pub fn until_loaded(
+    t: &mut Turn,
+    bound: f64,
+    pause: f64,
+    stopped: &dyn Fn() -> Res<bool>,
+    start: &mut dyn FnMut() -> std::sync::mpsc::Receiver<PyResult<Vec<u8>>>,
+    resident: &mut dyn FnMut(&mut Turn) -> Res<bool>,
+) -> Res<bool> {
+    let began = io::monotonic();
+    let left = |now: f64| bound - (now - began);
+    let mut sent = 0;
+    while sent < LOAD_ATTEMPTS && left(io::monotonic()) > 0.0 && !stopped()? {
+        sent += 1;
+        let answer = start();
+        while matches!(answer.try_recv(), Err(std::sync::mpsc::TryRecvError::Empty)) {
+            if left(io::monotonic()) <= 0.0 || stopped()? {
+                return Ok(false);
+            }
+            t.sleep(0.05)?;
+        }
+        if resident(t)? {
+            return Ok(true);
+        }
+        t.sleep(pause.min(left(io::monotonic()).max(0.0)))?;
+    }
+    Ok(false)
+}
+
+/// The file the engine serves `model` from (`/earendel/engine`), when it says.
+fn model_file(env: &dyn BackendEnv, engine: &str, model: &str) -> Option<String> {
+    let status = io::loads_bytes(&env.urlopen(&HttpRequest::get(format!("{engine}/earendel/engine"), 2.0)).ok()?).ok()?;
+    let Some(Val::List(models)) = status.get("models") else { return None };
+    let entry = models.iter().find(|m| m.get("name").and_then(Val::as_str) == Some(model))?;
+    entry.get("model").and_then(Val::as_str).map(str::to_string)
+}
+
+/// Which disk a model file is on: «external» and the volume's name under `/Volumes`, else the Mac's own disk.
+pub fn disk_of(path: &str) -> (&'static str, String) {
+    match path.strip_prefix("/Volumes/").and_then(|rest| rest.split('/').next()).filter(|v| !v.is_empty()) {
+        Some(volume) => ("external", volume.to_string()),
+        None => ("internal", "Mac".to_string()),
+    }
+}
+
+/// What the check saw of the case so far: its own step, and the turn's phase and route when the host
+/// has one (a case still routing has none yet).
+pub fn case_evidence(env: &dyn BackendEnv) -> Res<Val> {
+    let mut found = Val::Dict(vec![]);
+    if let Val::Str(step) = &env.attrs().get("case_step")? {
+        found.set("step", s(step));
+    }
+    // The turn is this case's only once the forward returned (`set_turn`): before, it is the previous case's.
+    let this_case = matches!(found.get("step").and_then(Val::as_str), Some("answer" | "check"));
+    if let Some(turn) = env.turn()?.filter(|_| this_case) {
+        for key in ["phase", "route"] {
+            if let Val::Str(value) = &env.chat().turn_get(&turn, key)? {
+                if !value.is_empty() {
+                    found.set(key, s(value));
+                }
+            }
+        }
+    }
+    Ok(found)
+}
+
+/// The answer's size from its saved message: `answer_tokens` (the usage's output tokens, the whole turn's with its
+/// tool calls; else the completion or eval count) and
+/// `reasoning_chars`, the length of the reasoning it kept (the engine counts no reasoning tokens apart). Earendel's
+/// saved replies held no reasoning in 300 chats of a real profile (2026-12-09): a missing `reasoning_chars` proves
+/// nothing; a reply that reasoned shows as `answer_tokens` far above its few words.
+pub fn usage_evidence(message: &Val) -> Val {
+    let mut found = Val::Dict(vec![]);
+    let Val::Dict(_) = message else { return found };
+    let usage = message.get("usage").cloned().unwrap_or(Val::Null);
+    let tokens = ["output_tokens", "completion_tokens", "eval_count"].iter().filter_map(|k| usage.get(k)).find(|v| matches!(v, Val::Int(_))).cloned();
+    if let Some(tokens) = tokens {
+        found.set("answer_tokens", tokens);
+    }
+    let mut chars = 0usize;
+    let mut reasoned = false;
+    if let Some(Val::List(items)) = message.get("output") {
+        for item in items.iter().filter(|i| i.get("type").and_then(Val::as_str) == Some("reasoning")) {
+            reasoned = true;
+            for key in ["content", "summary"] {
+                if let Some(Val::List(parts)) = item.get(key) {
+                    chars += parts.iter().filter_map(|p| p.get("text").and_then(Val::as_str)).map(|t| t.chars().count()).sum::<usize>();
+                }
+            }
+        }
+    }
+    if reasoned {
+        found.set("reasoning_chars", int(chars as i64));
+    }
+    found
+}
+
+/// What a refused forward said: its status line and the first 200 characters of its body.
+fn forward_refusal(sink: &[u8]) -> String {
+    if sink.is_empty() {
+        return "forward: no answer".into();
+    }
+    let text = String::from_utf8_lossy(sink);
+    let (head, body) = text.split_once("\r\n\r\n").unwrap_or((&text, ""));
+    let status = head.lines().next().unwrap_or("").trim();
+    let body: String = body.trim().chars().take(200).collect();
+    if body.is_empty() { format!("forward: {status}") } else { format!("forward: {status} {body}") }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Founder, 2026-12-09: the check wants a real text layer, no OCR. A PDF that only shows the words fails and says why.
+    #[test]
+    fn a_pdf_without_a_text_layer_fails_saying_so() {
+        let case = dict(vec![("artifact", s(".pdf")), ("expected", Val::List(vec![s("VERIFICA-307")]))]);
+        let drawn = crate::pdf::test_pdf("0 0 1 rg 72 600 300 100 re f");
+        match artifact_valid(&case, &Val::Null, &drawn) {
+            Err(Raise::Case(outcome, reason)) => assert_eq!((outcome.as_str(), report::py_str(&reason).as_str()), ("failed", "pdf_without_text")),
+            other => panic!("{other:?}"),
+        }
+        let written = crate::pdf::test_pdf("BT /F1 12 Tf 72 720 Td (Codice VERIFICA-307.) Tj ET");
+        assert!(matches!(artifact_valid(&case, &Val::Null, &written), Ok(true)));
+    }
+
+    /// The answer's size goes into the evidence: its tokens from the saved message's usage, and how long its
+    /// reasoning was (the engine counts no reasoning tokens apart, so the characters it kept).
+    #[test]
+    fn the_answer_tokens_and_reasoning_length_come_from_the_saved_message() {
+        let message = io::loads_str(r#"{"usage": {"output_tokens": 840, "completion_tokens": 9, "eval_count": 9},
+            "output": [{"type": "reasoning", "content": [{"type": "output_text", "text": "abcdef"}]},
+                       {"type": "message", "content": [{"type": "output_text", "text": "MEDIUM-307"}]}]}"#).unwrap();
+        let found = usage_evidence(&message);
+        assert_eq!(found.get("answer_tokens").and_then(|v| v.as_exact_int().cloned()), Some(840.into()));
+        assert_eq!(found.get("reasoning_chars").and_then(|v| v.as_exact_int().cloned()), Some(6.into()));
+        let plain = io::loads_str(r#"{"usage": {"eval_count": 3}, "output": [{"type": "message", "content": [{"type": "output_text", "text": "391"}]}]}"#).unwrap();
+        let found = usage_evidence(&plain);
+        assert_eq!(found.get("answer_tokens").and_then(|v| v.as_exact_int().cloned()), Some(3.into()));
+        assert!(found.get("reasoning_chars").is_none());
+        assert!(matches!(&usage_evidence(&Val::Null), Val::Dict(d) if d.is_empty()));
+    }
+
+    /// Live, run13/run14 (2026-12-09): the engine answers an empty preload «deferred» (one model: Light yields to Heavy)
+    /// or fails it («model limit reached» while another model still leaves), and the case then loaded the model inside
+    /// its own limit. The check waits until the model is resident, sending its load again while the run has time.
+    #[test]
+    fn the_load_waits_until_the_model_is_resident() {
+        use std::cell::Cell;
+        let mut t = Turn::free(crate::rt::Cancel::none());
+        let mut answered = || {
+            let (send, answer) = std::sync::mpsc::channel();
+            send.send(Ok(b"{}".to_vec())).unwrap();
+            answer
+        };
+        // Resident at the third look: three loads sent, ready.
+        let (sent, looks) = (Cell::new(0), Cell::new(0));
+        let ready = until_loaded(&mut t, 10.0, 0.01, &|| Ok(false), &mut || { sent.set(sent.get() + 1); answered() }, &mut |_| {
+            looks.set(looks.get() + 1);
+            Ok(looks.get() >= 3)
+        }).unwrap();
+        assert!(ready);
+        assert_eq!(sent.get(), 3);
+        // Never resident though the engine answers (a refusal, another model in its place): three tries, not the
+        // whole run's time.
+        sent.set(0);
+        let ready = until_loaded(&mut t, 10.0, 0.01, &|| Ok(false), &mut || { sent.set(sent.get() + 1); answered() }, &mut |_| Ok(false)).unwrap();
+        assert!(!ready);
+        assert_eq!(sent.get(), LOAD_ATTEMPTS);
+        // An answer that never comes: it gives up at the bound, not before and not long after.
+        let (_keep, silent) = std::sync::mpsc::channel::<PyResult<Vec<u8>>>();
+        let mut silent = Some(silent);
+        let began = io::monotonic();
+        let ready = until_loaded(&mut t, 0.3, 0.01, &|| Ok(false), &mut || silent.take().unwrap(), &mut |_| Ok(false)).unwrap();
+        let took = io::monotonic() - began;
+        assert!(!ready && (0.3..1.0).contains(&took), "{took}");
+        // A stop ends the wait at once.
+        let began = io::monotonic();
+        let ready = until_loaded(&mut t, 10.0, 0.01, &|| Ok(true), &mut answered, &mut |_| Ok(false)).unwrap();
+        assert!(!ready && io::monotonic() - began < 0.5);
+    }
+
+    /// The disk a model loads from: an external volume by name, else the Mac's own disk.
+    #[test]
+    fn the_disk_of_a_model_file() {
+        assert_eq!(disk_of("/Volumes/M2 990 PRO/Earendel/models/inkling.gguf"), ("external", "M2 990 PRO".to_string()));
+        assert_eq!(disk_of("/Users/x/Library/Application Support/Earendel/models/a.gguf"), ("internal", "Mac".to_string()));
+        assert_eq!(disk_of("/Volumes/"), ("internal", "Mac".to_string()));
+    }
+
+    /// A refused forward says what came back: its status line and the start of its body (rc.12's check kept only
+    /// «forward»).
+    #[test]
+    fn a_refused_forward_says_what_came_back() {
+        let sink = b"HTTP/1.1 503 Service Unavailable\r\nContent-Type: application/json\r\n\r\n{\"detail\":\"The selected model could not route this message.\"}";
+        assert_eq!(super::forward_refusal(sink), "forward: HTTP/1.1 503 Service Unavailable {\"detail\":\"The selected model could not route this message.\"}");
+        assert_eq!(super::forward_refusal(b""), "forward: no answer");
+    }
 }

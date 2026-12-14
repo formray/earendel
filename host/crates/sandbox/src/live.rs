@@ -65,6 +65,12 @@ pub fn enter(marker: &str, group: i32, root: &str) -> LiveRun {
     LiveRun(id)
 }
 
+/// The markers of the runs in flight in `root` (a run's own sweep spares the others: a command
+/// beside it, a person's fenced terminal in the same project).
+pub fn markers_in(root: &str) -> Vec<String> {
+    live().1.iter().filter(|r| r.root == root).map(|r| r.marker.clone()).collect()
+}
+
 /// The record, private to this user, written whole (a temporary file renamed over it).
 fn write_record(dir: &Path, path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     use std::io::Write;

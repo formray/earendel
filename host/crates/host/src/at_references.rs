@@ -246,8 +246,14 @@ fn windows_1252(bytes: &[u8]) -> Option<String> {
 
 /// Every token of `message`, read from `root` (`None`: the chat has no project).
 pub fn resolve(root: Option<&Path>, message: &str) -> Vec<Reference> {
+    resolve_paths(root, tokens(message))
+}
+
+/// Each path read from `root`, as [`resolve`] reads a message's tokens (the new chat's
+/// `references: [{path}]` and its text's tokens, `chat_v1::runner`).
+pub fn resolve_paths(root: Option<&Path>, paths: Vec<String>) -> Vec<Reference> {
     let mut out = Vec::new();
-    for (index, path) in tokens(message).into_iter().enumerate() {
+    for (index, path) in paths.into_iter().enumerate() {
         if index >= MAX_REFERENCES {
             out.push(Reference::Missing { path, why: "too_many" });
             continue;

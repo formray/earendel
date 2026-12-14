@@ -378,9 +378,10 @@ TABLE_CHATS = OrderedDict()
 MAX_CHATS = 50
 NUMBER = re.compile(r'(?<![\w/:-])[-+]?\d[\d.,\u00a0\u202f]*(?<=\d)(?![\w/:]|\s?%)')
 NOT_A_FIGURE = re.compile(r'^(?:19|20)\d{2}$')
-REFUSAL = ('Non sono riuscito a interrogare la tabella allegata, quindi non do cifre: un numero che non viene '
-           'da una query sul file potrebbe essere sbagliato. Riprova la domanda; se succede ancora, il motore '
-           'delle tabelle di Earendel non risponde.')
+# A turn with a table whose answer quotes figures no query gave, because none answered: the answer
+# is kept (a picture or the text may have given them) and the figures are named after it (A8, 0.6.0-rc.1).
+NOT_QUERIED_NOTE = ('Attenzione: la tabella allegata non è stata interrogata, quindi queste cifre non vengono da lei '
+                    'e vanno verificate: {}.')
 UNVERIFIED_NOTE = 'Attenzione: queste cifre non vengono da una query sulla tabella e vanno verificate: {}.'
 
 
@@ -407,8 +408,7 @@ def app_english():
 # The lines this module adds to an answer or shows the person, keyed by their Italian (live test
 # 2026-11-29: Italian lines in the English app). English first.
 ENGLISH = {
-    REFUSAL: 'I could not query the attached table, so I give no figures: a number that does not come from a '
-             'query on the file could be wrong. Ask again; if it happens again, Earendel\'s table engine is not answering.',
+    NOT_QUERIED_NOTE: 'Careful: the attached table was not queried, so these figures do not come from it and need checking: {}.',
     UNVERIFIED_NOTE: 'Careful: these figures do not come from a query on the table and need checking: {}.',
     '_Attenzione al calendario: {}._': '_Check the calendar: {}._',
     '{} è {}, non {}': '{} is a {}, not {}',
@@ -424,8 +424,8 @@ def say(text):
     return ENGLISH.get(text, text) if app_english() else text
 
 
-def unverified_note(figures):
-    return say(UNVERIFIED_NOTE).format(', '.join(figures))
+def unverified_note(figures, queried=True):
+    return say(UNVERIFIED_NOTE if queried else NOT_QUERIED_NOTE).format(', '.join(figures))
 
 
 def query_line(name, sql):
@@ -755,19 +755,17 @@ def weekday_note(answer, today=None):
 
 
 def guarded_answer(chat_id, answer):
-    """The answer as it may reach the person: unchanged when every figure is verified; the plain
-    refusal when it quotes figures and no query ever answered; else with a note naming the
-    figures that no query gave."""
+    """The answer as it may reach the person: unchanged when every figure is verified; else with a
+    note naming the figures that no query gave, saying so when no query answered at all. The answer
+    itself is never replaced: a figure may come from a picture or the text beside the table (A8)."""
     found = unverified(chat_id, answer)
     if found is None:
         return answer
     results, wrong = found
-    if wrong and results == 0:
-        return say(REFUSAL)
     # The model's text stays byte for byte; a note is only appended after it.
     out = answer
     if wrong:
-        out += f'\n\n_{unverified_note(wrong[:8])}_'
+        out += f'\n\n_{unverified_note(wrong[:8], queried=results > 0)}_'
     # A sum over different currencies is named even when the answer forgot to (live final28i).
     warnings = TABLE_CHATS[chat_id].pop('warnings', [])
     if warnings and 'valut' not in answer.lower():

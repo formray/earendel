@@ -16,6 +16,12 @@ use super::pins::NativePins;
 use super::services::{IdleVerification, NativeHeavy, NativeResident, NativeRouteModel, NativeSampler, NoRuntime, Services, Verification};
 use super::state::{lock, Diagnostics, Host, TcpExchanger};
 use super::{module_revision, LISTEN};
+
+/// The port this host listens on: 47321, or `EARENDEL_TEST_TASK_LOOP_PORT` for an isolated host
+/// (the chat's allowed origins follow it, chat protocol §2).
+pub fn listen_port() -> u16 {
+    std::env::var("EARENDEL_TEST_TASK_LOOP_PORT").ok().and_then(|p| p.parse::<u16>().ok()).unwrap_or(LISTEN.1)
+}
 use crate::resident_model::io::{self, HttpRequest, PyResult};
 use crate::runtime_diagnostics as rd;
 use earendel_data::pyjson::Val;
@@ -80,6 +86,13 @@ impl Extras {
 fn native_sessions(scripts: &std::path::Path) -> NativeSessions {
     let exe_dir = std::env::current_exe().ok().and_then(|p| p.parent().map(PathBuf::from)).unwrap_or_default();
     NativeSessions { python: super::state::host_python(), support_dir: scripts.join("developer-support"), runner: exe_dir.join("earendel-migrate") }
+}
+
+/// The host's project controller and its preview resources: the very ones the task module's
+/// `/earendel/projects` routes use (one per process, made by whichever asks first, from the same
+/// settings), for the chat's review, undo and redo of a job (contract §4.6).
+pub fn native_controller() -> (&'static crate::developer_sessions::ProjectSessions, &'static crate::developer_sessions::native::NativeResources) {
+    native_sessions(&scripts_dir()).controller()
 }
 
 /// The diagnostics store of this process (`STORE`, `SESSION`, `identifiers()`).
@@ -196,6 +209,8 @@ pub fn main_with(args: &[String], extras: Option<Extras>) -> i32 {
     let services = services(&scripts, extras);
     let host = Host::new(diagnostics, services, Box::new(TcpExchanger), revision, scripts);
     host.services.verification.attach(&host);
+    // The new chat's jobs start under the same admission as the Open WebUI chat's.
+    crate::chat_v1::set_admission(host.admission.clone());
     let runtime = match tokio::runtime::Builder::new_current_thread().enable_all().build() {
         Ok(r) => r,
         Err(error) => {
@@ -204,7 +219,7 @@ pub fn main_with(args: &[String], extras: Option<Extras>) -> i32 {
         }
     };
     *lock(&host.runtime) = Some(runtime.handle().clone());
-    let port = std::env::var("EARENDEL_TEST_TASK_LOOP_PORT").ok().and_then(|p| p.parse::<u16>().ok()).unwrap_or(LISTEN.1);
+    let port = listen_port();
     // The job's sandboxed runs are recorded so a crash or a Force Quit leaves nothing behind: the
     // runs a host that is gone left are swept now, in the background (audit 2026-11-29).
     earendel_sandbox::live::set_ledger(crate::connectors::support_dir().join("Runs"));
@@ -214,18 +229,34 @@ pub fn main_with(args: &[String], extras: Option<Extras>) -> i32 {
             eprintln!("[earendel-host] runs left by an earlier host: {} swept, host files removed in {} projects", swept.orphans, swept.roots.len());
         }
     });
+    // macOS Vision's OCR compiled before any job needs it (view_image, scanned pages), off the start.
+    earendel_media::warm_ocr_in_background();
+    // A delivered page's own server that a host killed with SIGKILL left running is stopped now.
+    if let Some(record) = super::project_server::record_file() {
+        super::project_server::stop_leftover(&record);
+    }
     // The chat without Docker (EARENDEL_OPENWEBUI_DIR): this host runs Open WebUI and stops it.
     let _chat = crate::chat_server::start_from_env();
     // A signal ends the job's runs with the host, with or without the chat.
     crate::chat_server::on_host_signals(None);
     // Started by the app (EARENDEL_HOST_FOLLOW): Quit stops the host and, through it, the chat.
     crate::app_watch::follow_from_env();
+    // Earendel's own chat (/earendel/chat/v1) beside Open WebUI: storage, recovery, documents.
+    {
+        let _inside = runtime.enter();
+        crate::chat_v1::start();
+    }
     // The first question finds the classifier's prompt already in Light's slot.
     crate::chat_agent::prime_router_in_background();
     // The engine learns this host's open jobs (none yet): a crashed host's jobs hold it no longer.
     super::runtime_env::declare_engine_jobs_in_background(port);
     let local = tokio::task::LocalSet::new();
-    match local.block_on(&runtime, super::handle::serve(host, (LISTEN.0, port))) {
+    let served = local.block_on(&runtime, async move {
+        // Typing in Earendel's own chat stops the app's own check, as the old page's ping did.
+        crate::chat_v1::watch_activity(host.clone());
+        super::handle::serve(host, (LISTEN.0, port)).await
+    });
+    match served {
         Ok(()) => 0,
         Err(message) => {
             eprintln!("{message}");

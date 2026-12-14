@@ -1,0 +1,25 @@
+Job Undo / Redo (Changes, an answer's «Review or undo…») on today's host, 2026-12-05, session 6b.
+Host: a copy of S2's build 06193a2cc (protocol 1.46.0, host-workspace's G2 merged as 1.45.6), sha256 8710527a7fefc773…,
+on 47415 with its own support and projects folders in the scratchpad. Engine: host-workspace's scripted engine
+(job-undo-146-scripted-engine.py, read first: loopback only, writes nothing) on 47414; no model ran.
+Page: chat-ui of claude/060-ui-settings-e63112 rebased on 6a's trunk 3dee21bb3, under vite (5185), used by clicks
+and typing as a person would.
+
+1. Typed «Make a hello page in JavaScript.» in a new chat: a job, delivered, index.html and app.js written.
+   Then «Add notes and change the greeting.»: a second job in the same folder (chat/make-a-hello-page-d9a731):
+   notes.md added, index.html <p>Hello</p> → <p>Hello again</p>.
+2. «Review or undo…» on the second answer: «Undo this job?» naming the job, index.html «goes back to how it was
+   (+1 −1)», notes.md «created by Arc, will be removed» (job-undo-146-review.jpg). Undo this job → «Job undone: 2 files
+   are back as they were» (job-undo-146-undone.jpg). On disk: notes.md gone, <p>Hello</p>.
+3. Redo from the result → «Job redone: 2 files are back as Arc left them». On disk: notes.md back, <p>Hello again</p>.
+4. «Earlier jobs…»: the two jobs listed, the oldest picked, «I am undoing these 2 jobs, from the most recent to the
+   oldest» (job-undo-146-earlier-jobs.jpg) → «2 jobs undone, from the most recent.» On disk: no index.html, app.js,
+   notes.md.
+5. «Review or undo…» again: «Redo the last undone job?» naming the first job (job-undo-146-redo-plan.jpg) → Redo:
+   app.js and index.html back, <p>Hello</p>.
+6. Changes panel: «Before Arc's last job → now», app.js +2, index.html +4; its «Undo this job…» → undone; the panel
+   read again at once: «No changes» (job-undo-146-changes-after.jpg). On disk: the folder empty of the job's files.
+Requests: GET /jobs/{id}/review, POST /jobs/{id}/undo (one and through_job_id), POST /jobs/{id}/redo, all 200.
+Console: no errors.
+Not covered here: an undo made in another window reaching this one (the host's job.undone event is on
+host-workspace's claude/060-undo-event, not in this build); a file changed outside Arc (6.5) not tried.

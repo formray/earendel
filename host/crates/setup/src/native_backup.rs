@@ -45,12 +45,15 @@ pub const CHUNK: usize = 1 << 20;
 const TAG: usize = 16;
 const INFO: &[u8] = b"earendel native backup v1";
 
-/// What is copied, relative to the support folder (missing entries are skipped): the chat, the
+/// What is copied, relative to the support folder (missing entries are skipped): the chats (Open
+/// WebUI's and Earendel's own), the
 /// projects, what Arc remembers and learned (`memory`, `learned`, `learned-skills`, `SkillUsage`),
 /// the files Arc's commands made in the chat (`ChatSandboxes`), and every choice the person made
 /// (connectors, cloud, Arc, warm-up, language, the model last chosen and the rest).
-pub const ENTRIES: [&str; 20] = [
+pub const ENTRIES: [&str; 23] = [
     "open-webui",
+    // Earendel's own chat (0.5.0, host/crates/chat): conversations, attachments, session token.
+    "chat",
     "Projects",
     "memory",
     "learned",
@@ -69,6 +72,11 @@ pub const ENTRIES: [&str; 20] = [
     "prewarm-settings.json",
     "language",
     "resident-model",
+    // Memory › Instructions for every project: the person's own words every job reads (handle.rs).
+    "ARC.md",
+    // The person saw the onboarding (chat_v1 `onboarding_marker`, the 0.5 app's marker): a restored
+    // Mac does not show the welcome again to someone whose chats and settings came back.
+    "onboarding-seen",
     // Which conversations of the chat in Docker came over (docker_chats.rs): none comes twice.
     crate::docker_chats::MARKER,
 ];
@@ -94,7 +102,7 @@ pub enum LeftOut {
 
 /// What the host keeps in the support folder and the backup leaves out on purpose, with why. A
 /// test fails when the code (the crates, the Swift app, mac-setup.sh) names one that is in neither list.
-pub const NOT_COPIED: [(&str, LeftOut, &str); 49] = [
+pub const NOT_COPIED: [(&str, LeftOut, &str); 51] = [
     ("backup.key", LeftOut::Backup, "the archive's own key: it never travels inside the archive"),
     ("backup.lock", LeftOut::Backup, "the running backup's lock"),
     ("backups", LeftOut::Backup, "the archives themselves"),
@@ -106,6 +114,7 @@ pub const NOT_COPIED: [(&str, LeftOut, &str); 49] = [
     ("Tools", LeftOut::Downloads, "downloaded tools: installed again"),
     ("heavy-download.lock", LeftOut::Downloads, "a running download's lock"),
     ("engine", LeftOut::MadeAgain, "the engine's running state"),
+    ("cua-driver", LeftOut::ThisMac, "use_app's driver home: its settings and the request for macOS's permissions, which are granted again on each Mac"),
     ("engine-port", LeftOut::MadeAgain, "the port the engine bound (earendel-address): written again at every start"),
     (".engine-port.", LeftOut::MadeAgain, "engine-port while mac-setup.sh writes it: renamed to engine-port at once"),
     ("task-loop.engine-port", LeftOut::MadeAgain, "the engine port the running host was started with: written again at every start"),
@@ -120,6 +129,7 @@ pub const NOT_COPIED: [(&str, LeftOut, &str); 49] = [
     ("packaging", LeftOut::MadeAgain, "the app's chat files: copied from the app at every start"),
     ("resident.lock", LeftOut::MadeAgain, "the resident model's lock"),
     ("task-loop.pid", LeftOut::MadeAgain, "the running host's process id"),
+    ("setup-running", LeftOut::MadeAgain, "the process id of a setup running now (chat_v1 `setup_running`)"),
     ("cloud-usage.json", LeftOut::MadeAgain, "today's cloud spending: it starts again each day"),
     ("primo-accesso.txt", LeftOut::MadeAgain, "the first sign-in note: the account is in .env"),
     ("web-search-key", LeftOut::ThisMac, "a local key made again at start"),

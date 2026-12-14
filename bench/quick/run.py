@@ -16,7 +16,9 @@ runner, the hidden L3 verifiers, bench/run.py's refusals and outcome rules), wit
    bench/report.py counts only pass and fail. Rerun it.
 
 Jobs run as the app runs them where the runner can: the Mac's own terminal and, like the app's
-default, helpers on (`--no-delegate` turns them off). The line's `model` names the model and its
+default, helpers on (`--no-delegate` turns them off) and no separate brief before the tool loop
+(the app's jobs skip it since 0.5.0; `--brief` brings it back, and the line records `settings.brief`).
+Older lines have no `brief` setting; compare.py reads it from their calls. The line's `model` names the model and its
 quantisation («Inkling 2 Mini Q8_0»); `engine_tag` keeps the name the job called it by.
 
 Writes one line per task to bench/results.jsonl (or --results), evidence (with calls.jsonl and
@@ -106,6 +108,26 @@ def model_name(ident):
     """«Inkling 2 Mini Q8_0»: the model and its quantisation, never the level alone."""
     parts = [ident.get('title') or ident['tag'], ident.get('quant')]
     return ' '.join(p for p in parts if p)
+
+
+def env_switches(environ=None):
+    """The EARENDEL_* switches this run was started with (an A/B arm's `EARENDEL_JOB_THINK_LEVEL=effort:low`),
+    recorded in the line so each arm says what it changed; values that are paths are left out (they
+    name folders on this Mac, not switches)."""
+    environ = os.environ if environ is None else environ
+    return {k: v for k, v in sorted(environ.items()) if k.startswith('EARENDEL_') and '/' not in v}
+
+
+def evidence_root(bench, environ=None):
+    """Where evidence and the jobs' projects go: `EARENDEL_BENCH_EVIDENCE_ROOT` when set (another disk,
+    when this Mac's is full), else bench/run.py's primary checkout. bench/run.py's own lock stays where it
+    is, so other benches still see this run."""
+    environ = os.environ if environ is None else environ
+    chosen = environ.get('EARENDEL_BENCH_EVIDENCE_ROOT')
+    if chosen:
+        bench.EVIDENCE_ROOT = Path(chosen).resolve()
+        bench.EVIDENCE_ROOT.mkdir(parents=True, exist_ok=True)
+    return bench.EVIDENCE_ROOT
 
 
 def support_dir():
@@ -384,11 +406,7 @@ def task_ids(selector):
     return ','.join(t['id'] for t in listed['tasks'])
 
 
-def main(argv=None):
-    argv = list(sys.argv[1:] if argv is None else argv)
-    if '--marker' not in argv:
-        # Other sessions' bench/run.py refuse to start while a process with that text runs.
-        os.execv(sys.executable, [sys.executable, '-B', str(Path(__file__).resolve()), *argv, '--marker', MARKER])
+def parser():
     parser = argparse.ArgumentParser(description=__doc__.split('\n\n')[0])
     parser.add_argument('--model', required=True, help='the name the engine serves the model under, e.g. qwen3.6:35b-coding')
     parser.add_argument('--label', default=None, help='a short name for this run (default: model and date)')
@@ -396,10 +414,40 @@ def main(argv=None):
     parser.add_argument('--repeat', type=int, default=1, help='run the task list this many times')
     parser.add_argument('--expect-quant', default=None, help='refuse lines whose served quantisation differs (e.g. Q8_0)')
     parser.add_argument('--no-delegate', action='store_true', help='helpers off (the app turns them on by default)')
+    parser.add_argument('--brief', action='store_true',
+                        help='bring back the separate brief before the tool loop (off by default, like the app since 0.5.0)')
     parser.add_argument('--results', default=str(ROOT / 'bench' / 'results.jsonl'))
     parser.add_argument('--allow-dirty', action='store_true')
     parser.add_argument('--marker', default=None, help=argparse.SUPPRESS)
-    args = parser.parse_args(argv)
+    return parser
+
+
+def bench_arguments(args):
+    """bench/run.py's arguments for this run. The brief is off unless --brief: the app's jobs skip it since
+    0.5.0 (host developer_runtime/jobs.rs `brief_wanted`), while bench/run.py keeps it on by default."""
+    out = ['--task', task_ids(args.tasks), '--model', args.model, '--offline']
+    out += [] if args.no_delegate else ['--delegate']
+    out += [] if args.brief else ['--no-brief']
+    out += ['--allow-dirty'] if args.allow_dirty else []
+    return out
+
+
+def run_settings(args, binary=None):
+    """The settings every result line of this run records."""
+    tasks = json.loads(TASKS_FILE.read_text())
+    return {'set': f'{tasks["set"]}-v{tasks["version"]}' if not args.tasks else 'custom',
+            'delegate': not args.no_delegate, 'brief': bool(args.brief),
+            'terminal': os.environ.get('EARENDEL_TERMINAL') or 'open (default)',
+            'relay': True, 'repeat': args.repeat, 'runner': runner_identity(binary) if binary else None,
+            'env': env_switches()}
+
+
+def main(argv=None):
+    argv = list(sys.argv[1:] if argv is None else argv)
+    if '--marker' not in argv:
+        # Other sessions' bench/run.py refuse to start while a process with that text runs.
+        os.execv(sys.executable, [sys.executable, '-B', str(Path(__file__).resolve()), *argv, '--marker', MARKER])
+    args = parser().parse_args(argv)
 
     run_rust = load('run_rust_for_quick', ROOT / 'tests' / 'rust_port' / 'bench' / 'run_rust.py')
     bench = run_rust.load_bench()
@@ -416,20 +464,15 @@ def main(argv=None):
         raise SystemExit('uncommitted changes in host/ or tests/rust_port/bench/: commit them or pass --allow-dirty')
     if not os.environ.get('EARENDEL_JOB_RUNNER'):
         run_rust.build()
-    out_root = bench.EVIDENCE_ROOT / 'output' / 'bench-quick'
+    out_root = evidence_root(bench) / 'output' / 'bench-quick'
     stamp = datetime.datetime.now().strftime('%Y%m%dT%H%M')
     run_id = f'{stamp}-{args.label or re.sub(r"[^A-Za-z0-9.]+", "-", model_name(ident))}'
-    settings = {'set': json.loads(TASKS_FILE.read_text())['set'] + f'-v{json.loads(TASKS_FILE.read_text())["version"]}'
-                if not args.tasks else 'custom',
-                'delegate': not args.no_delegate, 'terminal': os.environ.get('EARENDEL_TERMINAL') or 'open (default)',
-                'relay': True, 'repeat': args.repeat, 'runner': runner_identity(binary)}
+    settings = run_settings(args, binary)
     run_rust.install(bench, binary, results=Path(args.results), out_root=out_root)
     quick = QuickRun(bench, run_id=run_id, label=args.label, tag=args.model, upstream=upstream, relay=relay,
                      out_root=out_root, settings=settings, expect_quant=args.expect_quant)
     install(bench, quick)
-    bench_args = ['--task', task_ids(args.tasks), '--model', args.model, '--offline']
-    bench_args += [] if args.no_delegate else ['--delegate']
-    bench_args += ['--allow-dirty'] if args.allow_dirty else []
+    bench_args = bench_arguments(args)
     print(f'quick bench {run_id}: {model_name(ident)} via relay :{relay.port}', flush=True)
     try:
         for _ in range(max(1, args.repeat)):
@@ -438,7 +481,8 @@ def main(argv=None):
         relay.stop()
         text = render_summary(quick.lines, f'# Quick bench {run_id}\n\nModel {model_name(ident)} '
                                            f'(engine tag {args.model}, digest {str(ident.get("digest"))[:12]}), '
-                                           f'helpers {"on" if settings["delegate"] else "off"}, git {bench.git_state()[0]}.')
+                                           f'helpers {"on" if settings["delegate"] else "off"}, '
+                                           f'brief {"on" if settings["brief"] else "off"}, git {bench.git_state()[0]}.')
         path = out_root / run_id / 'summary.md'
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(text)

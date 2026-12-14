@@ -13,6 +13,7 @@
 //! - [`pull`]: missing models downloaded from the pinned registry, SHA-256 checked.
 //! - [`downloads`]: each model's download state (bytes, speed, time left) and lock.
 //! - [`plan`]: the memory plan, a budget and the models resident within it.
+//! - [`metal`]: what macOS declares the GPU may hold, the plan's ceiling.
 //! - [`policy`]: the memory decisions (who loads, who leaves, who answers) with no I/O.
 //! - [`preset`]: the router's model presets and command line.
 //! - [`supervisor`]: start, health, restart after a crash, clean shutdown.
@@ -30,6 +31,7 @@ pub mod facade;
 pub mod gguf;
 pub mod http;
 pub mod memory;
+pub mod metal;
 mod local_job_calls;
 pub mod model_search;
 pub mod offer_downloads;

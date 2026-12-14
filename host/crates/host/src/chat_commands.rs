@@ -79,7 +79,7 @@ fn value_error(text: &str) -> ChatError {
 pub fn sandboxes_root() -> String {
     let root = match std::env::var("EARENDEL_CHAT_SANDBOX_DIR") {
         Ok(dir) => py_path(&dir),
-        Err(_) => py_path(&format!("{}/Library/Application Support/Earendel/ChatSandboxes", earendel_sandbox::workspace::home())),
+        Err(_) => py_path(&crate::resident_model::io::support_dir().join("ChatSandboxes").to_string_lossy()),
     };
     crate::resident_model::io::guard_support(std::path::Path::new(&root));
     root

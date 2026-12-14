@@ -671,6 +671,26 @@ fn bounded_messages(messages: &[Value], system: &str, tool_bytes: usize) -> Vec<
     all
 }
 
+/// The router's instructions. `format_in_chat` (`format_answers_in_chat` in arc-settings.json, on by default)
+/// adds that an answer to read in the chat is chat whatever its format: quick check «extraction» asks for
+/// «soltanto un oggetto JSON», the router sent it to file, and a file turn answered in words saves nothing.
+pub fn router_system(format_in_chat: bool) -> String {
+    let file = if format_in_chat {
+        "file: create or edit a downloadable document when the person asks for a file; give its format. An answer to read in the chat is chat, even in a format such as JSON, YAML or a table. "
+    } else {
+        "file: create or edit a downloadable document; give its format. "
+    };
+    [
+        "Classify the latest user message in context. chat: answer, explain, search, discuss or read an attachment. ",
+        "question: clarification needed. ",
+        file,
+        "develop: build or change software to keep; give its runtime, graphical (native window) and desktop (save there). ",
+        "command: run a program once on data now; a script the person asks to write is develop, even if they ask to try it. Classify the requested outcome, independently of the language of the request or formats consumed by the software. ",
+        "For develop, set delivery to project_zip if the person wants the project sources delivered as an archive. Omit irrelevant or unspecified fields.",
+    ]
+    .concat()
+}
+
 /// The embedded engine translates this schema to llama.cpp's grammar. Only command
 /// preparation needs free text. It runs after classification and keeps the normal input checks.
 fn compact_payload(messages: &Value, model: &Value, project_mode: bool) -> Result<Value, Raise> {
@@ -686,13 +706,7 @@ fn compact_payload(messages: &Value, model: &Value, project_mode: bool) -> Resul
     if project_mode {
         routes = vec!["develop"];
     }
-    let system = concat!(
-        "Classify the latest user message in context. chat: answer, explain, search, discuss or read an attachment. ",
-        "question: clarification needed. file: create or edit a downloadable document; give its format. ",
-        "develop: build or change software to keep; give its runtime, graphical (native window) and desktop (save there). ",
-        "command: run a program once on data now; a script the person asks to write is develop, even if they ask to try it. Classify the requested outcome, independently of the language of the request or formats consumed by the software. ",
-        "For develop, set delivery to project_zip if the person wants the project sources delivered as an archive. Omit irrelevant or unspecified fields."
-    );
+    let system = router_system(crate::arc_settings::ArcSettings::current().format_answers_in_chat);
     let schema = json!({"type":"object","properties":{
         "route":{"type":"string","enum":routes},
         "format":{"type":"string","enum":FILE_FORMATS},
@@ -700,8 +714,10 @@ fn compact_payload(messages: &Value, model: &Value, project_mode: bool) -> Resul
         "graphical":{"type":"boolean"},"desktop":{"type":"boolean"}
     },"required":["route"],"additionalProperties":false});
     Ok(json!({"model":model, "stream":true, "think":false,
-        "options":{"temperature":0,"earendel_internal":true,"num_predict":64}, "format":schema,
-        "messages":bounded_messages(messages, system, 0)}))
+        // thinking_budget_tokens 0: on llama.cpp b12977 Gemma 4 E4B reasons under the schema although
+        // enable_thinking is false, and spent the 64 tokens before any JSON (rc.12 check, 2026-12-08).
+        "options":{"temperature":0,"earendel_internal":true,"num_predict":64,"thinking_budget_tokens":0}, "format":schema,
+        "messages":bounded_messages(messages, &system, 0)}))
 }
 
 fn compact_action(messages: &Value, model: &Value, project_mode: bool, timeout: f64, stream: &mut dyn ModelStream) -> Result<Value, AgentError> {
@@ -736,8 +752,19 @@ fn compact_action(messages: &Value, model: &Value, project_mode: bool, timeout: 
         command["messages"][0]["content"] = json!("Prepare the requested one-off command by calling run_command with its inputs.");
         command["tools"] = json!([run_command_tool()]);
         command["options"]["earendel_selected_router"] = json!(true);
-        let action = read_tool_action(&command, timeout, stream)?;
-        return if action["route"] == "command" { Ok(action) } else { Err(invalid()) };
+        // A command route that writes no command answers in the chat (founder, 2026-12-09): Gemma 4 E4B
+        // routed «Scrivi soltanto PRONTO.» as command and the message failed with invalid_response.
+        let answer = || {
+            let mut chat = empty_action("chat");
+            chat.insert("reply".into(), json!("answer"));
+            Ok(Value::Object(chat))
+        };
+        return match read_tool_action(&command, timeout, stream) {
+            Ok(action) if action["route"] == "command" => Ok(action),
+            Ok(_) => answer(),
+            Err(AgentError::Unavailable(reason)) if reason == "invalid_response" || reason == "empty" => answer(),
+            Err(e) => Err(e),
+        };
     }
     let mut action = empty_action(if route == "question" { "chat" } else { route });
     match route {
@@ -1312,7 +1339,7 @@ const HAND_OVER_ZIP: &[&str] = &["files", "zip", "archivio", "archive", "progett
 const HAND_OVER_FILLER: &[&str] = &[
     "no", "ok", "okay", "il", "lo", "la", "l", "i", "gli", "un", "uno", "una", "mi", "me", "da", "di", "del", "per", "favore", "grazie",
     "mille", "e", "ed", "poi", "solo", "soltanto", "solamente", "ora", "adesso", "subito", "così", "quindi", "allora", "è", "sta", "tutti", "tutto", "all",
-    "puoi", "posso", "provo", "provarlo", "the", "a", "an", "my", "it", "please", "pls", "thanks", "thank", "you", "can", "could",
+    "puoi", "posso", "provo", "provarlo", "the", "of", "a", "an", "my", "it", "please", "pls", "thanks", "thank", "you", "can", "could",
     "would", "will", "ll", "to", "so", "and", "then", "just", "only", "try", "test", "now", "is", "s",
 ];
 /// Italian words of the hand-over vocabulary that English never uses, and English ones Italian never uses.
@@ -1331,7 +1358,7 @@ fn existing_file_reference(words: &[String]) -> bool {
 /// (or says «fammelo scaricare»), and has at most 16 words. Anything else (a format to make, a change,
 /// a question about the file) stays what it was. The result names the source to attach (None for the
 /// whole project) and the language when the request makes it clear.
-fn asks_for_the_delivered_file(text: &str, delivered: &[String]) -> Option<(Option<String>, Option<bool>, bool)> {
+pub(crate) fn asks_for_the_delivered_file(text: &str, delivered: &[String]) -> Option<(Option<String>, Option<bool>, bool)> {
     let words = plain_words(text);
     if words.is_empty() || words.len() > 16 {
         return None;
@@ -1506,7 +1533,7 @@ pub(crate) fn original_handover(text: &str, cards: &Value) -> Option<(Option<Str
         return Some((None, crate::developer_runtime::answer::request_english(text)));
     }
     let (file, english, zip) = asks_for_the_delivered_file(text, &names)?;
-    let file = if zip { Some(names.into_iter().find(|name| name == "progetto.zip")?) } else { file };
+    let file = if zip { Some(names.into_iter().find(|name| earendel_i18n::is_project_archive(name))?) } else { file };
     Some((file, english))
 }
 
@@ -1741,6 +1768,29 @@ pub fn asks_to_run_in_project(text: &str) -> bool {
     }
     let has = |list: &[&str]| words.iter().any(|w| list.contains(w));
     has(&PROJECT_RUN_VERBS) && (has(&RUNNABLE) || has(&SHELL_PROGRAMS) || names_a_file(trimmed))
+}
+
+/// Verbs that change what a project holds, beyond making a new program («aggiorna il file», «add a
+/// line to notes.md»).
+const EDIT_VERBS: [&str; 16] = ["aggiorna", "modifica", "aggiungi", "correggi", "salva", "sistema", "riscrivi", "metti",
+                                "update", "edit", "add", "fix", "save", "rewrite", "put", "append"];
+
+/// A routine's request that works on its project (Codex automations and Claude Code routines run in
+/// the project; Giuseppe, 2026-12-08): run something there, change or write its files, make a program.
+/// A question («how many…?», «tell me what changed») stays an answer in the chat.
+pub fn routine_works_in_project(request: &str) -> bool {
+    if asks_to_run_in_project(request) || asks_to_change_files(request) || asks_to_make(request) {
+        return true;
+    }
+    let lower = request.to_lowercase();
+    let trimmed = lower.trim();
+    let words: Vec<&str> = trimmed.split(|c: char| !(c.is_alphanumeric() || c == '_' || c == '-')).filter(|w| !w.is_empty()).collect();
+    let Some(first) = words.first() else { return false };
+    if trimmed.contains('?') || QUESTION_WORDS.contains(first) {
+        return false;
+    }
+    let has = |list: &[&str]| words.iter().any(|w| list.contains(w));
+    (has(&MAKE_VERBS) || has(&EDIT_VERBS)) && (names_a_file(trimmed) || has(&FILE_WORDS))
 }
 
 /// final25, register 183: in a project's chat, "rinomina … usando mv, e cancella la cartella build
@@ -2658,8 +2708,15 @@ pub fn adaptive_thinking_level(text: &str) -> &'static str {
 /// but words answers it without reasoning.
 pub fn adaptive_thinking_level_for(body: &Value) -> &'static str {
     let text = di::current(body);
-    let level = adaptive_thinking_level(&text);
     let reads = carries_media(body, None) || crate::chat_commands::delivered_note(body).map_or(true, |n| !n.is_empty());
+    automatic_level(&text, reads)
+}
+
+/// Automatico's level for the person's message `text`, `reads` when the chat carries files, images or
+/// a delivered project its answer reads: the one rule of both chats (Open WebUI's body above, the
+/// new chat's runner).
+pub fn automatic_level(text: &str, reads: bool) -> &'static str {
+    let level = adaptive_thinking_level(text);
     if level == "spento" && reads && !greeting(&plain_words(text.trim())) {
         return "minimo";
     }

@@ -158,14 +158,14 @@ fn simple(words: &[String]) -> Risk {
     let program = base(first);
     let args = &words[i + 1..];
     if RUNS_TEXT.contains(&program) {
-        return Risk::Risky("esegue altro codice scritto come testo".into());
+        return Risk::Risky(earendel_i18n::tr("esegue altro codice scritto come testo").into());
     }
     if program.is_empty() || (SHELL_WORDS.contains(&program) && !args.iter().any(|a| a.contains('$'))) {
         return Risk::Safe;
     }
     // Programs that overwrite files or run code by design, wherever they come from.
     if ["dd", "install", "rsync", "perl", "ruby", "php", "osascript"].contains(&program) {
-        return Risk::Risky("sovrascrive file o esegue codice".into());
+        return Risk::Risky(earendel_i18n::tr("sovrascrive file o esegue codice").into());
     }
     let known = SHELL_TOOLS.contains(&program) || NODE_SCRIPTS.contains(&program) || COMMAND_TOOLS.iter().any(|(name, _)| *name == program);
     if !known {
@@ -548,6 +548,16 @@ mod tests {
                        // bash and zsh are on run_shell's PATH for shell jobs (2026-11-25): still interpreters.
                        "bash conta.sh a b", "zsh -c 'rm -rf build'", "bash -c ls"] {
             assert!(risky(script), "{script}: {:?}", classify_shell(script));
+        }
+    }
+
+    /// Every reason a card shows is in the app's language (6a, 2026-12-04: two were Italian only).
+    #[test]
+    fn the_reasons_follow_the_language() {
+        for script in ["eval ls", "dd if=a of=b", "rm a", "./build/app", "nice -n 5 ls"] {
+            let Risk::Risky(english) = earendel_i18n::in_language(true, || classify_shell(script)) else { panic!("{script}") };
+            let Risk::Risky(italian) = earendel_i18n::in_language(false, || classify_shell(script)) else { panic!("{script}") };
+            assert_ne!(english, italian, "{script}: {english}");
         }
     }
 

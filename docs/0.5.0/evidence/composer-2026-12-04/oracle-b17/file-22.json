@@ -1,0 +1,22 @@
+{
+ "id": "1e292b24-ce7d-49ac-b467-23a677d51421",
+ "user_id": "1068e27b-d03e-4659-ba66-0e56878be9c4",
+ "hash": "025ddf19d0e67ae45c5eb6b32a2208a93a7b5a6f9f69b3bf71ad4e3647756e0b",
+ "filename": "sites.txt",
+ "path": "/private/tmp/claude-501/s/344057003687/scratchpad/e2e/oracle/open-webui/uploads/1e292b24-ce7d-49ac-b467-23a677d51421_sites.txt",
+ "data": {
+  "status": "completed",
+  "content": "ALFA-1 is the code of the first warehouse, in Turin. It opens at seven in the morning and closes at six in the evening. The forklifts there are electric and are charged overnight; the team of twelve people handles incoming pallets from the northern suppliers and checks every delivery against its paper slip before it is shelved. Questions about stock in Turin go to the shift lead.\n\nBETA-2 is the code of the second warehouse, in Bologna. It works in two shifts and ships most of the orders for the south. Its loading bay has four doors; door three is reserved for refrigerated trucks, which must be unloaded within twenty minutes. The Bologna team keeps a daily log of temperatures and returns, and sends it to head office every Friday afternoon.\n\nGAMMA-3 is the code of the third site, a small depot in Bari used only in summer. It has no forklifts, so heavy items are never routed there. It stores seasonal goods, mostly garden furniture and fans, and closes at the end of September. Its keys are kept by the Bologna team, which sends one person down to open it each June and to close it again in autumn.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                            \n",
+  "error": null
+ },
+ "meta": {
+  "name": "sites.txt",
+  "content_type": "text/plain",
+  "size": 2001,
+  "file_hash": "025ddf19d0e67ae45c5eb6b32a2208a93a7b5a6f9f69b3bf71ad4e3647756e0b",
+  "data": {},
+  "collection_name": "6abbe382-d29e-4de6-a059-58727f99a5eb"
+ },
+ "created_at": 1796415676,
+ "updated_at": 1796415681
+}

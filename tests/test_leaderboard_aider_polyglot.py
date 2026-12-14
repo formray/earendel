@@ -12,6 +12,7 @@ import io
 import json
 import os
 from pathlib import Path
+import shlex
 import sys
 import tempfile
 import textwrap
@@ -90,12 +91,14 @@ class AiderPolyglotDryRun(unittest.TestCase):
         commands = {'.py': [sys.executable, '-m', 'unittest', 'discover', '-p', '*_test.py'],
                     '.cpp': [sys.executable, '-c', 'import sys; sys.exit(1)']}
         cls.out_parent = base / 'runs'
-        with contextlib.redirect_stdout(io.StringIO()):
+        # --runner is a command line, split like a shell's: quoted, so a checkout under a folder with spaces
+        # (/Volumes/M2 990 PRO/…, the release builds' disk) still starts the fake runner (rc.4 check, 2026-12-06).
+        with contextlib.redirect_stdout(io.StringIO()) as printed:
             code = ap.main(['run', '--exercises-dir', str(exercises), '--aider-dir', str(aider),
                             '--out', str(cls.out_parent / 'earendel-dry'), '--model', 'fake-model',
-                            '--display-model', 'Earendel (fake)', '--runner', f'{sys.executable} {FAKE}',
+                            '--display-model', 'Earendel (fake)', '--runner', shlex.join([sys.executable, str(FAKE)]),
                             '--test-commands', json.dumps(commands), '--commit-hash', 'abc1234'])
-        assert code == 0
+        assert code == 0, printed.getvalue()
         cls.out = next(cls.out_parent.iterdir())
         cls.calls = [json.loads(line) for line in cls.log.read_text().splitlines()]
         cls.py = json.loads((cls.out / 'python/exercises/practice/greet/.aider.results.json').read_text())
@@ -179,7 +182,7 @@ class AiderPolyglotDryRun(unittest.TestCase):
         return code, out, printed.getvalue()
 
     def test_a_harness_error_stops_the_run_and_scores_nothing(self):
-        code, out, printed = self.run_again(f'{sys.executable} -c "print(1)"')
+        code, out, printed = self.run_again(shlex.join([sys.executable, '-c', 'print(1)']))
         self.assertEqual(code, 3)
         greet = out / 'python/exercises/practice/greet'
         self.assertFalse((greet / '.aider.results.json').exists())
@@ -187,14 +190,14 @@ class AiderPolyglotDryRun(unittest.TestCase):
         self.assertIn('harness error', printed)
 
     def test_the_budget_stops_new_exercises(self):
-        code, out, printed = self.run_again(f'{sys.executable} {FAKE}', '--budget-hours', '1', '--reserve-minutes', '120')
+        code, out, printed = self.run_again(shlex.join([sys.executable, str(FAKE)]), '--budget-hours', '1', '--reserve-minutes', '120')
         self.assertEqual(code, 0)
         self.assertIn('budget:', printed)
         self.assertFalse((out / 'python/exercises/practice/greet/.aider.results.json').exists())
 
     def test_a_runner_without_a_result_is_a_harness_error_not_a_pass(self):
         with tempfile.TemporaryDirectory() as tmp:
-            job = ap.run_job(f'{sys.executable} -c "print(1)"', {'request': 'x'}, Path(tmp))
+            job = ap.run_job(shlex.join([sys.executable, '-c', 'print(1)']), {'request': 'x'}, Path(tmp))
             self.assertEqual((job['event'], job['ok']), ('harness_error', False))
 
 

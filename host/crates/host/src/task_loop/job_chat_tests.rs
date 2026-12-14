@@ -814,7 +814,9 @@ fn a_download_after_stop_reads_the_saved_file_without_a_job_or_workspace_changes
             let start = body.windows(4).position(|w| w == b"\r\n\r\n").unwrap() + 4;
             let end = body.windows(4).rposition(|w| w == b"\r\n--").unwrap();
             if text.to_lowercase().contains("zip") {
-                assert_eq!(saved["files"][0]["name"],"progetto.zip");
+                // The archive is named in the answer's language, like its text (6a, 2026-12-04).
+                let name = if text.starts_with("Mandami") { "progetto.zip" } else { "project.zip" };
+                assert_eq!(saved["files"][0]["name"],name,"{text}");
                 let archive = owner.parent().unwrap().join("download.zip");
                 std::fs::write(&archive,&body[start..end]).unwrap();
                 let verify = r#"import sys,zipfile

@@ -176,6 +176,10 @@ pub trait Background: Send + Sync {
     fn finished(&self) -> Option<Value>;
     /// Stop it (its process group is killed); `finished` follows shortly.
     fn stop(&self);
+    /// From now on the idle stop does not apply to it: a foreground command found listening on a
+    /// port it printed is a server waiting for visitors, moved to the background like an explicit
+    /// one (which never had the idle stop). Required, so a wrapper cannot drop it unnoticed.
+    fn lift_idle_stop(&self);
     /// The loopback ports a server it starts may listen on (`$EARENDEL_TEST_PORTS`); a command
     /// run beside it may connect to them.
     fn ports(&self) -> Vec<u16> {
@@ -293,6 +297,10 @@ pub trait Workspace {
     /// The imported project's recipe (`.earendel/recipe.json`), None when it has none.
     fn read_recipe(&self) -> JR<Option<Value>> {
         Ok(None)
+    }
+    /// The project's AGENTS.md / CLAUDE.md (name, text); none by default.
+    fn agent_instructions(&self) -> Vec<(&'static str, String)> {
+        Vec::new()
     }
     /// `workspace.run_recipe(step, cancel, timeout)`: one recipe step in the sandbox.
     fn run_recipe<'a>(&'a self, _step: Value, _cancel: Value, _timeout: Value) -> Fut<'a, JR<Value>> {

@@ -34,6 +34,8 @@ earendel-host = { path = "../host" }
 # The memory criterion «Questo Mac» and the engine use (memory::room_for), one for Verifica too.
 earendel-engine = { path = "../engine" }
 earendel-data = { path = "../data" }
+# The check reads a compressed PDF with the reader the app uses for attachments.
+earendel-documents = { path = "../documents" }
 pycompat = { path = "../pycompat" }
 serde_json.workspace = true
 num-bigint.workspace = true
@@ -42,3 +44,7 @@ sha2.workspace = true
 libc.workspace = true
 # native.rs: the pump that runs the backend's awaited calls on the task loop (same pin as earendel-host).
 tokio = { version = "=1.54.1", features = ["rt", "sync", "macros", "time"] }
+
+[dev-dependencies]
+# A FlateDecode PDF for the pdf reader test (the version earendel-documents pins).
+flate2 = "=1.1.10"

@@ -1,0 +1,43 @@
+[package]
+name = "earendel-chat"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+# Earendel's own chat backend (docs/0.5.0/chat-protocol.md): storage, the HTTP API and its event
+# stream, documents search, the Open WebUI import. The TypeScript types of the contract are generated
+# from the types in `model.rs` with the `ts` feature (build-time only: the shipped host has no ts-rs).
+[features]
+ts = ["dep:ts-rs"]
+
+[[bin]]
+name = "chat-contract"
+path = "src/bin/chat-contract.rs"
+required-features = ["ts"]
+
+[dependencies]
+# The same pin as the host's other SQLite users; FTS5 is in the bundled build.
+rusqlite = { version = "=0.40.0", default-features = false, features = ["bundled"] }
+# Vector search for documents (MIT OR Apache-2.0, 0.1.6 is the last stable release).
+sqlite-vec = "=0.1.6"
+# Text out of attached documents (PDF, Office, notebooks, mail…) for documents search.
+earendel-documents = { path = "../documents" }
+serde.workspace = true
+serde_json.workspace = true
+# The terminal's PTY (openpty, setsid, TIOCSCTTY, TIOCSWINSZ, killpg).
+libc.workspace = true
+# The project files of the workspace panels: no-follow descriptor walks (rustix) and the sandbox's
+# atomic replace; filters ignore accents (unicode-normalization).
+earendel-sandbox = { path = "../sandbox" }
+rustix.workspace = true
+unicode-normalization.workspace = true
+sha2.workspace = true
+tokio = { version = "=1.54.1", features = ["rt", "time", "net", "io-util", "sync", "macros"] }
+# TypeScript bindings (MIT), only with the `ts` feature.
+ts-rs = { version = "=12.0.1", optional = true, features = ["serde-json-impl"] }
+
+[dev-dependencies]
+tokio = { version = "=1.54.1", features = ["rt-multi-thread", "rt", "time", "net", "io-util", "sync", "macros"] }
+# The tests check the committed TypeScript against the types, so they build with `ts`.
+earendel-chat = { path = ".", features = ["ts"] }

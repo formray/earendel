@@ -1,0 +1,10 @@
+== protocol 1.23.2
+== status, nothing running
+{'line': 'Arc · no model loaded', 'busy': []}
+== status while the new chat writes an answer (conversation 19a9254a92f9b4fdcafbbcdbba51f316)
+{'line': 'Arc · loading the model', 'busy': [{'chat_id': '19a9254a92f9b4fdcafbbcdbba51f316', 'model': 'qwen3.6:35b-coding', 'elapsed_ms': 2548}]}
+stop 202
+answer: stopped
+== status after the Stop
+{'line': 'Arc · no model loaded', 'busy': []}
+stopped

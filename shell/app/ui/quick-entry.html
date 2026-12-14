@@ -1,0 +1,29 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Quick Entry</title>
+<link rel="stylesheet" href="quick-entry.css">
+</head>
+<!-- Quick Entry's panel (shell/app/src/quick_entry.rs). The shell holds its state (core
+     `quick_entry::Panel`) and sends it as `quick-entry:view`; this page only draws it and passes on
+     what the person types, Return and Esc; the microphone records here and the shell has the
+     host transcribe it (core `quick_entry::Dictation`). -->
+<body data-tauri-drag-region>
+<main data-tauri-drag-region>
+  <div class="top" data-tauri-drag-region>
+    <input id="field" type="text" autocomplete="off" spellcheck="true">
+    <button id="mic" class="mic" type="button" data-state="idle" hidden><svg viewBox="0 0 24 24" aria-hidden="true"><rect class="capsule" x="9" y="3" width="6" height="11" rx="3"/><path d="M5.5 11a6.5 6.5 0 0 0 13 0M12 17.5V21M8.5 21h7"/><g class="dots"><circle cx="6" cy="12" r="1.6"/><circle cx="12" cy="12" r="1.6"/><circle cx="18" cy="12" r="1.6"/></g></svg></button>
+  </div>
+  <div class="bottom" data-tauri-drag-region>
+    <label id="label" for="target"></label>
+    <select id="target"></select>
+    <span class="spacer" data-tauri-drag-region></span>
+    <span id="hint" class="muted" data-tauri-drag-region></span>
+    <button id="send" type="button"></button>
+  </div>
+  <p id="status" class="muted" hidden></p>
+</main>
+<script src="quick-entry.js"></script>
+</body>
+</html>

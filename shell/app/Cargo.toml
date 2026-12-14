@@ -1,0 +1,39 @@
+[package]
+name = "earendel-shell"
+description = "Earendel's Tauri 2 shell: starts setup and the host, shows readiness, hosts the web chat."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "earendel-shell"
+path = "src/main.rs"
+
+[build-dependencies]
+tauri-build = { version = "=2.6.3", features = [] }
+
+[dependencies]
+earendel-shell-core = { path = "../core" }
+serde.workspace = true
+serde_json.workspace = true
+# unstable: a second web view in the main window (the Browser panel's native view, browser.rs).
+tauri = { version = "=2.11.5", features = ["unstable"] }
+tauri-plugin-dialog = "=2.7.1"
+libc = "0.2"
+
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2 = "0.6"
+objc2-foundation = { version = "0.3.2", default-features = false, features = ["std", "NSString", "NSDictionary", "NSArray", "NSSet", "NSError", "NSObject", "NSBundle"] }
+objc2-user-notifications = { version = "0.3.2", default-features = false, features = ["std", "bitflags", "block2", "UNUserNotificationCenter", "UNNotification", "UNNotificationRequest", "UNNotificationContent", "UNNotificationResponse", "UNNotificationSettings", "UNNotificationSound", "UNNotificationAction", "UNNotificationCategory", "UNNotificationTrigger"] }
+block2 = "0.6"
+# The Keychain item of Chrome's or Brave's cookie key (browser.rs, N6.5); the host's exact version.
+security-framework = "=3.7.0"
+
+[features]
+# Set by the release build (shell/build-app.sh): the UI is embedded and served on tauri://localhost.
+custom-protocol = ["tauri/custom-protocol"]
+
+[dev-dependencies]
+# test: Tauri's mock runtime, to hold the chat's window with the Browser's view in it (main.rs tests).
+tauri = { version = "=2.11.5", features = ["unstable", "test"] }

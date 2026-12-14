@@ -1,0 +1,1 @@
+{"stream": true, "model": "qwen3.5:9b", "messages": [{"role": "user", "content": "Ciao"}], "params": {}, "features": {"web_search": false}, "variables": {"{{USER_NAME}}": "Ada"}, "session_id": "oracle-socket", "chat_id": "local:oracle-1", "id": "a1", "parent_id": null, "user_message": {"id": "u1", "role": "user", "content": "Ciao"}, "background_tasks": {}}

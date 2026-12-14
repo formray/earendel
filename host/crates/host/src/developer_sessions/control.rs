@@ -46,11 +46,25 @@ pub trait ControlLoop {
     fn cancelled(&self) -> bool;
     /// `sessions()`
     fn sessions(&self) -> Res<Box<dyn Controller + '_>>;
+    /// The local person's id when the request carries the chat's session (chat protocol §2.2): it
+    /// stands for both the Open WebUI login and the native key.
+    fn chat_person(&self) -> Res<Option<Value>> {
+        Ok(None)
+    }
+    /// A job of Earendel's own chat is running or stopping (`chat_v1::jobs_running`): it writes its
+    /// project's files as the Open WebUI chat's jobs do.
+    fn chat_jobs_running(&self) -> Res<bool> {
+        Ok(false)
+    }
 }
 
 /// The `ProjectSessions` methods the routes call, with Python's argument values.
 pub trait Controller {
     fn authorize(&self, user: &Value, window: &Value, native_key: &Value) -> Res<()>;
+    /// `authorize` for the chat's session: a user and a window, no native key.
+    fn authorize_chat(&self, _user: &Value, _window: &Value) -> Res<()> {
+        Err(SessError::session("native_selection_required"))
+    }
     fn project_choices(&self, user: &Value) -> Res<Value>;
     fn list_projects(&self, user: &Value) -> Res<Value>;
     fn import_selected(&self, user: &Value, window: &Value, path: &Value) -> Res<Value>;
@@ -265,7 +279,7 @@ fn check(cl: &dyn ControlLoop) -> Result<(), Stop> {
 /// `loop.developer_runtime.ADMISSION.locked() or any(loop.turn_busy(turn) and
 /// turn.get('developer_contract') for turn in loop.ACTIVE.values())`
 fn busy(cl: &dyn ControlLoop) -> Res<bool> {
-    if truthy(&cl.admission_locked()?) {
+    if truthy(&cl.admission_locked()?) || cl.chat_jobs_running()? {
         return Ok(true);
     }
     for turn in cl.active_turns()? {
@@ -277,10 +291,15 @@ fn busy(cl: &dyn ControlLoop) -> Res<bool> {
 }
 
 fn routes(cl: &dyn ControlLoop, method: &str, route: &str, headers: &Value) -> Result<Value, Stop> {
-    let auth = cl.auth_from(headers)?;
-    let (status, raw) = cl.exchange(&auth)?;
+    let chat = cl.chat_person()?;
+    let (status, raw) = match &chat {
+        Some(_) => (Value::Null, Value::Null),
+        None => cl.exchange(&cl.auth_from(headers)?)?,
+    };
     check(cl)?;
-    let user = if is_200(&status) {
+    let user = if let Some(id) = &chat {
+        id.clone()
+    } else if is_200(&status) {
         let value = loads(&raw)?;
         if !pyobj::is_dict(&value) {
             return Err(SessError::new("AttributeError", format!("'{}' object has no attribute 'get'", pyobj::type_name(&value))).into());
@@ -291,7 +310,11 @@ fn routes(cl: &dyn ControlLoop, method: &str, route: &str, headers: &Value) -> R
     };
     let window = get_str(headers, &cl.window_header()?, "");
     let controller = cl.sessions()?;
-    controller.authorize(&user, &window, &get_str(headers, &Value::String("x-earendel-native".into()), ""))?;
+    if chat.is_some() {
+        controller.authorize_chat(&user, &window)?;
+    } else {
+        controller.authorize(&user, &window, &get_str(headers, &Value::String("x-earendel-native".into()), ""))?;
+    }
     let mut body = json!({});
     if method == "POST" {
         let length = get_str(headers, &Value::String("content-length".into()), "0");
@@ -436,5 +459,40 @@ mod import_failure_tests {
         assert_eq!(body["reason"], "project_operation_failed");
         let (_, body) = failure(SessError::new("ValueError", "/Users/x/secret")).unwrap();
         assert_eq!(body["reason"], "project_operation_failed");
+    }
+}
+
+#[cfg(test)]
+mod busy_tests {
+    use super::*;
+
+    /// No admission held and no Open WebUI turn: only the new chat's job.
+    struct Quiet {
+        chat_job: bool,
+    }
+
+    impl ControlLoop for Quiet {
+        fn auth_from(&self, _: &Value) -> Res<Value> { unimplemented!() }
+        fn exchange(&self, _: &Value) -> Res<(Value, Value)> { unimplemented!() }
+        fn window_header(&self) -> Res<Value> { unimplemented!() }
+        fn read_body(&self) -> Res<Value> { unimplemented!() }
+        fn admission_locked(&self) -> Res<Value> { Ok(json!(false)) }
+        fn active_turns(&self) -> Res<Vec<Value>> { Ok(Vec::new()) }
+        fn turn_busy(&self, _: &Value) -> Res<Value> { unimplemented!() }
+        fn turn_get(&self, _: &Value, _: &str) -> Res<Value> { unimplemented!() }
+        fn acquire(&self) -> Res<()> { unimplemented!() }
+        fn release(&self) -> Res<()> { unimplemented!() }
+        fn reply(&self, _: i64, _: &str) -> Res<()> { unimplemented!() }
+        fn cancelled(&self) -> bool { false }
+        fn sessions(&self) -> Res<Box<dyn Controller + '_>> { unimplemented!() }
+        fn chat_jobs_running(&self) -> Res<bool> { Ok(self.chat_job) }
+    }
+
+    /// A restore, a redo, a data change or a recipe edit never runs under a job of the new chat
+    /// (it writes the same project's files): `project_busy`, as for an Open WebUI chat's job.
+    #[test]
+    fn a_job_of_the_new_chat_makes_the_projects_busy() {
+        assert!(!busy(&Quiet { chat_job: false }).unwrap());
+        assert!(busy(&Quiet { chat_job: true }).unwrap());
     }
 }

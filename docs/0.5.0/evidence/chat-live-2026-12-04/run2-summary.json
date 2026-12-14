@@ -1,0 +1,343 @@
+{
+  "started": "2026-12-04 00:56:02",
+  "model": "qwen3.6:35b-coding",
+  "cards": [
+    {
+      "id": "chat-0431e2747dc841713aa1f4a9",
+      "kind": "command",
+      "ask": null,
+      "answered": 200,
+      "status": "answered"
+    },
+    {
+      "id": "chat-39081acb10790524fbcceca1",
+      "kind": "command",
+      "ask": null,
+      "answered": 200,
+      "status": "answered"
+    },
+    {
+      "id": "chat-1a535e1a75eff7792edbff1e",
+      "kind": "command",
+      "ask": null,
+      "answered": 200,
+      "status": "answered"
+    },
+    {
+      "id": "chat-6e57661cfaa4da122f0f16a7",
+      "kind": "command",
+      "ask": null,
+      "answered": 200,
+      "status": "answered"
+    },
+    {
+      "id": "chat-7e38bc184e5b1cf083e66506",
+      "kind": "command",
+      "ask": null,
+      "answered": 200,
+      "status": "answered"
+    },
+    {
+      "id": "chat-f3a75e4867ac92852fd042e2",
+      "kind": "command",
+      "ask": null,
+      "answered": 200,
+      "status": "answered"
+    },
+    {
+      "id": "chat-63a765051b09d7bd51238657",
+      "kind": "command",
+      "ask": null,
+      "answered": 200,
+      "status": "answered"
+    },
+    {
+      "id": "chat-1e0816f84cc7f393bf8618c5",
+      "kind": "command",
+      "ask": null,
+      "answered": 200,
+      "status": "answered"
+    },
+    {
+      "id": "chat-8b7e363ac1d86ad9c0d2bfa2",
+      "kind": "command",
+      "ask": null,
+      "answered": 200,
+      "status": "answered"
+    }
+  ],
+  "steps": [
+    {
+      "t": 0.1,
+      "what": "system",
+      "reply": {
+        "protocol": "1.0.1",
+        "host_version": "0.1.0",
+        "ready": {
+          "host": true,
+          "engine": true,
+          "models": true
+        },
+        "reasons": []
+      }
+    },
+    {
+      "t": 4.4,
+      "what": "A finished",
+      "status": "complete",
+      "text": "Lisbon"
+    },
+    {
+      "t": 11.6,
+      "what": "B job started",
+      "job": "623a1adc5636db3f93c60ab1bbec7538",
+      "project": "/private/tmp/claude-501/s/382723827575/scratchpad/e2e/projects/chat/build-wordcount-py-cli-with-pytest-test-224673"
+    },
+    {
+      "t": 31.6,
+      "what": "B correction",
+      "user": "ead554fd3ee553b37e777a0d46dbd36a",
+      "received": {
+        "job_id": "623a1adc5636db3f93c60ab1bbec7538",
+        "message_id": "ead554fd3ee553b37e777a0d46dbd36a"
+      }
+    },
+    {
+      "t": 46.0,
+      "what": "approval answered",
+      "id": "chat-0431e2747dc841713aa1f4a9",
+      "kind": "command",
+      "ask": null,
+      "answered": 200,
+      "status": "answered"
+    },
+    {
+      "t": 261.4,
+      "what": "approval answered",
+      "id": "chat-39081acb10790524fbcceca1",
+      "kind": "command",
+      "ask": null,
+      "answered": 200,
+      "status": "answered"
+    },
+    {
+      "t": 897.4,
+      "what": "approval answered",
+      "id": "chat-1a535e1a75eff7792edbff1e",
+      "kind": "command",
+      "ask": null,
+      "answered": 200,
+      "status": "answered"
+    },
+    {
+      "t": 1188.8,
+      "what": "approval answered",
+      "id": "chat-6e57661cfaa4da122f0f16a7",
+      "kind": "command",
+      "ask": null,
+      "answered": 200,
+      "status": "answered"
+    },
+    {
+      "t": 1536.8,
+      "what": "approval answered",
+      "id": "chat-7e38bc184e5b1cf083e66506",
+      "kind": "command",
+      "ask": null,
+      "answered": 200,
+      "status": "answered"
+    },
+    {
+      "t": 1553.7,
+      "what": "approval answered",
+      "id": "chat-f3a75e4867ac92852fd042e2",
+      "kind": "command",
+      "ask": null,
+      "answered": 200,
+      "status": "answered"
+    },
+    {
+      "t": 1578.9,
+      "what": "approval answered",
+      "id": "chat-63a765051b09d7bd51238657",
+      "kind": "command",
+      "ask": null,
+      "answered": 200,
+      "status": "answered"
+    },
+    {
+      "t": 1625.8,
+      "what": "approval answered",
+      "id": "chat-1e0816f84cc7f393bf8618c5",
+      "kind": "command",
+      "ask": null,
+      "answered": 200,
+      "status": "answered"
+    },
+    {
+      "t": 1636.8,
+      "what": "approval answered",
+      "id": "chat-8b7e363ac1d86ad9c0d2bfa2",
+      "kind": "command",
+      "ask": null,
+      "answered": 200,
+      "status": "answered"
+    },
+    {
+      "t": 1763.9,
+      "what": "B job finished",
+      "status": "stopped",
+      "delivery": null
+    },
+    {
+      "t": 1763.9,
+      "what": "B turn finished",
+      "status": "stopped"
+    },
+    {
+      "t": 1763.9,
+      "what": "B correction turn",
+      "status": "stopped"
+    },
+    {
+      "t": 1769.0,
+      "what": "C job started",
+      "job": "0406fd3dfaee60a2b1b7e73864a62358",
+      "project": "/private/tmp/claude-501/s/382723827575/scratchpad/e2e/projects/chat/build-wordcount-py-cli-with-pytest-test-224673"
+    },
+    {
+      "t": 1784.0,
+      "what": "C stop",
+      "reply": {
+        "stopping": {
+          "message_ids": [
+            "05bbd06dd3cbd0c9235622ca6df2062e"
+          ],
+          "job_ids": [
+            "0406fd3dfaee60a2b1b7e73864a62358"
+          ]
+        }
+      }
+    },
+    {
+      "t": 1784.4,
+      "what": "C finished",
+      "job": "stopped",
+      "turn": "stopped",
+      "seconds_after_stop": 0.4
+    }
+  ],
+  "messages": [
+    {
+      "id": "2cccecb3a992359feb4ef91bd1cbaeb0",
+      "role": "user",
+      "status": "complete",
+      "parts": [
+        "text"
+      ],
+      "text": "In one word: what is the capital of Portugal?"
+    },
+    {
+      "id": "f80c5d28545ca29ed60f69176ef92391",
+      "role": "assistant",
+      "status": "complete",
+      "parts": [
+        "thinking",
+        "text"
+      ],
+      "text": "Lisbon"
+    },
+    {
+      "id": "c78c0b455c7ea310481496599bb80374",
+      "role": "user",
+      "status": "complete",
+      "parts": [
+        "text"
+      ],
+      "text": "Make me a small Python command-line tool, wordcount.py, that prints how many words a text file has (the path is its argument). Add a pytest test and run it."
+    },
+    {
+      "id": "dfa8ea7941bc55501ee6dfc9241df4dd",
+      "role": "assistant",
+      "status": "stopped",
+      "parts": [
+        "thinking",
+        "job",
+        "approval",
+        "approval",
+        "approval",
+        "approval",
+        "approval",
+        "approval",
+        "approval",
+        "approval",
+        "approval"
+      ],
+      "text": ""
+    },
+    {
+      "id": "ead554fd3ee553b37e777a0d46dbd36a",
+      "role": "user",
+      "status": "complete",
+      "parts": [
+        "text"
+      ],
+      "text": "Also add a --lines option that prints the number of lines instead."
+    },
+    {
+      "id": "f050bf7de2058e2d581b089f220bcd05",
+      "role": "user",
+      "status": "complete",
+      "parts": [
+        "text"
+      ],
+      "text": "Now add a README.md to the project that explains how to use the tool."
+    },
+    {
+      "id": "05bbd06dd3cbd0c9235622ca6df2062e",
+      "role": "assistant",
+      "status": "stopped",
+      "parts": [
+        "thinking",
+        "job"
+      ],
+      "text": ""
+    }
+  ],
+  "jobs": [
+    {
+      "id": "623a1adc5636db3f93c60ab1bbec7538",
+      "status": "stopped",
+      "project_dir": "/private/tmp/claude-501/s/382723827575/scratchpad/e2e/projects/chat/build-wordcount-py-cli-with-pytest-test-224673"
+    },
+    {
+      "id": "0406fd3dfaee60a2b1b7e73864a62358",
+      "status": "stopped",
+      "project_dir": "/private/tmp/claude-501/s/382723827575/scratchpad/e2e/projects/chat/build-wordcount-py-cli-with-pytest-test-224673"
+    }
+  ],
+  "events": {
+    "count": 654,
+    "gap_free": true,
+    "types": [
+      "approval.requested",
+      "approval.resolved",
+      "conversation.updated",
+      "hello",
+      "job.correction_received",
+      "job.file_changed",
+      "job.finished",
+      "job.progress",
+      "job.started",
+      "job.step",
+      "message.created",
+      "message.updated",
+      "part.added",
+      "part.updated",
+      "thinking.delta",
+      "turn.finished",
+      "turn.started"
+    ]
+  },
+  "seconds": 1784.4
+}

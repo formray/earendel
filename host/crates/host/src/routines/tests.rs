@@ -475,7 +475,7 @@ mod service_flow {
     }
 
     fn idle() -> HostView {
-        HostView { busy: false, finished: vec![], working_chats: vec![], probe: None }
+        HostView { busy: false, finished: vec![], working_chats: vec![], probe: None, ended: None }
     }
 
     fn create(svc: &Service<Rome>, text: &str, now: i64) -> String {
@@ -587,6 +587,29 @@ mod service_flow {
     }
 
     #[test]
+    fn a_run_in_the_new_chat_waits_while_it_works_and_ends_with_its_answer() {
+        // Earendel's own chat has no host turn to record the end: the conversation itself says it.
+        let (_root, svc) = setup("v1-end");
+        let id = create(&svc, "ogni giorno alle 9", rome(2026, 10, 30, 8, 0));
+        svc.run_now(OWNER, &json!({"id": id}), rome(2026, 10, 30, 8, 1)).unwrap();
+        let t = rome(2026, 10, 30, 8, 2);
+        svc.tick(&idle(), t);
+        let run = svc.claim(OWNER, t, 3).unwrap()["run"].clone();
+        svc.started(OWNER, &json!({"token": run["token"], "chat_id": "0f3c2a7e0b1d4c3e9a2f1d2e3f4a5b6c"}), t + 5).unwrap();
+        let conversation = "0f3c2a7e0b1d4c3e9a2f1d2e3f4a5b6c";
+        // Its job still runs well past QUIET: the run is not «answered».
+        let working = || HostView { busy: true, working_chats: vec![conversation.into()], ..idle() };
+        svc.tick(&working(), t + 10);
+        svc.tick(&working(), t + 10 + QUIET + 1);
+        assert_eq!(last(&svc)["outcome"], "running");
+        // Its answer ended with a delivered job.
+        let ended: super::super::service::Ended = std::sync::Arc::new(move |chat: &str| (chat == conversation).then(|| "delivered".to_string()));
+        svc.tick(&HostView { ended: Some(ended), ..idle() }, t + 10 + QUIET + 2);
+        assert_eq!(last(&svc)["outcome"], "delivered");
+        assert_eq!(svc.list(OWNER).unwrap()["running"], Value::Null);
+    }
+
+    #[test]
     fn a_delivered_job_is_a_delivered_run_not_a_failure() {
         // Since 2026-11-25 every job that delivers ends as «delivered» (no verdict): the run is
         // «Consegnato», and three of them never invite to pause the routine.
@@ -670,6 +693,38 @@ mod service_flow {
         assert_eq!(svc.delete(OTHER, &json!({"id": id})).unwrap_err().1, "routine_missing");
         svc.delete(OWNER, &json!({"id": id})).unwrap();
         assert_eq!(svc.list(OWNER).unwrap()["routines"], json!([]));
+    }
+
+    #[test]
+    fn the_chats_projects_take_routines_for_the_local_person_only() {
+        // rc.9 live: Save answered «Choose an existing project» for every project the form offered,
+        // because 0.6.0's projects are the chat's (`chat/<name>`), not an account's `progetto-…`.
+        let (root, svc) = setup("chatproj");
+        let svc = svc.with_chat_owner(OWNER.to_string());
+        std::fs::remove_dir_all(root.0.join(OWNER)).unwrap();
+        let project = "chat/make-a-small-page-15eed1";
+        std::fs::create_dir_all(root.0.join(project)).unwrap();
+        let now = rome(2026, 12, 8, 8, 0);
+        let body = json!({"name": "Data", "request": "write today's date into date.txt", "project_id": project, "schedule_text": "ogni giorno alle 9"});
+        assert_eq!(svc.create(OTHER, &body, now).unwrap_err().1, "project_missing", "another account never reaches the chat's projects");
+        for bad in ["chat/../x", "chat/", "chat/A"] {
+            let body = json!({"name": "a", "request": "b", "project_id": bad, "schedule_text": "ogni ora"});
+            assert_eq!(svc.create(OWNER, &body, now).unwrap_err().1, "invalid_project", "{bad}");
+        }
+        let id = svc.create(OWNER, &body, now).unwrap()["routine"]["id"].as_str().unwrap().to_string();
+        assert!(root.0.join(project).join(store::FILE).is_file());
+        assert_eq!(svc.list(OWNER).unwrap()["routines"][0]["id"], id.as_str());
+        assert_eq!(svc.list(OTHER).unwrap()["routines"], json!([]));
+        // Run now, with no account folder for the owner: the tick still finds it.
+        svc.run_now(OWNER, &json!({"id": id}), now).unwrap();
+        svc.tick(&idle(), now + 1);
+        let run = svc.claim(OWNER, now + 2, 0).unwrap()["run"].clone();
+        assert_eq!(run["routine_id"], id.as_str());
+        let text = run["text"].as_str().unwrap();
+        assert!(crate::routines::service::is_routine_text(text), "{text}");
+        assert_eq!(crate::routines::service::routine_request(text).map(|(_, p)| p), Some(project));
+        svc.started(OWNER, &json!({"token": run["token"], "chat_id": "chat-9"}), now + 3).unwrap();
+        assert_eq!(svc.list(OWNER).unwrap()["running"], id.as_str());
     }
 
     #[test]

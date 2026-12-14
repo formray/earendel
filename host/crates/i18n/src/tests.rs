@@ -274,7 +274,7 @@ const TABLES: &[(&str, &str, usize)] = &[
     ("host/src/capabilities.rs", "GROUPS", 1),
     ("host/src/capabilities.rs", "ENTRIES", 0),
     ("host/src/connectors.rs", "DESCRIPTIONS", 2),
-    ("host/src/connectors.rs", "NAMES", 2),
+    ("host/src/connectors.rs", "TITLES", 2),
     ("host/src/external/acp.rs", "STEPS", 1),
     ("setup/src/setup_runner.rs", "SETUP_LINES", 1),
 ];
@@ -482,12 +482,29 @@ fn the_table_has_no_duplicate_or_unused_entry() {
 
 /// (file, literal prefix) of Italian literals in shipped files that stay Italian on purpose.
 const KEEP: &[(&str, &str)] = &[
+    // The lead before the person's own prompt, in the language of the chat's message (`english`), both side by side.
+    ("host/src/chat_v1/context.rs", "Le istruzioni della persona per questa chat."),
+    // The presentation's memory lines, greeting and the model's greeting prompt in the language the
+    // person picked in it (`english`), both side by side: not the app's language, which may differ.
+    ("chat/src/service.rs", "Di me e di Earendel: "),
+    ("chat/src/service.rs", "I miei progetti sono in "),
+    ("chat/src/service.rs", "Piacere di conoscerti."),
+    ("chat/src/service.rs", "Piacere, {name}."),
+    ("chat/src/service.rs", "la persona"),
+    ("chat/src/service.rs", "Sei Arc, l’assistente di Earendel."),
     // Code and data another program reads, not text (Python source, «del» is a keyword).
     ("host/src/connectors/desktop.rs", "import sys\n"),
     ("host/src/literal_input.rs", "\nfunction earendelLiteralCandidate"),
+    // The model's English opening, cut when a rule family is off (job/src/harness_rules.rs): «one call per place».
+    ("job/src/harness_rules.rs", "\n   A file the project had before this job"),
     // Words matched in the person's question.
+    ("chat_tools/src/context.rs", "gli è sono era che quale"),
     ("core/src/calculator.rs", "moltiplicato per"),
     ("core/src/calculator.rs", "diviso per"),
+    // Today's line for the chat's model, its Italian and its English side by side (`english`).
+    ("host/src/chat_v1/context.rs", "Oggi è {wname}"),
+    // Notes the model reads, in English in both languages as context_budget.py wrote them.
+    ("chat_tools/src/context.rs", "<earendel>Exact figures computed by Earendel"),
     // A thinking level carries its Italian and its English side by side (`it`/`en`, `hint_it`/`hint_en`).
     ("core/src/thinking.rs", "pensa quanto gli serve"),
     ("core/src/thinking.rs", "ragiona di più"),
@@ -769,4 +786,12 @@ fn done_files_have_no_untranslated_italian() {
         }
     }
     assert!(problems.is_empty(), "Incorrect bilingual texts (tr/trf!, or KEEP with a reason):\n{}", problems.join("\n"));
+}
+
+#[test]
+fn the_project_archive_has_a_name_per_language_and_both_are_read() {
+    assert_eq!(in_language(true, project_archive), "project.zip");
+    assert_eq!(in_language(false, project_archive), "progetto.zip");
+    assert!(is_project_archive("project.zip") && is_project_archive("progetto.zip"));
+    assert!(!is_project_archive("report.zip"));
 }

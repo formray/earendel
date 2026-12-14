@@ -1,0 +1,15 @@
+== protocol 1.32.1
+== 1.32.0: the answer's last step
+   «Quanto fa 18 più 30?» -> complete; engine said: 'Fa 50.'
+   the answer shown: '48'
+   «Ricorda che bevo il tè verde» -> complete; engine said: 'Ho salvato in memoria che bevi il tè verde.'
+   the answer shown: 'I proposed it: confirm it in the Memory page.\n\n_Memory waiting for your confirmation in the Memory page._'
+== 1.32.1: which PATCH fields touch a chat
+   start (updated_at, last_read_at, pinned, archived, folder) A=1796401366298 1 False False None
+   order: ['Z', 'A', 'memoria', 'calcolo']
+   rename A -> A=1796401366298 1 False False None; order: ['Z', 'A renamed', 'memoria', 'calcolo']
+   pin A -> A=1796401366678 1796401366678 True False None  (read: last_read_at == updated_at); order: ['A renamed', 'Z', 'memoria', 'calcolo']
+   Z to folder -> Z=1796401366752 1796401366752 False False work
+   archive Z -> Z=1796401366795 1796401366795 False True None  (out of the folder)
+   Z to folder again -> Z=1796401366839 1796401366839 False False work  (out of the archive)
+stopped

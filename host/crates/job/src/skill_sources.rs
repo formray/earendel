@@ -280,7 +280,7 @@ pub fn gather(path: &Path, budget: usize) -> Result<Source, Refusal> {
 // What the host answers in the chat ------------------------------------------------
 
 pub const LEARN_USAGE: &str = "Scrivi /learn seguito da una cartella o da un file di questo Mac, per esempio /learn ~/Documenti/manuale-sensore. Con /guide vedi le guide imparate, con /dimentica NOME ne cancelli una.";
-pub const LEARN_OFF: &str = "L'apprendimento delle guide è spento. Si riaccende in Capacità, alla voce «Imparare dai lavori riusciti».";
+pub const LEARN_OFF: &str = "L'apprendimento delle guide è spento. Si riaccende in Capacità, alla voce «Impara dal mio uso».";
 
 /// A skill's status word (SHOWN's) in Earendel's language.
 fn word(status: &str) -> &str {

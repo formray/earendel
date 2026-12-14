@@ -1,0 +1,11 @@
+== protocol 1.24.2
+== local model
+answer: complete
+chat model=qwen3.5:9b pass=no carried={"memo-5521 in the system message": true, "memo-0000 (a proposal) in it": false}
+== local model, Memoria off for this chat
+answer: complete
+chat model=qwen3.5:9b pass=no carried={"memo-5521 in the system message": false, "memo-0000 (a proposal) in it": false}
+== cloud model, the person's cloud switch off
+answer: complete
+chat model=cloud/anthropic/claude-sonnet-5-5 pass=yes carried={"memo-5521 in the system message": false, "memo-0000 (a proposal) in it": false}
+stopped

@@ -323,6 +323,7 @@ pub fn tool_text(tool: &Value, en: bool) -> Option<String> {
             "web_search" => with(say("Cerco in rete:", "Searching the web:"), say("Cerco in rete", "Searching the web")),
             "check_web" => with(say("Provo la pagina", "Trying the page"), say("Provo la pagina", "Trying the page")),
             "observe_app" => say("Osservo l'app", "Watching the app"),
+            "use_app" => with(say("Uso l'app:", "Using the app:"), say("Uso l'app", "Using the app")),
             "view_image" => with(say("Guardo", "Looking at"), say("Guardo un'immagine", "Looking at an image")),
             "delegate" => with(say("Un aiuto lavora a:", "A helper works on:"), say("Un aiuto lavora", "A helper is working")),
             "ask_person" => say("Attendo la tua risposta", "Waiting for your answer"),
@@ -654,10 +655,8 @@ async fn connectors(host: &Arc<Host>, method: &str, route: &str, path: &str, hea
             let chat = routes::chat_of(header(headers, "x-earendel-chat")).map(str::to_string);
             blocking(Box::new(move || routes::mcp(c::shared(), &method, &body, chat.as_deref()))).await?
         }
-    } else if let Some(reason) = crate::capabilities::refusal(&caller) {
-        routes::Reply { code: 403, content_type: "application/json", body: text(&json!({"reason": reason})) }
-    } else if !authenticated(host, headers).await? {
-        routes::Reply { code: 403, content_type: "application/json", body: "{}".into() }
+    } else if let Err(refused) = super::identity::person(host, headers).await? {
+        routes::Reply { code: 403, content_type: "application/json", body: refused.body() }
     } else {
         let body = if method == "POST" { read_body(reader, headers, rest).await? } else { Vec::new() };
         let (method, route) = (method.to_string(), route.to_string());
@@ -671,25 +670,26 @@ fn window_ok(value: &str) -> bool {
     value.chars().count() == 36 && value.chars().all(|c| c.is_ascii_hexdigit() || c == '-')
 }
 
+/// A valid caller (identity.rs): the chat's session or an Open WebUI login; no page refusal here.
 async fn authenticated(host: &Host, headers: &Headers) -> Res<bool> {
-    let ex = host.exchange("GET", "/api/v1/auths/", &auth_from(headers), None, 3.0).await?;
-    Ok(ex.status == 200)
+    Ok(super::identity::caller(host, headers).await?.is_some())
 }
 
-/// The Open WebUI user id of this login; `None` when the login is not valid.
-async fn caller(host: &Host, auth: &Headers) -> Res<Option<String>> {
-    let ex = host.exchange("GET", "/api/v1/auths/", auth, None, 3.0).await?;
-    if ex.status != 200 {
-        return Ok(None);
+/// The caller of a native route (identity.rs), or `None` with the refusal already written: a web
+/// page without the chat's session, or no valid login.
+async fn who(host: &Host, headers: &Headers, writer: &Writer) -> Res<Option<super::identity::Person>> {
+    match super::identity::person(host, headers).await? {
+        Ok(person) => Ok(Some(person)),
+        Err(refused) => {
+            writer.write(&reply_json(403, &refused.body())).await?;
+            Ok(None)
+        }
     }
-    let value = view::loads_bytes(&ex.payload).unwrap_or(Value::Null);
-    Ok(value.get("id").and_then(Value::as_str).filter(|id| !id.is_empty()).map(str::to_string))
 }
 
-/// Whether this login is Open WebUI's admin (the person who set up Earendel on this Mac).
-async fn caller_is_admin(host: &Host, auth: &Headers) -> Res<bool> {
-    let ex = host.exchange("GET", "/api/v1/auths/", auth, None, 3.0).await?;
-    Ok(ex.status == 200 && view::loads_bytes(&ex.payload).ok().and_then(|v| v.get("role").and_then(Value::as_str).map(|r| r == "admin")).unwrap_or(false))
+/// The Open WebUI user id of this login (an Open WebUI chat's own turn); `None` when not valid.
+async fn caller(host: &Host, auth: &Headers) -> Res<Option<String>> {
+    Ok(super::identity::open_webui_login(host, auth).await?.map(|p| p.id))
 }
 
 /// The chats of `window` where a project job of `user` is running, in the order they started.
@@ -742,6 +742,28 @@ async fn window_belongs_to(host: &Host, window: &str, user: &str) -> Res<bool> {
     Ok(true)
 }
 
+/// The local person and the chat's session headers, for the gateway (N12.25): only on a host the
+/// shell started with its key. A host with no key (the 0.5.x Swift app) keeps waiting for the app's
+/// Open WebUI login, as before.
+fn local_person() -> Option<(String, serde_json::Map<String, Value>)> {
+    crate::shell_key::key()?;
+    let chat = crate::chat_v1::service()?;
+    let mut session = serde_json::Map::new();
+    session.insert("authorization".into(), json!(format!("Bearer {}", chat.token())));
+    Some((super::identity::local_id(), session))
+}
+
+/// The answer to an allowed origin's preflight on the host's own routes: the headers a page sets,
+/// never the shell's confirmation key (only the shell itself sends it, with no origin).
+fn preflight(origin: &str) -> String {
+    format!(
+        "HTTP/1.1 204 No Content\r\nAccess-Control-Allow-Origin: {origin}\r\nVary: Origin\r\n\
+         Access-Control-Allow-Methods: GET, POST, PUT, PATCH, DELETE, OPTIONS\r\n\
+         Access-Control-Allow-Headers: Authorization, Content-Type, Last-Event-ID, X-Earendel-Window, X-Earendel-Chat, X-Earendel-Project, X-Earendel-Thinking, X-Earendel-Stop-Response\r\n\
+         Access-Control-Max-Age: 600\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+    )
+}
+
 /// One request on one connection (always closed afterwards).
 pub async fn handle(host: &Arc<Host>, reader: &Reader, writer: &Writer) {
     if let Err(error) = route(host, reader, writer).await {
@@ -761,6 +783,20 @@ async fn route(host: &Arc<Host>, shared: &Reader, writer: &Writer) -> Res<()> {
     let (method, path) = request_target(&head_text)?;
     let headers = header_map(&head_text);
     let route = web::path_of(&path)?;
+    if earendel_chat::api::is_chat(&route) {
+        // Earendel's own chat: its session token is the only gate (chat protocol §2).
+        return crate::chat_v1::serve(&method, &path, &headers, reader, rest, writer).await;
+    }
+    // The shell's web view (`tauri://localhost`) calls the host's own routes across origins with
+    // the chat's bearer: its preflight is answered here, and every reply names its origin.
+    let chat_origin = if route.starts_with("/earendel/") { super::identity::chat_origin(&headers) } else { None };
+    if let Some(origin) = &chat_origin {
+        if method == "OPTIONS" {
+            writer.write(preflight(origin).as_bytes()).await?;
+            return Ok(());
+        }
+        writer.allow_origin(origin);
+    }
     if route == "/earendel/clients" || route.starts_with("/earendel/clients/") {
         // External clients (MCP, ACP): their tokens, approved by the signed-in person.
         use crate::external::{clients, epoch, registry};
@@ -771,23 +807,37 @@ async fn route(host: &Arc<Host>, shared: &Reader, writer: &Writer) -> Res<()> {
         let from_page = origin.is_some() || !header(&headers, "sec-fetch-site").is_empty();
         // Pairing too: only a native client asks for a token, never a web page.
         let managing = matches!(route.as_str(), "/earendel/clients/approve" | "/earendel/clients/revoke" | "/earendel/clients/request");
-        let (code, value) = if !crate::external::mcp_http::origin_ok(origin) || (managing && from_page) {
+        let (code, value) = if !(crate::external::mcp_http::origin_ok(origin) || chat_origin.is_some()) || (managing && from_page) {
             (403, json!({"reason": "origin"}))
         } else if route == "/earendel/clients/self" {
             match clients::client_token(header(&headers, "authorization")) {
-                Some(token) => clients::self_state(registry(), token, epoch()),
+                Some(token) => clients::self_state(registry(), token, local_person().as_ref().map(|(id, _)| id.as_str()), epoch()),
                 None => (401, json!({"state": "unknown"})),
             }
+        } else if let Some(key) = crate::shell_key::key().filter(|_| !header(&headers, crate::shell_key::HEADER).is_empty()) {
+            // N12.25: the Tauri shell, with its key and never from a page, approves and revokes
+            // the local person's clients with no Open WebUI login.
+            if crate::shell_key::from_shell(&key, Some(header(&headers, crate::shell_key::HEADER)), origin, Some(header(&headers, "sec-fetch-site"))) {
+                clients::answer_local(registry(), &method, &route, &body, &super::identity::local_id(), epoch())
+            } else {
+                (403, json!({"reason": "shell_key"}))
+            }
+        } else if method == "GET" && route == "/earendel/clients" && super::identity::chat_session(&headers) {
+            // The new chat's Settings list the local person's clients; approving and revoking are
+            // the native app's (its Open WebUI login, or the shell's key), never a page's.
+            (200, registry().list(&super::identity::local_id()))
         } else {
             let auth = auth_from(&headers);
-            let user = if route == "/earendel/clients/request" { None } else { caller(host, &auth).await? };
+            let user = if route == "/earendel/clients/request" { None } else { super::identity::open_webui_login(host, &auth).await?.map(|p| p.id) };
             clients::answer(registry(), &method, &route, &body, user.as_deref().map(|u| (u, &auth)), epoch())
         };
         writer.write(&reply_json(code as i64, &text(&value))).await?;
         return Ok(());
     }
     // A client token never reaches Open WebUI: the gateway swaps it for the app's login of the
-    // person who approved the client, on the routes clients may use, or refuses the request.
+    // person who approved the client, on the routes clients may use, or refuses the request. A
+    // client the shell approved for the local person reaches the host's own routes with the chat's
+    // session (in this process only).
     let headers = match crate::external::clients::client_token(header(&headers, "authorization")).map(str::to_string) {
         None => headers,
         // A tunnel forwards the raw head, token included: clients get no upgrades.
@@ -795,7 +845,7 @@ async fn route(host: &Arc<Host>, shared: &Reader, writer: &Writer) -> Res<()> {
             writer.write(&reply_json(403, &text(&json!({"reason": "route_not_allowed"})))).await?;
             return Ok(());
         }
-        Some(token) => match crate::external::clients::gate(crate::external::registry(), &token, &method, &route, &headers, crate::external::epoch()) {
+        Some(token) => match crate::external::clients::gate(crate::external::registry(), &token, &method, &route, &headers, local_person().as_ref().map(|(id, h)| (id.as_str(), h)), crate::external::epoch()) {
             crate::external::clients::Gate::Forward(forwarded) => forwarded,
             crate::external::clients::Gate::Refuse(code, value) => {
                 writer.write(&reply_json(code as i64, &text(&value))).await?;
@@ -825,14 +875,7 @@ struct RoutedRequest<'a> {
     rest: Vec<u8>,
 }
 
-fn native_caller(headers: &Headers) -> crate::web_search::Caller {
-    crate::web_search::Caller {
-        host: header(headers, "host").to_string(),
-        origin: header(headers, "origin").to_string(),
-        fetch_site: header(headers, "sec-fetch-site").to_string(),
-        authorization: header(headers, "authorization").to_string(),
-    }
-}
+use super::identity::native_caller;
 
 impl RoutedRequest<'_> {
     async fn dispatch(self, head_text: &str) -> Res<()> {
@@ -851,6 +894,7 @@ impl RoutedRequest<'_> {
             (_, route) if route == crate::command_approval::ROUTE || route.starts_with("/earendel/commands/") => self.commands().await,
             (_, route) if route == "/earendel/capabilities" || route.starts_with("/earendel/capabilities/") => self.capabilities().await,
             (_, route) if crate::cloud_gate::is_route(route) => self.cloud_settings().await,
+            ("GET" | "POST", route) if crate::learned_skills::is_route(route) => self.learned_skills().await,
             ("GET" | "DELETE", route) if crate::lessons::is_route(route) => self.lessons().await,
             ("GET", "/earendel/memory/chat-capability") => self.chat_memory_capability().await,
             (_, route) if route == crate::personal_memory::ROUTE || route.starts_with("/earendel/memory/") => self.memory().await,
@@ -977,13 +1021,7 @@ impl RoutedRequest<'_> {
         let Self { host, reader, writer, method, route, headers, rest, .. } = self;
         // A job's question to the person (ask_person): the same guard as the command approvals.
         let body = if method == "POST" { read_body(reader, &headers, rest).await? } else { Vec::new() };
-        let caller = native_caller(&headers);
-        if let Some(reason) = crate::capabilities::refusal(&caller) {
-            writer.write(&reply_json(403, &text(&json!({"reason": reason})))).await?;
-            return Ok(());
-        }
-        if !authenticated(host, &headers).await? {
-            writer.write(&reply_json(403, "{}")).await?;
+        if who(host, &headers, writer).await?.is_none() {
             return Ok(());
         }
         let (code, value) = crate::person_questions::shared().answer_route(&method, &route, &body);
@@ -996,13 +1034,7 @@ impl RoutedRequest<'_> {
         // Impostazioni › Sicurezza: the app lists and answers Arc's commands waiting for a yes,
         // with Capacità's refusal (no web page) and the signed-in person only.
         let body = if method == "POST" { read_body(reader, &headers, rest).await? } else { Vec::new() };
-        let caller = native_caller(&headers);
-        if let Some(reason) = crate::capabilities::refusal(&caller) {
-            writer.write(&reply_json(403, &text(&json!({"reason": reason})))).await?;
-            return Ok(());
-        }
-        if !authenticated(host, &headers).await? {
-            writer.write(&reply_json(403, "{}")).await?;
+        if who(host, &headers, writer).await?.is_none() {
             return Ok(());
         }
         let (code, value) = crate::command_approval::shared().answer(&method, &route, &body);
@@ -1014,13 +1046,7 @@ impl RoutedRequest<'_> {
         let Self { host, reader, writer, method, route, headers, rest, .. } = self;
         // The native app's Capacità page (capabilities.rs): the signed-in person only.
         let body = if method == "POST" { read_body(reader, &headers, rest).await? } else { Vec::new() };
-        let caller = native_caller(&headers);
-        if let Some(reason) = crate::capabilities::refusal(&caller) {
-            writer.write(&reply_json(403, &text(&json!({"reason": reason})))).await?;
-            return Ok(());
-        }
-        if !authenticated(host, &headers).await? {
-            writer.write(&reply_json(403, "{}")).await?;
+        if who(host, &headers, writer).await?.is_none() {
             return Ok(());
         }
         let (method, route) = (method.to_string(), route.to_string());
@@ -1036,22 +1062,20 @@ impl RoutedRequest<'_> {
         // Impostazioni → Modelli cloud and the status bar's model choice: the signed-in person,
         // from the app (no web page: the same refusal as Capacità).
         let body = if method == "POST" { read_body(reader, &headers, rest).await? } else { Vec::new() };
-        let request = native_caller(&headers);
-        if let Some(reason) = crate::capabilities::refusal(&request) {
-            writer.write(&reply_json(403, &text(&json!({"reason": reason})))).await?;
-            return Ok(());
-        }
         let auth = auth_from(&headers);
-        let Some(user) = caller(host, &auth).await? else {
-            writer.write(&reply_json(403, "{}")).await?;
-            return Ok(());
-        };
+        let Some(person) = who(host, &headers, writer).await? else { return Ok(()) };
+        let user = person.id.clone();
         // A chat's choice is saved only for a chat Open WebUI shows this caller.
         if method == "POST" && route == crate::cloud_gate::CHAT {
             let id = view::loads_bytes(&body).ok().and_then(|v| v.get("chat_id").and_then(Value::as_str).map(str::to_string)).unwrap_or_default();
             if id != crate::cloud_gate::NEW_CHAT {
+                // The chat's own conversation for the local person, Open WebUI's chat for its login.
                 let visible = crate::cloud_gate::chat_id_ok(&id)
-                    && host.exchange("GET", &format!("/api/v1/chats/{}", web::quote(&id)), &auth, None, 3.0).await?.status == 200;
+                    && if person.chat {
+                        crate::chat_v1::service().is_some_and(|chat| chat.store().read(|c| earendel_chat::store::get_conversation(c, &id)).is_ok())
+                    } else {
+                        host.exchange("GET", &format!("/api/v1/chats/{}", web::quote(&id)), &auth, None, 3.0).await?.status == 200
+                    };
                 if !visible {
                     writer.write(&reply_json(404, &text(&json!({"reason": "chat_not_found"})))).await?;
                     return Ok(());
@@ -1059,7 +1083,7 @@ impl RoutedRequest<'_> {
             }
         }
         // Keys, models, downloads and removals change the engine for everyone: Open WebUI's admin only.
-        if crate::cloud_gate::admin_only(&method, &route) && !caller_is_admin(host, &auth).await? {
+        if crate::cloud_gate::admin_only(&method, &route) && !person.admin {
             writer.write(&reply_json(403, &text(&json!({"reason": "admin_required"})))).await?;
             return Ok(());
         }
@@ -1078,18 +1102,25 @@ impl RoutedRequest<'_> {
         Ok(())
     }
 
+    async fn learned_skills(self) -> Res<()> {
+        let Self { host, writer, method, route, headers, .. } = self;
+        // Memoria › Cosa ho imparato: the skills Arc learned on this Mac (learned_skills.rs).
+        if who(host, &headers, writer).await?.is_none() {
+            return Ok(());
+        }
+        let (method, route, scripts) = (method.to_string(), route.to_string(), host.scripts.clone());
+        let (code, value) = tokio::task::spawn_blocking(move || crate::learned_skills::answer(&crate::developer_runtime::learn::native::ctx(&scripts), &method, &route))
+            .await
+            .map_err(|e| Fail::new("RuntimeError", e.to_string()))?;
+        writer.write(&reply_json(code, &text(&value))).await?;
+        Ok(())
+    }
+
     async fn lessons(self) -> Res<()> {
         let Self { host, writer, method, route, headers, .. } = self;
         // Memoria › Cosa ho imparato (lessons.rs): the signed-in person's own lessons and recipes.
-        let request = native_caller(&headers);
-        if let Some(reason) = crate::capabilities::refusal(&request) {
-            writer.write(&reply_json(403, &text(&json!({"reason": reason})))).await?;
-            return Ok(());
-        }
-        let Some(user) = caller(host, &auth_from(&headers)).await? else {
-            writer.write(&reply_json(403, "{}")).await?;
-            return Ok(());
-        };
+        let Some(person) = who(host, &headers, writer).await? else { return Ok(()) };
+        let user = person.id;
         let (method, route) = (method.to_string(), route.to_string());
         let (code, value) = tokio::task::spawn_blocking(move || crate::lessons::page_answer(&crate::lessons::path_for_user(&user), &method, &route))
             .await
@@ -1102,18 +1133,20 @@ impl RoutedRequest<'_> {
         let Self { host, reader, writer, method, route, headers, rest, .. } = self;
         // The native app's Memoria page (personal_memory.rs): the signed-in person only, as Capacità.
         let body = if method == "POST" { read_body(reader, &headers, rest).await? } else { Vec::new() };
-        let request = native_caller(&headers);
-        if let Some(reason) = crate::capabilities::refusal(&request) {
-            writer.write(&reply_json(403, &text(&json!({"reason": reason})))).await?;
-            return Ok(());
-        }
         // Each person's own profile: the user Open WebUI says this login is.
-        let Some(user) = caller(host, &auth_from(&headers)).await? else {
-            writer.write(&reply_json(403, "{}")).await?;
-            return Ok(());
-        };
+        let Some(person) = who(host, &headers, writer).await? else { return Ok(()) };
+        let user = person.id;
         let (method, route) = (method.to_string(), route.to_string());
         let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0);
+        if route == crate::personal_memory::INSTRUCTIONS_ROUTE {
+            let _ = user;
+            let file = crate::cloud_gate::support_dir().join("ARC.md");
+            let (code, value) = tokio::task::spawn_blocking(move || crate::personal_memory::instructions_answer(&file, &method, &body))
+                .await
+                .map_err(|e| Fail::new("RuntimeError", e.to_string()))?;
+            writer.write(&reply_json(code.into(), &text(&value))).await?;
+            return Ok(());
+        }
         let (code, value) = tokio::task::spawn_blocking(move || crate::personal_memory::answer(&crate::personal_memory::path_for_user(&user), &method, &route, &body, now))
             .await
             .map_err(|e| Fail::new("RuntimeError", e.to_string()))?;
@@ -1184,14 +1217,16 @@ impl RoutedRequest<'_> {
     async fn sidebar(self) -> Res<()> {
         let Self { host, writer, path, headers, .. } = self;
         // The sidebar's search (session_search.rs): the native app, for the signed-in person.
-        let request = native_caller(&headers);
-        if let Some(reason) = crate::capabilities::refusal(&request) {
-            writer.write(&reply_json(403, &text(&json!({"reason": reason})))).await?;
-            return Ok(());
-        }
-        let Some(user) = caller(host, &auth_from(&headers)).await? else {
-            writer.write(&reply_json(403, &text(&json!({"reason": "authentication_required"})))).await?;
-            return Ok(());
+        let user = match super::identity::person(host, &headers).await? {
+            Ok(person) => person.id,
+            Err(super::identity::Refused::Page(reason)) => {
+                writer.write(&reply_json(403, &text(&json!({"reason": reason})))).await?;
+                return Ok(());
+            }
+            Err(super::identity::Refused::Login) => {
+                writer.write(&reply_json(403, &text(&json!({"reason": "authentication_required"})))).await?;
+                return Ok(());
+            }
         };
         let query = web::urlparse(&path)?.query;
         let q = web::parse_qs_get(&query, "q").and_then(|v| v.into_iter().next()).unwrap_or_default();
@@ -1217,7 +1252,7 @@ impl RoutedRequest<'_> {
         let Self { host, writer, headers, .. } = self;
         // The window's own Stop: the chats where this window and account have a project job running.
         let window = header(&headers, WINDOW_HEADER).to_string();
-        let user = if window_ok(&window) { caller(host, &auth_from(&headers)).await? } else { None };
+        let user = if window_ok(&window) { super::identity::caller(host, &headers).await?.map(|p| p.id) } else { None };
         match user {
             None => writer.write(&reply_json(403, &text(&json!({"reason": "authentication_required"})))).await?,
             Some(user) => {
@@ -1232,7 +1267,8 @@ impl RoutedRequest<'_> {
         let Self { host, reader, writer, method, route, headers, rest, .. } = self;
         // Native controls use the authenticated local account; no CORS mutation.
         let auth = auth_from(&headers);
-        if let Some(user) = caller(host, &auth).await? {
+        if let Some(person) = super::identity::caller(host, &headers).await? {
+            let (user, admin) = (person.id, person.admin);
             let runner = &host.services.verification;
             let window = header(&headers, WINDOW_HEADER).to_string();
             // A run and its report belong to the account that started it; others only learn
@@ -1241,7 +1277,10 @@ impl RoutedRequest<'_> {
             let mine = owner.as_deref() == Some(user.as_str()) || (owner.is_none() && !runner.busy());
             if method == "GET" && route == "/earendel/verification" {
                 let status = if mine {
-                    runner.status()
+                    // The latest saved report after a restart (V.2) holds the Mac's diagnostics:
+                    // the Mac's admin (the local person always is) reads it, another account idle.
+                    let status = runner.status();
+                    if status.get("restored") == Some(&json!(true)) && !admin { json!({"state": "idle"}) } else { status }
                 } else if runner.busy() {
                     json!({"state": "busy"})
                 } else {
@@ -1283,7 +1322,7 @@ impl RoutedRequest<'_> {
         let Self { host, writer, headers, .. } = self;
         // Keyed by the window, but only for the account that owns that window's work.
         let window_id = header(&headers, WINDOW_HEADER).to_string();
-        let user = if window_ok(&window_id) { caller(host, &auth_from(&headers)).await? } else { None };
+        let user = if window_ok(&window_id) { super::identity::caller(host, &headers).await?.map(|p| p.id) } else { None };
         if !window_ok(&window_id) {
             writer.write(&reply_json(403, &text(&json!({"detail": "Missing window identity"})))).await?;
         } else if user.is_none() {

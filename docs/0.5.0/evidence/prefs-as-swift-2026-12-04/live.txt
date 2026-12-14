@@ -1,0 +1,8 @@
+== protocol 1.29.0
+== default sky: nebulosa
+== PATCH sky polvere, initials 'g. a.', tabs files,terminal,files:
+('polvere', 'GA', ['files', 'terminal'])
+== PATCH font with a line break: 400
+== PATCH sky aurora: 400
+== kept: ('polvere', 'JetBrainsMono Nerd Font Mono')
+stopped

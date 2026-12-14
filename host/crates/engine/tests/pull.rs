@@ -102,7 +102,7 @@ fn publish(model: &[u8], projector: &[u8]) -> Published {
     ]}))
     .unwrap();
     let mut files = HashMap::new();
-    files.insert("/v2/library/qwen3-vl/manifests/8b".to_string(), manifest.clone());
+    files.insert("/v2/library/qwen3.6/manifests/35b-a3b".to_string(), manifest.clone());
     files.insert(format!("sha256:{m}"), model.to_vec());
     files.insert(format!("sha256:{p}"), projector.to_vec());
     files.insert(format!("sha256:{q}"), params);
@@ -115,7 +115,7 @@ fn downloads_verifies_and_resolves_from_the_own_store() {
     let reg = registry(p.files.clone());
     let dir = scratch("pull");
     let store = Store::new(dir.join("own"), None);
-    let entry = Entry::new("qwen3-vl:8b", Role::Vision, "qwen3-vl", "8b", &p.manifest);
+    let entry = Entry::new("qwen3.6:35b-coding", Role::Heavy, "qwen3.6", "35b-a3b", &p.manifest);
     let mut events: Vec<Value> = vec![];
     pull(&entry, &store, &reg.url, &mut |e| events.push(e)).unwrap();
     let statuses: Vec<&str> = events.iter().map(|e| e["status"].as_str().unwrap()).collect();
@@ -141,7 +141,7 @@ fn a_corrupt_layer_is_refused_and_not_kept() {
     let reg = registry(p.files.clone());
     let dir = scratch("pull-bad");
     let store = Store::new(dir.join("own"), None);
-    let entry = Entry::new("qwen3-vl:8b", Role::Vision, "qwen3-vl", "8b", &p.manifest);
+    let entry = Entry::new("qwen3.6:35b-coding", Role::Heavy, "qwen3.6", "35b-a3b", &p.manifest);
     let err = pull(&entry, &store, &reg.url, &mut |_| {}).unwrap_err();
     assert!(err.contains("sha256") && err.contains("non corrisponde") && err.contains("Riprova"), "{err}");
     assert!(!dir.join("own/blobs").join(format!("sha256-{}", p.model_hex)).exists());
@@ -154,7 +154,7 @@ fn a_manifest_other_than_the_pinned_one_is_refused() {
     let reg = registry(p.files.clone());
     let dir = scratch("pull-pin");
     let store = Store::new(dir.join("own"), None);
-    let entry = Entry::new("qwen3-vl:8b", Role::Vision, "qwen3-vl", "8b", &"00".repeat(32));
+    let entry = Entry::new("qwen3.6:35b-coding", Role::Heavy, "qwen3.6", "35b-a3b", &"00".repeat(32));
     let err = pull(&entry, &store, &reg.url, &mut |_| {}).unwrap_err();
     assert!(err.contains("manifest"), "{err}");
     assert!(!dir.join("own/blobs").exists() || std::fs::read_dir(dir.join("own/blobs")).unwrap().next().is_none());
@@ -170,7 +170,7 @@ fn a_partial_download_resumes() {
     std::fs::create_dir_all(&blobs).unwrap();
     std::fs::write(blobs.join(format!("sha256-{}.partial", p.model_hex)), &model[..50_000]).unwrap();
     let store = Store::new(dir.join("own"), None);
-    let entry = Entry::new("qwen3-vl:8b", Role::Vision, "qwen3-vl", "8b", &p.manifest);
+    let entry = Entry::new("qwen3.6:35b-coding", Role::Heavy, "qwen3.6", "35b-a3b", &p.manifest);
     pull(&entry, &store, &reg.url, &mut |_| {}).unwrap();
     assert!(reg.ranges.lock().unwrap().contains(&"bytes=50000-".to_string()));
     assert_eq!(std::fs::read(store.resolve(&entry).unwrap().model).unwrap(), model);
@@ -188,7 +188,7 @@ fn without_a_registry_nothing_is_downloaded() {
     let store = Store::new(dir.join("own"), Some(dir.join("ollama")));
     let present = Entry::new("qwen3.5:9b", Role::Light, "qwen3.5", "9b", &light.manifest);
     assert!(pull(&present, &store, "", &mut |_| {}).is_ok());
-    let missing = Entry::new("qwen3-vl:8b", Role::Vision, "qwen3-vl", "8b", &"cd".repeat(32));
+    let missing = Entry::new("qwen3.6:35b-coding", Role::Heavy, "qwen3.6", "35b-a3b", &"cd".repeat(32));
     let err = pull(&missing, &store, "", &mut |_| {}).unwrap_err();
     assert!(err.contains("not on disk") && err.contains("allow_pull"), "{err}");
 }
@@ -203,7 +203,7 @@ fn a_connection_closed_mid_file_keeps_the_partial_and_resumes() {
     let reg = registry_cutting(p.files.clone(), Some(format!("sha256:{}", p.model_hex)));
     let dir = scratch("pull-cut");
     let store = Store::new(dir.join("own"), None);
-    let entry = Entry::new("qwen3-vl:8b", Role::Vision, "qwen3-vl", "8b", &p.manifest);
+    let entry = Entry::new("qwen3.6:35b-coding", Role::Heavy, "qwen3.6", "35b-a3b", &p.manifest);
     let err = pull(&entry, &store, &reg.url, &mut |_| {}).unwrap_err();
     assert!(err.contains("non raggiungibile") && !err.contains("checksum"), "{err}");
     let partial = dir.join("own/blobs").join(format!("sha256-{}.partial", p.model_hex));
@@ -217,7 +217,7 @@ fn a_connection_closed_mid_file_keeps_the_partial_and_resumes() {
 fn no_network_and_bad_checksums_say_so_clearly() {
     let dir = scratch("pull-net");
     let store = Store::new(dir.join("own"), None);
-    let missing = Entry::new("qwen3-vl:8b", Role::Vision, "qwen3-vl", "8b", &"cd".repeat(32));
+    let missing = Entry::new("qwen3.6:35b-coding", Role::Heavy, "qwen3.6", "35b-a3b", &"cd".repeat(32));
     let probe = TcpListener::bind("127.0.0.1:0").unwrap();
     let closed = format!("http://127.0.0.1:{}", probe.local_addr().unwrap().port());
     drop(probe);
@@ -237,7 +237,7 @@ fn a_paused_download_keeps_its_partial_file_and_resumes_from_it() {
     let partial = blobs.join(format!("sha256-{}.partial", p.model_hex));
     std::fs::write(&partial, &model[..50_000]).unwrap();
     let store = Store::new(dir.join("own"), None);
-    let entry = Entry::new("qwen3-vl:8b", Role::Vision, "qwen3-vl", "8b", &p.manifest);
+    let entry = Entry::new("qwen3.6:35b-coding", Role::Heavy, "qwen3.6", "35b-a3b", &p.manifest);
     let paused = AtomicBool::new(true);
     let err = earendel_engine::pull::pull_until(&entry, &store, &reg.url, &mut |_| {}, &paused).unwrap_err();
     assert!(err.contains("in pausa"), "{err}");
@@ -258,9 +258,9 @@ fn a_registry_download_that_would_fill_the_disk_does_not_start() {
     let reg = registry(p.files.clone());
     let dir = scratch("pull-disk");
     let store = Store::new(dir.join("own"), None);
-    let entry = Entry::new("qwen3-vl:8b", Role::Vision, "qwen3-vl", "8b", &p.manifest);
+    let entry = Entry::new("qwen3.6:35b-coding", Role::Heavy, "qwen3.6", "35b-a3b", &p.manifest);
     let err = earendel_engine::pull::pull_with_disk(&entry, &store, &reg.url, &mut |_| {}, &AtomicBool::new(false), Some(10.0)).unwrap_err();
-    assert!(err.starts_with("Spazio insufficiente per Immagini") && err.contains("sul disco ne restano 10") && err.contains("premi Riprova"), "{err}");
+    assert!(err.starts_with("Spazio insufficiente per Arc Heavy") && err.contains("sul disco ne restano 10") && err.contains("premi Riprova"), "{err}");
     assert!(!dir.join("own/blobs").exists() || std::fs::read_dir(dir.join("own/blobs")).unwrap().next().is_none(), "nothing written");
     earendel_engine::pull::pull_with_disk(&entry, &store, &reg.url, &mut |_| {}, &AtomicBool::new(false), Some(500.0)).unwrap();
 }
@@ -280,7 +280,7 @@ fn a_partial_that_already_holds_the_whole_layer_is_finished_without_a_request() 
     std::fs::create_dir_all(&blobs).unwrap();
     std::fs::write(blobs.join(format!("sha256-{}.partial", p.model_hex)), &model).unwrap();
     let store = Store::new(dir.join("own"), None);
-    let entry = Entry::new("qwen3-vl:8b", Role::Vision, "qwen3-vl", "8b", &p.manifest);
+    let entry = Entry::new("qwen3.6:35b-coding", Role::Heavy, "qwen3.6", "35b-a3b", &p.manifest);
     pull(&entry, &store, &reg.url, &mut |_| {}).unwrap();
     assert!(reg.ranges.lock().unwrap().is_empty(), "{:?}", reg.ranges.lock().unwrap());
     assert_eq!(std::fs::read(store.resolve(&entry).unwrap().model).unwrap(), model);
@@ -306,7 +306,7 @@ fn cancelling_while_a_partial_registry_layer_is_checked_keeps_it_for_resume() {
     std::fs::create_dir_all(&blobs).unwrap();
     let part = blobs.join(format!("sha256-{}.partial", p.model_hex));
     std::fs::write(&part, &data).unwrap();
-    let entry = Entry::new("qwen3-vl:8b", Role::Vision, "qwen3-vl", "8b", &p.manifest);
+    let entry = Entry::new("qwen3.6:35b-coding", Role::Heavy, "qwen3.6", "35b-a3b", &p.manifest);
     let stop = AtomicBool::new(false);
     let result = earendel_engine::pull::pull_with_disk(&entry, &store, &reg.url, &mut |event| {
         if event["status"] == "verifying partial file" { stop.store(true, std::sync::atomic::Ordering::SeqCst); }

@@ -5,14 +5,13 @@
 //! (checked 2026-10-29 against `registry.ollama.ai` and the founder's `~/.ollama/models`), so the
 //! files already on this Mac are reused as they are.
 
-/// What a model is for. Light, Medium and Heavy are the chat models (all three carry a vision
-/// projector too); Vision reads photos; Embedding serves documents.
+/// What a model is for. Light, Medium and Heavy are the chat models, each reading pictures itself with
+/// its own projector (founder, 2026-12-11: no dedicated images model); Embedding serves documents.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Role {
     Light,
     Medium,
     Heavy,
-    Vision,
     Embedding,
 }
 
@@ -29,16 +28,23 @@ pub fn slots_from(spec: &str, role: Role) -> Option<u32> {
 /// Medium Qwen3.8 27B Q8_0 at 256K: 38.0 GB (ubatch 512, ragionamento-2026-11-29 tiers). Heavy Inkling 2
 /// Mini Q8_0 at 256K, ubatch 128: 38.82 GB, each more slot 4.7 GB of cache (two slots 43.5, measured
 /// 2026-11-24; 58.6 against 53.9 at ubatch 512 on the 96 GB plan, output/ragionamento-2026-11-29/tiers).
-/// Vision and embedding: llama-server b11960's measure (2026-10-31).
+/// Light with its projector ([`LIGHT_PROJECTOR_GB`]). Embedding: llama-server b11960's measure (2026-10-31).
 pub fn memory_gb(role: Role, slots: u32) -> f64 {
     match role {
-        Role::Light => 6.0,
+        // Arc Light's own entry, with its projector and its MTP head as the catalog records them.
+        Role::Light => Catalog::pinned().entries.iter().find(|e| e.role == Role::Light).and_then(|e| e.memory_gb).map_or(6.0 + LIGHT_PROJECTOR_GB, |(one, _)| one),
         Role::Medium => 38.0,
         Role::Heavy => 38.82 + 4.7 * f64::from(slots.max(1) - 1),
-        Role::Vision => 26.73,
         Role::Embedding => 3.77,
     }
 }
+
+/// GB a picture projector (mmproj) takes beside its model: llama.cpp b12977's own «estimated worst-case memory
+/// usage of mmproj» (`llama-server -lv 4`, printed from the projector file before the weights load), with flash
+/// attention as the model runs it. llama-server's router dry measure, where the models' costs come from, does
+/// not count the projector at all (same totals with and without `mmproj`, 2026-12-11); so a projector's cost is
+/// added to every measured window of its model ([`Entry::with_projector`]). docs/plans/rc20-native-vision.md.
+pub const LIGHT_PROJECTOR_GB: f64 = 0.72;
 
 /// GB `e` takes at `slots`: its own file's measure when it uses one («Usa per»), else the measure
 /// of Arc's model for its role.
@@ -69,10 +75,11 @@ pub fn slots_for_memory(role: Role, memory_bytes: u64) -> u32 {
     (1..=3).rev().find(|n| memory_gb(Role::Heavy, *n) <= room).unwrap_or(1)
 }
 
-/// The planning margin: GB left free beside a model when deciding which models a Mac of a given size
-/// works on ([`Catalog::for_budget`], plan.rs), and beside the extras of a load (Heavy's second slot,
-/// the documents model on the GPU). Not what a load asks of the memory free now: that is
-/// [`LOAD_HEADROOM_GB`].
+/// GB left free beside the extras of a load (Heavy's second slot, the documents model on the GPU) and
+/// asked of every load while swap grows ([`crate::policy::load_margin_gb`]). Not part of which model a Mac
+/// works on since 2026-12-11 (founder: memory adapts to the Mac): a model fits a Mac when its cost is
+/// within the budget, the same rule a load applies ([`crate::policy::fit`]); what a load asks of the
+/// memory free now is [`LOAD_HEADROOM_GB`].
 pub const AVAILABLE_MARGIN_GB: f64 = 5.0;
 
 /// GB a load asks macOS to have free beyond the model's own measured cost (policy.rs `fit`): what a load
@@ -104,7 +111,6 @@ impl Role {
             Role::Light => "light",
             Role::Medium => "medium",
             Role::Heavy => "heavy",
-            Role::Vision => "vision",
             Role::Embedding => "embedding",
         }
     }
@@ -116,7 +122,6 @@ impl Role {
             Role::Light => "Arc Light",
             Role::Medium => "Arc Medium",
             Role::Heavy => "Arc Heavy",
-            Role::Vision => earendel_i18n::tr("Immagini"),
             Role::Embedding => earendel_i18n::tr("Documenti"),
         }
     }
@@ -126,9 +131,8 @@ impl Role {
     }
 }
 
-/// Native context of the chat and vision GGUFs (`<arch>.context_length`); the brief serves all
-/// four at it. KV at f16: Light 8 GiB, Medium 16 GiB, Heavy 5 GiB (hybrid attention, one full
-/// layer in four), Vision 36 GiB (36 full layers): see docs/research/embedded-engine.md.
+/// Native context of the chat GGUFs (`<arch>.context_length`); the brief serves them at it.
+/// See docs/research/embedded-engine.md.
 pub const NATIVE_CTX: u32 = 262_144;
 /// The context qwen3-embedding:4b is served at (its native one is 40960). Its batch equals its
 /// context (one input per batch), so 40960 took 18.35 GB; 4096 takes 3.77. The chat's chunks are
@@ -158,7 +162,9 @@ pub struct Entry {
     /// Multi-token prediction from the model's own MTP head (Heavy: Ollama runs it with
     /// `--spec-type draft-mtp`, depth from the Modelfile's `draft_num_predict`).
     pub mtp: bool,
-    pub needs_projector: bool,
+    /// The level's picture projector (mmproj) from the same repository and revision as [`Self::hf`]: downloaded
+    /// with the model, loaded with it once on disk. Missing, the model still answers in words.
+    pub mmproj: Option<HfFile>,
     pub embedding: bool,
     /// `--cache-type-k/v` (`q8_0`, …); `None` is llama-server's f16.
     pub kv_cache: Option<String>,
@@ -203,6 +209,50 @@ pub struct Entry {
     /// tokens of thinking, but Gemma 4 E4B, Light since 2026-11-29, 65 → 62 and Gemma 4 E2B 64 → 65
     /// at ten times the time). A person's own file is not measured.
     pub router_thinks: bool,
+    /// What the projector adds to every measured window ([`Entry::with_projector`]), with its source.
+    pub projector_cost: Option<PartCost>,
+    /// What the separate MTP head ([`Self::draft`]) adds to every measured window ([`Entry::with_head`]), with
+    /// its source: llama-server's router measure leaves the head out (+0.007 GB with `model-draft` for Qwen4's
+    /// 2.0 GB head, 2026-12-11).
+    pub head_cost: Option<PartCost>,
+    /// What the model's host part (the router's «Host» figure, outside MTL0) takes in real memory, where a real
+    /// load showed it does: Gemma 4 E4B's per-layer table (3.7 GB by the router) was in the wired memory of its
+    /// load, 10.0 GB against the 6.87 counted, and the 64 GB plan swapped 7.5 GB (2026-12-11). Qwen4 35B-A3B's
+    /// 12.06 GB host table was not (44.5 GB real against 45.13 counted): measured per model, never assumed.
+    pub host_cost: Option<PartCost>,
+}
+
+/// GB a part of a model (its projector, its MTP head) takes beside the measured model, where the figure comes
+/// from, and whether it was measured on a real load or is an estimate (coordinator, 2026-12-11: per model, with
+/// source and date; a model with no measure uses its estimate and says so).
+#[derive(Debug, Clone, PartialEq)]
+pub struct PartCost {
+    pub gb: f64,
+    pub measured: bool,
+    pub source: String,
+}
+
+fn part_json(p: &PartCost) -> serde_json::Value {
+    serde_json::json!({"gb": p.gb, "measured": p.measured, "source": p.source})
+}
+
+/// How much an MTP head takes per GB of its file when its own load was not measured: Qwen4 35B-A3B's head,
+/// 2,720 MiB (2.85 GB) in a real load at 256K for a 2.007 GB file (rc20-native-vision, 2026-12-11), its weights
+/// plus its own layer's cache and compute. Used for every head not measured, on the side of too much.
+pub const HEAD_GB_PER_FILE_GB: f64 = 2.85 / 2.007;
+
+impl PartCost {
+    pub fn measured(gb: f64, source: &str) -> PartCost {
+        PartCost { gb, measured: true, source: source.into() }
+    }
+    pub fn estimate(gb: f64, source: &str) -> PartCost {
+        PartCost { gb, measured: false, source: source.into() }
+    }
+    /// A head not measured: its file's size times [`HEAD_GB_PER_FILE_GB`].
+    pub fn head_estimate(file_bytes: u64) -> PartCost {
+        let gb = (file_bytes as f64 / 1e9 * HEAD_GB_PER_FILE_GB * 100.0).ceil() / 100.0;
+        PartCost::estimate(gb, "estimate: the head file's size × 1.42, the ratio of Qwen4 35B-A3B's head measured 2026-12-11")
+    }
 }
 
 /// One pinned file of a Hugging Face repository at a commit.
@@ -255,7 +305,7 @@ impl Entry {
             manifest_digest: manifest_digest.to_ascii_lowercase(),
             ctx: if role == Role::Embedding { EMBEDDING_CTX } else { NATIVE_CTX },
             mtp: role == Role::Heavy,
-            needs_projector: role == Role::Vision,
+            mmproj: None,
             embedding: role == Role::Embedding,
             kv_cache: None,
             slots: 1,
@@ -272,6 +322,9 @@ impl Entry {
             rank: 0,
             costs: Vec::new(),
             router_thinks: false,
+            projector_cost: None,
+            head_cost: None,
+            host_cost: None,
         }
     }
 
@@ -313,9 +366,50 @@ impl Entry {
     }
 
     /// Every pinned file of a Hugging Face level, in download order: the model (each part of a split
-    /// GGUF), then its MTP head.
+    /// GGUF), its MTP head, then its picture projector.
     pub fn hf_files(&self) -> Vec<&HfFile> {
-        self.hf.iter().chain(self.parts.iter()).chain(self.draft.iter()).collect()
+        self.hf.iter().chain(self.parts.iter()).chain(self.draft.iter()).chain(self.mmproj.iter()).collect()
+    }
+
+    /// The level with its picture projector `mmproj`, which takes `gb` beside the model ([`LIGHT_PROJECTOR_GB`]'s
+    /// note): added to every measured window and to the one-slot figure, so every plan and every load counts it.
+    pub fn with_projector(mut self, mmproj: HfFile, gb: f64) -> Entry {
+        self.mmproj = Some(mmproj);
+        self.projector_cost = Some(PartCost::estimate(gb, "llama.cpp b12977's mtmd estimate, 2026-12-11"));
+        self.add_to_costs(gb)
+    }
+
+    /// The level with what its MTP head takes beside it, added to every measured window and to the one-slot
+    /// figure as the projector is. The same figure at every window (the head's cache shrinks with it): on the
+    /// side of too much.
+    pub fn with_head(mut self, cost: PartCost) -> Entry {
+        let gb = cost.gb;
+        self.head_cost = Some(cost);
+        self.add_to_costs(gb)
+    }
+
+    /// The level with what its host part takes in real memory ([`Self::host_cost`]), added to every measured
+    /// window and to the one-slot figure as the projector is.
+    pub fn with_host(mut self, cost: PartCost) -> Entry {
+        let gb = cost.gb;
+        self.host_cost = Some(cost);
+        self.add_to_costs(gb)
+    }
+
+    /// [`Self::with_head`] with the estimate from its head file's size ([`PartCost::head_estimate`]).
+    pub fn with_head_estimate(self) -> Entry {
+        let bytes = self.draft.as_ref().map_or(0, |d| d.size);
+        self.with_head(PartCost::head_estimate(bytes))
+    }
+
+    fn add_to_costs(mut self, gb: f64) -> Entry {
+        for c in &mut self.costs {
+            c.1 += gb;
+        }
+        if let Some((one, per_slot)) = self.memory_gb {
+            self.memory_gb = Some((one + gb, per_slot));
+        }
+        self
     }
 
     /// `repo:tag`, the name `prepare_models` pulls before copying it to [`Entry::name`].
@@ -380,14 +474,14 @@ impl Catalog {
     }
 
     /// The catalog for a Mac whose models may take `budget_gb`: the most capable chat model (by
-    /// [`Entry::rank`]) whose cost at a measured window of at least [`JOB_MIN_CTX`], plus the margin every
-    /// load needs beside the apps ([`AVAILABLE_MARGIN_GB`]), fits takes its level, at the largest such
-    /// window. None fits: unchanged, and Light works (plan.rs). Light keeps its own model and window.
+    /// [`Entry::rank`]) whose cost at a measured window of at least [`JOB_MIN_CTX`] is within the budget
+    /// (the rule a load applies, [`crate::policy::fit`]) takes its level, at the largest such window. None
+    /// fits: unchanged, and Light works (plan.rs). Light keeps its own model and window.
     pub fn for_budget(&self, budget_gb: f64) -> Catalog {
         let mut out = self.clone();
         let mut candidates: Vec<&Entry> = self.entries.iter().chain(self.alternatives.iter()).filter(|e| e.rank > 0 && e.role.chat() && e.role != Role::Light).collect();
         candidates.sort_by_key(|e| std::cmp::Reverse(e.rank));
-        let fits = |e: &Entry| e.costs.iter().copied().find(|(ctx, gb, _)| *ctx >= JOB_MIN_CTX && gb + AVAILABLE_MARGIN_GB <= budget_gb + 1e-9);
+        let fits = |e: &Entry| e.costs.iter().copied().find(|(ctx, gb, _)| *ctx >= JOB_MIN_CTX && *gb <= budget_gb + 1e-9);
         let Some((best, (ctx, gb, ubatch))) = candidates.into_iter().find_map(|e| fits(e).map(|c| (e, c))) else { return out };
         let mut chosen = best.clone();
         let per_slot = chosen.memory_gb.map_or(0.0, |(_, p)| p);
@@ -401,25 +495,32 @@ impl Catalog {
         out
     }
 
-    /// Settings › Models: every chat model of the catalog (levels and alternatives), most capable first, with
-    /// what it would get on a Mac whose models may take `budget_gb`: its quantisation, the largest measured
-    /// window it fits at (a working model with [`AVAILABLE_MARGIN_GB`] and at least [`JOB_MIN_CTX`]; Light at
-    /// its own window), the memory and disk it costs, whether Light fits beside it, and whether it is the
-    /// default (the first that fits: [`Catalog::for_budget`]'s rule). Without a budget nothing «fits».
-    pub fn choices(&self, budget_gb: Option<f64>) -> Vec<serde_json::Value> {
+    /// The chat models of the catalog (levels and alternatives), most capable first: the rows of [`Catalog::choices`],
+    /// in its order.
+    pub fn chat_models(&self) -> Vec<&Entry> {
         let mut all: Vec<&Entry> = self.entries.iter().chain(self.alternatives.iter()).filter(|e| e.rank > 0 && e.role.chat()).collect();
         all.sort_by_key(|e| std::cmp::Reverse(e.rank));
+        all
+    }
+
+    /// Settings › Models: every chat model of the catalog (levels and alternatives), most capable first, with
+    /// what it would get on a Mac whose models may take `budget_gb`: its quantisation, the largest measured
+    /// window it fits at (a working model at least at [`JOB_MIN_CTX`]; Light at its own window), the memory and
+    /// disk it costs, whether Light fits beside it, and whether it is the default (the first that fits:
+    /// [`Catalog::for_budget`]'s rule). Without a budget nothing «fits». The same rule as a load's budget
+    /// ([`crate::policy::fit`]): Settings never refuses what a load would accept.
+    pub fn choices(&self, budget_gb: Option<f64>) -> Vec<serde_json::Value> {
+        let all = self.chat_models();
         let light_gb = self.entries.iter().find(|e| e.role == Role::Light).map_or(0.0, |e| entry_memory_gb(e, 1));
-        let margin = crate::plan::NEED_MARGIN_GB;
         let mut default_taken = false;
         all.iter().map(|e| {
             let light = e.role == Role::Light;
             let fit = budget_gb.and_then(|b| e.costs.iter().copied().find(|(ctx, gb, _)| {
-                if light { *gb <= b + 1e-9 } else { *ctx >= JOB_MIN_CTX && gb + AVAILABLE_MARGIN_GB <= b + 1e-9 }
+                *gb <= b + 1e-9 && (light || *ctx >= JOB_MIN_CTX)
             }));
             let (window, gb) = fit.map_or_else(|| e.costs.first().map_or((e.ctx, entry_memory_gb(e, 1)), |c| (c.0, c.1)), |c| (c.0, c.1));
             let fits = fit.is_some();
-            let beside = !light && fits && budget_gb.is_some_and(|b| gb + margin + light_gb + margin <= b + 1e-9);
+            let beside = !light && fits && budget_gb.is_some_and(|b| gb + light_gb <= b + 1e-9);
             let default = fits && !default_taken;
             default_taken |= default;
             let registry_offer = crate::offers::OFFERS.iter().find(|o| matches!(o.origin,
@@ -429,7 +530,9 @@ impl Catalog {
             serde_json::json!({
                 "title": e.title(), "role": e.role.as_str(), "rank": e.rank, "quant": crate::facade::quantization(&e.tag),
                 "window": window, "gb": (gb * 10.0).round() / 10.0, "disk_bytes": disk, "file": file,
-                "fits": fits, "light_beside": beside, "default": default,
+                "fits": fits, "light_beside": beside, "default": default, "gb_exact": gb,
+                // Coordinator, 2026-12-11: what the projector and the MTP head add, and whether measured or estimated.
+                "projector_cost": e.projector_cost.as_ref().map(part_json), "head_cost": e.head_cost.as_ref().map(part_json), "host_cost": e.host_cost.as_ref().map(part_json),
             })
         }).collect()
     }
@@ -445,6 +548,10 @@ impl Catalog {
         let gemma26 = |name: &str| Entry::hugging_face(name, Role::Medium, "Gemma 4 26B-A4B",
             HfFile::new("ggml-org/gemma-4-26B-A4B-it-GGUF", "1ca99aae748b4b01f609fa51eb23682ee5f00b85", "gemma-4-26B-A4B-it-Q8_0.gguf", 26_859_860_992, "b5108fd13147d1c866bb595295bc9d56f5fe744d7209f18421031d0cc47009c6"),
             Some(HfFile::new("ggml-org/gemma-4-26B-A4B-it-GGUF", "1ca99aae748b4b01f609fa51eb23682ee5f00b85", "mtp-gemma-4-26B-A4B-it-Q8_0.gguf", 461_766_784, "ea4f772ffb70e02127c5f142f9ed9af97add7ca0f2bcc7b277244a9771b436bd")));
+        // The picture projectors (mmproj) of each chat model, from the repository and revision of its weights (sizes and
+        // SHA-256 from Hugging Face's tree API, 2026-12-11); Q8_0 where the repository has one, else F16. Their memory:
+        // llama.cpp's own estimate ([`LIGHT_PROJECTOR_GB`]'s note).
+        let projector = |repo: &str, revision: &str, file: &str, size: u64, sha256: &str| HfFile::new(repo, revision, file, size, sha256);
         let mut c = Catalog::new(vec![
             // Gemma 4 E4B Q8_0 + its MTP head: routes 65/68 with thinking off in 0.32 s (Qwen3.5 4B: 49/68
             // off, 58/68 with 384 tokens of thinking in 3.1 s). At 32K ([`LIGHT_CTX`]), where it was
@@ -452,19 +559,30 @@ impl Catalog {
             ranked(Entry::hugging_face("qwen3.5:9b", Role::Light, "Gemma 4 E4B",
                 HfFile::new("ggml-org/gemma-4-E4B-it-GGUF", "8903cb408c7df39cde2ed15fac397e6d7be92951", "gemma-4-E4B-it-Q8_0.gguf", 8_031_237_344, "49008e7cc7edadf154c8748904a89ee86eb6905d220aac568f6b7b92ca6aa0c6"),
                 Some(HfFile::new("ggml-org/gemma-4-E4B-it-GGUF", "8903cb408c7df39cde2ed15fac397e6d7be92951", "mtp-gemma-4-E4B-it-Q8_0.gguf", 98_653_280, "f38ae62962657c7a6303c49bbb147e9ae23634e911cfa532fac0818c2e18b665"))),
-                1, &[(LIGHT_CTX, 6.0, None)], 0.0),
+                1, &[(LIGHT_CTX, 6.0, None)], 0.0)
+                .with_projector(projector("ggml-org/gemma-4-E4B-it-GGUF", "8903cb408c7df39cde2ed15fac397e6d7be92951", "mmproj-gemma-4-E4B-it-Q8_0.gguf", 559_874_848, "9257f21a0f5358204b4a612cff83fad2e56412f4f607f0049331ce60c0cf9d34"), LIGHT_PROJECTOR_GB)
+                // Its head failed the router's measure («Gemma4Assistant requires ctx_other», 2026-12-11): estimate.
+                .with_head_estimate()
+                .with_host(PartCost::measured(3.13, "real load, llama.cpp b12977, 2026-12-11 (rc20-dynamic-memory): macOS wired memory rose 10.0 GB with it alone at 32K after a picture read, 3.13 over the 6.87 counted; the router's Host figure, its per-layer table, is 3.71 GB")),
             // Medium since 2026-12-05 (founder), Heavy from 2026-11-29 to then, under the Medium caller name: its file
             // (offers/ggml-org--Inkling-2-Mini-GGUF/…) is found by repository and file, so an install that has it
             // downloads nothing. Inkling 2 Mini Q8_0 (MoE 26B, 5.4B active; Apache-2.0, thinkingmachines; ggml-org's
-            // GGUF, no MTP head): one-shot 3/3 at its default effort and 7/8 on 2026-11-24, about 24 tok/s here. 38.82 GB at
-            // 256K with ubatch 128, 4.7 per more slot; 33.2 at 128K (the 48 GB plan, at most ubatch 128's).
+            // GGUF, no MTP head): one-shot 3/3 at its default effort and 7/8 on 2026-11-24, about 24 tok/s here. Without
+            // flash attention (its architecture, [`crate::preset::flash_attention_on_cpu`], bug 060), llama-server b12977's
+            // own load, K q8_0 and V f16, ubatch 64: 39.05 GB at 256K, 33.28 at 128K (the 48 GB plan); its dry measure at
+            // 192K, 96K and 64K (36.17, 31.84, 30.40; rc20-dynamic-memory, 2026-12-11); 6.74 GB of cache
+            // per more slot (its KV buffers, not a two-slot load). 25.9 / 20.2 / 12.6 tok/s at 1K / 16K / 64K (2026-12-09).
             ranked(Entry::hugging_face("qwen3.8:27b", Role::Medium, "Inkling 2 Mini",
                 HfFile::new("ggml-org/Inkling-2-Mini-GGUF", "0bdc580634ceac4c4d921f452777bf44228de9af", "Inkling-2-Mini-Q8_0.gguf", 27_820_099_264, "d57542f8aea5d7639beba5fc4ae7f584754916f63ac5d5a69328c27f652f45da"),
                 None),
-                6, &[(262_144, 38.82, Some(128)), (131_072, 33.2, Some(128))], 4.7),
+                6, &[(262_144, 39.05, Some(64)), (196_608, 36.17, Some(64)), (131_072, 33.28, Some(64)), (98_304, 31.84, Some(64)), (65_536, 30.40, Some(64))], 6.74)
+                // 1.51 GB without flash attention, as Inkling runs (451.82 MiB with it).
+                .with_projector(projector("ggml-org/Inkling-2-Mini-GGUF", "0bdc580634ceac4c4d921f452777bf44228de9af", "mmproj-Inkling-2-Mini-Q8_0.gguf", 345_910_944, "233287272ec5ac39b4168677aba54a4c024f202410f5629fac1830e1059f8abb"), 1.51),
             // Qwen4-35B-A3B Q8_0 (MoE 35B, 3B active; Apache-2.0; ggml-org's GGUF in three parts, its MTP head apart;
-            // founder 2026-12-05). llama-server b12977's dry measure, ubatch 128, with the head: 41.38 GB at 256K,
-            // 40.29 at 192K, 39.21 at 128K (its 12.06 GB per-layer table stays on the host, read by row), 3.64 per
+            // founder 2026-12-05). llama-server b12977's dry measure, ubatch 128, of the model alone (the head is
+            // not in it: 41.377 with `model-draft`, 41.370 without, 2026-12-11): 41.38 GB at 256K,
+            // 40.29 at 192K, 39.21 at 128K, 38.66 at 96K and 38.12 at 64K (the last two 2026-12-11, rc20-dynamic-memory;
+            // its 12.06 GB per-layer table stays on the host, read by row), 3.64 per
             // more slot; 57-58 tok/s from the external SSD. Quick test 2026-12-05: 6/6 at its default and at «low»
             // in 1.2-4.9 min (Inkling 2 Mini 4.5-25), so it ranks above Inkling and is
             // Arc's Heavy (founder, 2026-12-05).
@@ -474,10 +592,11 @@ impl Catalog {
                     ("Qwen4-35B-A3B-Q8_0-00002-of-00003.gguf", 42_619_392_576, "3c4409015f3c39342f41797094ba5d0789c4001c8cf5ad0162292f9737146ff7"),
                     ("Qwen4-35B-A3B-Q8_0-00003-of-00003.gguf", 6_373_625_248, "1711040e2f336c3772a028c25efd184327278ee07461ae4f2e913da883f15a8d")]),
                 Some(HfFile::new("ggml-org/Qwen4-35B-A3B-GGUF", "06c1bf24df22f0045948928730f4ac8169a81f30", "mtp-Qwen4-35B-A3B-Q8_0.gguf", 2_006_806_176, "665a2bdff3350c3fece326cb27c93d181ef1a24eeaf7490cc07b9127714ab0e4"))),
-                7, &[(262_144, 41.38, Some(128)), (196_608, 40.29, Some(128)), (131_072, 39.21, Some(128))], 3.64),
-            // The registry's current qwen3-vl:8b keeps the projector apart (llama.cpp needs it as
-            // a file); the older local tag (901cae73…) has vision tensors inside the weights.
-            Entry::new("qwen3-vl:8b", Role::Vision, "qwen3-vl", "8b", "9cf69da2b16d097f7def535917c4b55a95d6c7ee5700eb69ab86b01b3cfca487"),
+                7, &[(262_144, 41.38, Some(128)), (196_608, 40.29, Some(128)), (131_072, 39.21, Some(128)), (98_304, 38.66, Some(128)), (65_536, 38.12, Some(128))], 3.64)
+                .with_projector(projector("ggml-org/Qwen4-35B-A3B-GGUF", "06c1bf24df22f0045948928730f4ac8169a81f30", "mmproj-Qwen4-35B-A3B-Q8_0.gguf", 614_194_208, "a9a7a9f782a7865bf7df063814d0c7914d4c726979c397f9bcad7bd8a79cc491"), 0.90)
+                .with_head(PartCost::measured(2.85, "real load at 256K, llama.cpp b12977: 2,720 MiB (rc20-native-vision, 2026-12-11)")),
+            // No images model since 2026-12-11 (founder): qwen3-vl:8b, the images model until then, is neither
+            // downloaded nor loaded; an install that has it keeps its files.
             Entry::new("qwen3-embedding:4b", Role::Embedding, "qwen3-embedding", "4b", "df5bd2e3c74cd8d069d21dc038f1b359fcdc9458fce1c99bd43c9eb1518ff907"),
         ]);
         c.alternatives = vec![
@@ -486,22 +605,28 @@ impl Catalog {
             ranked(Entry::hugging_face("qwen3.8:27b", Role::Medium, "Qwen3.8 27B",
                 HfFile::new("unsloth/Qwen3.8-27B-GGUF", "4af51b3542f775b0a8e4b310bfb3f17e01c306c9", "Qwen3.8-27B-Q8_0.gguf", 29_047_086_048, "a680f44a06920e5d689774823782006aa3acc8db95750323373b24139b67e348"),
                 None),
-                5, &[(262_144, 38.0, None), (131_072, 32.7, None)], 0.0),
+                5, &[(262_144, 38.0, None), (131_072, 32.7, None)], 0.0)
+                .with_projector(projector("unsloth/Qwen3.8-27B-GGUF", "4af51b3542f775b0a8e4b310bfb3f17e01c306c9", "mmproj-F16.gguf", 927_607_488, "cbb841a9ee0636b2ec172f5bb8df2ea8dfeb01e90fe7c6126581d662a0b4e43e"), 1.21),
             // Qwen3.6 35B-A3B Q8_0 with its MTP layer (the registry's manifest, model layer e143bcc4…), Heavy
             // until 2026-11-29: 42.11 GB at 256K with ubatch 128, 2.85 per more slot; about 55 tok/s, the fast choice.
             {
                 let mut q36 = Entry::new("qwen3.6:35b-coding", Role::Heavy, "qwen3.6", "35b-a3b-mtp-q8_0", crate::offers::QWEN36_MTP_MANIFEST);
                 q36.display = Some("Qwen3.6 35B-A3B MTP".into());
-                ranked(q36, 4, &[(262_144, 42.11, Some(128))], 2.85)
+                // Its manifest's projector (0.90 GB file) loads with it: 1134.00 MiB = 1.19 GB by llama.cpp's estimate.
+                ranked(q36, 4, &[(262_144, 42.11 + 1.19, Some(128))], 2.85)
             },
             // Gemma 4 26B-A4B Q8_0 + its MTP head, Medium until 2026-11-29: 32.67 GB at 256K, ubatch 128;
             // 61-72 tok/s, the fast choice. Smaller windows are not measured.
-            ranked(gemma26("qwen3.8:27b"), 3, &[(262_144, 32.67, Some(128))], 0.0),
+            ranked(gemma26("qwen3.8:27b"), 3, &[(262_144, 32.67, Some(128))], 0.0)
+                .with_projector(projector("ggml-org/gemma-4-26B-A4B-it-GGUF", "1ca99aae748b4b01f609fa51eb23682ee5f00b85", "mmproj-gemma-4-26B-A4B-it-Q8_0.gguf", 806_408_320, "cc4e855736da450bf1e162d8cccfe0ad685727d0c9e04ef7dd8d884f3121039b"), 0.97)
+                .with_head_estimate(),
             // Gemma 4 12B Q8_0 + its MTP head (unsloth; Google ships only a Q4 QAT): 16.1 GB at 256K.
             ranked(Entry::hugging_face("qwen3.8:27b", Role::Medium, "Gemma 4 12B",
                 HfFile::new("unsloth/gemma-4-12b-it-GGUF", "fc034cfff751157913579611efad8462ac1be606", "gemma-4-12b-it-Q8_0.gguf", 12_669_647_680, "f20e7ff1be28c283eeeb18fc895733791c56a5851d5cd3fe9691b7f7d12afa72"),
                 Some(HfFile::new("unsloth/gemma-4-12b-it-GGUF", "fc034cfff751157913579611efad8462ac1be606", "mtp-gemma-4-12b-it.gguf", 465_109_248, "145db9094bc0f85f1701e255a2ed216dcc9800fc8bc8631ad00905b456bd451b"))),
-                2, &[(262_144, 16.1, None)], 0.0),
+                2, &[(262_144, 16.1, None)], 0.0)
+                .with_projector(projector("unsloth/gemma-4-12b-it-GGUF", "fc034cfff751157913579611efad8462ac1be606", "mmproj-F16.gguf", 175_115_840, "91f086971e56d7a7d8d39e271873fccdb49541bd259d6e02c401a4f1cb7a219e"), 0.35)
+                .with_head_estimate(),
         ];
         c
     }
@@ -533,6 +658,6 @@ mod tests {
     #[test]
     fn titles_name_the_model_not_its_file() {
         let titles: Vec<String> = Catalog::pinned().entries.iter().map(Entry::title).collect();
-        assert_eq!(titles, ["Gemma 4 E4B", "Inkling 2 Mini", "Qwen4 35B-A3B", "Qwen3-vl 8B", "Qwen3-embedding 4B"]);
+        assert_eq!(titles, ["Gemma 4 E4B", "Inkling 2 Mini", "Qwen4 35B-A3B", "Qwen3-embedding 4B"]);
     }
 }

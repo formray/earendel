@@ -11,6 +11,27 @@ impl Job {
             .map(|(p, t)| (p.clone(), py::str_of(t))).collect())
     }
 
+    /// The project's files this job added or changed (sorted paths, not under build/ or target/, not the
+    /// project's ARC.md): what the delivery is about (rc.18 walk 2026-12-10: a window app added beside an
+    /// earlier job's page was delivered as that page). Every file when the job's start was not noted.
+    pub fn changed_files(&self, h: &Host<'_>) -> JR<Vec<String>> {
+        let start = self.with_state(|st| st.tl.start_hashes.clone());
+        let now = tool_policy::file_hashes(&h.workspace.list_files()?);
+        Ok(now.iter()
+            .filter(|(path, hash)| start.get(*path) != Some(*hash))
+            .map(|(path, _)| path.clone())
+            .filter(|p| !p.starts_with("build/") && !p.starts_with("target/") && p != earendel_core::developer_memory::FILE)
+            .collect())
+    }
+
+    /// Of [`Self::changed_files`], those the project did not have when the job started: a file this job
+    /// added, not one an earlier job left and this one changed (the chat hands over this job's files and
+    /// never the earlier ones, rc.18 b15 walk 2026-12-10).
+    pub fn added_files(&self, h: &Host<'_>) -> JR<Vec<String>> {
+        let had = self.with_state(|st| st.tl.start_files.clone());
+        Ok(self.changed_files(h)?.into_iter().filter(|p| !had.contains(p)).collect())
+    }
+
     /// The project's own Python tests, run as they are: each file loaded from its folder with the
     /// project on the import path, as the `python_test` profile does (run_command runs in build/).
     /// (passed, seconds, output tail); `None` when they cannot be run here.
@@ -171,7 +192,7 @@ impl Job {
             }
         }
         self.progress_event(h, Some("check"), true, vec![]);
-        self.phase(h, "Progetto: eseguo build e test.").await?;
+        self.phase(h, earendel_i18n::tr("Progetto: eseguo build e test.")).await?;
         self.with_state(|st| st.feedback = Vec::new());
         let mut seen = BTreeSet::new();
         for check in self.mandatory_checks(h)? {
@@ -477,7 +498,7 @@ impl Job {
             };
             let bytes = py::bytes_of(&payload).ok_or_else(|| JobError::raise("TypeError", "export_zip must return bytes"))?;
             let files = zip_names(&bytes);
-            (payload, bytes, project_archive.as_deref().unwrap_or("progetto.zip"), files)
+            (payload, bytes, project_archive.as_deref().unwrap_or(earendel_i18n::project_archive()), files)
         };
         self.save_memory(h, turn)?;
         if migrating {
@@ -502,9 +523,19 @@ impl Job {
         if let Some(name) = project_archive {
             final_["project_archive"] = json!(name);
         }
+        // What this job made or changed, which the delivery card is about (rc.18 walk 2026-12-10).
+        if self.with_state(|st| st.tl.start_state.is_some()) {
+            final_["changed_files"] = json!(self.changed_files(h)?);
+            final_["added_files"] = json!(self.added_files(h)?);
+        }
         // The job's own mode, which the chat's text follows: a run-only contract on an empty project
         // made files (run_only()).
         final_["run_only"] = json!(self.run_only());
+        // The windows use_app saw, for the card beside the delivery (facts, never a verdict).
+        final_["app_screenshots"] = json!(self.app_screenshots());
+        if let Some(page) = self.web_screenshot() {
+            final_["web_screenshot"] = json!(page);
+        }
         let mut acceptance = self.delivered_facts(h)?;
         if let Some(note) = package_note {
             let mut notes = py::list(&acceptance["notes"]).to_vec();
@@ -616,6 +647,11 @@ impl Job {
         if !self.source_snapshot(h)?.values().any(|t| !text::strip(&py::str_of(t)).is_empty()) {
             return Ok(None);
         }
+        // The final checks need the workspace, as at the model's own finish (which stops them before a finish
+        // that can still be refused): a command the job still runs in the background ends first (rc.20 game
+        // job, 2026-12-13: every check answered workspace_busy, the command was killed only after them, and
+        // nothing was delivered).
+        self.stop_background(h);
         self.tl(|t| t.limit_reached = Some(limit.to_string()));
         // Arc did not call finish: the answer still says what was made, from what the host knows (live
         // 2026-11-30, E1: a quiet delivery had no «What I did» at all).

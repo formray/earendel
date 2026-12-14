@@ -79,7 +79,7 @@ pub struct Delivered<'a> {
 }
 
 /// A JSON list's items, or none.
-fn list(value: &Value) -> &[Value] {
+pub fn list(value: &Value) -> &[Value] {
     value.as_array().map(Vec::as_slice).unwrap_or(&[])
 }
 
@@ -335,9 +335,17 @@ pub fn delivered_page(rows: &[Value], files: &Value) -> Option<String> {
     if let Some(path) = checked {
         return Some(path.to_string());
     }
-    let top: Vec<&str> = files.iter().copied().filter(|f| html(f) && !f.contains('/')).collect();
-    top.iter().find(|f| f.eq_ignore_ascii_case("index.html")).or(top.iter().min()).map(|f| f.to_string())
+    // The project's top, else the folder a small server serves its page from (rc.5 walk: a Node server's public/).
+    let pages_in = |folder: &str| -> Vec<&str> {
+        files.iter().copied().filter(|f| html(f) && f.rsplit_once('/').map_or(folder.is_empty(), |(dir, _)| dir == folder)).collect()
+    };
+    let pages = std::iter::once("").chain(PAGE_FOLDERS).map(pages_in).find(|pages| !pages.is_empty())?;
+    pages.iter().find(|f| f.rsplit('/').next().is_some_and(|n| n.eq_ignore_ascii_case("index.html"))).or(pages.iter().min()).map(|f| f.to_string())
 }
+
+/// The folders a small server serves a project's page from, beside the project's top: a delivered page there
+/// is the delivery's page (rc.5 walk, 2026-12-06: Node's `public/index.html` read as «un'app con finestra»).
+pub const PAGE_FOLDERS: [&str; 2] = ["public", "static"];
 
 /// The «Open» control of a page job's answer: a link the window answers by showing the page `relative`
 /// of the project `slug` in the side panel's Browser tab (EarendelWindow, `/earendel/open-page`).
@@ -349,9 +357,18 @@ pub fn open_page(slug: &str, relative: &str) -> String {
 
 /// The «Open» of a delivery ([`open_page`]): its project from the job's receipt binding
 /// (`workspace_slug`), its page from [`delivered_page`]; none when the files asked for are the result.
-pub fn page_link(receipt: &Value, rows: &[Value], files: &Value, file_asked: bool) -> Option<String> {
+pub fn page_link(receipt: &Value, rows: &[Value], files: &Value, file_asked: bool, dir: Option<&std::path::Path>, open: bool) -> Option<String> {
     let slug = receipt.get("workspace_slug").filter(|slug| py::slug_ok(slug))?.as_str()?;
-    (!file_asked).then(|| delivered_page(rows, files)).flatten().map(|page| open_page(slug, &page))
+    (!file_asked).then(|| page_to_open(dir, rows, files, open)).flatten().map(|page| open_page(slug, &page))
+}
+
+/// The page a delivery opens, the same in both chats (Open WebUI's «Apri», the native chat's open link):
+/// its page file ([`delivered_page`]), else the delivered source of a server that serves its own page
+/// (rc.5 walk: a counter's page in main.js), whose live route starts that server: only at the open level
+/// (`open`), since at Protected and Ask the host starts no project's server.
+pub fn page_to_open(dir: Option<&std::path::Path>, rows: &[Value], files: &Value, open: bool) -> Option<String> {
+    let delivered = |name: &String| list(files).iter().any(|f| f.as_str() == Some(name));
+    delivered_page(rows, files).or_else(|| dir.filter(|_| open).and_then(crate::task_loop::project_server::served_page).filter(delivered))
 }
 
 /// What a delivery is, with the page's «Open» after it when there is one.
@@ -416,12 +433,15 @@ pub fn named_documents(files: &Value, request: &str) -> Vec<String> {
 }
 
 /// The project's one source file, when it has only one (a script, a page): handed over as itself, the ZIP
-/// in the details. None for a project of several files, which stays one ZIP.
+/// in the details. None for a project of several files, which stays one ZIP. The project's memory
+/// (`ARC.md`, written by the host after each job) is no source of the person's (rc.18 walk, 2026-12-10:
+/// Orione's second job handed over progetto.zip with ARC.md and orione.py, where the first handed orione.py).
 pub fn single_source(files: &Value) -> Option<String> {
     let sources: Vec<&str> = list(files)
         .iter()
         .filter_map(Value::as_str)
         .filter(|p| !p.starts_with("build/") && !p.split('/').any(|part| part.starts_with('.')))
+        .filter(|p| *p != earendel_core::developer_memory::FILE)
         .collect();
     match sources.as_slice() {
         [one] => Some(one.to_string()),

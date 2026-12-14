@@ -155,32 +155,8 @@ fn a_server_slow_to_answer_the_readiness_probe_starts_within_the_startup_limit()
     api.stop().unwrap();
 }
 
-/// A host with more than 255 descriptors open passes its listener above the child's limit: the
-/// sandboxed Node listened and wrote `READY` but kqueue refused to watch the descriptor, so it
-/// was never woken for a connection (the full parallel test run failed `api_startup_failed` or
-/// timed out on its second request). The child now has it as 3 and answers every request.
-#[test]
-fn a_host_with_many_descriptors_open_still_serves() {
-    let temp = Temp::new();
-    let Some(ws) = setup(&temp) else { return };
-    // Hold descriptors until the next ones are numbered above 300, as in a busy host.
-    let mut held = Vec::new();
-    loop {
-        let file = std::fs::File::open("/dev/null").unwrap();
-        let fd = file.as_raw_fd();
-        held.push(file);
-        if fd > 300 {
-            break;
-        }
-    }
-    let api = OwnedApi::new(ws.clone());
-    let lease = api.start(Limits::default()).expect("starts with its listener numbered above 300");
-    assert!(lease.fileno() > 255, "the lease's listener is above the child's limit: {}", lease.fileno());
-    assert_eq!(request(&lease, "/api/first").0, 200);
-    assert_eq!(request(&lease, "/api/second").0, 200);
-    api.stop().unwrap();
-    drop(held);
-}
+// `a_host_with_many_descriptors_open_still_serves` is in tests/developer_api_descriptors.rs: alone in
+// its process, no other test frees a low descriptor number under it.
 
 /// Review M2 (D10) with the real runner: a sandboxed handler that tries to listen on the leased port at
 /// the wildcards and the LAN addresses is refused everywhere (Python's leases let it bind).

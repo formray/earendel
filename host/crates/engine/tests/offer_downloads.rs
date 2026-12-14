@@ -308,3 +308,35 @@ fn retry_after_a_projector_failure_reuses_only_verified_model_bytes() {
         std::fs::remove_dir_all(models).unwrap();
     }
 }
+
+/// bug060 A2 (founder, 2026-12-09): «Your models» listed Qwen4 35B-A3B as three files (parts 00001-3 of 3), parts
+/// 2 and 3 «the GGUF file does not say its architecture», each with a delete button. A catalog model's files are
+/// its library row, never a found model; a split model found on the Mac is one row, its first part, with the bytes
+/// of every part, and removing it removes every part.
+#[test]
+fn a_split_model_is_one_found_row_and_leaves_whole() {
+    let models = scratch("found-split");
+    // Heavy's Qwen4 35B-A3B, as Earendel keeps it.
+    let qwen4 = models.join("offers").join("ggml-org--Qwen4-35B-A3B-GGUF");
+    std::fs::create_dir_all(&qwen4).unwrap();
+    for name in ["Qwen4-35B-A3B-Q8_0-00001-of-00003.gguf", "Qwen4-35B-A3B-Q8_0-00002-of-00003.gguf", "Qwen4-35B-A3B-Q8_0-00003-of-00003.gguf"] {
+        std::fs::write(qwen4.join(name), b"part").unwrap();
+        std::fs::write(qwen4.join(name).with_extension("gguf.sha256"), sha(b"part")).unwrap();
+    }
+    // A split model the person found and downloaded.
+    let big = models.join("offers").join("org--Big-GGUF");
+    std::fs::create_dir_all(&big).unwrap();
+    let parts = ["Big-Q8_0-00001-of-00002.gguf", "Big-Q8_0-00002-of-00002.gguf"];
+    for (name, bytes) in parts.iter().zip([&b"first"[..], &b"second part"[..]]) {
+        std::fs::write(big.join(name), bytes).unwrap();
+        std::fs::write(big.join(name).with_extension("gguf.sha256"), sha(bytes)).unwrap();
+    }
+    let found = earendel_engine::offer_downloads::found(&models);
+    let files: Vec<&str> = found.iter().map(|f| f["file"].as_str().unwrap()).collect();
+    assert_eq!(files, vec!["Big-Q8_0-00001-of-00002.gguf"], "{found:?}");
+    assert_eq!(found[0]["size_bytes"], 16, "both parts' bytes");
+    let freed = earendel_engine::offer_downloads::remove(&models, &big.join(parts[0]), &Default::default()).unwrap();
+    assert_eq!(freed, 16);
+    assert!(!big.exists(), "every part and marker gone, then the folder");
+    let _ = std::fs::remove_dir_all(&models);
+}

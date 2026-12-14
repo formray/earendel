@@ -2088,6 +2088,28 @@ fn only_a_silent_and_idle_run_is_stopped() {
     assert!(workspace.run_shell(Some("echo 1"), None, 3600.0, &crate::runs::Input::None).unwrap().ok, "so is an hour");
 }
 
+/// Take x050rc1 (2026-12-05): a foreground server the job moves to the background once it listens
+/// waits for visitors without printing or computing; the idle stop is lifted while it runs, as an
+/// explicit background run never had it. A run whose lift is not set is still stopped.
+#[test]
+fn a_run_whose_idle_stop_is_lifted_while_it_runs_is_not_stopped() {
+    let temp = Temp::new();
+    let mut workspace = open(&temp.0.join("lifted"));
+    workspace.idle_stop_s = 1.0;
+    let lifted = crate::exec::Event::new();
+    workspace.idle_lifted = Some(lifted.clone());
+    let lift = std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        lifted.set();
+    });
+    let quiet = workspace.run_shell(Some("echo listening; sleep 3; echo done"), None, f64::INFINITY, &crate::runs::Input::None).unwrap();
+    lift.join().unwrap();
+    assert!(quiet.ok && quiet.stdout.contains("done") && quiet.reason.is_none(), "{quiet:?}");
+    workspace.idle_lifted = Some(crate::exec::Event::new());
+    let waiting = workspace.run_shell(Some("echo waiting; sleep 30; echo never"), None, f64::INFINITY, &crate::runs::Input::None).unwrap();
+    assert_eq!(waiting.reason.as_deref(), Some(crate::exec::IDLE_STOPPED), "{waiting:?}");
+}
+
 /// Audit 2026-11-29: every sandboxed command had a 64 MB file-size limit and Python, which ignores
 /// SIGXFSZ, died with «File too large» and no word of the limit. The strict sandbox keeps the limit
 /// and names it; a normal terminal (protected) writes files of any size, as on the Mac.
@@ -2648,4 +2670,39 @@ fn the_open_levels_archive_holds_the_hidden_files_it_lists() {
     assert!(open.sources().unwrap().iter().any(|r| r.path == "pkg/.util.py"));
     let archive = open.export_zip().expect("the archive");
     assert!(zip_entries(&archive).iter().any(|(name, _)| name == "pkg/.util.py"));
+}
+
+#[test]
+fn a_projects_agents_md_and_claude_md_are_read_for_the_job() {
+    let temp = Temp::new();
+    let ws = open(&temp.0);
+    assert!(ws.agent_instructions().is_empty(), "none in a new project");
+    std::fs::write(temp.0.join("AGENTS.md"), "Use tabs.\n").unwrap();
+    std::fs::write(temp.0.join("CLAUDE.md"), "  \n").unwrap();
+    assert_eq!(ws.agent_instructions(), vec![("AGENTS.md", "Use tabs.\n".to_string())], "an empty CLAUDE.md is skipped");
+    std::fs::write(temp.0.join("CLAUDE.md"), "Run npm test.\n").unwrap();
+    assert_eq!(ws.agent_instructions().len(), 2);
+    std::fs::write(temp.0.join("AGENTS.md"), "x".repeat(crate::workspace::INSTRUCTIONS_LIMIT + 1)).unwrap();
+    assert_eq!(ws.agent_instructions(), vec![("CLAUDE.md", "Run npm test.\n".to_string())], "an oversized file is left out");
+}
+
+#[test]
+fn arc_md_is_in_view_in_a_built_project_and_hidden_in_an_imported_one() {
+    let temp = Temp::new();
+    std::fs::create_dir_all(temp.0.join(".earendel")).unwrap();
+    std::fs::write(temp.0.join(".earendel/ARC.md"), "# old\n").unwrap();
+    let mut ws = open(&temp.0);
+    assert_eq!(ws.read_memory().unwrap().as_deref(), Some("# old\n"), "the hidden copy of earlier builds is read");
+    ws.write_memory(Some("# ARC.md\nnew\n")).unwrap();
+    assert_eq!(std::fs::read_to_string(temp.0.join("ARC.md")).unwrap(), "# ARC.md\nnew\n");
+    assert!(!temp.0.join(".earendel/ARC.md").exists(), "one ARC.md per project");
+    assert_eq!(ws.read_memory().unwrap().as_deref(), Some("# ARC.md\nnew\n"));
+
+    let imported = Temp::new();
+    std::fs::create_dir_all(imported.0.join(".earendel")).unwrap();
+    std::fs::write(imported.0.join(".earendel/import.json"), "{}").unwrap();
+    let mut ws = open(&imported.0);
+    ws.write_memory(Some("# ARC.md\nmine\n")).unwrap();
+    assert!(!imported.0.join("ARC.md").exists(), "the person's own folder gets no new file in view");
+    assert_eq!(ws.read_memory().unwrap().as_deref(), Some("# ARC.md\nmine\n"));
 }

@@ -117,7 +117,7 @@ release builds; cleaning artifacts your own sessions created.
   `refactor:`, `chore:`), ending with the attribution line your harness requires.
 - Bugs: write the failing test first, then fix.
 - Prefer open source (founder decision 2026-10-16). Pin versions, keep license files.
-- Local models are slow (Medium ≈ 8–10 tokens/s): keep their prompts short and generic,
+- Local models are slow (Medium, Inkling 2 Mini, ≈ 24 tokens/s; Heavy, Qwen4 35B-A3B, ≈ 57): keep their prompts short and generic,
   derive every time limit from measured speed, and put task knowledge in tools and
   documentation the model can look up rather than in ever-longer system prompts.
 - After two distinct failed attempts with the same approach: write what you learned to
@@ -183,9 +183,15 @@ release builds; cleaning artifacts your own sessions created.
   jobs at «medium»), Heavy Qwen4 35B-A3B + MTP (MoE, 41.4 GB at 256K by llama-server's dry run, 57 tokens/s, levels
   off/low/high/xhigh; both founder 2026-12-05). Alternatives in the catalog: Qwen3.8 27B (dense, 38.0 GB, 10-12 tokens/s), Qwen3.6 35B-A3B, Gemma 4 26B-A4B (the fast choices),
   Gemma 4 12B. Each model's capability rank and measured costs are data in `catalog.rs`; the engine
-  (`Catalog::for_budget`) makes the working model the highest-ranked one that fits with ≥ 64K and 5 GB of
-  margin: 16-24 GB Gemma 4 E4B, 32 GB Gemma 4 12B, 48 GB Gemma 4 12B beside Gemma 4 E4B, 64 GB Qwen4
-  35B-A3B alone (it also routes; its routing and chat at «off» not yet measured), 96 GB and more Qwen4 35B-A3B beside Gemma 4 E4B (models' reserve 32.5 % of RAM). No time cap cuts a slow
+  (`Catalog::for_budget`) makes the working model the highest-ranked one whose own cost (with its projector) fits
+  the budget with ≥ 64K. The budget is what macOS declares the GPU may hold (Metal `recommendedMaxWorkingSetSize`)
+  less the router's 2 GiB margin: 53.52 GB on the 64 GiB M2 Max; other sizes are a 3/4-of-RAM fixture (founder,
+  2026-12-11: no 256K floor, memory adapts to the Mac). A model's cost is the router's measure plus its projector and
+  MTP head, and its host part where a real load showed it (per-model catalog data with source; the router leaves
+  them out; Gemma 4 E4B is 10.0 GB in all). 16 GB Gemma 4 E4B, 24-36 GB Gemma 4 12B alone, 48 GB Inkling 2 Mini at
+  128K alone, 64 GB Qwen4 35B-A3B at 256K alone, Gemma 4 E4B beside it from 96 GB. The level the person chooses always loads and stays until
+  another is chosen: Light leaves first, then the window steps down to 64K and the chat says so; below 64K the load
+  is refused with the GB missing. Settings › Models shows each model's most on this Mac and its window now. No time cap cuts a slow
   model's job (founder, 2026-11-29). Caller names stay `qwen3.5:9b`, `qwen3.8:27b` and
   `qwen3.6:35b-coding`. Embedding `qwen3-embedding:4b`; vision `qwen3-vl:8b`.
 - Development Mac: MacBook Pro M2 Max, 64 GB, macOS 27. Signing identity

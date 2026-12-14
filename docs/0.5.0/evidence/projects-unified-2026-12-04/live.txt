@@ -1,0 +1,18 @@
+200 GET  
+{"projects": [{"project_id": "chat/hello-f7f919", "name": "Arc · 2026-12-04 13:45 · index.html", "file_count": 1, "excluded_count": 0, "kind": "web", "conversations": ["4af058bc2257c58c80290f9d2d4e797c"]}]}
+200 GET /choices 
+{"projects": [{"project_id": "chat/hello-f7f919", "name": "hello-f7f919"}]}
+200 POST /recipe {"project_id":"chat/hello-f7f919"}
+{"project_id": "chat/hello-f7f919", "recipe": {"format": 1, "ecosystems": [], "commands": {}, "missing": [], "dependencies": [], "documented": [], "instructions": [], "edited": false}, "text": "# Project recipe\n\nEarendel derived these commands from the project's files, without a model, and uses them to build and check it. You can change them from Projects → Recipe.\n\nNo build, test or run command recognised.\n"}
+200 POST /data/inspect {"project_id":"chat/hello-f7f919"}
+{"project_id": "chat/hello-f7f919", "selected_data": null}
+200 POST /review {"project_id":"chat/hello-f7f919"}
+{"job_id": null, "files": [], "restorable": false, "restorable_skipping": false, "changed_outside": [], "open_intents": [], "history": [], "redo": null, "project_id": "chat/hello-f7f919"}
+200 POST /preview {"project_id":"chat/hello-f7f919"}
+{"url": "http://127.0.0.1:62411/", "source_fingerprint": "675a7b2dd4603d64b1bbc7f0c2658979f24f2be1467044d98f7eb895bf0495d9", "api_connected": false}
+200 POST /preview/stop {}
+{"stopped": true}
+400 POST /recipe {"project_id":"chat/made-up-123456"}
+{"reason": "project_not_found", "detail": "Not done. Choose a valid local project and try again."}
+400 POST /recipe {"project_id":"chat/../chat/x"}
+{"reason": "invalid_project", "detail": "Not done. Choose a valid local project and try again."}

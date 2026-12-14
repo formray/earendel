@@ -1,0 +1,18 @@
+== GET /models (cloud rows)
+qwen3.5:9b qwen3.5:9b True False
+qwen3.8:27b qwen3.8:27b True False
+qwen3.6:35b-coding qwen3.6:35b-coding True False
+cloud/anthropic/claude-sonnet-5-5 Claude Sonnet 5.5 True True
+== POST /conversations listed cloud
+201
+== POST /conversations unlisted cloud
+{"error":{"code":"invalid","message":"unknown model: cloud/xai/grok-9 (GET /models lists the models)"}} 400
+== send: write a hello program (cloud turn, start_project)
+202
+status complete model cloud/anthropic/claude-sonnet-5-5
+TEXT '_Risposta da Claude Sonnet 5.5 (Anthropic): la conversazione è uscita dal Mac._\n\n\n\n_This project job runs on this Mac: its files do not leave it._'
+JOB None 
+file
+== engine log (cloud requests)
+{"path": "/api/chat", "model": "cloud/anthropic/claude-sonnet-5-5", "pass": true, "system": "You are Arc, using Claude Sonnet 5.5 by Anthropic in this chat. Your messages leave this M", "tool_results": [], "tools": ["start_project", "write_file", "ask_person"], "stream": true}
+stopped

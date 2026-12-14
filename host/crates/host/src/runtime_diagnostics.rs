@@ -426,7 +426,9 @@ pub fn sample(model: &Val, seams: &dyn Seams) -> PyResult<Vec<(String, Val)>> {
                         _ => None,
                     })
                     .collect();
-                set(&mut data, field, Val::Bool(!matches.is_empty()));
+                // The engine lists a catalog model whose file is not on the Mac at size 0 (rc.12: Inkling 2 Mini).
+                let present = |p: &&Vec<(String, Val)>| endpoint != "tags" || !matches!(dict_get(p, "size"), Some(Val::Int(n)) if *n == 0.into());
+                set(&mut data, field, Val::Bool(matches.iter().any(present)));
                 if endpoint == "ps" && !matches.is_empty() {
                     set(&mut data, "model_memory_bytes", dict_get(matches[0], "size_vram").cloned().unwrap_or(Val::Null));
                     set(&mut data, "model_context_tokens", dict_get(matches[0], "context_length").cloned().unwrap_or(Val::Null));
@@ -502,9 +504,9 @@ pub struct Store {
     pub last_prune: f64,
 }
 
-/// `Path.home() / 'Library/Application Support/Earendel/RuntimeDiagnostics'`.
+/// `RuntimeDiagnostics` in Earendel's support folder ([`io::support_dir`]).
 pub fn default_directory() -> PathBuf {
-    default_directory_in(&io::home())
+    io::support_dir().join("RuntimeDiagnostics")
 }
 
 /// The default directory under `home` (the bridge passes the caller's `Path.home()`).
@@ -1441,6 +1443,23 @@ mod tests {
         let sample = sample_of(&model, &down);
         assert_eq!(compact(dict_get(&sample, "service_available").unwrap()), "false");
         assert_eq!(compact(dict_get(&sample, "model_resident").unwrap()), "null");
+    }
+
+    /// rc.12 quick check: Inkling 2 Mini was not on the Mac, the engine listed qwen3.8:27b at size 0, and the case
+    /// counted as failed instead of skipped. A model listed at size 0 is not downloaded.
+    #[test]
+    fn a_model_listed_at_size_zero_is_not_downloaded() {
+        let model = str_val("qwen3.8:27b");
+        for (size, downloaded) in [(0, "false"), (41_000_000_000i64, "true")] {
+            let answers = Answers(std::cell::RefCell::new(
+                [json!({"version": "1.0"}), json!({"models": [{"name": "qwen3.8:27b", "size": size}]}), json!({"models": []})]
+                    .iter()
+                    .map(|v| Ok(v.to_string().into_bytes()))
+                    .collect(),
+            ));
+            let sample = sample_of(&model, &answers);
+            assert_eq!(compact(dict_get(&sample, "model_downloaded").unwrap()), downloaded, "size {size}");
+        }
     }
 
     fn sample_of(model: &Val, seams: &dyn Seams) -> Vec<(String, Val)> {

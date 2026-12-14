@@ -31,10 +31,18 @@ use std::time::{SystemTime, UNIX_EPOCH};
 pub const MAX_JOBS: usize = 500;
 static LOCK: Mutex<()> = Mutex::new(());
 
-/// `Path.home() / 'Library/Application Support/Earendel/SkillUsage/usage.json'`.
+/// `SkillUsage/usage.json` in Earendel's support folder: `EARENDEL_SUPPORT_DIR` when set (an
+/// isolated host), else `Path.home() / 'Library/Application Support/Earendel'`.
 pub fn default_file() -> PathBuf {
-    let home = std::env::var_os("HOME").map(PathBuf::from).unwrap_or_default();
-    home.join("Library/Application Support/Earendel/SkillUsage/usage.json")
+    support_from_env().join("SkillUsage/usage.json")
+}
+
+/// Earendel's support folder as the host resolves it (`resident_model::io::support_dir`).
+pub fn support_from_env() -> PathBuf {
+    match std::env::var_os("EARENDEL_SUPPORT_DIR").filter(|d| !d.is_empty()) {
+        Some(dir) => PathBuf::from(dir),
+        None => std::env::var_os("HOME").map(PathBuf::from).unwrap_or_default().join("Library/Application Support/Earendel"),
+    }
 }
 
 fn time_time() -> Py {

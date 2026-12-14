@@ -2,7 +2,8 @@
 //! (`earendel-host check` for `python3 task_loop.py check`). See `earendel_host::task_loop::app`.
 //! `earendel-host mcp` is the MCP server (stdio, or `--http 127.0.0.1:PORT`; `mcp pair --name N`
 //! pairs an HTTP client), see `earendel_host::mcp`; `earendel-host acp` is the Agent Client
-//! Protocol agent for editors (`earendel_host::external::acp`).
+//! Protocol agent for editors (`earendel_host::external::acp`). `earendel-host chat import-open-webui`
+//! imports Open WebUI's chats into Earendel's own chat once (`earendel_host::chat_v1::cli`).
 //! `earendel-host journal inspect <file>` prints what a job journal says (`earendel_job::journal`).
 //! `earendel-host verification export --run-id ID --destination D` exports one verification run
 //! (`earendel_verify::export`, was `portable_verification.py export`); `revision`, `resident` and
@@ -12,6 +13,12 @@
 //! native loop (`earendel_verify::native`) replaces the host's idle one.
 
 fn main() {
+    // Before anything else (no thread yet): the Tauri shell's confirmation key, when it started this
+    // host with one (N12.31). A key the host cannot read stops it.
+    if let Err(reason) = earendel_host::shell_key::read_at_start() {
+        eprintln!("[earendel-host] {reason}");
+        std::process::exit(78);
+    }
     // First: `mcp`, `mcp pair` and `acp` below speak to the person too (English app, 2026-11-29).
     earendel_host::language::install();
     let args: Vec<String> = std::env::args().collect();
@@ -20,6 +27,9 @@ fn main() {
             std::process::exit(earendel_host::external::mcp_http::pair(&args[3..]));
         }
         std::process::exit(earendel_host::mcp::main_with(&args[2..]));
+    }
+    if args.get(1).map(String::as_str) == Some("chat") {
+        std::process::exit(earendel_host::chat_v1::cli(&args[2..]));
     }
     if args.get(1).map(String::as_str) == Some("acp") {
         std::process::exit(earendel_host::external::acp::main_with(&args[2..]));

@@ -30,7 +30,7 @@ pub(super) fn find(job: &Job, h: &Host<'_>, query: &str) -> Value {
             if gateway_allows(job, h, name) && !(name == "check_web" && job.web_job(h)) {
                 item["via"] = s("use_tool");
                 if name == "check_web" {
-                    item["usage"] = s("Supply the project-relative path of an HTML file that exists.");
+                    item["usage"] = s("Supply the project-relative path of an HTML file that exists, or http://127.0.0.1:PORT/ for the page your background command serves.");
                 }
             }
             ranked.push((Reverse(score), extra, item));

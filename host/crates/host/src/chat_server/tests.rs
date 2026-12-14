@@ -805,3 +805,78 @@ fn a_chat_that_starts_listening_between_the_two_checks_is_ours() {
     }
     assert_eq!(owner_from(Vec::new, || false, None, Duration::from_millis(1)), Owner::Nobody);
 }
+
+/// A new Mac: nothing wrote `.env` (0.5's `mac-setup.sh` did), so the host writes the first-run account
+/// once, private, and the chat's command reads it; an existing `.env` is never replaced.
+#[test]
+fn a_new_mac_gets_the_chat_account_once_and_the_chat_starts() {
+    use std::os::unix::fs::PermissionsExt;
+    let temp = Temp::new();
+    let config = config(&temp.0, Search::Off);
+    assert!(config.spec().is_err(), "no .env: the chat cannot start");
+    assert_eq!(first_run_env(&config.env_file, "Giulia Rossi"), Ok(true));
+    let text = std::fs::read_to_string(&config.env_file).unwrap();
+    let env = parse_dotenv(&text);
+    let get = |k: &str| env.iter().find(|(key, _)| key == k).map(|(_, v)| v.clone()).unwrap_or_default();
+    assert_eq!(get("WEBUI_ADMIN_EMAIL"), "giuliarossi@earendel.local");
+    assert_eq!(get("WEBUI_ADMIN_NAME"), "Giulia Rossi");
+    assert_eq!((get("WEBUI_SECRET_KEY").len(), get("WEBUI_ADMIN_PASSWORD").len(), get("POSTGRES_PASSWORD").len()), (64, 36, 48));
+    assert_eq!(std::fs::metadata(&config.env_file).unwrap().permissions().mode() & 0o777, 0o600);
+    assert!(config.spec().is_ok(), "the chat starts with it");
+    assert_eq!(first_run_env(&config.env_file, "Other"), Ok(false));
+    assert_eq!(std::fs::read_to_string(&config.env_file).unwrap(), text, "kept as it is");
+    let leftovers = std::fs::read_dir(config.env_file.parent().unwrap()).unwrap().filter(|e| e.as_ref().unwrap().file_name().to_string_lossy().contains("pending")).count();
+    assert_eq!(leftovers, 0);
+    let unnamed = Temp::new();
+    first_run_env(&unnamed.0.join(".env"), "").unwrap();
+    assert!(std::fs::read_to_string(unnamed.0.join(".env")).unwrap().contains("WEBUI_ADMIN_EMAIL=utente@earendel.local"));
+}
+
+/// The pinning waits for the chat's `/health` to answer 200: a port that is open but answers
+/// otherwise (Open WebUI still starting) or nothing at all does not count.
+#[test]
+fn the_pinning_waits_for_the_chat_to_answer() {
+    use std::io::{Read, Write};
+    let serve = |reply: &'static str| {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            if let Ok((mut s, _)) = listener.accept() {
+                let mut buf = [0u8; 256];
+                let _ = s.read(&mut buf);
+                let _ = s.write_all(reply.as_bytes());
+            }
+        });
+        port
+    };
+    assert!(answers(serve("HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n"), "/health"));
+    assert!(!answers(serve("HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\n\r\n"), "/health"));
+    let closed = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+    assert!(!answers(closed, "/health"));
+}
+
+/// The pinning reads the engine's model list (`/api/tags`) right after signing in: run while the
+/// engine was not listening yet, it ended in «Connection refused» and the chat kept no bridge, filters
+/// or file tool (isolated copy, 2026-12-09, runs 10 and 11). It waits for the engine too.
+#[test]
+fn the_pinning_waits_for_the_engine_as_well() {
+    use std::io::{Read, Write};
+    let serve = || {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            for stream in listener.incoming().flatten() {
+                let mut s = stream;
+                let mut buf = [0u8; 256];
+                let _ = s.read(&mut buf);
+                let _ = s.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n");
+            }
+        });
+        port
+    };
+    let (chat, host, engine) = (serve(), serve(), serve());
+    let closed = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+    assert!(!ready_to_pin(chat, host, closed));
+    assert!(!ready_to_pin(closed, host, engine));
+    assert!(ready_to_pin(chat, host, engine));
+}

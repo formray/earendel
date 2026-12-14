@@ -732,6 +732,37 @@ fn the_chat_endpoint_speaks_mcp_and_applies_the_policy() {
     assert_eq!(routes::chat_of(""), None);
 }
 
+/// The new chat's turn (protocol 1.53.0, `chat_v1::tool_menu`) reaches the connectors as Open WebUI's
+/// MCP client does: the same two tools in the engine's form, a read at once, a write waiting for the
+/// person on the Connectors page, each call a line of that chat's status stack.
+#[test]
+fn the_native_chat_turn_uses_the_connectors_as_open_webui_does() {
+    use crate::chat_v1::tool_menu::{connector_call_with, connector_tools_of};
+    let scratch = Scratch::new("native-turn");
+    let fake = mcp_service(TOKEN);
+    let (service, _) = service(&scratch.0, vec![token_connector(&format!("{}/mcp", fake.base))]);
+    assert!(connector_tools_of(&service).is_empty(), "no tool before a service is connected");
+    service.set_token("tracker", TOKEN).unwrap();
+    service.set_tool("tracker", "create_issue", true).unwrap();
+    let tools = connector_tools_of(&service);
+    let names: Vec<&str> = tools.iter().map(|t| t["function"]["name"].as_str().unwrap()).collect();
+    assert_eq!(names, [SEARCH_TOOL, USE_TOOL]);
+    assert_eq!(tools[0]["type"], "function");
+    assert_eq!(tools[0]["function"]["parameters"]["required"], json!(["cosa"]), "{}", tools[0]);
+    let (ok, found) = connector_call_with(&service, SEARCH_TOOL, &json!({"cosa": "read issue"}), "conv-1");
+    assert!(ok && found.contains("tracker__get_issue"), "{found}");
+    let (ok, read) = connector_call_with(&service, USE_TOOL, &json!({"nome": "tracker__get_issue", "argomenti": {"id": "B-2"}}), "conv-1");
+    assert!(ok && read.contains("B-2"), "{read}");
+    let (ok, write) = connector_call_with(&service, USE_TOOL, &json!({"nome": "tracker__create_issue", "argomenti": {}}), "conv-1");
+    assert!(!ok && write.contains("Connettori"), "a write waits for the person: {write}");
+    let (ok, unknown) = connector_call_with(&service, USE_TOOL, &json!({"nome": "nothing", "argomenti": {}}), "conv-1");
+    assert!(!ok && unknown.contains("nothing"), "{unknown}");
+    assert_eq!(service.activity("conv-1"), vec![
+        json!({"service": "Tracker", "action": "get_issue", "state": "ok"}),
+        json!({"service": "Tracker", "action": "create_issue", "state": "pending"}),
+    ]);
+}
+
 #[test]
 fn the_app_routes_switch_store_and_answer() {
     let scratch = Scratch::new("app");
@@ -1294,4 +1325,29 @@ fn removing_unity_takes_the_line_out_of_each_project() {
     assert_eq!(row["installable"], json!(true));
     assert_eq!(std::fs::read_to_string(unity.project.join("Packages/manifest.json")).unwrap(), before);
     assert!(!layout.root.exists());
+}
+
+/// 6b's D.8, 2026-12-04: with the app in English the listing named a connector «Jira e Confluence».
+#[test]
+fn a_connectors_title_follows_the_language() {
+    let scratch = Scratch::new("title-language");
+    let (service, _) = service(&scratch.0, catalog(&scratch.0));
+    let title = |english: bool| {
+        let listing = earendel_i18n::in_language(english, || service.listing());
+        listing["connectors"].as_array().unwrap().iter().find(|c| c["id"] == json!("atlassian")).unwrap()["title"].clone()
+    };
+    assert_eq!(title(true), json!("Jira and Confluence"));
+    assert_eq!(title(false), json!("Jira e Confluence"));
+}
+
+/// 2026-12-09 00:45: `cargo test` run with the real HOME rewrote the founder's connectors-chat.json
+/// (the shared service publishes the chat's state at start). Under test isolation every connector
+/// file under the real support folder is refused before any file operation. The path's parent is a
+/// file there, so a missing guard fails with «Not a directory» and writes nothing.
+#[test]
+fn connector_files_are_never_written_in_the_real_support_folder() {
+    let path = pycompat::isolation::account_home().expect("account home")
+        .join("Library/Application Support/Earendel/connectors-chat.json/never/connectors-chat.json");
+    let refused = write_private(&path, b"{}").unwrap_err();
+    assert!(refused.contains("test isolation"), "{refused}");
 }

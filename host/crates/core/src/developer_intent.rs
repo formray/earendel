@@ -21,6 +21,9 @@ pub const DEVELOPER_LIMIT_S: u64 = 7 * 24 * 3600;
 pub const DEVELOPER_INPUT_HELP: &str = "Descrivi il progetto da creare o modificare. Se vuoi usare un linguaggio specifico, indicane il nome. \
 Se dai un nome al progetto, usa lettere ASCII, cifre, trattini o underscore. Earendel sceglie la cartella di lavoro locale.";
 
+/// The card's sentence when a request places the project in one of the person's folders.
+pub const PERSON_FOLDER_HELP: &str = "Arc crea i progetti nella propria cartella, non in una tua. Se la cartella è quella da leggere o su cui provare il programma, dillo (per esempio «che legga i file in …»); altrimenti toglila e riprova.";
+
 pub const CLARIFIED_LABEL: &str = "\n\nRisposte dell’utente alle domande:\n";
 pub const FOLLOW_LABEL: &str = "\n\nRichiesta successiva dell’utente:\n";
 /// [`CLARIFIED_LABEL`] and [`FOLLOW_LABEL`] in the English app: the job's model reads the labels in
@@ -752,7 +755,7 @@ pub fn requests_cli(request: &str) -> bool {
     if requests_window_ui(&intent) {
         return false;
     }
-    pyre!(r"\b(?:cli|command[- ]line|riga\s+di\s+comando|(?:from|in|nel|dal|da)\s+(?:(?:the|un|il)\s+)?terminal[e]?)\b", I).is_search(&intent)
+    pyre!(r"\b(?:cli|command[- ]line|riga\s+di\s+comando|terminal\s+(?:tools?|programs?|utilit(?:y|ies)|apps?)|(?:from|in|nel|dal|da)\s+(?:(?:the|un|il)\s+)?terminal[e]?)\b", I).is_search(&intent)
         || pyre!(concat!(r"\b(?:write|make|create|build|generate|want|need|scrivi(?:mi)?|crea(?:mi)?|fammi|prepara(?:mi)?|serve|vorrei)\s+",
                          r"(?:me\s+)?(?:(?:a|an|one|un|uno)\s+)?(?:(?:small|simple|tiny|piccolo|semplice)\s+)?(?:[a-z0-9]+\s+)?script\b"), I).is_search(&intent)
 }
@@ -799,6 +802,11 @@ fn mentions_native_window(intent: &str) -> bool {
         .is_search(intent)
 }
 
+/// A web page, web app, site or browser named and no native window: what is made is seen in a browser.
+fn names_web_ui(intent: &str) -> bool {
+    pyre!(r"\b(?:html|web|webapp|webpage|website|sito|browser|page|pages|pagina|pagine)\b", I).is_search(intent) && !mentions_native_window(intent)
+}
+
 fn requests_window_ui(intent: &str) -> bool {
     mentions_native_window(intent)
         && !pyre!(concat!(r"\b(?:html|pagina|page|browser|web|sito|website|webapp|terminale|terminal|riga\s+di\s+comando|",
@@ -835,7 +843,20 @@ pub fn asks_for_media_file(request: &str) -> bool {
     {
         return false;
     }
-    let rest = &intent[verb.end()..];
+    // «vorrei che mi realizzassi un video…» (C7): after a wish and «che» the verb that follows names what is
+    // made, in the subjunctive too; a wish whose next verb makes nothing («che mi spiegassi…») asks for no file.
+    let wish = pyre!(r"^(?:voglio|vorrei)$", I).is_match(verb.as_str()) && pyre!(r"^\s+che\b", I).is_match(&intent[verb.end()..]);
+    // Each coordinated verb names its own object («che mi realizzassi X e producessi un video»).
+    let objects: Vec<&str> = if wish {
+        let wished = pyre!(concat!(
+            r"\b(?:crei|creassi|generi|generassi|faccia|facessi|disegni|disegnassi|prepari|preparassi|realizzi|realizzassi|",
+            r"produca|producessi|scriva|scrivessi|renderizzi|renderizzassi)\b"), I);
+        let after = &intent[verb.end()..];
+        let verbs = wished.finditer(after);
+        verbs.iter().enumerate().map(|(i, v)| &after[v.end()..verbs.get(i + 1).map_or(after.len(), |n| n.start())]).collect()
+    } else {
+        vec![&intent[verb.end()..]]
+    };
     let is_media_object = |object: &str| {
         let head = clause.search(object).map_or(object, |cut| &object[..cut.start()]);
         if format.search(head).is_some_and(|kind| !interface.is_search(&head[kind.end()..])) {
@@ -855,11 +876,13 @@ pub fn asks_for_media_file(request: &str) -> bool {
         r"^\s*(?:(?:the|some|these|following|two|three|both|i|gli|dei|questi|seguenti|due|tre|\d+)\s+)*",
         r"(?:downloadable\s+)?(?:attachments?|files?|allegat[oi])",
         r"(?:\s+(?:to\s+download|da\s+scaricare|scaricabili|separat[ei]|separate))?\s*[:,—–-]\s*"), I);
-    if let Some(list) = attachments.search(rest) {
-        let next_item = pyre!(r"(?:,\s*(?:(?:and|e)\s+)?|\s+(?:and|e)\s+)(?=(?:un[ao]?|a|an|the|il|la)\s)", I);
-        return next_item.split_str(&rest[list.end()..], 0).iter().any(|item| is_media_object(item));
-    }
-    is_media_object(rest)
+    objects.into_iter().any(|rest| {
+        if let Some(list) = attachments.search(rest) {
+            let next_item = pyre!(r"(?:,\s*(?:(?:and|e)\s+)?|\s+(?:and|e)\s+)(?=(?:un[ao]?|a|an|the|il|la)\s)", I);
+            return next_item.split_str(&rest[list.end()..], 0).iter().any(|item| is_media_object(item));
+        }
+        is_media_object(rest)
+    })
 }
 
 /// A request to make a file only a program can produce: a database (SQLite), an archive (zip, tar), a
@@ -1414,9 +1437,11 @@ pub fn typed_contract(request: &str) -> Contract {
     }
     if (explicit_cli.is_none() && (runtimes.len() > 1 || unsupported().is_search(&intent)))
         || runtime.is_none()
-        || pyre!(r"(?<!\w)/(?:Users|tmp|private|home|var|etc)(?:/|\b)|\b[A-Za-z]:[\\/]").is_search(&intent)
     {
         set_invalid(&mut result);
+    } else if places_project_in_person_folder(request) {
+        // As the routed request: a folder the job only reads or tests on is not refused (rc.18 walk).
+        set_person_folder_invalid(&mut result);
     }
     // A read-only job answers the person's last message; the earlier change requests stay in the
     // chat (live final27t, 2026-11-03: «aggiungi --decimali…» was part of a question's request).
@@ -1632,7 +1657,9 @@ pub fn routed_contract(request: &str, route: &Value) -> Value {
             result.shift_remove("help");
         }
     }
-    let window = !web_page && ((truthy(get(route, "graphical")) && !implementation_open) ||
+    // The router's «graphical» is a visual interface: for a request that names a web page, app web, site or
+    // browser and no native window, that interface is the page (rc.5 walk, 2026-12-06).
+    let window = !web_page && ((truthy(get(route, "graphical")) && !implementation_open && !names_web_ui(&selection_str(first))) ||
         ((implementation_open || result["runtime"].as_str() == Some("python")) && requests_window_ui(&selection_str(first))));
     // A named standalone source has its own requested interface. The enclosing project can
     // keep its window even when this particular deliverable runs in the terminal.
@@ -1656,21 +1683,64 @@ pub fn routed_contract(request: &str, route: &Value) -> Value {
     result.insert("export_desktop".into(), Value::Bool(export));
     // The project is always made in Earendel's own workspace: a request that places it in one of the
     // person's folders is refused. A folder the program will read ("lo userei su cartelle come
-    // questa: /Users/…") is not a place for the project (0.2.17 native round): the job gets the
-    // request with the path left out, so neither the actor nor the review reaches for it.
-    if result["runtime"].is_null() || pyre!(concat!(
-        r"\b(?:in|nella|dentro|sotto|into|inside|under)\s+(?:(?:la|una|the|my|mia)\s+)?",
-        r#"(?:(?:cartella|directory|folder)\s+)?["'`]?"#,
-        r"(?:(?<!\w)/(?:Users|tmp|private|home|var|etc)(?:/|\b)|\b[A-Za-z]:[\\/])"), I).is_search(request)
-    {
+    // questa: /Users/…", «provalo sulla cartella /Users/…») is not a place for the project: it stays in
+    // the request the job reads at the open level, the Mac's own terminal; a fenced level leaves it out
+    // ([`fence_person_folders`], called where the job's level is known).
+    if result["runtime"].is_null() {
         set_invalid(&mut result);
-    } else if host_path().is_search(request) {
-        let replaced = pyre!(concat!(r"(?:(?<!\w)/(?:Users|tmp|private|home|var|etc)(?:/|\b)|\b[A-Za-z]:[\\/])", r"\S*"))
-            .sub(earendel_i18n::pick("una cartella della persona", "a folder of the person's"), request, 0);
-        result.insert("request_sha256".into(), py::s(&sha256_hex(replaced.as_bytes())));
-        result.insert("request".into(), py::s(&replaced));
+    } else if places_project_in_person_folder(request) {
+        set_person_folder_invalid(&mut result);
     }
     Value::Object(result)
+}
+
+/// A request that asks to create or save the project itself in one of the person's folders («Crea il
+/// progetto nella cartella /Users/…», «Save the project in /Users/…»): a verb that makes or saves, then
+/// the folder, with no word between them that makes the folder something the program reads, analyses or
+/// is tried on. rc.18 walk (2026-12-09): «un programma … che legga tutti i file .log nella cartella
+/// /private/…» was refused; a folder the job only reads or tests on is never a reason to refuse.
+pub fn places_project_in_person_folder(request: &str) -> bool {
+    let location = pyre!(concat!(
+        r"\b(?:in|nella|nel|dentro|sotto|into|inside|under|within)\s+(?:(?:la|una|the|my|mia|a)\s+)?",
+        r#"(?:(?:cartella|directory|folder)\s+)?["'`]?"#,
+        r"(?:(?<!\w)/(?:Users|tmp|private|home|var|etc)(?:/|\b)|\b[A-Za-z]:[\\/])"), I);
+    let makes = pyre!(concat!(
+        r"\b(?:crea(?:mi|lo|re)?|fa(?:i|mmi|llo)|genera(?:mi|lo)?|scrivi(?:mi|lo)?|prepara(?:mi|lo)?|realizza(?:mi|lo)?|",
+        r"costruisci(?:mi|lo)?|sviluppa(?:mi|lo)?|salva(?:mi|lo|re)?|metti(?:mi|lo)?|",
+        r"create|make|build|write|generate|develop|save|put|place|store|set\s+up)\b"), I);
+    // What the program reads, analyses or is tried on: the folder after one of these is its input.
+    let reads = pyre!(concat!(
+        r"\b(?:legg\w*|lett\w*|analizz\w*|elabor\w*|contare|conti|conta|esamin\w*|scansion\w*|cerc\w*|",
+        r"prov\w*|test\w*|esegu\w*|lanc\w*|",
+        r"read\w*|analy[sz]\w*|process\w*|count\w*|scan\w*|search\w*|look\w*|go(?:es)?\s+through|tr(?:y|ies)|tested|run\w*|",
+        r"files|csvs?|tsv|logs|pdfs|immagini|foto|photos|pictures|images|documenti|documents|dati|data|",
+        r"estratti|ricevute|receipts|statements)\b"), I);
+    location.finditer(request).into_iter().any(|found| {
+        let before = &request[..found.start()];
+        // The clause the folder is in: a new sentence starts a new request.
+        let clause = before.rfind(['.', '!', '?', ';', '\n']).map_or(before, |end| &before[end + 1..]);
+        makes.finditer(clause).last().is_some_and(|verb| !reads.is_search(&clause[verb.end()..]))
+    })
+}
+
+fn set_person_folder_invalid(result: &mut Map<String, Value>) {
+    result.insert("skill_error".into(), py::s("input_invalid"));
+    result.insert("help".into(), py::s(tr(PERSON_FOLDER_HELP)));
+}
+
+/// At a fenced terminal level (Protected, Ask) the job gets the request with the person's folders left
+/// out, so neither the actor nor the review reaches for them (0.2.17 native round). At the open level
+/// (founder 2026-11-30: the job's terminal is the Mac's own) they stay, and the job can try the program
+/// on the folder the person named (rc.17 walk 2026-12-09).
+pub fn fence_person_folders(contract: &mut Value) {
+    let Some(request) = contract.get(Field::Request.name()).and_then(Value::as_str) else { return };
+    if !host_path().is_search(request) {
+        return;
+    }
+    let replaced = pyre!(concat!(r"(?:(?<!\w)/(?:Users|tmp|private|home|var|etc)(?:/|\b)|\b[A-Za-z]:[\\/])", r"\S*"))
+        .sub(earendel_i18n::pick("una cartella della persona", "a folder of the person's"), request, 0);
+    insert(contract, Field::RequestSha256.name(), py::s(&sha256_hex(replaced.as_bytes())));
+    insert(contract, Field::Request.name(), py::s(&replaced));
 }
 
 fn insert(v: &mut Value, key: &str, value: Value) {
@@ -1715,6 +1785,25 @@ pub fn asks_for_new_program(current: &str) -> bool {
             r"\b(?:programm\w*|program|script|app\w*|applicazion\w*|gioc\w*|game|progett\w*|project|tool|strument\w*|pagin\w*|page|",
             r"sit[oi]|website|cli|utility|convertitor\w*|calcolatric\w*|calculator)\s+(?:\w+\s+)?(?:nuov[oaie]|divers[oa])\b"), I)
             .is_search(current)
+}
+
+/// [`asks_for_new_program`], also after a word or two that open the turn («Adesso fammi un'app…», «Ok,
+/// now make a game…»): whether this request makes a program of its own rather than changing the one the
+/// project delivered. Not used for routing (which keeps [`asks_for_new_program`]): what a delivery in a
+/// project says of an earlier job's file (rc.18 walk 2026-12-10).
+pub fn makes_new_program(request: &str) -> bool {
+    let current = after_follow(request).trim();
+    let mut rest = current;
+    for _ in 0..3 {
+        if asks_for_new_program(rest) {
+            return true;
+        }
+        match rest.split_once(char::is_whitespace) {
+            Some((_, tail)) => rest = tail.trim_start(),
+            None => return false,
+        }
+    }
+    false
 }
 
 /// A user turn after a delivery that ends the work on that project: an explicit cancellation or
@@ -1962,10 +2051,39 @@ mod tests {
         developer_request(&json!({"user_message": text}), true, &routes).unwrap()
     }
 
+    /// rc.17 walk 2026-12-09: «Provalo sulla cartella /private/tmp/…/estratti» reached the job as «Provalo
+    /// sulla cartella a folder of the person's»; the job tested on samples it made and said no folder was
+    /// given. At the open level (the Mac's own terminal, founder 2026-11-30) the folders stay; a fenced
+    /// level still leaves them out ([`fence_person_folders`]).
+    #[test]
+    fn a_folder_the_person_names_stays_in_the_request_until_a_fenced_level_leaves_it_out() {
+        let text = "Mi serve un programmino da terminale che legge gli estratti conto in CSV e stampa le spese per \
+                    categoria, mese per mese. Provalo sulla cartella /Users/giuseppe/Documenti/Estratti conto/2026 \
+                    e poi su /Volumes/M2 990 PRO/Archivio banca";
+        let open = routed(text, develop(json!("python"), false));
+        assert!(open.get("skill_error").is_none(), "{open}");
+        assert_eq!(open["request"], json!(text), "{open}");
+        assert_eq!(open["request_sha256"], json!(sha256_hex(text.as_bytes())));
+
+        let mut fenced = open.clone();
+        fence_person_folders(&mut fenced);
+        let request = fenced["request"].as_str().unwrap();
+        assert!(!request.contains("/Users/"), "{request}");
+        assert!(request.contains("Provalo sulla cartella una cartella della persona") || request.contains("a folder of the person's"), "{request}");
+        assert_eq!(fenced["request_sha256"], json!(sha256_hex(request.as_bytes())));
+
+        // A request with no folder of the person's is the same at every level.
+        let plain = routed("Fammi un programmino da terminale per le spese", develop(json!("python"), false));
+        let mut fenced = plain.clone();
+        fence_person_folders(&mut fenced);
+        assert_eq!(fenced, plain);
+    }
+
     #[test]
     fn cli_is_a_requested_interface_independent_of_the_runtime() {
         for request in ["Write a Perl script that prints dates.", "Crea uno script per unire due liste.",
-                        "Create a program for use from the terminal.", "Una utility da riga di comando."] {
+                        "Create a program for use from the terminal.", "Una utility da riga di comando.",
+                        "Could you write me a little terminal tool that prints the averages?"] {
             assert!(requests_cli(request), "{request}");
         }
         for request in ["Make a native window that can open a script.", "Make a library for processing dates.",
@@ -2014,6 +2132,28 @@ mod tests {
         assert_eq!(window["window_app"], true);
         let pinned = routed_contract("Build a tool for my Mac.", &json!({"runtime":"rust"}));
         assert_eq!(pinned["runtime"], "rust");
+    }
+
+    /// rc.5 walk (2026-12-06): «una piccola app web con un server Node: una pagina con un contatore» was routed
+    /// `graphical` (a visual interface) and became «un'app con finestra». A web page, web app, site or browser
+    /// named, with no native window, is never a window app; a native window named still is.
+    #[test]
+    fn a_named_web_page_is_never_a_window_app_from_the_routers_visual_guess() {
+        let route = json!({"source":"model","runtime":"node","graphical":true});
+        for request in [
+            "Crea una piccola app web con un server Node: una pagina con un contatore che aumenta a ogni clic su un pulsante grande. Stile pulito, sfondo chiaro.",
+            "Create a small web app with a Node server: a page with a counter that goes up on every click of a big button. Clean style, light background.",
+            "Make a Node website with a counter button.",
+            "Fammi una pagina web in Node con un contatore.",
+            "Build a small Vite app: a page with a big button and a counter that goes up on every click, plus a reset link. Clean light style.",
+            "Una pagina in Node con un contatore e un pulsante grande.",
+        ] {
+            let c = routed_contract(request, &route);
+            assert!(!truthy(&c["window_app"]), "{request}: {c}");
+        }
+        for request in ["Crea un'app con finestra nativa in Node con un contatore.", "Build a counter app in a native mac window with Node."] {
+            assert_eq!(routed_contract(request, &route)["window_app"], true, "{request}");
+        }
     }
 
     #[test]
@@ -2160,6 +2300,28 @@ mod tests {
             assert!(asks_for_media_file(text), "{text}");
         }
         assert!(!asks_for_media_file("Write an SRT subtitle file for a 30-second video with five lines."), "the video is its subject");
+    }
+
+    /// C7 (bug-060, Giuseppe's job of 2026-12-09): «…vorrei che mi realizzassi un'illustrazione animata … e
+    /// producessi un video piccolo di 10 secondi» made bauhaus.mp4, but the chat handed over only the ZIP:
+    /// «vorrei» was the make verb and «che» ended what is made before anything was named. A wish followed by
+    /// «che» names what is made with the verb after it, in the subjunctive too (realizzassi, producessi,
+    /// creassi, facessi…); an interface named there still keeps the project.
+    #[test]
+    fn a_wish_with_che_names_what_is_made_with_the_verb_after_it() {
+        for text in ["ok vorrei che mi realizzassi un illustrazione animata stile bauhuas e producessi un video piccolo di 10 secondi",
+                     "Vorrei che mi creassi un'immagine PNG di un tramonto sul mare",
+                     "voglio che generi un file audio con un la a 440 Hz",
+                     "Vorrei che mi facessi una GIF animata di una palla che rimbalza",
+                     // Each coordinated verb names its own object: «di» in the first does not end the second.
+                     "ok vorrei che mi realizzassi un motivo di prova animato e producessi un video breve",
+                     "vorrei che mi disegnassi uno schema di colori e generassi un'immagine PNG"] {
+            assert!(asks_for_media_file(text), "{text}");
+        }
+        for text in ["Vorrei che mi facessi un'app che converte i video in GIF", "Vorrei che mi creassi una pagina web con un video",
+                     "vorrei che mi spiegassi come si fa un video", "vorrei che mi scrivessi uno script di prova e producessi un'app"] {
+            assert!(!asks_for_media_file(text), "{text}");
+        }
     }
 
     /// Live 2026-11-30 (f711d93c, item 36): «Make a calendar file I can import with a meeting every Monday at
@@ -2577,6 +2739,44 @@ mod tests {
                      "Fammi un convertitore nella cartella /Users/person/Documenti"] {
             let c = routed(text, develop(Value::Null, false));
             assert_eq!(c["skill_error"], json!("input_invalid"), "{text}");
+        }
+    }
+
+    /// rc.18 walk (2026-12-09): «…che legga tutti i file .log nella cartella /private/…» was refused as
+    /// input_invalid. A folder the program reads, analyses or is tried on is never a reason to refuse; only
+    /// a request to make or save the project itself in one of the person's folders still is (founder,
+    /// 2026-12-09: «lascialo rifiutato com'è»), with a sentence, not a code.
+    #[test]
+    fn a_folder_the_program_reads_or_is_tried_on_is_never_refused() {
+        let reads = [
+            "Mi serve un piccolo programma da riga di comando che legga tutti i file .log nella cartella /private/tmp/prove/Registri server e mi dica gli errori per giorno.",
+            "Scrivimi uno script Python che legga i CSV nella cartella /Users/giuseppe/Documenti/Estratti conto e sommi gli importi per mese.",
+            "Crea un programma in Python che analizzi le foto dentro /Users/giuseppe/Pictures/Vacanze 2026 e mi dica quante sono per mese.",
+            "Fammi un contatore di parole in Python e provalo nella cartella /private/tmp/testi.",
+            "Write a Python command-line tool that reads the .log files in /Users/giuseppe/logs and counts the errors per day.",
+            "Build a small Python program to analyse the CSVs in /Users/giuseppe/Downloads/exports and print the monthly totals.",
+            "Make me a Python duplicate-photo finder and try it on the pictures inside /tmp/holiday photos.",
+            "Write a Node script that goes through the receipts in /Users/giuseppe/Documents/Ricevute and lists the totals.",
+        ];
+        for text in reads {
+            assert!(!places_project_in_person_folder(text), "{text}");
+            let c = routed(text, develop(json!("python"), false));
+            assert!(c.get("skill_error").is_none(), "routed: {text}: {c}");
+            let c = contract(text);
+            assert!(c["runtime"].is_null() || c.get("skill_error").is_none_or(Value::is_null), "keyword: {text}: {c}");
+        }
+        let made_there = [
+            "Fammi un convertitore nella cartella /Users/person/Documenti",
+            "Crea il progetto nella cartella /Users/giuseppe/Progetti/budget, in Python.",
+            "Save the Python project in /Users/giuseppe/Desktop/budget-app.",
+            "Create a Python script in /tmp/tools that renames photos by date.",
+        ];
+        for text in made_there {
+            assert!(places_project_in_person_folder(text), "{text}");
+            let c = routed(text, develop(json!("python"), false));
+            assert_eq!(c["skill_error"], json!("input_invalid"), "{text}");
+            assert_eq!(c["help"], json!(tr(PERSON_FOLDER_HELP)), "{text}");
+            assert!(!c["help"].as_str().unwrap().contains("input_invalid"));
         }
     }
 

@@ -846,14 +846,18 @@ impl Workspace {
     /// `read_memory()`: the project's ARC.md (M1.16), or None when missing, a link, or not a
     /// plain file.
     pub fn read_memory(&self) -> Result<Option<String>> {
-        match self.root.bytes(MEMORY_FILE, true, MEMORY_MAX_BYTES) {
-            Ok(payload) => Ok(String::from_utf8(payload).ok()),
-            Err(crate::fsops::FsError::Workspace(_)) => Ok(None),
-            Err(error) => Err(error.into()),
+        for (file, internal) in [(MEMORY_FILE, false), (crate::workspace::LEGACY_MEMORY_FILE, true)] {
+            match self.root.bytes(file, internal, MEMORY_MAX_BYTES) {
+                Ok(payload) => return Ok(String::from_utf8(payload).ok()),
+                Err(crate::fsops::FsError::Workspace(_)) => continue,
+                Err(error) => return Err(error.into()),
+            }
         }
+        Ok(None)
     }
 
-    /// `write_memory(text)`: host-owned ARC.md in .earendel/: outside sources, review and export;
+    /// `write_memory(text)`: the project's ARC.md at its top, in view (the person reads and edits it;
+    /// their «## Your notes» section is kept by `developer_memory::render`);
     /// refused over the cap. (`None` is a non-`str` argument: `invalid_text`.)
     pub fn write_memory(&mut self, text: Option<&str>) -> Result<()> {
         let payload = text.unwrap_or("").as_bytes();
@@ -865,7 +869,20 @@ impl Workspace {
             }
             .into());
         }
-        self.root.atomic(MEMORY_FILE, payload, true, 0o600)?;
+        // A folder the person imported (their own repository) keeps it hidden: only the projects
+        // Earendel builds get an ARC.md in view (Giuseppe, 2026-12-08).
+        if self.root.bytes(".earendel/import.json", true, 64 * 1024).is_ok() {
+            self.root.atomic(crate::workspace::LEGACY_MEMORY_FILE, payload, true, 0o600)?;
+            return Ok(());
+        }
+        self.root.atomic(MEMORY_FILE, payload, false, 0o644)?;
+        // The hidden copy of earlier builds goes: one ARC.md per project.
+        let _ = self.root.parent(crate::workspace::LEGACY_MEMORY_FILE, false, true, |parent, name| {
+            match rustix::fs::unlinkat(parent, name, AtFlags::empty()) {
+                Ok(()) | Err(Errno::NOENT) => Ok(()),
+                Err(error) => Err(Failure::Os(error)),
+            }
+        });
         Ok(())
     }
 }

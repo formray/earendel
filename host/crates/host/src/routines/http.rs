@@ -7,7 +7,7 @@ use super::schedule::System;
 use super::service::{owner_of, root_dir, HostView, Service};
 use crate::task_loop::http::reply_json;
 use crate::task_loop::state::{lock, turn_busy, Host};
-use crate::task_loop::view::{auth_from, loads_bytes, Headers};
+use crate::task_loop::view::{auth_from, Headers};
 use crate::task_loop::{Fail, Res};
 use serde_json::{json, Value};
 use std::sync::{Arc, OnceLock};
@@ -18,7 +18,7 @@ const BODY_LIMIT: usize = 16 * 1024;
 
 pub fn shared() -> &'static Service<System> {
     static SERVICE: OnceLock<Service<System>> = OnceLock::new();
-    SERVICE.get_or_init(|| Service::new(root_dir(), System))
+    SERVICE.get_or_init(|| Service::new(root_dir(), System).with_chat_owner(owner_of(&crate::task_loop::identity::local_id())))
 }
 
 pub fn now() -> i64 {
@@ -37,12 +37,11 @@ pub fn view(host: &Host) -> HostView {
     };
     let (python, support) = (host.services_python(), host.scripts.join("developer-support"));
     let probe: super::service::Probe = Arc::new(move |dir: &std::path::Path, command: &str| monitor_probe(dir, command, &python, &support));
-    HostView {
-        busy: !working.is_empty(),
-        finished,
-        working_chats: working.iter().map(|t| t.str("chat_id")).filter(|c| !c.is_empty()).collect(),
-        probe: Some(probe),
-    }
+    // Earendel's own chat runs its turns outside the host's turn table: they count too.
+    let mut working_chats: Vec<String> = working.iter().map(|t| t.str("chat_id")).filter(|c| !c.is_empty()).collect();
+    working_chats.extend(crate::chat_v1::working_conversations());
+    let ended: super::service::Ended = Arc::new(|chat: &str| crate::chat_v1::conversation_end(chat).map(str::to_string));
+    HostView { busy: !working_chats.is_empty() || !working.is_empty(), finished, working_chats, probe: Some(probe), ended: Some(ended) }
 }
 
 /// How long a monitor's command may run.
@@ -63,12 +62,78 @@ fn monitor_probe(dir: &std::path::Path, command: &str, python: &str, support: &s
     Ok(format!("{}{}\n[uscita {code}]", report.stdout, report.stderr))
 }
 
+/// Who opens a due run: with `EARENDEL_ROUTINES_RUNNER=host` (0.6.0's shell sets it when it starts
+/// the host) the host opens it in Earendel's own chat; without it the native app claims it and opens
+/// Open WebUI's page, as in 0.5.x. Never both: one run, one opener.
+pub fn host_runs() -> bool {
+    std::env::var("EARENDEL_ROUTINES_RUNNER").is_ok_and(|v| v.trim() == "host")
+}
+
+/// The host's own claim: a ready run of the local person becomes a conversation of Earendel's own
+/// chat, on the routine's project, with the run's text sent as the person's message; the run is
+/// then started in that conversation. A refusal is recorded as the app's would be (not started).
+pub async fn open_in_chat(svc: &Service<System>, seq_floor: u64) -> Option<String> {
+    let chat = crate::chat_v1::service()?;
+    let owner = owner_of(&crate::task_loop::identity::local_id());
+    let run = svc.claim(&owner, now(), seq_floor).ok()?["run"].clone();
+    let token = run["token"].as_str()?.to_string();
+    match open_conversation(chat, &owner, &run).await {
+        Ok(id) => match svc.started(&owner, &json!({"token": token, "chat_id": id}), now()) {
+            Ok(_) => Some(id),
+            Err((_, reason)) => {
+                eprintln!("[earendel-host] routines: run {token} opened in {id} but not started: {reason}");
+                None
+            }
+        },
+        Err(why) => {
+            eprintln!("[earendel-host] routines: run {token} not opened in the chat: {why}");
+            let _ = svc.failed(&owner, &json!({"token": token}), now());
+            None
+        }
+    }
+}
+
+async fn open_conversation(chat: &earendel_chat::ChatService, owner: &str, run: &Value) -> Result<String, String> {
+    let call = |method: &str, path: String, body: Value| earendel_chat::Request {
+        method: method.into(),
+        target: format!("{}{path}", earendel_chat::BASE),
+        headers: vec![("Authorization".into(), format!("Bearer {}", chat.token())), ("Content-Type".into(), "application/json".into())],
+        body: serde_json::to_vec(&body).unwrap_or_default(),
+    };
+    let answer = |reply: earendel_chat::Reply| -> (u16, Value) {
+        let body = match reply.body {
+            earendel_chat::api::Body::Bytes(b) => serde_json::from_slice(&b).unwrap_or(Value::Null),
+            earendel_chat::api::Body::Stream(_) => Value::Null,
+        };
+        (reply.status, body)
+    };
+    let project = conversation_project(owner, run["project_id"].as_str().unwrap_or(""));
+    let (status, made) = answer(chat.handle(call("POST", "/conversations".into(), json!({"title": run["name"], "project": project}))).await);
+    let id = made["id"].as_str().filter(|_| status == 201).ok_or_else(|| format!("conversation: {status} {made}"))?.to_string();
+    let message = json!({"client_message_id": run["token"], "text": run["text"]});
+    let (status, sent) = answer(chat.handle(call("POST", format!("/conversations/{id}/messages"), message)).await);
+    if status != 202 {
+        return Err(format!("message: {status} {sent}"));
+    }
+    Ok(id)
+}
+
+/// What a run's conversation names as its project (`runner::named_folder`): a chat project by its
+/// own id (`chat/<name>`, under the projects folder), an account's by `<owner>/<id>`.
+fn conversation_project(owner: &str, project: &str) -> String {
+    if crate::developer_sessions::chat_projects::is_chat_id(project) { project.to_string() } else { format!("{owner}/{project}") }
+}
+
 /// The scheduler loop: started next to the host's other maintenance loops.
 pub fn spawn(host: Arc<Host>) -> tokio::task::JoinHandle<()> {
     tokio::task::spawn_local(async move {
         loop {
             let view = view(&host);
             let _ = tokio::task::spawn_blocking(move || shared().tick(&view, now())).await;
+            if host_runs() {
+                let floor = lock(&host.last).job_seq;
+                open_in_chat(shared(), floor).await;
+            }
             tokio::time::sleep(std::time::Duration::from_secs(TICK_SECONDS)).await;
         }
     })
@@ -83,17 +148,17 @@ fn from_the_app(headers: &Headers) -> bool {
         && get("sec-fetch-site").is_none_or(|v| v.is_empty() || v == "none")
 }
 
+/// The local person with the chat's session (chat protocol §2.2), else the native app's Open WebUI
+/// login.
 async fn user_of(host: &Host, headers: &Headers) -> Res<Option<String>> {
+    if crate::task_loop::identity::chat_session(headers) {
+        return Ok(Some(crate::task_loop::identity::local_id()));
+    }
     if !from_the_app(headers) {
         return Ok(None);
     }
     let login: Headers = auth_from(headers).into_iter().filter(|(k, _)| k == "authorization").collect();
-    let ex = host.exchange("GET", "/api/v1/auths/", &login, None, 3.0).await?;
-    if ex.status != 200 {
-        return Ok(None);
-    }
-    let value = loads_bytes(&ex.payload).unwrap_or(Value::Null);
-    Ok(value.get("id").and_then(Value::as_str).filter(|id| !id.is_empty()).map(str::to_string))
+    Ok(crate::task_loop::identity::open_webui_login(host, &login).await?.map(|p| p.id))
 }
 
 fn reply(code: u16, value: &Value) -> Vec<u8> {
@@ -182,6 +247,12 @@ mod tests {
     }
 
     /// Progetti › «Consenti il cloud…»: only the app's own login, never a browser page.
+    #[test]
+    fn a_runs_conversation_names_a_chat_project_by_its_own_id() {
+        assert_eq!(super::conversation_project("abc", "chat/make-a-page-15eed1"), "chat/make-a-page-15eed1");
+        assert_eq!(super::conversation_project("abc", "progetto-aaaaaaaaaaaa"), "abc/progetto-aaaaaaaaaaaa");
+    }
+
     #[test]
     fn cloud_consent_needs_the_apps_login_and_reaches_only_that_accounts_projects() {
         let dir = scratch("cloud-consent-http");

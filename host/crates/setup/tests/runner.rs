@@ -120,3 +120,20 @@ fn a_silent_setup_can_still_be_cancelled_after_its_output_closes() {
     unsafe { libc::kill(child.id() as i32, libc::SIGTERM) };
     assert_eq!(child.wait().unwrap().code(), Some(130));
 }
+
+/// While setup runs, `<support>/setup-running` names the runner's pid, so the host's `/system` says
+/// `setup_running` (contract 1.13.0, 6d's G9); the file goes when the runner ends.
+#[test]
+fn a_running_setup_is_named_in_the_support_folder_until_it_ends() {
+    let dir = scratch("runner-running");
+    let support = dir.join("support");
+    let script = dir.join("setup.sh");
+    std::fs::write(&script, "printf 'MARKER %s\\n' \"$(cat \"$EARENDEL_SUPPORT_DIR/setup-running\" 2>/dev/null)\"\nexit 0\n").unwrap();
+    let child = runner(&dir, &script).env("EARENDEL_SUPPORT_DIR", &support).stdout(Stdio::piped()).spawn().unwrap();
+    let pid = child.id();
+    let out = child.wait_with_output().unwrap();
+    assert_eq!(out.status.code(), Some(0));
+    let value = String::from_utf8(out.stdout).unwrap();
+    assert!(value.contains(&format!("\"MARKER {pid}\"")), "{value}");
+    assert!(!support.join("setup-running").exists(), "gone when setup ends");
+}

@@ -42,6 +42,12 @@ impl Job {
         if name == crate::person_questions::NAME {
             return Ok((Some(self.ask_person(h, arguments, turn).await?), None));
         }
+        if name == crate::env_report::NAME {
+            return Ok((Some(self.report_environment(arguments, turn)), None));
+        }
+        if name == crate::app_use::NAME {
+            return Ok((Some(self.use_app(h, arguments, turn).await?), None));
+        }
         let rows = h.workspace.list_files()?;
         // Each path once, in first-seen order, holding its last row (an index, not a scan: a
         // project of thousands of files made this quadratic, 90 ms a call on 6,823 files).
@@ -280,9 +286,22 @@ impl Job {
                 }
                 Ok((Some(done), None))
             }
-            "run_command" if py::str_or_empty(&arg("background")) == "true" => {
+            "run_command" if py::flag(&arg("background")) => {
                 let stdin = if py::has(arguments, "stdin") { arg("stdin") } else { Value::Null };
                 Ok((Some(self.start_background(h, &py::str_of(&arg("command")), turn, &stdin).await?), None))
+            }
+            // Beside a command moved after the wait and still running, another command would run on the
+            // job's own path until the job's end if it never ended (one background slot; rc.18 walk
+            // 2026-12-10: a window held the job twice): the turn comes back at once.
+            "run_command" if self.moved_running().is_some() => {
+                let id = self.moved_running().unwrap_or(0);
+                let wait = self.tcfg().command_wait_s.round() as i64;
+                Ok((Some(Value::from_iter([
+                    ("ok", json!(false)),
+                    ("reason", Reason::BackgroundRunning.value()),
+                    ("id", json!(id)),
+                    ("detail", Value::String(format!("Command {id}, moved to the background, is still running, and one command at a time runs beside the job: read it with command_status id=\"{id}\", which waits up to {wait} s for its end, or stop it with command_status id=\"{id}\" stop=\"true\" (a window or a program waiting for input does not end by itself), then run this command."))),
+                ])), None))
             }
             "run_check" | "run_command" | "try_input_variants" | "check_web"
                 if self.background_running().is_some()
@@ -291,7 +310,7 @@ impl Job {
                     && !(name == "check_web" && earendel_sandbox::web::loopback_port(&py::str_or_empty(&arg("path"))).is_some()) =>
             {
                 let id = self.background_running().unwrap_or(0);
-                let web = if name == "check_web" && h.workspace.terminal() == "open" { " Use run_command with curl at the service address, or stop the service and check its project HTML." } else if name == "check_web" { " check_web can open the page it serves: path http://127.0.0.1:PORT/ on one of its ports." } else { "" };
+                let web = if name == "check_web" && h.workspace.terminal() == "open" { " check_web can open the page it serves: path http://127.0.0.1:PORT/ on the port it listens on." } else if name == "check_web" { " check_web can open the page it serves: path http://127.0.0.1:PORT/ on one of its ports." } else { "" };
                 Ok((Some(Value::from_iter([
                     ("ok", json!(false)),
                     ("reason", Reason::BackgroundRunning.value()),
@@ -300,7 +319,7 @@ impl Job {
                 ])), None))
             }
             dt::COMMAND_STATUS => {
-                let stop = py::str_or_empty(&arg("stop")) == "true";
+                let stop = py::flag(&arg("stop"));
                 Ok((Some(self.command_status(h, &py::str_or_empty(&arg("id")), stop)), None))
             }
             "delete_file" => Ok((Some(self.delete_file(h, &arg("path"), turn)?), None)),
@@ -438,7 +457,9 @@ impl Job {
                     let _ = sink.call_sync(vec![s("plan"), json!({"revision": revision, "steps": plan})], Map::new());
                 }
                 let mut result = Value::from_iter([("ok", json!(true)), ("plan", plan)]);
-                if let Some(note) = note {
+                // «Mark the step you start now as doing» is a nudge (plan reminders); «Only one step
+                // can be doing» says what the host changed in the plan, and always stays.
+                if let Some(note) = note.filter(|n| !n.starts_with("Mark the step") || self.rule(Family::PlanReminders)) {
                     result["note"] = s(note);
                 }
                 Ok((Some(result), None))

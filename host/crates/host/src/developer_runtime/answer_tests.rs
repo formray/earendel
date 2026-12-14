@@ -156,9 +156,9 @@ fn a_page_job_answers_with_the_page() {
             };
             let (text, head) = answer(&d, &story());
             let done = if english {
-                "Done. It is a web page: it opens by itself in the browser beside the chat; the globe at the top opens it again, and it is also in Artifacts.\n\n"
+                "Done. It is a web page: it opens by itself in the browser beside the chat; «Open» opens it again, and it is also in Artifacts.\n\n"
             } else {
-                "Fatto. È una pagina web: si apre da sola nel browser accanto alla chat; il globo in alto la riapre, e la trovi anche in Artifacts.\n\n"
+                "Fatto. È una pagina web: si apre da sola nel browser accanto alla chat; «Apri» la riapre, e la trovi anche in Artifacts.\n\n"
             };
             assert_eq!(head, done, "{text}");
             shaped(&text, &head, if english { "What Arc did" } else { "Cosa ha fatto Arc" });
@@ -172,6 +172,32 @@ fn a_page_job_answers_with_the_page() {
 /// again once the browser beside the chat showed something else. It has one «Open», in the result, that
 /// shows the delivered page in the side panel's Browser tab (EarendelWindow: /earendel/open-page, with the
 /// page's artifact id as the Artifacts page lists it).
+/// Coordinator, rc.5: Open WebUI's «Apri» and the native chat's open link name the same page, from one
+/// check ([`answer::page_to_open`]): a server's source that holds its page at the open level; nothing for a
+/// JSON API, nor at a fenced level, where the host starts no project's server.
+#[test]
+fn both_chats_open_the_same_page_held_in_a_servers_source() {
+    let dir = std::env::temp_dir().join(format!("earendel-open-both-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("package.json"), r#"{"scripts": {"start": "node main.js"}}"#).unwrap();
+    std::fs::write(dir.join("main.js"), crate::task_loop::project_server::tests::INLINE_NODE).unwrap();
+    let files = json!(["main.js", "package.json"]);
+    let receipt = json!({"workspace_slug": "contatore-abc"});
+    assert_eq!(answer::page_to_open(Some(&dir), &[], &files, true).as_deref(), Some("main.js"));
+    let link = answer::page_link(&receipt, &[], &files, false, Some(&dir), true).expect("Open WebUI's «Apri»");
+    assert!(link.contains(&format!("/earendel/open-page?id={}&name=main.js", crate::task_loop::artifacts::artifact_id("contatore-abc", "main.js"))), "{link}");
+    for level in ["protected", "ask"] {
+        let open = level == "open";
+        assert_eq!(answer::page_to_open(Some(&dir), &[], &files, open), None, "{level}");
+        assert_eq!(answer::page_link(&receipt, &[], &files, false, Some(&dir), open), None, "{level}");
+    }
+    std::fs::write(dir.join("main.js"), "require('node:http').createServer((q, s) => s.end('{}')).listen(process.env.PORT || 3000);\n").unwrap();
+    assert_eq!(answer::page_to_open(Some(&dir), &[], &files, true), None, "a JSON API");
+    assert_eq!(answer::page_link(&receipt, &[], &files, false, Some(&dir), true), None, "a JSON API");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 #[test]
 fn a_page_job_answer_has_one_open_control_for_its_page() {
     let finish = json!({"phase": "check", "origin": "finish", "profile": "check_web", "ok": true, "path": "site/index.html"});
@@ -182,12 +208,12 @@ fn a_page_job_answer_has_one_open_control_for_its_page() {
     // What the publication passes: the receipt binding, the finish rows, the delivered files.
     let receipt = json!({"workspace_slug": "progetto-abc", "user_message_id": "u1"});
     let rows = [json!({"phase": "check", "origin": "finish", "profile": "check_web", "ok": true, "path": "index.html"})];
-    let link = answer::page_link(&receipt, &rows, &json!(["index.html"]), false).unwrap();
+    let link = answer::page_link(&receipt, &rows, &json!(["index.html"]), false, None, true).unwrap();
     assert!(link.contains(&format!("/earendel/open-page?id={}&name=index.html", crate::task_loop::artifacts::artifact_id("progetto-abc", "index.html"))), "{link}");
-    assert_eq!(answer::page_link(&receipt, &rows, &json!(["index.html"]), true), None, "a file asked for is the result");
-    assert_eq!(answer::page_link(&json!({}), &rows, &json!(["index.html"]), false), None, "no project");
-    assert_eq!(answer::page_link(&json!({"workspace_slug": "../x"}), &rows, &json!(["index.html"]), false), None);
-    assert_eq!(answer::page_link(&receipt, &[], &json!(["main.py"]), false), None, "no page");
+    assert_eq!(answer::page_link(&receipt, &rows, &json!(["index.html"]), true, None, true), None, "a file asked for is the result");
+    assert_eq!(answer::page_link(&json!({}), &rows, &json!(["index.html"]), false, None, true), None, "no project");
+    assert_eq!(answer::page_link(&json!({"workspace_slug": "../x"}), &rows, &json!(["index.html"]), false, None, true), None);
+    assert_eq!(answer::page_link(&receipt, &[], &json!(["main.py"]), false, None, true), None, "no page");
     let id = crate::task_loop::artifacts::artifact_id("progetto-abc", "my page.html");
     for english in [false, true] {
         earendel_i18n::in_language(english, || {

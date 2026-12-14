@@ -25,6 +25,11 @@ CARD = {'ok': True, 'tables': [{'name': 't', 'rows': 2_000_000}],
         'card_text': 'File movimenti.csv (CSV, separator ";").\nTable t: 2000000 rows. Columns:\n- "Importo" number'}
 
 
+def not_queried(answer, *figures):
+    """The answer of a table turn no query answered: kept, its figures named after it (A8, 0.6.0-rc.1)."""
+    return f'{answer}\n\n_{tabular.unverified_note(list(figures), queried=False)}_'
+
+
 class CardInThePrompt(unittest.TestCase):
     def setUp(self):
         self.asked = []
@@ -293,7 +298,7 @@ class FigureGuard(unittest.TestCase):
         self.assertIn('99.999,00', tabular.guarded_answer('g1', 'Gamma ha 99.999,00 €.').splitlines()[-1])
         tabular.table_turn('g2', True)
         tabular.remember_figures('g2', 'Table t: 874 rows')
-        self.assertEqual(tabular.guarded_answer('g2', 'In totale 5.000,00 €.'), tabular.REFUSAL)
+        self.assertEqual(tabular.guarded_answer('g2', 'In totale 5.000,00 €.'), not_queried('In totale 5.000,00 €.', '5.000,00'))
         self.assertEqual(tabular.guarded_answer('g2', 'Ci sono 874 righe.'), 'Ci sono 874 righe.', 'a figure of the card')
         tabular.table_turn('g3', False)
         self.assertEqual(tabular.guarded_answer('g3', 'Costa 5.000 €.'), 'Costa 5.000 €.', 'no table this turn: untouched')
@@ -321,7 +326,7 @@ class TableTurnReminder(unittest.TestCase):
                                                 {'role': 'assistant', 'content': 'Sono 9.999,99 €.', 'output': calls + [{'type': 'message'}]}]}
         asyncio.run(cb.Filter().outlet(body, __user__={'id': 'u1'}))
         answer = body['messages'][1]
-        self.assertEqual(answer['content'], tabular.REFUSAL)
+        self.assertEqual(answer['content'], not_queried('Sono 9.999,99 €.', '9.999,99'))
         self.assertEqual(answer['output'][:2], calls, 'the evidence stays')
 
 
@@ -469,8 +474,9 @@ class DifferencesOfVerifiedFigures(unittest.TestCase):
     def test_a_figure_no_two_totals_give_is_still_refused(self):
         tabular.table_turn('diff-wrong', True)
         tabular.remember_figures('diff-wrong', self.NOTE)
-        self.assertEqual(tabular.guarded_answer('diff-wrong', 'Tra 2023 e 2024 la spesa sale di 16,56 €.'), tabular.REFUSAL)
-        self.assertEqual(tabular.guarded_answer('diff-wrong', 'Nel 2024 hai speso 2.079,05 €.'), tabular.REFUSAL)
+        self.assertEqual(tabular.guarded_answer('diff-wrong', 'Tra 2023 e 2024 la spesa sale di 16,56 €.'),
+                         not_queried('Tra 2023 e 2024 la spesa sale di 16,56 €.', '16,56'))
+        self.assertEqual(tabular.guarded_answer('diff-wrong', 'Nel 2024 hai speso 2.079,05 €.'), not_queried('Nel 2024 hai speso 2.079,05 €.', '2.079,05'))
 
 
 class MeansFromVerifiedFigures(unittest.TestCase):
@@ -483,7 +489,8 @@ class MeansFromVerifiedFigures(unittest.TestCase):
         tabular.remember_figures('means-note', '- by year of Data: 2025: Importo 1234.50 (10 rows); 2026: Importo 300 (4 rows)')
         self.assertEqual(tabular.guarded_answer('means-note', 'Nel 2025 la media è 123,45 € per riga.'), 'Nel 2025 la media è 123,45 € per riga.')
         self.assertEqual(tabular.guarded_answer('means-note', 'Nel 2026 la media è 75 €.'), 'Nel 2026 la media è 75 €.')
-        self.assertEqual(tabular.guarded_answer('means-note', 'La media è 999,99 €.'), tabular.REFUSAL, 'an invented mean is still refused')
+        self.assertEqual(tabular.guarded_answer('means-note', 'La media è 999,99 €.'), not_queried('La media è 999,99 €.', '999,99'),
+                         'an invented mean is still named')
 
     def test_a_mean_from_a_query_rows_sum_and_count_passes(self):
         tabular.table_turn('means-query', True)

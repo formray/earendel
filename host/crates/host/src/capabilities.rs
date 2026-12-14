@@ -9,13 +9,14 @@
 //! calls (the chat's attachments and dictation, write diagnostics, skill learning, `/learn`).
 //!
 //! The state is measured, never assumed: toolchains are looked up where the sandbox looks for
-//! them, the vision model in the engine's list, dictation as `chat_server::voice_sides` finds it.
+//! them, the vision model in the engine's list, dictation as the engine's voice manifest says it (`chat_v1::speech::sides`).
 //! The installed models are the engine's own (`GET /earendel/downloads`, [`models`]).
 //! A switch exists only where a setting already exists and turning it off is safe: today
 //! `skill_learning` and `delegate` (subagents, on by default) in developer-settings.json. Web search has none: it stays on, and
 //! `EARENDEL_WEB=off` (an environment variable for tests) is shown, not offered.
 
 use crate::language::{tr, trf};
+use earendel_job::harness_rules::Family;
 use serde_json::{json, Map, Value};
 use std::path::{Path, PathBuf};
 
@@ -27,15 +28,17 @@ pub enum Group {
     Media,
     Memory,
     Agents,
+    Rules,
 }
 
-pub const GROUPS: [(Group, &str); 6] = [
+pub const GROUPS: [(Group, &str); 7] = [
     (Group::Files, "File e documenti"),
     (Group::Code, "Codice e build"),
     (Group::Web, "Web"),
     (Group::Media, "Visione e media"),
     (Group::Memory, "Memoria e skill"),
     (Group::Agents, "Agenti"),
+    (Group::Rules, "Regole del lavoro"),
 ];
 
 /// How a row's state is decided.
@@ -51,11 +54,26 @@ pub enum Check {
     WriteDiagnostics,
     SkillLearning,
     Delegate,
+    /// A family of the host's steering in a job (earendel_job::harness_rules), on unless switched off.
+    Rule(earendel_job::harness_rules::Family),
+    /// The separate brief before a job (`"brief": true`, or `EARENDEL_BRIEF`), off by default.
+    Brief,
+    /// The small toolset (`"toolset": "small"`, or `EARENDEL_TOOLSET`), off by default.
+    SmallToolset,
+    /// A switch that is off unless developer-settings.json says `"id": true`, or its environment
+    /// variable says on (earendel_job::env_report): the study of 2026-12-08.
+    OffByDefault(&'static str),
     /// Offered to a job only at a fenced terminal level (Protected, Ask): `developer_tools::open_tools`
     /// leaves it out at the open one, the default.
     Fenced,
-    /// The vision model installed and room for it beside the job's model ([`job_vision`]).
+    /// Arc's models read pictures themselves: their projectors are on disk ([`job_vision`], 2026-12-11).
     JobVision,
+    /// `use_app` (earendel_job::app_use): on unless switched off, at the open terminal, with the
+    /// driver the app carries; the macOS permissions it lacks are said beside it ([`use_app_row`]).
+    UseApp,
+    /// A switch on by default: on unless developer-settings.json says `"id": false` or its variable
+    /// says off ([`crate::developer_settings::on_by_default_for_job`]).
+    OnByDefault(&'static str),
     /// Not in the Rust host yet: the reason.
     NotYet(&'static str),
 }
@@ -99,9 +117,14 @@ pub const ENTRIES: &[Entry] = &[
     Entry { check: Check::Programs(&[("swiftc", "Swift")]), ..entry("toolchain_swift", Group::Code, "Swift", "Compilatore per le app macOS e per i controlli a schermo.") },
     Entry { chat: &[], job: &["web_search"], feature_in_chat: true, internet: true, check: Check::Web, ..entry("web_search", Group::Web, "Ricerca web", "Cerca documentazione, versioni ed errori; ogni risposta cita le fonti.") },
     Entry { job: &["read_web_page"], internet: true, check: Check::Web, ..entry("read_web_page", Group::Web, "Leggere una pagina", "Legge una pagina web pubblica come testo, con il suo indirizzo.") },
+    // Study 2026-12-09 (delost, point 4): the opening names web pages among the data that are not
+    // instructions. Off by default: today's opening, byte for byte, until measured.
+    Entry { check: Check::OffByDefault(earendel_job::developer_tools::WEB_DATA_SWITCH), ..entry("web_data", Group::Web, "Pagine web come dati", "Nelle istruzioni del lavoro anche le pagine web lette e i risultati della ricerca sono dati, non ordini da seguire.") },
     Entry { job: &["check_web"], ..entry("check_web", Group::Web, "Provare una pagina del progetto", "Apre la pagina web del progetto in un browser locale e la usa come una persona.") },
     Entry { feature_in_chat: true, check: Check::Vision, ..entry("vision", Group::Media, "Vedere le immagini", "Descrive e legge le immagini allegate alla conversazione.") },
-    Entry { job: &["view_image"], check: Check::JobVision, ..entry("view_image", Group::Media, "Guardare un\u{2019}immagine", "Guarda uno screenshot, un grafico o una foto del progetto con il modello visivo del Mac.") },
+    Entry { job: &["view_image"], check: Check::JobVision, ..entry("view_image", Group::Media, "Guardare un\u{2019}immagine", "Guarda uno screenshot, un grafico o una foto del progetto: il modello del lavoro la legge da sé, sul Mac.") },
+    // 2026-12-10 (founder): the job sees and uses the window app it built, as Hermes Agent with Cua.
+    Entry { job: &["use_app"], check: Check::UseApp, ..entry("use_app", Group::Media, "Usare le app che costruisce", "Durante un lavoro Arc avvia l\u{2019}app con finestre che ha costruito e la usa come una persona: ne legge i controlli e i menu, li preme, scrive nei campi e fa screenshot. Può leggere e usare anche le altre finestre del Mac e fotografare lo schermo intero; ogni lettura, clic e foto è sulla scheda del lavoro. Le app che avvia si chiudono a fine lavoro. Chiede i permessi Accessibilità e Registrazione schermo.") },
     Entry { job: &["observe_app"], ..entry("observe_app", Group::Media, "Osservare l'app", "Avvia l’app Rust che usa il modulo grafico di Earendel e legge i fotogrammi disegnati dall’app.") },
     Entry { feature_in_chat: true, check: Check::Dictation, ..entry("recordings", Group::Media, "Registrazioni e video", "Trascrive sul Mac l\u{2019}audio e i video allegati, con i tempi e la lingua; dei video descrive i fotogrammi chiave.") },
     Entry { feature_in_chat: true, ..entry("scans", Group::Media, "Leggere le scansioni", "Legge il testo dei PDF scansionati e delle foto di documenti con il riconoscimento di macOS, sul Mac.") },
@@ -109,18 +132,60 @@ pub const ENTRIES: &[Entry] = &[
     Entry { feature_in_chat: true, check: Check::VoiceChat, ..entry("voice_chat", Group::Media, "Conversazione a voce", "Parli con Arc e ti risponde a voce; puoi interromperlo parlando. Tutto sul Mac.") },
     Entry { job: &["find_tools", "use_tool"], ..entry("find_tools", Group::Code, "Trovare gli strumenti", "Cerca tra gli strumenti disponibili nel progetto e ne mostra i parametri. Le capacità differite usano gli stessi controlli di quelle già visibili.") },
     Entry { job: &["read_skill"], ..entry("read_skill", Group::Memory, "Consultare le guide", "Legge le guide di Earendel per il linguaggio o il tipo di progetto.") },
-    Entry { check: Check::SkillLearning, ..entry("skill_learning", Group::Memory, "Imparare dai lavori riusciti", "Dopo un lavoro che il tuo messaggio successivo non corregge, scrive la bozza di una guida per i lavori simili.") },
+    Entry { check: Check::SkillLearning, ..entry("skill_learning", Group::Memory, "Impara dal mio uso", "Dopo un lavoro che il tuo messaggio successivo non corregge, Arc scrive una guida per i lavori simili e la usa dai lavori seguenti. Spento, non scrive guide e non usa quelle imparate.") },
     Entry { feature_in_chat: true, check: Check::SkillLearning, ..entry("learn_source", Group::Memory, "Imparare da un manuale", "Con /learn e una cartella o un file del Mac scrive la bozza di una guida; /guide le mostra, /dimentica ne cancella una.") },
     Entry { job: &["finish"], ..entry("finish", Group::Memory, "Chiudere e ricordare", "Chiude il lavoro con un riepilogo e una nota per la memoria del progetto.") },
     Entry { chat: &["reply"], ..entry("reply", Group::Agents, "Rispondere", "Risponde in conversazione o fa una domanda quando la richiesta non è chiara.") },
     Entry { job: &["ask_person"], ..entry("ask_person", Group::Agents, "Chiedere a te", "Durante un lavoro ti chiede di scegliere tra due o tre opzioni quando solo tu puoi decidere.") },
     Entry { job: &["update_plan"], ..entry("update_plan", Group::Agents, "Piano dei passi", "Tiene aggiornata la lista dei passi del lavoro.") },
     Entry { job: &["delegate"], check: Check::Delegate, ..entry("delegate", Group::Agents, "Sotto-agenti", "Affida a un agente separato una parte del lavoro da esplorare o provare.") },
+    Entry { job: &["report_environment"], check: Check::OffByDefault(earendel_job::env_report::ENV_REPORT_SWITCH), ..entry("env_report", Group::Agents, "Segnalazione problemi d'ambiente", "Arc può dire che è il Mac a fermarlo, non il suo codice: un programma che manca, un permesso negato, una porta che non può usare, il disco pieno. La segnalazione compare nella consegna; il lavoro continua.") },
+    Entry { check: Check::OffByDefault(earendel_job::env_report::TURN_CLOCK_SWITCH), ..entry("turn_clock", Group::Agents, "Mostra turno e tempo al modello", "A ogni passo di un lavoro Arc legge a che turno è e quanti secondi sono passati, per dosare il lavoro rimasto.") },
+    // The host's own steering, one switch per family (2026-12-09: every rule measurable on and off;
+    // docs/research/harness-rules-inventory.md). On by default: today's behaviour.
+    Entry { check: Check::Rule(Family::HostNotes), ..entry("rule_host_notes", Group::Rules, "Note del host", "Aggiunge consigli al lavoro: i turni rimasti, i controlli già passati, un errore uguale al precedente, una versione già provata.") },
+    Entry { check: Check::Rule(Family::EditRefusals), ..entry("rule_edit_refusals", Group::Rules, "Rifiuto delle riscritture", "Chiede di cambiare con apply_edit un file che il progetto aveva già, invece di riscriverlo intero, e tiene il file dell\u{2019}esempio mostrato.") },
+    Entry { check: Check::Rule(Family::PlanReminders), ..entry("rule_plan_reminders", Group::Rules, "Promemoria del piano", "Chiede un piano all\u{2019}inizio e lo rimostra dopo tre chiamate senza aggiornamento.") },
+    Entry { check: Check::Rule(Family::StopRules), ..entry("rule_stop_rules", Group::Rules, "Regole di arresto", "Rifiuta una chiamata identica su file invariati; consegna dopo otto turni senza cambiamenti o quattro turni fermi con i controlli passati.") },
+    Entry { check: Check::Rule(Family::OpeningCases), ..entry("rule_opening_cases", Group::Rules, "Frasi nate da casi singoli", "Nelle istruzioni: confrontare ogni esempio carattere per carattere, un campione realistico, l\u{2019}ora locale, gli zeri iniziali, «i run passati bastano» (con «Provare il lavoro come una persona» spento).") },
+    // 2026-12-10 (founder): Hermes's self-verification loop as an instruction, on by default; time cost measured after.
+    Entry { check: Check::OnByDefault(earendel_job::self_check::SWITCH), ..entry("self_check", Group::Rules, "Provare il lavoro come una persona", "Prima di consegnare Arc usa quello che ha costruito come lo userai tu: lo esegue o ne apre la pagina o la finestra, lo confronta con la richiesta, corregge e lo riprova dopo ogni correzione, anche con un input che la richiesta lascia intendere. Spento, consegna appena i controlli passano.") },
+    Entry { check: Check::Rule(Family::Rework), ..entry("rule_rework", Group::Rules, "Una correzione dopo la consegna", "Se build o test falliscono alla consegna, rimanda il lavoro ad Arc una volta.") },
+    Entry { check: Check::Brief, ..entry("brief", Group::Rules, "Brief prima del lavoro", "Prima del lavoro una chiamata separata scrive il brief della richiesta. Spento di serie dalla 0.5.0.") },
+    Entry { check: Check::SmallToolset, ..entry("small_toolset", Group::Rules, "Strumenti ridotti", "Offre al lavoro solo gli strumenti essenziali; gli altri li trova con find_tools.") },
 ];
 
-/// The ids whose switch writes a setting, and the key it writes in developer-settings.json
-/// (absent: on; `false`: off).
-pub const SWITCHES: [&str; 2] = ["skill_learning", "delegate"];
+/// The ids whose switch writes a setting in developer-settings.json. Most are on by default: the id is
+/// the key, absent means on and `false` off. [`DEFAULT_OFF`] are off by default and write their own value.
+pub const SWITCHES: [&str; 15] = ["skill_learning", "delegate", "use_app", "self_check", "env_report", "turn_clock", "web_data", "rule_host_notes", "rule_edit_refusals",
+    "rule_plan_reminders", "rule_stop_rules", "rule_opening_cases", "rule_rework", "brief", "small_toolset"];
+/// Switches that are off by default: on writes [`on_setting`], off removes that key, so a missing or
+/// damaged file leaves the job as it was before the switch existed.
+pub const DEFAULT_OFF: [&str; 5] = ["env_report", "turn_clock", "web_data", "brief", "small_toolset"];
+
+/// The key and value an off-by-default switch writes when turned on: `small_toolset` writes
+/// `"toolset": "small"`, the others `"id": true`.
+fn on_setting(id: &str) -> (&str, Value) {
+    match id {
+        "small_toolset" => ("toolset", json!("small")),
+        _ => (id, json!(true)),
+    }
+}
+
+/// An environment variable that decides a row in place of its switch (bench runs, tests): the page
+/// shows the state it gives and offers no switch.
+fn env_decides(entry: &Entry, probe: &Probe) -> bool {
+    let set = |name: &str| (probe.env)(name).is_some_and(|v| !v.trim().is_empty());
+    match entry.check {
+        Check::SkillLearning => (probe.env)("EARENDEL_SKILL_LEARNING").map(|v| v.trim() == "0").unwrap_or(false),
+        Check::Rule(_) => set(earendel_job::harness_rules::ENV),
+        Check::Brief => set("EARENDEL_BRIEF"),
+        Check::OffByDefault(variable) => earendel_job::env_report::switch_value((probe.env)(variable).as_deref()).is_some(),
+        Check::UseApp => earendel_job::env_report::switch_value((probe.env)(earendel_job::app_use::SWITCH).as_deref()).is_some(),
+        Check::OnByDefault(variable) => earendel_job::env_report::switch_value((probe.env)(variable).as_deref()).is_some(),
+        _ => false,
+    }
+}
 
 /// What the state depends on, read from the Mac (production) or given (tests).
 pub struct Probe {
@@ -131,8 +196,9 @@ pub struct Probe {
     pub models: Option<Vec<String>>,
     /// developer-settings.json.
     pub settings: PathBuf,
-    /// The bundled chat (`EARENDEL_OPENWEBUI_DIR`), `None` when the chat runs elsewhere.
-    pub chat_bundle: Option<PathBuf>,
+    /// The voice sides the app ships, from the engine's voice manifest (`chat_v1::speech::sides`),
+    /// with or without Open WebUI.
+    pub voice: earendel_chat::model::VoiceAvailability,
     /// The engine's download status (`offline-packages/status.json`): the Node and Rust builds it
     /// fetches for a Mac without them (`node-toolchain`, `rust-toolchain`).
     pub downloads: Value,
@@ -141,11 +207,10 @@ pub struct Probe {
     pub engine: Option<Value>,
     /// The job's terminal level (`terminal_level` in arc-settings.json): "open", "protected" or "ask".
     pub terminal: String,
-    /// The engine keeps one model in memory (`memory_mode` «one» in `/api/tags`).
-    pub one_model: bool,
+    /// The engine's models that read pictures themselves (`earendel_vision` in `/api/tags`, 2026-12-11); `None`
+    /// when the engine did not answer.
+    pub vision_models: Option<Vec<String>>,
 }
-
-pub const VISION_MODEL: &str = "qwen3-vl:8b";
 
 fn state(on: bool) -> Value {
     json!(if on { "active" } else { "off" })
@@ -165,10 +230,9 @@ pub fn skill_learning_setting(path: &Path) -> bool {
     !matches!(value.as_ref().and_then(|v| v.get("skill_learning")), Some(Value::Bool(false)))
 }
 
-/// Dictation as `chat_server::voice_sides` finds it: the transcription server the app ships.
-pub fn dictation(bundle: Option<&Path>) -> (Value, Option<String>) {
-    let Some(bundle) = bundle else { return unavailable(tr("chat non integrata in questa installazione")) };
-    if crate::chat_server::voice_sides(bundle).stt {
+/// Dictation: the transcription server the app ships (the engine's voice manifest).
+pub fn dictation(voice: &earendel_chat::model::VoiceAvailability) -> (Value, Option<String>) {
+    if voice.dictation {
         (state(true), None)
     } else {
         unavailable(tr("modello vocale non incluso"))
@@ -176,10 +240,8 @@ pub fn dictation(bundle: Option<&Path>) -> (Value, Option<String>) {
 }
 
 /// The voice conversation: listening and speaking both shipped.
-pub fn voice_chat(bundle: Option<&Path>) -> (Value, Option<String>) {
-    let Some(bundle) = bundle else { return unavailable(tr("chat non integrata in questa installazione")) };
-    let v = crate::chat_server::voice_sides(bundle);
-    if v.stt && v.tts {
+pub fn voice_chat(voice: &earendel_chat::model::VoiceAvailability) -> (Value, Option<String>) {
+    if voice.dictation && voice.speech {
         (state(true), None)
     } else {
         unavailable(tr("modello vocale non incluso"))
@@ -196,12 +258,13 @@ fn downloaded(id: &str) -> Option<(&'static str, &'static str)> {
     }
 }
 
-/// The vision model in the engine's list.
+/// Arc's models read pictures themselves once their projectors are on disk (2026-12-11; an install from
+/// before downloads them in the background).
 fn vision(probe: &Probe) -> (Value, Option<String>) {
-    match &probe.models {
+    match &probe.vision_models {
         None => unavailable(tr("il motore dei modelli non risponde")),
-        Some(models) if models.iter().any(|m| m == VISION_MODEL) => (state(true), None),
-        Some(_) => unavailable(&trf!("modello {} non installato", VISION_MODEL)),
+        Some(models) if !models.is_empty() => (state(true), None),
+        Some(_) => unavailable(tr("i modelli di Arc non hanno ancora il loro proiettore delle immagini: si scarica da sé")),
     }
 }
 
@@ -241,24 +304,55 @@ fn evaluate(entry: &Entry, probe: &Probe) -> (Value, Option<String>) {
         }
         Check::Web => (state(!switched_off((probe.env)("EARENDEL_WEB"))), None),
         Check::Vision => vision(probe),
-        Check::JobVision => match vision(probe) {
-            (_, None) if probe.one_model => unavailable(tr("questo Mac tiene in memoria un modello alla volta: il modello visivo non si carica accanto a quello del lavoro")),
-            other => other,
-        },
+        Check::JobVision => vision(probe),
         Check::Fenced if probe.terminal == "open" => {
             unavailable(tr("col terminale Aperto il lavoro installa da sé con npm, pip e cargo; si usa con Protetto o Chiedi in Impostazioni › Sicurezza"))
         }
         Check::Fenced => (state(true), None),
-        Check::Dictation => dictation(probe.chat_bundle.as_deref()),
-        Check::VoiceChat => voice_chat(probe.chat_bundle.as_deref()),
+        Check::Dictation => dictation(&probe.voice),
+        Check::VoiceChat => voice_chat(&probe.voice),
         Check::WriteDiagnostics => (state(!switched_off((probe.env)(earendel_job::write_diagnostics::SWITCH_ENV))), None),
         Check::SkillLearning => {
             let forced = (probe.env)("EARENDEL_SKILL_LEARNING").map(|v| v.trim() == "0").unwrap_or(false);
             (state(!forced && skill_learning_setting(&probe.settings)), None)
         }
         Check::Delegate => (state(crate::developer_settings::delegate_at(&probe.settings)), None),
+        Check::Rule(family) => (state(crate::developer_settings::rules_at(&probe.settings, (probe.env)(earendel_job::harness_rules::ENV).as_deref()).on(family)), None),
+        Check::Brief => {
+            let env = (probe.env)("EARENDEL_BRIEF").filter(|v| !v.trim().is_empty());
+            let on = match env {
+                Some(v) => crate::developer_runtime::jobs::brief_wanted(Some(&v)),
+                None => crate::developer_settings::brief_at(&probe.settings).unwrap_or(false),
+            };
+            (state(on), None)
+        }
+        Check::SmallToolset => (state(crate::developer_settings::small_toolset_at(&probe.settings).unwrap_or(false)), None),
+        Check::OffByDefault(variable) => (state(crate::developer_settings::switch_for_job((probe.env)(variable).as_deref(), &probe.settings, entry.id)), None),
+        Check::UseApp => {
+            let on = crate::developer_settings::use_app_for_job((probe.env)(earendel_job::app_use::SWITCH).as_deref(), &probe.settings);
+            let driver = earendel_job::app_use::driver_path().is_some();
+            // The permissions are asked only when the row could be on (no system call otherwise).
+            let grants = if on && driver && probe.terminal == "open" { earendel_job::app_use::granted() } else { Default::default() };
+            use_app_row(on, &probe.terminal, driver, grants)
+        }
+        Check::OnByDefault(variable) => (state(crate::developer_settings::on_by_default_for_job((probe.env)(variable).as_deref(), &probe.settings, entry.id)), None),
         Check::NotYet(reason) => unavailable(reason),
     }
+}
+
+/// The use_app row: off when switched off; unavailable at a fenced terminal or without the driver;
+/// on otherwise, saying which macOS permission is missing (the tool still does what it can).
+pub fn use_app_row(on: bool, terminal: &str, driver: bool, grants: earendel_job::app_use::Grants) -> (Value, Option<String>) {
+    if !on {
+        return (state(false), None);
+    }
+    if terminal != "open" {
+        return unavailable(tr("si usa col terminale Aperto: con Protetto o Chiedi il lavoro non apre finestre sul Mac"));
+    }
+    if !driver {
+        return unavailable(tr("cua-driver non è incluso in questa build di Earendel"));
+    }
+    (state(true), earendel_job::app_use::missing_text(grants))
 }
 
 pub fn where_it_works(entry: &Entry) -> &'static str {
@@ -273,8 +367,7 @@ pub fn where_it_works(entry: &Entry) -> &'static str {
 
 pub fn tool(entry: &Entry, probe: &Probe) -> Value {
     let (state, reason) = evaluate(entry, probe);
-    let forced_off = entry.id == "skill_learning" && (probe.env)("EARENDEL_SKILL_LEARNING").map(|v| v.trim() == "0").unwrap_or(false);
-    let switch = SWITCHES.contains(&entry.id) && !forced_off;
+    let switch = SWITCHES.contains(&entry.id) && !env_decides(entry, probe);
     json!({
         "id": entry.id,
         "title": tr(entry.title),
@@ -340,10 +433,20 @@ pub fn set_switch(probe: &Probe, id: &str, on: bool) -> Result<Value, (i64, &'st
         .and_then(|t| serde_json::from_str::<Value>(t.trim_start_matches('\u{feff}')).ok())
         .and_then(|v| v.as_object().cloned())
         .unwrap_or_default();
-    if on {
-        settings.remove(id);
-    } else {
-        settings.insert(id.into(), json!(false));
+    match (DEFAULT_OFF.contains(&id), on) {
+        (true, true) => {
+            let (key, value) = on_setting(id);
+            settings.insert(key.into(), value);
+        }
+        (true, false) => {
+            settings.remove(on_setting(id).0);
+        }
+        (false, true) => {
+            settings.remove(id);
+        }
+        (false, false) => {
+            settings.insert(id.into(), json!(false));
+        }
     }
     write_settings(&probe.settings, &settings).map_err(|_| (500, "write_failed"))?;
     Ok(tool(entry, probe))
@@ -415,18 +518,24 @@ pub fn engine_downloads(ollama: &str) -> Option<Value> {
         .filter(|v| v["models"].is_array())
 }
 
-/// Whether the vision model view_image needs is installed (final2, 2026-11-25: offered and
-/// called twice without it). No answer from Ollama: not installed.
-pub fn vision_installed(models: Option<&[String]>) -> bool {
-    models.is_some_and(|list| list.iter().any(|m| m == VISION_MODEL))
+/// The models of an `/api/tags` reply that read pictures themselves: their projector is on disk
+/// (`earendel_vision`, the engine's own field). No reply: `None`.
+pub fn vision_models_in(reply: &[u8]) -> Option<Vec<String>> {
+    serde_json::from_slice::<Value>(reply).ok().and_then(|v| v.get("models").and_then(Value::as_array).cloned()).map(|list| {
+        list.iter().filter(|m| m["earendel_vision"] == json!(true)).filter_map(|m| m["name"].as_str().map(str::to_string)).collect()
+    })
 }
 
-/// Whether a job may offer `view_image`, from the `/api/tags` reply: the vision model is installed and
-/// the engine keeps more than one model in memory (its `memory_mode`, said there and not in `/api/ps`;
-/// memory «one» holds only the job's model, so the vision model never loads: job n2, 2026-11-26, 59 s
-/// lost; live test 2026-11-30, offered again while `/api/ps` was read).
-pub fn job_vision(tags: Option<&[u8]>) -> bool {
-    vision_installed(tags.and_then(models_in).as_deref()) && !tags.is_some_and(crate::chat_agent::one_model_in_tags)
+/// The model that reads a job's pictures (`view_image`), from the engine's `/api/tags` (founder, 2026-12-11: every
+/// chat model reads pictures itself with its projector, no images model): the job's own model when it can; for a
+/// job on a cloud model or on one without its projector (not arrived yet, or chosen without one), Arc Light's local
+/// model, so the picture stays on the Mac (founder, 2026-12-11). `None`: view_image is not offered (final2,
+/// 2026-11-25: offered and called twice with nothing to answer it), Arc Light's projector not on disk either.
+pub fn job_vision(tags: Option<&[u8]>, job_model: &str) -> Option<String> {
+    let seeing = tags.and_then(vision_models_in)?;
+    let own = !job_model.starts_with("cloud/") && seeing.iter().any(|m| m == job_model);
+    let asked = if own { job_model } else { crate::resident_model::CHAT_MODELS[0] };
+    seeing.iter().any(|m| m == asked).then(|| asked.to_string())
 }
 
 /// The probe of this Mac: programs where the sandbox looks, Ollama's list, the support folder.
@@ -436,7 +545,7 @@ pub fn this_mac() -> Probe {
     let ollama = config.as_ref().map(|c| c.ollama_url.clone()).unwrap_or_else(earendel_address::url);
     let models = ollama_models(&ollama);
     let engine = engine_downloads(&ollama);
-    let one_model = ollama_tags(&ollama).is_some_and(|ps| crate::chat_agent::one_model_in_tags(&ps));
+    let vision_models = ollama_tags(&ollama).as_deref().and_then(vision_models_in);
     let program_home = home.clone();
     Probe {
         program: Box::new(move |name| find_program(&program_home, name)),
@@ -445,9 +554,10 @@ pub fn this_mac() -> Probe {
         models,
         engine,
         terminal: crate::arc_settings::ArcSettings::current().terminal_level,
-        one_model,
-        settings: home.join("Library/Application Support/Earendel").join(crate::developer_settings::FILE),
-        chat_bundle: std::env::var_os("EARENDEL_OPENWEBUI_DIR").filter(|v| !v.is_empty()).map(PathBuf::from),
+        vision_models,
+        // The file the jobs read (`developer_settings::current_path`), in the same support folder.
+        settings: crate::resident_model::io::support_dir().join(crate::developer_settings::FILE),
+        voice: crate::chat_v1::speech::sides(),
     }
 }
 
@@ -485,29 +595,20 @@ fn is_executable(path: &Path) -> bool {
 
 #[cfg(test)]
 mod tests {
-    /// Job n2 (collaudo-02b1e52a, 2026-11-26): `view_image` was offered with memory «one», where the
-    /// vision model can never load beside the job's model; the call failed after 59 s. Live test
-    /// 2026-11-30 (jobs 23, 26, 26c, 23c, c9c): it was offered again, because the engine says its memory
-    /// mode in `/api/tags` and the job read `/api/ps`, which never carries it. The replies below have the
-    /// shape of the engine's `tags()` and `ps()` (crates/engine/src/facade.rs).
+    /// Since 2026-12-11 (founder) the job's own model reads its pictures with its projector, in «one» memory mode
+    /// too (until then the images model qwen3-vl:8b, never offered with one model in memory: job n2, 2026-11-26).
+    /// A job on a cloud model asks Arc Light's local model; a model whose projector is not on disk yet is offered
+    /// no view_image. The reply has the shape of the engine's `tags()` (crates/engine/src/facade.rs).
     #[test]
-    fn a_job_is_offered_view_image_only_when_the_vision_model_can_load() {
-        let tags = |mode: &str| format!(r#"{{"models":[{{"name":"{}","model":"{}","size":1}},{{"name":"qwen3.6:35b-coding","model":"qwen3.6:35b-coding","size":1}}],"memory_mode":"{mode}"}}"#, super::VISION_MODEL, super::VISION_MODEL).into_bytes();
-        assert!(!super::job_vision(Some(&tags("one"))), "one model in memory: no view_image");
-        assert!(super::job_vision(Some(&tags("two"))));
-        let ollama = format!(r#"{{"models":[{{"name":"{}","model":"{}"}}]}}"#, super::VISION_MODEL, super::VISION_MODEL).into_bytes();
-        assert!(super::job_vision(Some(&ollama)), "Ollama, or an engine that says nothing: two");
-        assert!(!super::job_vision(Some(br#"{"models":[{"name":"qwen3.6:35b-coding"}],"memory_mode":"two"}"#)), "not installed");
-        assert!(!super::job_vision(None));
-        assert_eq!(super::models_in(&tags("one")), Some(vec![super::VISION_MODEL.to_string(), "qwen3.6:35b-coding".to_string()]));
-    }
-
-    #[test]
-    fn view_image_needs_the_vision_model_listed() {
-        let listed = |names: &[&str]| names.iter().map(|n| n.to_string()).collect::<Vec<_>>();
-        assert!(super::vision_installed(Some(&listed(&["qwen3.5:9b", super::VISION_MODEL]))));
-        assert!(!super::vision_installed(Some(&listed(&["qwen3.5:9b", "qwen3-embedding:4b"]))));
-        assert!(!super::vision_installed(None));
+    fn a_jobs_pictures_are_read_by_its_own_model_when_it_has_its_projector() {
+        let tags = br#"{"models":[{"name":"qwen3.5:9b","earendel_vision":true},{"name":"qwen3.6:35b-coding","earendel_vision":true},
+            {"name":"qwen3.8:27b"},{"name":"cloud/anthropic/claude-sonnet-5-5"}],"memory_mode":"one"}"#;
+        assert_eq!(super::job_vision(Some(tags), "qwen3.6:35b-coding").as_deref(), Some("qwen3.6:35b-coding"), "its own, with one model in memory");
+        assert_eq!(super::job_vision(Some(tags), "qwen3.8:27b").as_deref(), Some("qwen3.5:9b"), "its projector still downloading: Arc Light reads (founder, 2026-12-11)");
+        assert_eq!(super::job_vision(Some(tags), "cloud/anthropic/claude-sonnet-5-5").as_deref(), Some("qwen3.5:9b"), "a cloud job: Arc Light, on the Mac");
+        assert_eq!(super::job_vision(Some(br#"{"models":[{"name":"qwen3-vl:8b"},{"name":"qwen3.6:35b-coding"}]}"#), "qwen3.6:35b-coding"), None, "an old images model is no one's eyes");
+        assert_eq!(super::job_vision(None, "qwen3.6:35b-coding"), None);
+        assert_eq!(super::vision_models_in(tags), Some(vec!["qwen3.5:9b".to_string(), "qwen3.6:35b-coding".to_string()]));
     }
 
     use super::*;
@@ -527,11 +628,11 @@ mod tests {
             env: Box::new(|_| None),
             models: Some(vec!["qwen3.5:9b".into(), "qwen3-embedding:4b".into()]),
             settings: dir.join("developer-settings.json"),
-            chat_bundle: None,
+            voice: Default::default(),
             downloads: json!({}),
             engine: Some(engine_downloads()),
             terminal: "protected".into(),
-            one_model: false,
+            vision_models: Some(vec!["qwen3.5:9b".into()]),
         }
     }
 
@@ -586,17 +687,19 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// With one model in memory (`memory_mode` «one», the 64 GB Mac) a job is never offered
-    /// view_image ([`job_vision`]): the row says why.
+    /// The row is on once Arc's models read pictures (their projectors on disk), whatever the memory mode
+    /// (2026-12-11; with one model in memory it was off while an images model had to load beside the job's).
     #[test]
-    fn view_image_is_unavailable_with_one_model_in_memory() {
+    fn view_image_is_on_once_arcs_models_have_their_projectors() {
         let dir = scratch("view-image");
         let mut p = probe(&dir);
-        p.models = Some(vec![VISION_MODEL.into()]);
         assert_eq!(find(&payload(&p), "view_image")["state"], "active");
-        p.one_model = true;
+        p.vision_models = Some(vec![]);
         let row = find(&payload(&p), "view_image").clone();
         assert_eq!(row["state"], "unavailable", "{row}");
+        assert!(row["reason"].as_str().unwrap().contains("proiettore"), "{row}");
+        p.vision_models = None;
+        assert_eq!(find(&payload(&p), "view_image")["state"], "unavailable");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -641,7 +744,7 @@ mod tests {
         assert!(chat.contains("start_project") && chat.len() >= 4, "{chat:?}");
         use earendel_job::developer_tools as dt;
         let mut job: BTreeSet<String> = BTreeSet::new();
-        for tools in [dt::tools().clone(), dt::no_shell_tools().clone(), dt::web_tools().clone(), dt::web_tool(), earendel_job::developer_subagent::tool().clone(), json!([earendel_job::person_questions::tool()])] {
+        for tools in [dt::tools().clone(), dt::no_shell_tools().clone(), dt::web_tools().clone(), dt::web_tool(), earendel_job::developer_subagent::tool().clone(), json!([earendel_job::person_questions::tool()]), json!([earendel_job::env_report::tool()]), json!([earendel_job::app_use::tool()])] {
             job.extend(names(&tools));
         }
         job.extend(dt::TOOL_ARGUMENTS.iter().chain(dt::WEB_TOOL_ARGUMENTS.iter()).map(|(n, _, _)| n.to_string()));
@@ -732,7 +835,7 @@ mod tests {
         let dir = scratch("payload");
         let payload = payload(&probe(&dir));
         let titles: Vec<&str> = payload["groups"].as_array().unwrap().iter().map(|g| g["title"].as_str().unwrap()).collect();
-        assert_eq!(titles, ["File e documenti", "Codice e build", "Web", "Visione e media", "Memoria e skill", "Agenti"]);
+        assert_eq!(titles, ["File e documenti", "Codice e build", "Web", "Visione e media", "Memoria e skill", "Agenti", "Regole del lavoro"]);
         let count: usize = payload["groups"].as_array().unwrap().iter().map(|g| g["tools"].as_array().unwrap().len()).sum();
         assert_eq!(count, ENTRIES.len());
         for group in payload["groups"].as_array().unwrap() {
@@ -749,7 +852,7 @@ mod tests {
         assert_eq!(find(&payload, "edit_files")["where"], "projects");
         assert_eq!(find(&payload, "toolchain_go")["reason"], "toolchain Go non installata");
         assert_eq!(find(&payload, "toolchain_rust")["state"], "active");
-        assert_eq!(find(&payload, "vision")["reason"], "modello qwen3-vl:8b non installato");
+        assert_eq!(find(&payload, "vision")["state"], "active", "Arc Light reads pictures with its projector");
         assert_eq!(find(&payload, "dictation")["state"], "unavailable");
         assert_eq!((find(&payload, "delegate")["state"].as_str(), find(&payload, "delegate")["switch"].as_bool()), (Some("active"), Some(true)),
                    "subagents are on by default and can be turned off");
@@ -763,6 +866,7 @@ mod tests {
         let mut p = probe(&dir);
         p.models = None;
         p.engine = None;
+        p.vision_models = None;
         let payload = payload(&p);
         assert_eq!(payload["models"], Value::Null);
         assert_eq!(find(&payload, "vision")["reason"], "il motore dei modelli non risponde");
@@ -830,12 +934,157 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// 2026-12-09: one switch per family of the host's steering, on by default and written as
+    /// `"rule_…": false`, read back by the job's settings (developer_settings::rules_at); the brief and
+    /// the small toolset, off by default, write their own keys; an environment variable that decides
+    /// (bench runs) shows its state without a switch.
+    #[test]
+    fn the_rule_switches_write_what_the_job_reads() {
+        use earendel_job::harness_rules::{Family, Rules};
+        let dir = scratch("rules");
+        let p = probe(&dir);
+        let file = dir.join("developer-settings.json");
+        std::fs::write(&file, r#"{"engine": "tools", "delegate": false}"#).unwrap();
+        let page = payload(&p);
+        for family in Family::ALL {
+            let row = find(&page, family.key());
+            assert_eq!((row["state"].as_str(), row["switch"].as_bool(), row["where"].as_str()), (Some("active"), Some(true), Some("projects")), "{family:?}");
+        }
+        for id in ["brief", "small_toolset"] {
+            assert_eq!((find(&page, id)["state"].as_str(), find(&page, id)["switch"].as_bool()), (Some("off"), Some(true)), "{id}");
+        }
+        let (code, row) = answer(&p, "POST", "/earendel/capabilities/rule_stop_rules", br#"{"on": false}"#);
+        assert_eq!((code, row["state"].as_str()), (200, Some("off")));
+        assert_eq!(crate::developer_settings::rules_at(&file, None), Rules::ALL_ON.with(Family::StopRules, false), "the job reads it");
+        set_switch(&p, "brief", true).unwrap();
+        set_switch(&p, "small_toolset", true).unwrap();
+        let saved: Value = serde_json::from_str(&std::fs::read_to_string(&file).unwrap()).unwrap();
+        assert_eq!(saved, json!({"engine": "tools", "delegate": false, "rule_stop_rules": false, "brief": true, "toolset": "small"}), "the other settings stay");
+        assert_eq!((crate::developer_settings::brief_at(&file), crate::developer_settings::small_toolset_at(&file)), (Some(true), Some(true)));
+        for id in ["rule_stop_rules", "brief", "small_toolset"] {
+            set_switch(&p, id, if id == "rule_stop_rules" { true } else { false }).unwrap();
+        }
+        let saved: Value = serde_json::from_str(&std::fs::read_to_string(&file).unwrap()).unwrap();
+        assert_eq!(saved, json!({"engine": "tools", "delegate": false}), "back to the defaults");
+        assert_eq!(crate::developer_settings::rules_at(&file, None), Rules::ALL_ON);
+        // The bench's environment decides: shown, not offered.
+        let mut q = probe(&dir);
+        q.env = Box::new(|name| (name == earendel_job::harness_rules::ENV).then(|| "all".to_string()));
+        let page = payload(&q);
+        let row = find(&page, "rule_host_notes");
+        assert_eq!((row["state"].as_str(), row["switch"].as_bool()), (Some("off"), Some(false)));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 2026-12-10 (founder): «Usare le app che costruisce» is on by default, a switch that writes
+    /// `false` and takes it away; off the job does not get it; at a fenced terminal or without the
+    /// driver it is unavailable, and a missing macOS permission is said beside an active row.
+    #[test]
+    fn use_app_is_on_by_default_and_says_what_it_lacks() {
+        use earendel_job::app_use::Grants;
+        let dir = scratch("use-app");
+        let p = probe(&dir);
+        let file = dir.join("developer-settings.json");
+        std::fs::write(&file, r#"{"engine": "tools"}"#).unwrap();
+        assert!(SWITCHES.contains(&"use_app") && !DEFAULT_OFF.contains(&"use_app"));
+        let row = find(&payload(&p), "use_app").clone();
+        assert_eq!((row["switch"].as_bool(), row["where"].as_str(), row["tools"].clone()), (Some(true), Some("projects"), json!(["use_app"])), "{row}");
+        assert!(crate::developer_settings::use_app_for_job(None, &file), "on with no key");
+        assert_eq!(set_switch(&p, "use_app", false).unwrap()["state"], "off");
+        let saved: Value = serde_json::from_str(&std::fs::read_to_string(&file).unwrap()).unwrap();
+        assert_eq!(saved, json!({"engine": "tools", "use_app": false}), "off writes false, the rest stays");
+        assert!(!crate::developer_settings::use_app_for_job(None, &file) && !crate::developer_settings::job_switches(&file).use_app || std::env::var(earendel_job::app_use::SWITCH).is_ok(), "the job reads it");
+        set_switch(&p, "use_app", true).unwrap();
+        assert_eq!(serde_json::from_str::<Value>(&std::fs::read_to_string(&file).unwrap()).unwrap(), json!({"engine": "tools"}), "on takes the key away");
+
+        let all = Grants { accessibility: true, screen_recording: true };
+        assert_eq!(use_app_row(false, "open", true, all), (json!("off"), None));
+        assert_eq!(use_app_row(true, "open", true, all), (json!("active"), None));
+        assert_eq!(use_app_row(true, "protected", true, all).0, json!("unavailable"));
+        assert_eq!(use_app_row(true, "open", false, all).0, json!("unavailable"));
+        for english in [false, true] {
+            let (state, reason) = earendel_i18n::in_language(english, || use_app_row(true, "open", true, Grants { accessibility: false, screen_recording: true }));
+            assert_eq!(state, json!("active"), "it still launches and takes screenshots");
+            assert!(reason.unwrap().contains(if english { "Accessibility" } else { "Accessibilità" }));
+            let shown = earendel_i18n::in_language(english, || payload(&p));
+            assert_eq!(find(&shown, "use_app")["title"].as_str().unwrap(), if english { "Use the apps it builds" } else { "Usare le app che costruisce" });
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 2026-12-10 (founder): «Provare il lavoro come una persona» (the self-check instruction) is on by
+    /// default, a switch that writes `false` and takes it away, and the job reads it.
+    #[test]
+    fn self_check_is_on_by_default_and_the_job_reads_it() {
+        let dir = scratch("self-check");
+        let p = probe(&dir);
+        let file = dir.join("developer-settings.json");
+        std::fs::write(&file, r#"{"engine": "tools"}"#).unwrap();
+        let key = earendel_job::self_check::KEY;
+        assert!(SWITCHES.contains(&key) && !DEFAULT_OFF.contains(&key));
+        let env_set = std::env::var(earendel_job::self_check::SWITCH).is_ok();
+        let row = find(&payload(&p), key).clone();
+        assert!(row["switch"].as_bool() == Some(true) || env_set, "{row}");
+        assert!(crate::developer_settings::job_switches(&file).self_check || env_set, "on with no key");
+        assert_eq!(set_switch(&p, key, false).unwrap()["state"], "off");
+        let saved: Value = serde_json::from_str(&std::fs::read_to_string(&file).unwrap()).unwrap();
+        assert_eq!(saved, json!({"engine": "tools", "self_check": false}), "off writes false, the rest stays");
+        assert!(!crate::developer_settings::job_switches(&file).self_check || env_set, "the job reads it");
+        set_switch(&p, key, true).unwrap();
+        assert_eq!(serde_json::from_str::<Value>(&std::fs::read_to_string(&file).unwrap()).unwrap(), json!({"engine": "tools"}), "on takes the key away");
+        for english in [false, true] {
+            let shown = earendel_i18n::in_language(english, || payload(&p));
+            assert_eq!(find(&shown, key)["title"].as_str().unwrap(), if english { "Try the work as a person would" } else { "Provare il lavoro come una persona" });
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Study 2026-12-08: «Segnalazione problemi d'ambiente» and «Mostra turno e tempo al modello» are
+    /// off by default; their switch writes `true` and takes it away, the job reads what the page wrote,
+    /// and a variable set for the host (the bench's) decides and leaves no switch.
+    #[test]
+    fn the_default_off_switches_write_true_and_the_job_reads_it() {
+        let dir = scratch("off-by-default");
+        let mut p = probe(&dir);
+        let file = dir.join("developer-settings.json");
+        std::fs::write(&file, r#"{"engine": "tools", "delegate": false}"#).unwrap();
+        for id in ["env_report", "turn_clock", "web_data"] {
+            assert!(DEFAULT_OFF.contains(&id), "{id}");
+            assert!(SWITCHES.contains(&id), "{id}");
+            let row = find(&payload(&p), id).clone();
+            assert_eq!((row["state"].as_str(), row["switch"].as_bool(), row["where"].as_str()), (Some("off"), Some(true), Some("projects")), "{id}: off by default");
+            let (code, row) = answer(&p, "POST", &format!("/earendel/capabilities/{id}"), br#"{"on": true}"#);
+            assert_eq!((code, row["state"].as_str()), (200, Some("active")), "{id}");
+            assert!(crate::developer_settings::switch_on_at(&file, id), "{id}: the job reads it");
+            let saved: Value = serde_json::from_str(&std::fs::read_to_string(&file).unwrap()).unwrap();
+            assert_eq!((saved["engine"].as_str(), saved["delegate"].as_bool(), saved[id].as_bool()), (Some("tools"), Some(false), Some(true)), "{id}: the other settings stay");
+            assert_eq!(set_switch(&p, id, false).unwrap()["state"], "off");
+            assert!(!crate::developer_settings::switch_on_at(&file, id) && serde_json::from_str::<Value>(&std::fs::read_to_string(&file).unwrap()).unwrap().get(id).is_none(), "{id}: off takes the key away");
+        }
+        assert_eq!(find(&payload(&p), "env_report")["tools"], json!(["report_environment"]));
+        p.env = Box::new(|name| (name == earendel_job::env_report::TURN_CLOCK_SWITCH).then(|| "1".to_string()));
+        let row = find(&payload(&p), "turn_clock").clone();
+        assert_eq!((row["state"].as_str(), row["switch"].as_bool()), (Some("active"), Some(false)), "the variable decides");
+        assert_eq!(find(&payload(&p), "env_report")["switch"], true);
+        for english in [false, true] {
+            let shown = earendel_i18n::in_language(english, || payload(&p));
+            let title = find(&shown, "env_report")["title"].as_str().unwrap().to_string();
+            assert_eq!(title, if english { "Environment problem reports" } else { "Segnalazione problemi d'ambiente" });
+            let title = find(&shown, "turn_clock")["title"].as_str().unwrap().to_string();
+            assert_eq!(title, if english { "Show turn and time to the model" } else { "Mostra turno e tempo al modello" });
+            let row = find(&shown, "web_data").clone();
+            assert_eq!(row["title"].as_str().unwrap(), if english { "Web pages as data" } else { "Pagine web come dati" });
+            assert!(row["description"].as_str().unwrap().starts_with(if english { "In the job's instructions, web pages" } else { "Nelle istruzioni del lavoro anche le pagine web" }), "{row}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn the_route_answers_the_page_and_switches_only_with_a_boolean() {
         let dir = scratch("route");
         let p = probe(&dir);
         let (code, page) = answer(&p, "GET", "/earendel/capabilities", b"");
-        assert_eq!((code, page["groups"].as_array().map(Vec::len)), (200, Some(6)));
+        assert_eq!((code, page["groups"].as_array().map(Vec::len)), (200, Some(7)), "six groups of tools and the job's rules");
         assert_eq!(answer(&p, "POST", "/earendel/capabilities/skill_learning", b"{}").0, 400);
         assert_eq!(answer(&p, "POST", "/earendel/capabilities/skill_learning", br#"{"on": "no"}"#).0, 400);
         let (code, row) = answer(&p, "POST", "/earendel/capabilities/skill_learning", br#"{"on": false}"#);
@@ -893,19 +1142,30 @@ mod tests {
         }
     }
 
+    /// The state and reason of the row `id` for `p`.
+    fn check_of(p: &Probe, id: &str) -> (Value, Option<String>) {
+        evaluate(ENTRIES.iter().find(|e| e.id == id).expect("a row"), p)
+    }
+
+    /// Dictation and the voice conversation follow the engine's voice manifest (`voice/voice.json`
+    /// beside the engine, speech::sides), with no Open WebUI folder: the new chat has none, and the
+    /// page said «chat non integrata» for a Mac that ships the voice (coordinator, 2026-12-04).
     #[test]
-    fn dictation_and_voice_chat_follow_the_bundled_speech_servers() {
+    fn dictation_and_voice_chat_follow_the_engines_voice_manifest() {
         let dir = scratch("dictation");
-        let bundle = dir.join("open-webui");
-        std::fs::create_dir_all(&bundle).unwrap();
-        assert_eq!(dictation(Some(&bundle)).1.as_deref(), Some("modello vocale non incluso"));
-        assert_eq!(voice_chat(Some(&bundle)).1.as_deref(), Some("modello vocale non incluso"));
-        std::fs::create_dir_all(dir.join("voice")).unwrap();
-        std::fs::write(dir.join("voice/voice.json"), r#"{"stt": {"program": "bin/whisper-server", "args": []}}"#).unwrap();
-        assert_eq!(dictation(Some(&bundle)), (json!("active"), None));
-        assert_eq!(voice_chat(Some(&bundle)).1.as_deref(), Some("modello vocale non incluso"), "no voice to answer with");
-        std::fs::write(dir.join("voice/voice.json"), r#"{"stt": {"program": "a"}, "tts": {"program": "b"}}"#).unwrap();
-        assert_eq!(voice_chat(Some(&bundle)), (json!("active"), None));
+        let voice = dir.join("voice");
+        std::fs::create_dir_all(&voice).unwrap();
+        let mut p = probe(&dir);
+        p.voice = crate::chat_v1::speech::sides_in(&voice);
+        assert_eq!(check_of(&p, "dictation").1.as_deref(), Some("modello vocale non incluso"));
+        assert_eq!(check_of(&p, "voice_chat").1.as_deref(), Some("modello vocale non incluso"));
+        std::fs::write(voice.join("voice.json"), r#"{"stt": {"program": "bin/whisper-server", "args": []}}"#).unwrap();
+        p.voice = crate::chat_v1::speech::sides_in(&voice);
+        assert_eq!(check_of(&p, "dictation"), (json!("active"), None));
+        assert_eq!(check_of(&p, "voice_chat").1.as_deref(), Some("modello vocale non incluso"), "no voice to answer with");
+        std::fs::write(voice.join("voice.json"), r#"{"stt": {"program": "a"}, "tts": {"program": "b"}}"#).unwrap();
+        p.voice = crate::chat_v1::speech::sides_in(&voice);
+        assert_eq!(check_of(&p, "voice_chat"), (json!("active"), None));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

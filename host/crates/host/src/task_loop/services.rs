@@ -18,7 +18,7 @@ use tokio::io::AsyncWriteExt;
 
 /// `writer`: the client connection (or a buffer: the verification sink, tests).
 #[derive(Clone)]
-pub struct Writer(Arc<tokio::sync::Mutex<Sink>>);
+pub struct Writer(Arc<tokio::sync::Mutex<Sink>>, Arc<std::sync::Mutex<Option<String>>>);
 
 pub enum Sink {
     Tcp(tokio::net::tcp::OwnedWriteHalf),
@@ -27,13 +27,21 @@ pub enum Sink {
 
 impl Writer {
     pub fn tcp(half: tokio::net::tcp::OwnedWriteHalf) -> Writer {
-        Writer(Arc::new(tokio::sync::Mutex::new(Sink::Tcp(half))))
+        Writer(Arc::new(tokio::sync::Mutex::new(Sink::Tcp(half))), Arc::default())
     }
     pub fn buffer() -> Writer {
-        Writer(Arc::new(tokio::sync::Mutex::new(Sink::Buffer(Vec::new()))))
+        Writer(Arc::new(tokio::sync::Mutex::new(Sink::Buffer(Vec::new()))), Arc::default())
+    }
+    /// The reply's head, whichever route writes it, names `origin` as allowed (CORS for the shell's
+    /// web view on the host's own routes).
+    pub fn allow_origin(&self, origin: &str) {
+        *self.1.lock().unwrap_or_else(|e| e.into_inner()) = Some(origin.to_string());
     }
     /// `writer.write(data); await writer.drain()`
     pub async fn write(&self, data: &[u8]) -> Res<()> {
+        let origin = self.1.lock().unwrap_or_else(|e| e.into_inner()).take();
+        let with_origin = origin.and_then(|origin| allowing(data, &origin));
+        let data = with_origin.as_deref().unwrap_or(data);
         let mut sink = self.0.lock().await;
         match &mut *sink {
             Sink::Tcp(half) => half.write_all(data).await.map_err(|e| Fail::from_io(&e)),
@@ -63,6 +71,19 @@ impl Writer {
             let _ = half.shutdown().await;
         }
     }
+}
+
+/// `head` with `Access-Control-Allow-Origin` after its status line (None: not a reply's head).
+fn allowing(head: &[u8], origin: &str) -> Option<Vec<u8>> {
+    if !head.starts_with(b"HTTP/") {
+        return None;
+    }
+    let end = head.windows(2).position(|w| w == b"\r\n")? + 2;
+    let mut out = Vec::with_capacity(head.len() + origin.len() + 48);
+    out.extend_from_slice(&head[..end]);
+    out.extend_from_slice(format!("Access-Control-Allow-Origin: {origin}\r\nVary: Origin\r\n").as_bytes());
+    out.extend_from_slice(&head[end..]);
+    Some(out)
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -438,11 +459,11 @@ pub async fn pending_clarification(host: &Arc<Host>, body: &Value, headers: &Hea
     Ok(Some(receipt))
 }
 
-/// `EARENDEL_PROJECTS_DIR` or `~/Library/Application Support/Earendel/Projects`.
+/// `EARENDEL_PROJECTS_DIR` or `Projects` in the support folder.
 pub fn projects_dir() -> std::path::PathBuf {
     let dir = match std::env::var_os("EARENDEL_PROJECTS_DIR") {
         Some(p) => std::path::PathBuf::from(p),
-        None => std::path::PathBuf::from(earendel_sandbox::workspace::home()).join("Library/Application Support/Earendel/Projects"),
+        None => crate::resident_model::io::support_dir().join("Projects"),
     };
     // Test isolation: the routes file and job records under it are never the founder's.
     crate::resident_model::io::guard_support(&dir);

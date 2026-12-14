@@ -62,7 +62,7 @@ pub type Manifest = BTreeMap<String, String>;
 /// Effect class of a tool: `none` (read-only), `files`, `process` or `publish`.
 pub fn effect(tool: &str) -> &'static str {
     match tool {
-        "find_tools" | "list_files" | "read_file" | "search_files" | "view_image" | "query_table" | "ask_person" | "update_plan" | "read_skill" => "none",
+        "find_tools" | "list_files" | "read_file" | "search_files" | "view_image" | "query_table" | "ask_person" | "update_plan" | "read_skill" | "report_environment" => "none",
         "write_file" | "apply_edit" | "notebook_edit" | "delete_file" => "files",
         "finish" => "publish",
         _ => "process",
@@ -100,8 +100,32 @@ fn parts_of(ms: u128) -> (i64, i64, i64, i64, i64, i64, i64) {
     (y, mo, d, rem / 3600, rem % 3600 / 60, rem % 60, (ms % 1000) as i64)
 }
 
+/// Days since 1970-01-01 of a civil date (H. Hinnant's days_from_civil), the inverse of [`civil`].
+fn days(y: i64, m: i64, d: i64) -> i64 {
+    let y = if m <= 2 { y - 1 } else { y };
+    let era = y.div_euclid(400);
+    let yoe = y - era * 400;
+    let doy = (153 * (if m > 2 { m - 3 } else { m + 9 }) + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146_097 + doe - 719_468
+}
+
+/// Milliseconds since the epoch of a journal time ([`timestamp`]'s form); None for anything else.
+pub fn parse_timestamp(text: &str) -> Option<i64> {
+    let b = text.as_bytes();
+    if b.len() != 24 || [4, 7, 10, 13, 16, 19, 23].iter().zip(b"--T::.Z").any(|(i, c)| b[*i] != *c) {
+        return None;
+    }
+    let n = |from: usize, to: usize| text.get(from..to)?.parse::<i64>().ok();
+    let (y, mo, d, h, mi, s, f) = (n(0, 4)?, n(5, 7)?, n(8, 10)?, n(11, 13)?, n(14, 16)?, n(17, 19)?, n(20, 23)?);
+    if !(1..=12).contains(&mo) || !(1..=31).contains(&d) || h > 23 || mi > 59 || s > 60 {
+        return None;
+    }
+    Some(((days(y, mo, d) * 86_400 + h * 3600 + mi * 60 + s) * 1000) + f)
+}
+
 /// `2026-10-29T10:15:00.123Z`
-fn timestamp(ms: u128) -> String {
+pub(crate) fn timestamp(ms: u128) -> String {
     let (y, mo, d, h, mi, s, f) = parts_of(ms);
     format!("{y:04}-{mo:02}-{d:02}T{h:02}:{mi:02}:{s:02}.{f:03}Z")
 }
@@ -163,6 +187,8 @@ struct Writer {
     archives: BTreeMap<String, Option<String>>,
     /// The paths the job's calls changed (their `file` records).
     changed: BTreeSet<String>,
+    /// ARC.md's version from before the job's first rewrite is recorded (a `memory` record).
+    memory_seen: bool,
 }
 
 /// One open job journal.
@@ -244,7 +270,7 @@ impl Journal {
             fs,
             job_id: job_id.to_string(),
             path,
-            w: Mutex::new(Writer { file, seq: 0, broken: false, calls: (0, 0), current: None, streams: 0, archives: baseline.keys().filter(|p| root_zip(p)).map(|p| (p.clone(), None)).collect(), changed: BTreeSet::new() }),
+            w: Mutex::new(Writer { file, seq: 0, broken: false, calls: (0, 0), current: None, streams: 0, archives: baseline.keys().filter(|p| root_zip(p)).map(|p| (p.clone(), None)).collect(), changed: BTreeSet::new(), memory_seen: false }),
             ended: std::sync::atomic::AtomicBool::new(false),
             snapshot: Mutex::new(None),
             baseline: baseline.clone(),
@@ -375,6 +401,25 @@ impl Journal {
             }
             Err(error) => Err(fs_error(error)),
         }
+    }
+
+    /// ARC.md as it was before this job first rewrote it (`None`: there was none), recorded once as a
+    /// `memory` record with its blob, so an undo of the job puts it back ([`restore_files`]). ARC.md
+    /// is not one of the job's changes (`manifest_of`): this is its only record.
+    pub fn memory_before(&self, text: Option<&str>) {
+        let mut w = self.lock();
+        if w.memory_seen {
+            return;
+        }
+        w.memory_seen = true;
+        let before = match text {
+            Some(text) => match save_blob(&self.fs, text.as_bytes()) {
+                Ok(digest) => json!(digest),
+                Err(_) => return,
+            },
+            None => Value::Null,
+        };
+        self.append_locked(&mut w, "memory", obj(vec![("before", before)]), false);
     }
 
     fn append(&self, kind: &str, fields: Map<String, Value>, durable: bool) {
@@ -745,14 +790,20 @@ pub fn stream_exit(stream: &str) -> Option<i64> {
 /// The workspace's source files as path → sha256, and with them the project files that are no
 /// sources (a picture or a data file a command wrote, where commands may write in the project): a
 /// command's files show in the job's changes and are undone like the ones written with write_file.
+/// The project's ARC.md is left out: it is memory, not the job's work, and undoing a job must not
+/// take the person's «## Your notes» with it (ARC.md is in view since 0.6.0-rc.12).
 pub fn manifest_of(ws: &dyn Workspace) -> JR<Manifest> {
-    if let Some(manifest) = ws.manifest()? {
-        return Ok(manifest);
-    }
-    let mut manifest = Manifest::new();
-    for row in py::list(&ws.list_files()?).iter().chain(py::list(&ws.list_other_files()?).iter()) {
-        manifest.insert(py::str_of(py::get(row, "path")), py::str_of(py::get(row, "sha256")));
-    }
+    let mut manifest = match ws.manifest()? {
+        Some(manifest) => manifest,
+        None => {
+            let mut manifest = Manifest::new();
+            for row in py::list(&ws.list_files()?).iter().chain(py::list(&ws.list_other_files()?).iter()) {
+                manifest.insert(py::str_of(py::get(row, "path")), py::str_of(py::get(row, "sha256")));
+            }
+            manifest
+        }
+    };
+    manifest.remove(earendel_sandbox::workspace::MEMORY_FILE);
     Ok(manifest)
 }
 
@@ -838,6 +889,9 @@ impl crate::jobs_host::Background for JournaledRun {
     }
     fn stop(&self) {
         self.inner.stop()
+    }
+    fn lift_idle_stop(&self) {
+        self.inner.lift_idle_stop()
     }
     fn ports(&self) -> Vec<u16> {
         self.inner.ports()
@@ -1005,6 +1059,11 @@ impl Workspace for Journaled<'_> {
         self.inner.read_memory()
     }
     fn write_memory(&self, text: &str) -> JR<()> {
+        if let Ok(before) = self.inner.read_memory() {
+            if before.is_null() || before.is_string() {
+                self.journal.memory_before(before.as_str());
+            }
+        }
         self.inner.write_memory(text)
     }
     fn data_inspect(&self, data_id: &Value) -> JR<Value> {
@@ -1136,6 +1195,139 @@ pub fn inspect(path: &Path) -> io::Result<Value> {
         "outcome": end["outcome"],
         "open_intents": open_intents(&read.records),
     }))
+}
+
+// -- the commands of a chat's job ------------------------------------------------------------
+
+/// One command a job ran, from its journal: ended (`command` record) or still running (a process
+/// tool's `intent` with no `result`, in a journal with no `end`). What the app's «Arc's commands»
+/// shows (packaging/WorkspaceLocal.swift `JournalReader`).
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct CommandRecord {
+    /// The journal's job id.
+    pub job_id: String,
+    pub call_id: String,
+    /// The command as run (`line`, else the argv joined); empty for a host check (`profile`).
+    pub line: String,
+    pub cwd: Option<String>,
+    /// A host check's profile (`diagnose`, `python_test`…) and the path it looked at.
+    pub profile: Option<String>,
+    pub path: Option<String>,
+    pub started_ms: Option<i64>,
+    pub ended_ms: Option<i64>,
+    pub exit_code: Option<i64>,
+    pub timed_out: bool,
+    pub cancelled: bool,
+    pub running: bool,
+    /// Its saved output: `<job_id>/streams/<n>.log` ([`command_output`]).
+    pub stream: Option<u64>,
+}
+
+/// The commands of every job whose `job_start` names `chat`, oldest journal first, each journal's
+/// in order. Journals already pruned give nothing.
+pub fn chat_commands(root: &Path, chat: &str) -> io::Result<Vec<CommandRecord>> {
+    use std::io::BufRead;
+    let dir = root.join(DIR);
+    let mut ids: Vec<String> = match std::fs::read_dir(&dir) {
+        Ok(entries) => entries.filter_map(|e| e.ok()?.file_name().into_string().ok()?.strip_suffix(".jsonl").map(str::to_string)).filter(|id| valid_job_id(id)).collect(),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => return Err(e),
+    };
+    ids.sort();
+    let mut out = Vec::new();
+    for id in ids {
+        let path = dir.join(format!("{id}.jsonl"));
+        // The header alone decides; only the chat's journals are read whole.
+        let first = File::open(&path).ok().and_then(|f| io::BufReader::new(f).lines().next()?.ok()).and_then(|l| valid_line(&l, 1));
+        if first.is_some_and(|row| row["kind"] == "job_start" && row["chat_id"] == chat) {
+            out.extend(commands_of(&id, &read(&path)?.records));
+        }
+    }
+    Ok(out)
+}
+
+/// The journals of `root` whose `job_start` names a chat job, oldest first: (journal job id, its
+/// `chat_id`). Only each journal's first line is read.
+pub fn chat_ids(root: &Path) -> io::Result<Vec<(String, String)>> {
+    use std::io::BufRead;
+    let dir = root.join(DIR);
+    let mut ids: Vec<String> = match std::fs::read_dir(&dir) {
+        Ok(entries) => entries.filter_map(|e| e.ok()?.file_name().into_string().ok()?.strip_suffix(".jsonl").map(str::to_string)).filter(|id| valid_job_id(id)).collect(),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => return Err(e),
+    };
+    ids.sort();
+    Ok(ids
+        .into_iter()
+        .filter_map(|id| {
+            let first = File::open(dir.join(format!("{id}.jsonl"))).ok().and_then(|f| io::BufReader::new(f).lines().next()?.ok()).and_then(|l| valid_line(&l, 1))?;
+            let chat = first["chat_id"].as_str().filter(|_| first["kind"] == "job_start")?.to_string();
+            Some((id, chat))
+        })
+        .collect())
+}
+
+fn commands_of(job_id: &str, records: &[Value]) -> Vec<CommandRecord> {
+    let text = |row: &Value, key: &str| row[key].as_str().filter(|v| !v.is_empty()).map(str::to_string);
+    let time = |row: &Value, key: &str| row[key].as_str().and_then(parse_timestamp);
+    let mut done = Vec::new();
+    let mut open: Vec<CommandRecord> = Vec::new();
+    for row in records {
+        let call_id = py::str_of(&row["call_id"]);
+        match row["kind"].as_str().unwrap_or("") {
+            "intent" if row["effect"] == "process" => {
+                let args = &row["args"];
+                let line = match &args["command"] {
+                    Value::String(c) => c.clone(),
+                    Value::Array(argv) => argv.iter().map(py::str_of).collect::<Vec<_>>().join(" "),
+                    _ => String::new(),
+                };
+                open.push(CommandRecord { job_id: job_id.into(), call_id, line, profile: text(args, "profile"), path: text(args, "path"), started_ms: time(row, "t"), running: true, ..CommandRecord::default() });
+            }
+            "command" => {
+                let line = text(row, "line").unwrap_or_else(|| match &row["argv"] {
+                    Value::Array(argv) => argv.iter().map(py::str_of).collect::<Vec<_>>().join(" "),
+                    _ => String::new(),
+                });
+                open.retain(|c| c.call_id != call_id);
+                done.push(CommandRecord {
+                    job_id: job_id.into(),
+                    call_id,
+                    line,
+                    cwd: text(row, "cwd"),
+                    profile: text(row, "profile"),
+                    path: text(row, "path"),
+                    started_ms: time(row, "started"),
+                    ended_ms: time(row, "ended"),
+                    exit_code: row["exit_code"].as_i64(),
+                    timed_out: row["timed_out"] == true,
+                    cancelled: row["cancelled"] == true,
+                    running: false,
+                    stream: if row["stream_saved"] == true { row["stream"].as_u64() } else { None },
+                });
+            }
+            // A process tool that ran no command (refused, or a web tool) ends here.
+            "result" => open.retain(|c| c.call_id != call_id),
+            "end" => open.clear(),
+            _ => {}
+        }
+    }
+    done.extend(open);
+    done
+}
+
+/// The saved output of command `stream` of journal `job_id`: no link followed, at most what a
+/// stream keeps.
+pub fn command_output(root: &Path, job_id: &str, stream: u64) -> io::Result<Vec<u8>> {
+    if !valid_job_id(job_id) {
+        return Err(io::Error::new(io::ErrorKind::NotFound, "no such job"));
+    }
+    let fs = Root::from_resolved(root.canonicalize()?);
+    let limit = STREAM_HEAD + STREAM_TAIL + 64 * 1024;
+    fs.bytes(&format!("{DIR}/{job_id}/streams/{stream}.log"), true, limit).map_err(|e| match e {
+        FsError::Workspace(earendel_sandbox::WorkspaceError::FileNotFound) => io::Error::new(io::ErrorKind::NotFound, "no such output"),
+        other => fs_error(other),
+    })
 }
 
 // -- review and restore of the last job ------------------------------------------------------
@@ -1525,9 +1717,58 @@ pub fn restore_files(root: &Path, job_id: &str, ws: &mut earendel_sandbox::Works
         restored.push(json!({"path": change.path, "op": op}));
     }
     let request = job.records.iter().find(|r| r["kind"] == "request").map(|r| r["text"].clone()).unwrap_or(Value::Null);
-    let marker = json!({"job_id": job.id, "t": now(), "files": restored, "skipped": outside, "redo": redo, "request": request});
+    let mut marker = json!({"job_id": job.id, "t": now(), "files": restored, "skipped": outside, "redo": redo, "request": request});
+    let before = job.records.iter().find(|r| r["kind"] == "memory").map(|r| r["before"].as_str().map(str::to_string));
+    if let Some(now) = before.and_then(|before| put_memory(&fs, ws, before.as_deref())) {
+        marker["memory"] = json!({"now": now});
+    }
     fs.atomic(&restored_marker(&job.id), marker.to_string().as_bytes(), true, 0o600).map_err(|e| io(fs_error(e)))?;
     Ok(json!({"job_id": job.id, "restored": restored, "skipped": outside}))
+}
+
+/// Put ARC.md back to the version saved under `digest` (`None`: no ARC.md), keeping the person's
+/// current «## Your notes» (their writing, never the job's). Best effort, never a refusal: an
+/// undo or redo of the files does not fail on the memory. Returns the digest of what ARC.md was
+/// (JSON null: none), for the way back; `None` when nothing was changed.
+fn put_memory(fs: &Root, ws: &mut earendel_sandbox::Workspace, digest: Option<&str>) -> Option<Value> {
+    use earendel_core::developer_memory::NOTES;
+    let target = match digest {
+        Some(digest) => Some(String::from_utf8(blob(fs, digest)?).ok()?),
+        None => None,
+    };
+    let now = ws.read_memory().ok()?;
+    let notes = now.as_deref().and_then(|text| earendel_core::developer_memory::parse(&json!(text)).ok()).and_then(|p| p["notes"].as_str().map(str::to_string)).unwrap_or_default();
+    // The saved version without its own notes, then the person's notes as they are now.
+    let mut text = target.map(|t| match t.lines().position(|l| l == NOTES) {
+        Some(at) => t.split_inclusive('\n').take(at).collect::<String>().trim_end().to_string() + "\n",
+        None => t,
+    });
+    if !notes.trim().is_empty() {
+        let kept = text.take().map(|t| t + "\n").unwrap_or_default();
+        text = Some(format!("{kept}{NOTES}\n{notes}\n"));
+    }
+    if text == now {
+        return None;
+    }
+    let was = match &now {
+        Some(now) => json!(save_blob(fs, now.as_bytes()).ok()?),
+        None => Value::Null,
+    };
+    let written = match &text {
+        Some(text) => ws.write_memory(Some(text)).is_ok(),
+        // No ARC.md before the job: it goes, in view or (a folder the person imported) hidden.
+        None => {
+            let shown = ws.restore_bytes(earendel_sandbox::workspace::MEMORY_FILE, None).is_ok();
+            let hidden = fs
+                .parent(earendel_sandbox::workspace::LEGACY_MEMORY_FILE, false, true, |parent, name| {
+                    rustix::fs::unlinkat(parent, name, rustix::fs::AtFlags::empty())?;
+                    Ok(())
+                })
+                .is_ok();
+            shown || hidden
+        }
+    };
+    written.then_some(was)
 }
 
 /// Undo `job_id`, an earlier job, and first every job after it, newest first, each as [`restore_files`]
@@ -1611,6 +1852,9 @@ pub fn redo(root: &Path, job_id: &str, ws: &mut earendel_sandbox::Workspace) -> 
         }
         .map_err(|e| Refusal::Workspace(e.to_string()))?;
         redone.push(json!(path));
+    }
+    if marker["memory"].is_object() {
+        put_memory(&fs, ws, marker["memory"]["now"].as_str());
     }
     std::fs::remove_file(fs.path().join(restored_marker(&id))).map_err(|e| io(e))?;
     Ok(json!({"job_id": id, "redone": redone}))

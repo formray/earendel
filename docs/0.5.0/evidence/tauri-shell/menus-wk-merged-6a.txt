@@ -1,0 +1,42 @@
+== 1000 x 600
+ok   scale 1 window 1000×600: #root ends at 600.0, lowest element 600.0, page 600
+scale 1 ok   model: button 774-898 × 528-560, menu 610-898 × 289-522 (gap 6, inside true, covers false)
+scale 1 ok   reasoning: button 902-980 × 528-560, menu 780-980 × 359-522 (gap 6, inside true, covers false)
+scale 1 ok   + (Add): button 239-271 × 483-515, menu 239-446 × 332-477 (gap 6, inside true, covers false)
+ok   scale 1.1 window 1000×600: #root ends at 600.0, lowest element 600.0, page 600
+scale 1.1 ok   model: button 755-889 × 521-556, menu 573-889 × 259-515 (gap 6, inside true, covers false)
+scale 1.1 ok   reasoning: button 893-978 × 521-556, menu 758-978 × 336-515 (gap 6, inside true, covers false)
+scale 1.1 ok   + (Add): button 263-298 × 471-507, menu 263-488 × 307-466 (gap 6, inside true, covers false)
+ok   scale 1.25 window 1000×600: #root ends at 600.0, lowest element 649.8, page 600
+scale 1.25 ok   model: button 727-876 × 510-550, menu 517-877 × 213-504 (gap 6, inside true, covers false)
+scale 1.25 ok   reasoning: button 880-975 × 510-550, menu 725-975 × 300-504 (gap 6, inside true, covers false)
+scale 1.25 ok   + (Add): button 299-339 × 454-494, menu 299-549 × 268-448 (gap 6, inside true, covers false)
+settings opened: true, appearance: true
+text: true
+scale 1 ok   Interface scale: button 850-930 × 358-390, menu 790-990 × 155-354 (gap 4, inside true, covers false)
+scale 1 ok   Chat text: button 851-930 × 422-454, menu 790-990 × 251-418 (gap 4, inside true, covers false)
+scale 1.1 ok   Interface scale: button 839-925 × 327-362, menu 770-990 × 366-585 (gap 4, inside true, covers false)
+scale 1.1 ok   Chat text: button 839-925 × 407-442, menu 770-990 × 219-403 (gap 4, inside true, covers false)
+scale 1.25 ok   Interface scale: button 822-918 × 280-320, menu 740-990 × 324-572 (gap 4, inside true, covers false)
+scale 1.25 ok   Chat text: button 822-918 × 363-403, menu 740-990 × 150-359 (gap 4, inside true, covers false)
+== 1440 x 900
+ok   scale 1 window 1440×900: #root ends at 900.0, lowest element 900.0, page 900
+scale 1 ok   model: button 1065-1189 × 828-860, menu 901-1189 × 589-822 (gap 6, inside true, covers false)
+scale 1 ok   reasoning: button 1193-1271 × 828-860, menu 1071-1271 × 659-822 (gap 6, inside true, covers false)
+scale 1 ok   + (Add): button 388-420 × 783-815, menu 388-595 × 632-777 (gap 6, inside true, covers false)
+ok   scale 1.1 window 1440×900: #root ends at 900.0, lowest element 900.0, page 900
+scale 1.1 ok   model: button 1103-1237 × 821-856, menu 921-1237 × 559-815 (gap 6, inside true, covers false)
+scale 1.1 ok   reasoning: button 1241-1326 × 821-856, menu 1106-1326 × 636-815 (gap 6, inside true, covers false)
+scale 1.1 ok   + (Add): button 355-390 × 771-807, menu 355-579 × 607-766 (gap 6, inside true, covers false)
+ok   scale 1.25 window 1440×900: #root ends at 900.0, lowest element 900.0, page 900
+scale 1.25 ok   model: button 1160-1310 × 810-850, menu 950-1310 × 513-804 (gap 6, inside true, covers false)
+scale 1.25 ok   reasoning: button 1314-1409 × 810-850, menu 1159-1409 × 600-804 (gap 6, inside true, covers false)
+scale 1.25 ok   + (Add): button 305-345 × 754-794, menu 305-555 × 568-748 (gap 6, inside true, covers false)
+settings opened: true, appearance: true
+text: true
+scale 1 ok   Interface scale: button 1103-1183 × 416-448, menu 1104-1304 × 452-651 (gap 4, inside true, covers false)
+scale 1 ok   Chat text: button 1104-1183 × 480-512, menu 1104-1304 × 516-684 (gap 4, inside true, covers false)
+scale 1.1 ok   Interface scale: button 1143-1229 × 415-450, menu 1144-1364 × 455-673 (gap 4, inside true, covers false)
+scale 1.1 ok   Chat text: button 1144-1229 × 486-521, menu 1144-1364 × 525-709 (gap 4, inside true, covers false)
+scale 1.25 ok   Interface scale: button 1203-1299 × 466-506, menu 1180-1430 × 510-758 (gap 4, inside true, covers false)
+scale 1.25 ok   Chat text: button 1203-1299 × 546-586, menu 1180-1430 × 591-799 (gap 4, inside true, covers false)

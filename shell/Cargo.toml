@@ -1,0 +1,23 @@
+# Earendel's Tauri 2 shell (0.5.0): a workspace of its own, with its own Cargo.lock, so the host's
+# locked release build (host/Cargo.lock) never changes because of the shell.
+[workspace]
+resolver = "2"
+members = ["core", "app"]
+
+[workspace.package]
+edition = "2021"
+license = "AGPL-3.0-only"
+publish = false
+version = "0.6.0-rc.21"
+
+# Exact versions, as in host/Cargo.toml.
+[workspace.dependencies]
+serde = { version = "=1.0.228", features = ["derive"] }
+serde_json = "=1.0.154"
+
+[profile.release]
+codegen-units = 1
+lto = true
+opt-level = "s"
+panic = "abort"
+strip = true

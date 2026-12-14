@@ -105,6 +105,8 @@ struct FakeRun {
     raw: Mutex<Vec<u8>>,
     result: Mutex<Option<Value>>,
     stopped: AtomicBool,
+    /// `lift_idle_stop` was called.
+    lifted: AtomicBool,
     ports: Vec<u16>,
     /// `finished` answers None this many times first (a run that ends while it is asked).
     unfinished_reads: std::sync::atomic::AtomicUsize,
@@ -130,6 +132,9 @@ impl crate::jobs_host::Background for FakeRun {
     }
     fn ports(&self) -> Vec<u16> {
         self.ports.clone()
+    }
+    fn lift_idle_stop(&self) {
+        self.lifted.store(true, Ordering::SeqCst);
     }
     fn stop(&self) {
         self.stopped.store(true, Ordering::SeqCst);
@@ -567,9 +572,13 @@ mod builder_refusal_bytes;
 include!("tests/context_windows.rs");
 include!("tests/artifacts_and_edits.rs");
 include!("tests/finish_limits.rs");
+include!("tests/harness_rules_off.rs");
 include!("tests/terminal_commands.rs");
 include!("tests/turns_and_output.rs");
 include!("tests/terminal_levels_and_delivery.rs");
+include!("tests/env_report_and_turn_clock.rs");
+include!("tests/use_app.rs");
+include!("tests/self_check.rs");
 
 #[path = "tests/run_refusal_bytes.rs"]
 mod run_refusal_bytes;
@@ -582,3 +591,54 @@ mod job_stop_bytes;
 
 #[path = "tests/check_feedback_status.rs"]
 mod check_feedback_status;
+
+/// A look (view_image) runs on the job's own model since 2026-12-11 and is not the job's answer: it never carries
+/// the answer's id, which tells the engine to record the reasoning applied to that answer (the look's «off»
+/// would replace the turn's). A turn of the job's model still carries it.
+#[test]
+fn a_look_on_the_jobs_own_model_is_not_tagged_as_the_answer() {
+    use std::io::{BufRead, BufReader, Read, Write};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let server = std::thread::spawn(move || {
+        let mut bodies = Vec::new();
+        for _ in 0..2 {
+            let (stream, _) = listener.accept().unwrap();
+            let mut r = BufReader::new(stream.try_clone().unwrap());
+            let mut length = 0;
+            loop {
+                let mut line = String::new();
+                r.read_line(&mut line).unwrap();
+                if let Some(v) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                    length = v.trim().parse().unwrap();
+                }
+                if line == "\r\n" {
+                    break;
+                }
+            }
+            let mut body = vec![0; length];
+            r.read_exact(&mut body).unwrap();
+            bodies.push(serde_json::from_slice::<Value>(&body).unwrap());
+            let reply = b"{\"done\":true,\"done_reason\":\"stop\",\"message\":{\"content\":\"ok\"}}\n";
+            let mut stream = stream;
+            write!(stream, "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n{:x}\r\n", reply.len()).unwrap();
+            stream.write_all(reply).unwrap();
+            stream.write_all(b"\r\n0\r\n\r\n").unwrap();
+        }
+        bodies
+    });
+    let job = tool_job(contract("python"));
+    job.with_state(|st| st.tl.assistant_message_id = "reply-1".into());
+    let model = job.with_state(|st| st.model.clone());
+    let ws = MemWs::with(&[]);
+    let (cancel, transport) = (Flag::default(), NoTransport);
+    let chat = crate::job_runner::ChatFn::new(port);
+    chat.attach(crate::job_runner::Observers { job: &job, workspace: &ws, cancel: &cancel, transport: &transport, progress_observer: None, live_sink: None });
+    let messages = json!([{"role": "user", "content": "hello"}]);
+    block(chat.call(vec![model.clone(), messages.clone(), json!([])], Map::new(), Scope::default())).unwrap();
+    let look = Map::from_iter([("look".to_string(), json!(true))]);
+    block(chat.call(vec![model, messages, json!([])], look, Scope::default())).unwrap();
+    let bodies = server.join().unwrap();
+    assert_eq!(bodies[0][crate::ollama::JOB_ANSWER], "reply-1", "{}", bodies[0]);
+    assert!(bodies[1].get(crate::ollama::JOB_ANSWER).is_none(), "{}", bodies[1]);
+}

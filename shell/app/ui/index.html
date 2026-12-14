@@ -1,0 +1,28 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Earendel</title>
+<link rel="stylesheet" href="style.css">
+</head>
+<body class="start">
+<div class="titlebar" data-tauri-drag-region></div>
+<main class="card" aria-live="polite">
+  <img class="symbol" src="symbol.png" alt="" width="80" height="80">
+  <h1 id="heading">Starting Earendel</h1>
+  <p id="detail" class="detail">Checking this Mac.</p>
+  <div id="bar" class="bar" hidden><div id="fill"></div></div>
+  <ul id="reasons" class="reasons"></ul>
+  <p id="error" class="error" hidden></p>
+  <div class="actions">
+    <button id="retry" hidden>Retry</button>
+    <button id="anyway" class="secondary" hidden>Open the chat anyway</button>
+    <button id="quit" class="secondary">Quit</button>
+  </div>
+  <p class="elapsed"><span id="phase"></span> · <span id="clock">0 s</span></p>
+  <details id="logbox"><summary>Details</summary><pre id="log"></pre></details>
+</main>
+<script src="start.js"></script>
+</body>
+</html>

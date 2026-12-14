@@ -247,3 +247,16 @@ impl TestPorts {
         .collect()
     }
 }
+
+/// Whether a process that began at or after `since` listens on TCP `port` on this Mac (lsof): the
+/// port a run printed is then its own server, not the engine or another service it only names. No
+/// connection is made, so a server that waits for exactly one visitor keeps it.
+pub fn own_listener(port: u16, since: std::time::SystemTime) -> bool {
+    let Ok(out) = earendel_child::command("/usr/sbin/lsof").args(["-nP", &format!("-iTCP:{port}"), "-sTCP:LISTEN", "-Fp"]).stdin(std::process::Stdio::null()).stderr(std::process::Stdio::null()).output() else {
+        return false;
+    };
+    let since = since - std::time::Duration::from_millis(500);
+    String::from_utf8_lossy(&out.stdout).lines()
+        .filter_map(|line| line.strip_prefix('p')?.parse::<i32>().ok())
+        .any(|pid| ffi::process_start(pid).is_some_and(|began| began >= since))
+}

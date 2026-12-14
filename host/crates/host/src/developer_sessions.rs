@@ -26,6 +26,7 @@ use std::ffi::CString;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard, OnceLock};
 
+pub mod chat_projects;
 pub mod control;
 pub mod native;
 pub mod paths;
@@ -413,6 +414,8 @@ pub struct ProjectSessions {
     /// `self._key` (read without the controller lock, as Python's `authorize` does).
     key: Mutex<Option<Vec<u8>>>,
     state: Mutex<State>,
+    /// The new chat's jobs, for its projects (`chat/<name>`, 1.18.0); tests give their own.
+    pub(crate) chat: chat_projects::Source,
     /// What the Python tests reach with `patch.object(Workspace, ...)` (unit tests only).
     #[cfg(test)]
     pub(crate) hooks: Mutex<TestHooks>,
@@ -471,6 +474,16 @@ pub fn project_kind<'a>(paths: impl IntoIterator<Item = &'a str>) -> &'static st
     }
 }
 
+/// A project folder an import made (`progetto-<hex>`).
+pub(crate) fn is_added_project(name: &str) -> bool {
+    project_re().fullmatch(name).is_some()
+}
+
+/// The name of the folder that holds a person's added projects, under the projects folder.
+pub(crate) fn owner_folder(user: &Value) -> Option<String> {
+    owner_hash(user).ok().map(|digest| digest[..24].to_string())
+}
+
 fn project_re() -> &'static pycompat::re::Re {
     pycompat::pyre!(r"progetto-[0-9a-f]{12}")
 }
@@ -487,6 +500,7 @@ impl ProjectSessions {
             runner,
             key: Mutex::new(None),
             state: Mutex::new(State::default()),
+            chat: Box::new(chat_projects::production),
             #[cfg(test)]
             hooks: Mutex::new(TestHooks::default()),
         }
@@ -554,6 +568,17 @@ impl ProjectSessions {
         Ok(())
     }
 
+    /// `authorize` for the chat's session (chat protocol §2.2), which already proved the caller is
+    /// this Mac's person: the same user and window checks, no native key.
+    pub fn authorize_chat(&self, user: &Value, window: &Value) -> Res<()> {
+        let window_re = pycompat::pyre!(r"[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}");
+        let user_ok = pyobj::py_str(user).is_some_and(|s| (1..=128).contains(&s.units().len()));
+        if !(user_ok && fullmatch(window_re, window)) {
+            return Err(SessError::session("native_selection_required"));
+        }
+        Ok(())
+    }
+
     /// `_owner(user)`
     pub fn owner(&self, user: &Value) -> Res<PathBuf> {
         let digest = owner_hash(user)?;
@@ -572,8 +597,58 @@ impl ProjectSessions {
         self.workspace(&self.project_root(user, project_id)?)
     }
 
-    /// `_project(user, project_id)`: the workspace and its import metadata.
+    /// The new chat's jobs when `user` is the person the chat belongs to.
+    fn chat_of(&self, user: &Value) -> Option<chat_projects::ChatProjects> {
+        (self.chat)().filter(|chat| user.as_str() == Some(chat.person.as_str()))
+    }
+
+    /// A project of the new chat (`chat/<name>`): `invalid_project` for a malformed id, else
+    /// `project_not_found` unless the chat's job table names that folder and `user` is the chat's.
+    fn chat_root(&self, user: &Value, id: &str) -> Res<PathBuf> {
+        if let Some((name, slug)) = lane_of(id) {
+            return self.chat_lane(user, name, slug);
+        }
+        let name = chat_projects::name_of(id).ok_or_else(|| SessError::session("invalid_project"))?;
+        let not_found = || SessError::session("project_not_found");
+        let chat = self.chat_of(user).ok_or_else(not_found)?;
+        let root = self.base.join(chat_projects::FOLDER);
+        if paths::is_symlink(&root)? || !chat_projects::folders(&root, &chat.jobs).iter().any(|(n, _)| n == name) {
+            return Err(not_found());
+        }
+        let dir = root.join(name);
+        if paths::is_symlink(&dir)? || !paths::is_dir(&dir)? {
+            return Err(not_found());
+        }
+        Ok(dir)
+    }
+
+    /// A worktree lane of a chat's project (`chat/<name>/.worktrees/<slug>`, contract §4.9): a
+    /// folder, no link, that one of the chat's jobs worked in, and `user` is the chat's person.
+    fn chat_lane(&self, user: &Value, name: &str, slug: &str) -> Res<PathBuf> {
+        let not_found = || SessError::session("project_not_found");
+        let chat = self.chat_of(user).ok_or_else(not_found)?;
+        let project = self.base.join(chat_projects::FOLDER).join(name);
+        let lanes = project.join(crate::git::LANES);
+        let dir = lanes.join(slug);
+        for step in [&project, &lanes, &dir] {
+            if paths::is_symlink(step)? || !paths::is_dir(step)? {
+                return Err(not_found());
+            }
+        }
+        let canonical = dir.canonicalize().map_err(|_| not_found())?;
+        if !chat.jobs.iter().any(|j| j.dir.canonicalize().is_ok_and(|d| d == canonical)) {
+            return Err(not_found());
+        }
+        Ok(dir)
+    }
+
+    /// `_project(user, project_id)`: the workspace and its import metadata (for a project of the
+    /// new chat, which has none, only its id).
     pub fn project(&self, user: &Value, project_id: &Value) -> Res<(Workspace, Value)> {
+        if let Some(id) = plain_str(project_id).filter(|id| chat_projects::is_chat_id(id)) {
+            let root = self.chat_root(user, id)?;
+            return Ok((self.workspace(&root)?, json!({"project_id": id})));
+        }
         if !fullmatch(project_re(), project_id) {
             return Err(SessError::session("invalid_project"));
         }
@@ -628,6 +703,18 @@ impl ProjectSessions {
                 .and_then(|m| m["name"].as_str()).unwrap_or(id);
             projects.push(json!({"project_id": id, "name": name}));
         }
+        if let Some(chat) = self.chat_of(user) {
+            let root = self.base.join(chat_projects::FOLDER);
+            let folders: Vec<String> = chat_projects::folders(&root, &chat.jobs).into_iter().map(|(name, _)| name).collect();
+            for (name, (shown, request)) in folders.iter().zip(chat_projects::shown_names(&root, &folders)) {
+                let mut project = json!({"project_id": format!("{}{name}", chat_projects::PREFIX), "name": shown.unwrap_or_else(|| name.clone())});
+                // The request the job made it for: the sidebar's tip (a project has a short name, 2026-12-10).
+                if let Some(request) = request {
+                    project["request"] = json!(request);
+                }
+                projects.push(project);
+            }
+        }
         Ok(json!({"projects": projects}))
     }
 
@@ -667,6 +754,26 @@ impl ProjectSessions {
                 project.insert("selected_data".into(), binding);
             }
             projects.push(Value::Object(project));
+        }
+        if let Some(chat) = self.chat_of(user) {
+            let root = self.base.join(chat_projects::FOLDER);
+            let folders = chat_projects::folders(&root, &chat.jobs);
+            let names: Vec<String> = folders.iter().map(|(name, _)| name.clone()).collect();
+            for ((name, conversations), (shown, request)) in folders.into_iter().zip(chat_projects::shown_names(&root, &names)) {
+                let Some(mut project) = self.arc_project(&root, &name)? else { continue };
+                project["project_id"] = json!(format!("{}{name}", chat_projects::PREFIX));
+                project["conversations"] = json!(conversations);
+                if let Some(shown) = shown {
+                    project["name"] = json!(shown);
+                }
+                if let Some(request) = request {
+                    project["request"] = json!(request);
+                }
+                if let Some(binding) = selected_data_binding(&self.workspace(&root.join(&name))?)? {
+                    project["selected_data"] = binding;
+                }
+                projects.push(project);
+            }
         }
         Ok(json!({"projects": projects}))
     }
@@ -758,6 +865,24 @@ impl ProjectSessions {
 
     /// The folder of one of this account's Arc projects, created by a chat or imported.
     fn project_root(&self, user: &Value, project_id: &Value) -> Res<PathBuf> {
+        if let Some(id) = plain_str(project_id).filter(|id| chat_projects::is_chat_id(id)) {
+            return self.chat_root(user, id);
+        }
+        // A worktree lane of an added project (`progetto-<hex>/.worktrees/<slug>`, §4.9).
+        if let Some((name, slug)) = plain_str(project_id).and_then(|id| id.split_once(&format!("/{}/", crate::git::LANES))) {
+            if !is_added_project(name) || chat_projects::name_of(&format!("{}{slug}", chat_projects::PREFIX)).is_none() {
+                return Err(SessError::session("invalid_project"));
+            }
+            let project = self.owner(user)?.join(name);
+            let lanes = project.join(crate::git::LANES);
+            let dir = lanes.join(slug);
+            for step in [&project, &lanes, &dir] {
+                if paths::is_symlink(step)? || !paths::is_dir(step)? {
+                    return Err(SessError::session("project_not_found"));
+                }
+            }
+            return Ok(dir);
+        }
         if !fullmatch(project_re(), project_id) {
             return Err(SessError::session("invalid_project"));
         }
@@ -788,9 +913,11 @@ impl ProjectSessions {
         let root = self.project_root(user, project_id)?;
         self.stop_project_locked(&mut state, resources, &root.to_string_lossy())?;
         let mut workspace = self.workspace(&root)?;
-        match earendel_job::journal::restore(&root, job_id, &mut workspace) {
+        let outcome = earendel_job::journal::restore(&root, job_id, &mut workspace);
+        match outcome {
             Ok(mut restored) => {
                 restored["project_id"] = project_id.clone();
+                crate::chat_v1::gate::jobs_changed(&root, project_id, &restored, false);
                 Ok(restored)
             }
             Err(refusal) => Err(SessError::new("RestoreRefused", json!({"reason": refusal.reason(), "paths": refusal.paths()}).to_string())),
@@ -823,6 +950,7 @@ impl ProjectSessions {
         match outcome {
             Ok(mut restored) => {
                 restored["project_id"] = project_id.clone();
+                crate::chat_v1::gate::jobs_changed(&root, project_id, &restored, false);
                 Ok(restored)
             }
             Err(refusal) => Err(SessError::new("RestoreRefused", json!({"reason": refusal.reason(), "paths": refusal.paths()}).to_string())),
@@ -838,9 +966,11 @@ impl ProjectSessions {
         let root = self.project_root(user, project_id)?;
         self.stop_project_locked(&mut state, resources, &root.to_string_lossy())?;
         let mut workspace = self.workspace(&root)?;
-        match earendel_job::journal::redo(&root, job_id, &mut workspace) {
+        let outcome = earendel_job::journal::redo(&root, job_id, &mut workspace);
+        match outcome {
             Ok(mut redone) => {
                 redone["project_id"] = project_id.clone();
+                crate::chat_v1::gate::jobs_changed(&root, project_id, &redone, true);
                 Ok(redone)
             }
             Err(refusal) => Err(SessError::new("RestoreRefused", json!({"reason": refusal.reason(), "paths": refusal.paths()}).to_string())),
@@ -858,6 +988,12 @@ impl ProjectSessions {
         // with its reason instead of being copied (audit 2026-11-29).
         if not_a_project_folder(&selected) {
             return Err(SessError::new("ProjectImportError", "not_a_project_folder"));
+        }
+        // A folder that is a repository (its top level, with a commit) is worked on in place, as
+        // Hermes and Claude do (Giuseppe 2026-12-10): the project folder is a worktree of the
+        // person's repository on a branch of Earendel's own; their checkout stays as it is.
+        if let Some(adopted) = self.adopt_repository(user, &selected, &destination, &project_id)? {
+            return Ok(adopted);
         }
         let receipt = developer_projects::import_project(
             Some(&selected),
@@ -906,6 +1042,46 @@ impl ProjectSessions {
             reply["excluded"] = receipt["excluded"]["rows"].clone();
         }
         Ok(reply)
+    }
+
+    /// [`Self::import_selected`] of a folder that is a repository: a worktree of it at
+    /// `destination` on `earendel/<name>`, its import metadata and the reply (with `git`: the
+    /// branch, the commit it starts from and how many uncommitted changes stayed in the person's
+    /// own folder). None when the folder is not such a repository or this Mac has no git.
+    fn adopt_repository(&self, user: &Value, selected: &str, destination: &Path, project_id: &str) -> Res<Option<Value>> {
+        let Ok(git) = crate::git::Git::new(&self.base) else { return Ok(None) };
+        let selected_dir = Path::new(selected);
+        let name = paths::name(selected);
+        let name = pycompat::text::head(&name, 128);
+        let name = if name.is_empty() { "Progetto locale" } else { name };
+        let adopted = match git.adopt(selected_dir, destination, name) {
+            Ok(Some(adopted)) => adopted,
+            Ok(None) => return Ok(None),
+            Err(refused) => return Err(SessError::new("ProjectImportError", refused.message)),
+        };
+        let file_count = git.run(destination, &["ls-files"]).map(|o| o.stdout.lines().count()).unwrap_or(0);
+        let in_place = json!({"source": selected, "branch": adopted.branch, "head": adopted.head, "uncommitted_left": adopted.uncommitted});
+        let opened = (|| -> Res<()> {
+            let mut workspace = Workspace::new_at(destination, &self.host, earendel_sandbox::terminal::Terminal::Protected)?;
+            workspace.set_data_store_factory(earendel_data::WorkspaceStore::factory(self.runner.clone()));
+            let _ = workspace.write_recipe();
+            let value = json!({
+                "project_id": project_id,
+                "name": name,
+                "owner": owner_hash(user)?,
+                "file_count": file_count,
+                "excluded_count": 0,
+                "source_fingerprint": adopted.head,
+                "in_place": in_place,
+            });
+            private_json(&destination.join(".earendel/import.json"), &value)
+        })();
+        // A project that cannot be opened is nobody's yet: its worktree and branch go, made just now.
+        if let Err(error) = opened {
+            git.unadopt(selected_dir, destination, &adopted);
+            return Err(error);
+        }
+        Ok(Some(json!({"project_id": project_id, "name": name, "file_count": file_count, "excluded_count": 0, "git": in_place})))
     }
 
     /// The copy's recipe and its readable text (detected now when the copy has none yet). Like
@@ -1138,18 +1314,34 @@ pub fn selected_data_binding(workspace: &Workspace) -> Res<Option<Value>> {
     Ok(Some(Value::Object(out)))
 }
 
+/// `chat/<name>/.worktrees/<slug>` → (name, slug), each as the chat names its folders (lowercase
+/// letters, digits and `-`); None for anything else.
+fn lane_of(id: &str) -> Option<(&str, &str)> {
+    let rest = id.strip_prefix(chat_projects::PREFIX)?;
+    let (name, slug) = rest.split_once(&format!("/{}/", crate::git::LANES))?;
+    chat_projects::name_of(&format!("{}{name}", chat_projects::PREFIX))?;
+    chat_projects::name_of(&format!("{}{slug}", chat_projects::PREFIX))?;
+    Some((name, slug))
+}
+
 // ---------------------------------------------------------------------------------------------
 // sessions()
 
 static SESSIONS: OnceLock<ProjectSessions> = OnceLock::new();
 
+/// The projects folder and the native project access key the controller uses.
+pub fn session_dirs() -> (PathBuf, PathBuf) {
+    let support = crate::resident_model::io::support_dir();
+    let base = std::env::var_os("EARENDEL_PROJECTS_DIR").map(PathBuf::from).unwrap_or_else(|| support.join("Projects"));
+    let key = std::env::var_os("EARENDEL_NATIVE_PROJECT_ACCESS").map(PathBuf::from).unwrap_or_else(|| support.join("native-project-access"));
+    (base, key)
+}
+
 /// `sessions()`: the host's controller, from `EARENDEL_PROJECTS_DIR` and
-/// `EARENDEL_NATIVE_PROJECT_ACCESS` (defaults under `~/Library/Application Support/Earendel`).
+/// `EARENDEL_NATIVE_PROJECT_ACCESS` (defaults in the support folder, [`session_dirs`]).
 pub fn sessions(host: impl FnOnce() -> (HostConfig, PathBuf)) -> &'static ProjectSessions {
     SESSIONS.get_or_init(|| {
-        let support = PathBuf::from(earendel_sandbox::workspace::home()).join("Library/Application Support/Earendel");
-        let base = std::env::var_os("EARENDEL_PROJECTS_DIR").map(PathBuf::from).unwrap_or_else(|| support.join("Projects"));
-        let key = std::env::var_os("EARENDEL_NATIVE_PROJECT_ACCESS").map(PathBuf::from).unwrap_or_else(|| support.join("native-project-access"));
+        let (base, key) = session_dirs();
         let (config, runner) = host();
         ProjectSessions::new(&base, &key, config, runner)
     })

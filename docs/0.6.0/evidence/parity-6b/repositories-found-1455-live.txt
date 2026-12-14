@@ -1,0 +1,17 @@
+9.2 Workspace › Repository on today's host: the found list and Import…, 2026-12-05, session 6b.
+Host: a copy of the debug earendel-host 6a's 5178 preview runs (protocol 1.45.5, S2's claude/050-chat-protocol-cb9432,
+which carries host-workspace's 26f4e07af `GET /earendel/workspace/repositories`), sha256 03152ed206e59ef5…, on 47413
+with its own support and projects folders in the scratchpad; no engine (no inference), no cargo build.
+Page: chat-ui of claude/060-ui-settings-e63112 rebased on 6a's trunk 3c5f13ddb, under vite (5184).
+Scratch tree: roots/alpha/.git, roots/work/beta/.git, roots/node_modules/dep/.git, roots/.hidden/secret/.git,
+roots/a/b/c/d/e/deep/.git.
+
+1. The root set from outside (PATCH /preferences EarendelRepoRoots, as the shell's folder picker does): the open
+   Settings page showed it with «Remove» and read the list again: «2 found.» alpha, work/beta (node_modules,
+   hidden and too-deep left out, as Swift's walk).
+2. Exclude edited in the page (node_modules removed, field left with Tab): the host keeps
+   ['.build', 'build', 'target', 'Library', '.Trash']; the list read again at once: «3 found.» alpha, dep, beta.
+3. Import… on alpha: POST /earendel/projects/import 200; the row says «Copy ready. Files copied: 1. Files excluded: 1.
+   Original preserved. Left out: version control history .git.» (repositories-found-1455-live.jpg). The copy holds
+   main.py and no .git; the original roots/alpha still has main.py and .git/HEAD.
+Console: one unrelated 404, GET /variable-fields?model= (6a's chat variables; not on this host).

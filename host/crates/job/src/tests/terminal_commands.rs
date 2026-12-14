@@ -323,7 +323,7 @@ fn a_chosen_level_sets_the_jobs_thinking_and_no_choice_keeps_the_measured_rules(
 /// as before (2026-11-29). No token cap of Earendel's goes with it.
 #[test]
 fn a_jobs_turn_sends_the_chosen_level_and_none_without_a_choice() {
-    for (level, think) in [(Some("spento"), json!(false)), (Some("effort:high"), json!("high")), (None, json!(true))] {
+    for (level, think) in [(Some("spento"), json!(false)), (Some("effort:high"), json!("high")), (Some("effort:medium"), json!("medium")), (None, json!(true))] {
         let ws = MemWs::with(&[("main.sh", "echo ok\n")]);
         let cancel = Flag::default();
         let actor = Script::new(vec![turn(vec![]), turn(vec![])]);
@@ -670,6 +670,81 @@ fn a_long_command_is_moved_to_the_background_not_stopped() {
     assert_eq!(ws.start_limits.lock().unwrap().len(), before);
 }
 
+/// Take x050rc1 (video session, 2026-12-05): Qwen4 35B-A3B called
+/// `run_command {"command":"node game/server.js 8787","background":"True"}`; only "true" was read as
+/// the flag, so the server ran in the foreground and the job waited 10 minutes. Every spelling of true
+/// starts a background run, and stop="True" stops it.
+#[test]
+fn the_background_flag_is_read_in_every_spelling_of_true() {
+    let ws = MemWs::with(&[("main.py", "print('ok')\n")]);
+    ws.handover.store(true, Ordering::SeqCst);
+    *ws.level.lock().unwrap() = "open".into();
+    let cancel = Flag::default();
+    let h = host(&ws, &cancel, None, None, None);
+    let job = tool_job(contract("python"));
+    block(job.init(&h, Value::Null)).unwrap();
+    job.init_tool_loop(80);
+    job.with_state(|st| st.deadline = monotonic() + 3600.0);
+    job.with_state(|st| st.tl.cfg.command_wait_s = 2.0);
+    for (turn, flag) in [json!("true"), json!("True"), json!("TRUE"), json!("1"), json!(true)].into_iter().enumerate() {
+        let turn = 2 * turn as i64 + 1;
+        let server = Arc::new(FakeRun::default());
+        *ws.background.lock().unwrap() = Some(server.clone());
+        let started = guarded(&job, &h, "run_command", json!({"command": "node game/server.js 8787", "background": flag}), turn);
+        assert_eq!(started["running"], json!(true), "{flag}: {started}");
+        assert!(started.get("moved_to_background").is_none(), "started as a background run, not waited for: {flag}: {started}");
+        let (_, idle) = *ws.start_limits.lock().unwrap().last().unwrap();
+        assert!(idle.is_none(), "a background run has no idle stop: {flag}");
+        let stopped = guarded(&job, &h, "command_status", json!({"id": started["id"].to_string(), "stop": "True"}), turn + 1);
+        assert!(server.stopped.load(Ordering::SeqCst), "stop=\"True\" stops it: {flag}: {stopped}");
+    }
+}
+
+/// Founder review of take x050rc1 (2026-12-05): flags were declared as the strings "true"/"false",
+/// compared case-sensitively, and any other value silently took the other branch. They are JSON
+/// booleans now; a value that is no flag, or no value of an enum, is refused naming what is accepted;
+/// an enum's value in another case is its value. run_check's profile keeps its own check (an imported
+/// project's recipe profile is not in the enum).
+#[test]
+fn a_flag_or_a_choice_outside_its_values_is_refused_naming_them() {
+    let run = crate::developer_tools::tools().as_array().unwrap().iter().find(|t| t["function"]["name"] == "run_command").unwrap().clone();
+    assert_eq!(run["function"]["parameters"]["properties"]["background"]["type"], json!("boolean"), "{run}");
+    assert!(run["function"]["parameters"]["properties"]["background"].get("enum").is_none());
+    assert_eq!(crate::developer_tools::command_status_tool()["function"]["parameters"]["properties"]["stop"]["type"], json!("boolean"));
+    let job = tool_job(contract("python"));
+    job.attrs.lock().unwrap().delegate = true;
+    let refused = |name: &str, arguments: Value| {
+        let error = job.tool_arguments(name, &arguments).unwrap_err();
+        assert_eq!(error.message(), "invalid_argument_value", "{name} {arguments}");
+        py::str_of(error.attr("detail").unwrap_or(&Value::Null))
+    };
+    let detail = refused("run_command", json!({"command": "node server.js", "background": "yes"}));
+    assert!(detail.contains("`background`") && detail.contains("true or false") && detail.contains("\"yes\""), "{detail}");
+    assert!(refused("command_status", json!({"id": "1", "stop": "maybe"})).contains("`stop`"));
+    assert!(refused("run_command", json!({"command": "ls", "background": ""})).contains("`background`"), "an empty value is no flag either");
+    let detail = refused("try_input_variants", json!({"command": "python3 main.py", "input": "x", "how": "pipe"}));
+    assert!(detail.contains("`how`") && detail.contains("file") && detail.contains("stdin"), "{detail}");
+    assert!(refused("run_command", json!({"command": "ls", "on": "before"})).contains("previous"));
+    assert!(refused("notebook_edit", json!({"path": "a.ipynb", "cell": "1", "mode": "append"})).contains("insert"));
+    assert!(refused("delegate", json!({"task": "Look", "kind": "review"})).contains("explore"));
+    // Valid values, in any case, become the declared ones.
+    let flags = job.tool_arguments("run_command", &json!({"command": "ls", "background": "True"})).unwrap();
+    assert_eq!(flags["background"], json!("true"));
+    assert_eq!(job.tool_arguments("run_command", &json!({"command": "ls", "background": false})).unwrap()["background"], json!("false"));
+    assert_eq!(job.tool_arguments("command_status", &json!({"id": "1", "stop": "0"})).unwrap()["stop"], json!("false"));
+    assert_eq!(job.tool_arguments("try_input_variants", &json!({"command": "c", "input": "x", "how": "STDIN"})).unwrap()["how"], json!("stdin"));
+    assert_eq!(job.tool_arguments("run_check", &json!({"profile": "python_test", "on": "Previous"})).unwrap()["on"], json!("previous"));
+    assert_eq!(job.tool_arguments("delegate", &json!({"task": "Look", "kind": "Build"})).unwrap()["kind"], json!("build"));
+    let recipe = crate::developer_job::RECIPE_PROFILE;
+    assert_eq!(job.tool_arguments("run_check", &json!({"profile": recipe})).unwrap()["profile"], json!(recipe), "the recipe profile is run_check's own to judge");
+
+    // What the turn gives the model instead of running the call (tool_loop.rs: argument_refusal).
+    let error = job.tool_arguments("run_command", &json!({"command": "node server.js", "background": "yes please"})).unwrap_err();
+    let reply = job.argument_refusal("run_command", &error);
+    assert_eq!((reply["ok"].clone(), reply["reason"].clone(), reply["accepted"].clone()), (json!(false), json!("invalid_argument_value"), json!([true, false])), "{reply}");
+    assert!(py::str_of(&reply["detail"]).contains("`background`"), "{reply}");
+}
+
 /// Audit 2026-11-29: a call with a JSON number or boolean argument (`"background": true`,
 /// `"seconds": 10`, `"limit": 50`) was refused `arguments_must_be_strings` with no argument named.
 /// Scalars become their string form; an object or a list in a scalar slot is still refused, and the
@@ -933,6 +1008,95 @@ fn managed_python_preview_serves_project_and_releases_port_at_finish() {
     assert!(TcpStream::connect(address).is_err(), "the job left its server running");
 }
 
+/// Take x050rc1 (video session, 2026-12-05): `node game/server.js 8787` ran in the foreground,
+/// printed «Star Catcher running at http://127.0.0.1:8787/» in its first second, and the job waited
+/// the whole 600 s for it to end. A foreground command that printed a port, on which a process it
+/// started listens, and that then printed nothing for a moment, is moved to the background at once
+/// and keeps serving; it is stopped at finish. No runtime is named: node here, any server alike.
+#[test]
+fn a_foreground_server_that_listens_is_moved_to_the_background_at_once() {
+    use std::io::{Read, Write};
+    use std::net::{TcpListener, TcpStream};
+    use std::time::{Duration, Instant};
+    let temp = std::env::temp_dir().join(format!("earendel-listening-server-{}", std::process::id()));
+    let config = earendel_sandbox::workspace::HostConfig { python: "/usr/bin/python3".into(), support_dir: None };
+    let ws = crate::job_runner::RustWs::open_at(&temp, &config, None, Default::default(), "open").unwrap();
+    let cancel = Flag::default();
+    let h = host(&ws, &cancel, None, None, None);
+    let job = tool_job(contract("python"));
+    block(job.init(&h, Value::Null)).unwrap();
+    job.init_tool_loop(80);
+    job.with_state(|st| st.deadline = monotonic() + 3600.0);
+    assert_eq!(job.tcfg().command_wait_s, crate::developer_tools::COMMAND_WAIT_S, "the real wait: only listening moves it early");
+    struct Cleanup<'a>(&'a Job, &'a std::path::Path, &'a Host<'a>);
+    impl Drop for Cleanup<'_> {
+        fn drop(&mut self) {
+            self.0.stop_background(self.2);
+            let _ = std::fs::remove_dir_all(self.1);
+        }
+    }
+    let _cleanup = Cleanup(&job, &temp, &h);
+    ws.write_file(&json!("game/server.js"), &json!("const http = require('http');\nconst port = Number(process.argv[2]);\nhttp.createServer((req, res) => res.end('star-catcher')).listen(port, '127.0.0.1', () => console.log(`Star Catcher running at http://127.0.0.1:${port}/`));\n")).unwrap();
+    // A test run that starts its own server, prints its address and ends soon after is a result.
+    ws.write_file(&json!("game/check.js"), &json!("const http = require('http');\nconst port = Number(process.argv[2]);\nconst server = http.createServer((req, res) => res.end('ok')).listen(port, '127.0.0.1', () => {\n  console.log(`test server on http://127.0.0.1:${port}/`);\n  setTimeout(() => { console.log('1 passed'); server.close(); }, 1000);\n});\n")).unwrap();
+    let free = || {
+        let reserved = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        reserved.local_addr().unwrap()
+    };
+    let address = free();
+    let start = Instant::now();
+    let checked = guarded(&job, &h, "run_command", json!({"command": format!("node game/check.js {}", address.port())}), 1);
+    assert_eq!((checked["ok"].clone(), checked["moved_to_background"].clone()), (json!(true), Value::Null), "{checked}");
+    assert!(py::str_of(&checked["stdout"]).contains("1 passed"), "{checked}");
+
+    let address = free();
+    let start_server = Instant::now();
+    let reply = guarded(&job, &h, "run_command", json!({"command": format!("node game/server.js {}", address.port())}), 2);
+    let took = start_server.elapsed();
+    assert_eq!((reply["moved_to_background"].clone(), reply["running"].clone(), reply["listening"].clone()), (json!(true), json!(true), json!(address.port())), "{reply}");
+    assert!(took < Duration::from_secs(20), "moved once it listened, not after the wait: {took:?}");
+    let detail = py::str_of(&reply["detail"]);
+    assert!(detail.contains(&format!("listening on port {}", address.port())) && detail.contains("command_status") && !detail.contains("minutes"), "{detail}");
+    assert!(job.history().iter().any(|r| r["phase"] == "background" && r["listening"] == json!(address.port())));
+    let mut socket = TcpStream::connect(address).expect("it still serves");
+    socket.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+    socket.write_all(b"GET / HTTP/1.0\r\nHost: localhost\r\n\r\n").unwrap();
+    let mut response = String::new();
+    socket.read_to_string(&mut response).unwrap();
+    assert!(response.starts_with("HTTP/1.") && response.ends_with("star-catcher"), "{response}");
+    job.stop_background(&h);
+    assert!(TcpStream::connect(address).is_err(), "the job left its server running");
+    assert!(start.elapsed() < Duration::from_secs(40));
+}
+
+/// A command that prints the address of a service it did not start (the engine, a database) and then
+/// waits quietly is not a server of its own: it waits the usual window, and keeps the idle stop.
+#[test]
+fn a_port_another_process_listens_on_does_not_move_the_command_early() {
+    let others = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let port = others.local_addr().unwrap().port();
+    let ws = MemWs::with(&[("main.py", "print('ok')\n")]);
+    ws.handover.store(true, Ordering::SeqCst);
+    *ws.level.lock().unwrap() = "open".into();
+    let run = Arc::new(FakeRun::default());
+    *run.printed.lock().unwrap() = format!("Using the engine at http://127.0.0.1:{port}/\n");
+    *ws.background.lock().unwrap() = Some(run.clone());
+    let cancel = Flag::default();
+    let h = host(&ws, &cancel, None, None, None);
+    let job = tool_job(contract("python"));
+    block(job.init(&h, Value::Null)).unwrap();
+    job.init_tool_loop(80);
+    job.with_state(|st| st.deadline = monotonic() + 3600.0);
+    job.with_state(|st| (st.tl.cfg.command_wait_s, st.tl.cfg.listen_settle_s) = (1.5, 0.1));
+    let start = std::time::Instant::now();
+    let moved = guarded(&job, &h, "run_command", json!({"command": "python3 main.py"}), 1);
+    assert!(start.elapsed() >= std::time::Duration::from_millis(1400), "{moved}");
+    assert_eq!((moved["moved_to_background"].clone(), moved["listening"].clone()), (json!(true), Value::Null), "{moved}");
+    assert!(py::str_of(&moved["detail"]).contains("Still running after"), "{moved}");
+    assert!(!run.lifted.load(Ordering::SeqCst), "it keeps the idle stop");
+    drop(others);
+}
+
 /// 0.5.0 thin harness, toolset experiment: with the small toolset (developer-settings.json
 /// `"toolset": "small"`, or EARENDEL_TOOLSET=small for the bench) the actor is offered only reading,
 /// searching, editing, writing, the terminal with background runs, the web, images, the person, the
@@ -1001,4 +1165,125 @@ fn the_small_toolset_leaves_a_job_without_a_shell_its_whole_table() {
     job.init_tool_loop(10);
     let names: Vec<String> = py::list(&crate::tool_loop::offered_tools(&job, &h)).iter().map(|t| py::str_of(&t["function"]["name"])).collect();
     assert!(names.iter().any(|n| n == "run_check") && names.iter().any(|n| n == "list_files"), "{names:?}");
+}
+
+/// rc.4, job e7e91c21 (2026-12-06): in the open terminal the model ran `open http://127.0.0.1:8123`
+/// and said the page was open «nel browser della persona». The job never shows its work on the
+/// person's screen: `open` (a page, a file, an app) is refused, at every level and in the background
+/// too, with what checks the result instead; nothing ran. A program or an argument named «open» is not
+/// macOS's `open`.
+#[test]
+fn a_job_never_opens_a_page_or_an_app_on_the_persons_mac() {
+    let ws = MemWs::with(&[("index.html", "<p>hi</p>\n"), ("server.js", "// serves\n")]);
+    let cancel = Flag::default();
+    let job = level_job(&ws, "open", "node");
+    let h = host(&ws, &cancel, None, None, None);
+    block(job.init(&h, Value::Null)).unwrap();
+    job.init_tool_loop(12);
+    job.with_state(|st| st.deadline = monotonic() + 3600.0);
+    for (turn, command) in ["open http://127.0.0.1:8123", "open index.html", "sleep 1 && open -a Safari index.html", "/usr/bin/open build/App.app", "cd build; open ."].iter().enumerate() {
+        let out = block(job.run_command(&h, command, turn as i64 + 1, &Value::Null, true)).unwrap();
+        assert_eq!(out["reason"], json!("opens_on_screen"), "{command}: {out}");
+        let detail = py::str_or_empty(&out["detail"]);
+        assert!(detail.contains("check_web") && detail.contains("curl"), "the way to check it instead: {detail}");
+    }
+    let background = guarded(&job, &h, "run_command", json!({"command": "open http://127.0.0.1:8123", "background": true}), 7);
+    assert_eq!(background["reason"], json!("opens_on_screen"), "{background}");
+    assert!(ws.shells.lock().unwrap().is_empty(), "nothing ran: {:?}", ws.shells.lock().unwrap());
+    for (turn, command) in ["node server.js open", "python3 open.py", "grep -c open index.html", "echo opened"].iter().enumerate() {
+        let out = block(job.run_command(&h, command, turn as i64 + 8, &Value::Null, true)).unwrap();
+        assert_eq!(out["ok"], json!(true), "{command} is not macOS open: {out}");
+    }
+}
+
+/// rc.18 walk 2026-12-10 (job 20261210T142231448Z-2d88355c): twice a run_command that opened a window and
+/// never ended (14:23:49→14:33:54 and 14:34:46→14:44:51) held the job for the whole 600 s wait, 20 of its
+/// 23.5 minutes, both times busy (no idle stop). Any foreground command still running after a short wait
+/// gives the turn back, still running, with what it printed so far and its id; it is not stopped. The model
+/// reads it with command_status, which waits for a moved run's end up to the same wait (one turn per wait,
+/// not one per poll); a moved run that ends leaves its run as any command does, for the delivery to quote;
+/// stop="true" stops it. Measured on 785 foreground commands in the journals of this Mac (2026-12-10):
+/// 99.7 % ended within 30 s, the slowest that ended took 22.4 s (`npm install`).
+#[test]
+fn a_command_still_running_after_a_short_wait_gives_the_turn_back() {
+    use std::time::{Duration, Instant};
+    let temp = std::env::temp_dir().join(format!("earendel-short-wait-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&temp);
+    let config = earendel_sandbox::workspace::HostConfig { python: "/usr/bin/python3".into(), support_dir: None };
+    let ws = crate::job_runner::RustWs::open_at(&temp, &config, None, Default::default(), "open").unwrap();
+    let cancel = Flag::default();
+    let h = host(&ws, &cancel, None, None, None);
+    let job = tool_job(contract("python"));
+    block(job.init(&h, Value::Null)).unwrap();
+    job.init_tool_loop(80);
+    job.with_state(|st| st.deadline = monotonic() + 3600.0);
+    struct Cleanup<'a>(&'a Job, &'a std::path::Path, &'a Host<'a>);
+    impl Drop for Cleanup<'_> {
+        fn drop(&mut self) {
+            self.0.stop_background(self.2);
+            let _ = std::fs::remove_dir_all(self.1);
+        }
+    }
+    let _cleanup = Cleanup(&job, &temp, &h);
+    let wait = job.tcfg().command_wait_s;
+    assert!(wait <= 30.0, "a short wait, not {wait} s");
+    // Busy and never ending, as a window's event loop polled by hand.
+    ws.write_file(&json!("busy.py"), &json!("print('window open', flush=True)\nwhile True:\n    pass\n")).unwrap();
+    let start = Instant::now();
+    let moved = guarded(&job, &h, "run_command", json!({"command": "python3 busy.py"}), 1);
+    let took = start.elapsed();
+    assert!(took >= Duration::from_secs_f64(wait - 0.5) && took < Duration::from_secs_f64(wait + 15.0), "{took:?}");
+    assert_eq!((moved["moved_to_background"].clone(), moved["running"].clone()), (json!(true), json!(true)), "{moved}");
+    assert!(py::str_of(&moved["output"]).contains("window open"), "what it printed so far: {moved}");
+    let detail = py::str_of(&moved["detail"]);
+    assert!(detail.contains(&format!("Still running after {} s", wait.round() as i64)) && detail.contains("command_status id=\"1\""), "{detail}");
+    // Beside it, another command does not wait for the job's end either (walk: the window was moved,
+    // and a second one would have held the job as the first did): the turn comes back at once.
+    let start = Instant::now();
+    let beside = guarded(&job, &h, "run_command", json!({"command": "python3 busy.py"}), 2);
+    assert!(start.elapsed() < Duration::from_secs(5), "{:?}: {beside}", start.elapsed());
+    assert_eq!((beside["reason"].clone(), beside["id"].clone()), (json!("background_running"), json!(1)), "{beside}");
+    let detail = py::str_of(&beside["detail"]);
+    assert!(detail.contains("command_status id=\"1\"") && detail.contains("stop=\"true\""), "{detail}");
+    let stopped = guarded(&job, &h, "command_status", json!({"id": "1", "stop": "true"}), 2);
+    assert_eq!(stopped["running"], json!(false), "stopped when asked: {stopped}");
+    // Stopped by the model, it is no run of the program to quote.
+    assert!(!job.history().iter().any(|r| r["phase"] == "command"), "{:?}", job.history());
+
+    // A slower program moved to the background: command_status waits for its end, and its run is the
+    // delivery's like any command's.
+    job.with_state(|st| st.tl.cfg.command_wait_s = 1.0);
+    ws.write_file(&json!("slow.py"), &json!("import time\nprint('started', flush=True)\ntime.sleep(9)\nprint('done: 42')\n")).unwrap();
+    let moved = guarded(&job, &h, "run_command", json!({"command": "python3 slow.py"}), 3);
+    assert_eq!(moved["moved_to_background"], json!(true), "{moved}");
+    job.with_state(|st| st.tl.cfg.command_wait_s = 20.0);
+    let read = guarded(&job, &h, "command_status", json!({"id": moved["id"].to_string()}), 4);
+    assert_eq!((read["running"].clone(), read["exit_code"].clone()), (json!(false), json!(0)), "waited for its end: {read}");
+    assert!(py::str_of(&read["output"]).contains("done: 42"), "{read}");
+    let rows = job.history();
+    let row = rows.iter().rev().find(|r| r["phase"] == "command").expect("its run");
+    assert_eq!((row["command"].clone(), row["exit_code"].clone(), row["ok"].clone()), (json!("python3 slow.py"), json!(0), json!(true)), "{row}");
+    assert!(py::str_of(&row["stdout_head"]).contains("done: 42"), "{row}");
+}
+
+/// G2 (2026-12-10): the card shows each run after the last edit with its last lines, and `python3 -m
+/// unittest` reports on stderr: the command's row keeps the last 12 lines of stderr (`stderr_tail`), and
+/// none when it wrote nothing there.
+#[test]
+fn a_commands_row_keeps_the_last_lines_it_wrote_to_stderr() {
+    let ws = MemWs::with(&[("main.py", "print(1)\n")]);
+    let cancel = Flag::default();
+    let job = level_job(&ws, "open", "python");
+    let h = host(&ws, &cancel, None, None, None);
+    block(job.init(&h, Value::Null)).unwrap();
+    job.init_tool_loop(12);
+    let report: String = (1..=20).map(|n| format!("test_{n} ... ok\n")).collect::<String>() + "\nOK\n";
+    *ws.shell.lock().unwrap() = Some(json!({"ok": true, "exit_code": 0, "stdout": "", "stderr": report, "backend": "open"}));
+    block(job.run_command(&h, "python3 -m unittest -v", 1, &Value::Null, true)).unwrap();
+    *ws.shell.lock().unwrap() = Some(json!({"ok": true, "exit_code": 0, "stdout": "1\n", "stderr": "", "backend": "open"}));
+    block(job.run_command(&h, "python3 main.py", 2, &Value::Null, true)).unwrap();
+    let rows: Vec<Value> = job.history().into_iter().filter(|r| r["phase"] == "command").collect();
+    let expected: String = (11..=20).map(|n| format!("test_{n} ... ok\n")).collect::<String>() + "\nOK";
+    assert_eq!(rows[0]["stderr_tail"], json!(expected), "{}", rows[0]);
+    assert!(rows[1].get("stderr_tail").is_none(), "{}", rows[1]);
 }

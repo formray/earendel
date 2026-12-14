@@ -110,10 +110,13 @@ struct DownloadsStatus: Equatable {
         }
     }
 
-    /// The models still on their way (not usable yet).
+    /// The models still on their way (not usable yet), or a usable level whose picture projector is arriving (an
+    /// install from before 2026-12-11: the engine shows that download).
     /// A model too large for this Mac («skipped») is not on its way, nor one downloaded only when the
     /// person chooses it («on_request»).
-    var pending: [ModelDownload] { models.filter { !$0.usable && $0.state != "skipped" && $0.state != "on_request" } }
+    var pending: [ModelDownload] {
+        models.filter { (!$0.usable || ["downloading", "queued", "paused", "failed"].contains($0.state)) && $0.state != "skipped" && $0.state != "on_request" }
+    }
 
     /// The chip shows only while something is still on its way.
     var visible: Bool { on && !pending.isEmpty }
@@ -162,7 +165,6 @@ func readyNotice(_ model: ModelDownload) -> (title: String, body: String) {
     case "heavy": body = L("Da ora risponde \(model.label) nelle chat e nei progetti che lo chiedono.")
     case "medium": body = L("\(model.label) è pronto all’uso.")
     case "embedding": body = L("La ricerca nei documenti è pronta.")
-    case "vision": body = L("Arc ora può leggere le immagini.")
     default: body = L("\(model.label) è pronto all’uso.")
     }
     return (L("\(model.label) è pronto"), body)

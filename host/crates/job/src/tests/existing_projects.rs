@@ -414,7 +414,8 @@ fn files_are_written_while_a_background_command_runs() {
 /// included, so the page of a server the job started could not be opened. check_web of a loopback address
 /// (its port) goes through beside it, to the workspace; a check_web of a project page still waits, and
 /// its refusal says how to open the served page. Leased ports exist only at a fenced level; at the open
-/// level the refusal says to reach the service with curl instead (integration 2026-11-30).
+/// level the refusal names the address on the port the server listens on (coordinator 2026-12-06: it
+/// said curl, the model could not see its page and ran `open` on the person's Mac).
 #[test]
 fn check_web_opens_the_page_a_background_command_serves() {
     let ws = MemWs::with(&[("index.html", "<!DOCTYPE html><html><body>Hi</body></html>"), ("app.py", "print('ok')\n")]);
@@ -442,7 +443,21 @@ fn check_web_opens_the_page_a_background_command_serves() {
     let page = call("check_web", json!({"path": "index.html", "steps": []}));
     assert_eq!(page["reason"], json!("background_running"), "{page}");
     let detail = page["detail"].as_str().unwrap();
-    assert!(detail.contains("curl") && !detail.contains("http://127.0.0.1:PORT/"), "{page}");
+    assert!(detail.contains("http://127.0.0.1:PORT/ on the port it listens on") && !detail.contains("curl"), "{page}");
+    // The tool says so too at the open level, offered and looked up (rc.5 live: the job read
+    // «use curl» in check_web's own description and never looked at its page).
+    let offered = crate::tool_loop::offered_tools(&job, &h);
+    let web = offered.as_array().unwrap().iter().find(|t| t["function"]["name"] == "check_web").expect("check_web offered").clone();
+    let path = web["function"]["parameters"]["properties"]["path"]["description"].as_str().unwrap().to_string();
+    assert!(path.contains("http://127.0.0.1:PORT/") && !path.contains("curl"), "{path}");
+    job.with_state(|st| st.tl.start_files.clear());
+    let found = call("find_tools", json!({"query": "check_web"}));
+    let item = found["matches"].as_array().unwrap().iter().find(|m| m["name"] == "check_web").expect("check_web found").clone();
+    assert!(item["usage"].as_str().unwrap().contains("http://127.0.0.1:PORT/"), "{item}");
+    // A job not known as a page job looks check_web up and opens its own server's page with it
+    // (rc.5 live: refused as not_a_web_page before it reached the workspace).
+    let served = call("check_web", json!({"path": "http://127.0.0.1:40001/", "steps": []}));
+    assert_eq!(served["ok"], json!(true), "{served}");
 }
 
 #[test]
@@ -579,4 +594,66 @@ fn notebook_edit_changes_a_notebook_past_one_messages_size() {
     assert_eq!(answer["reason"], json!("file_too_large"), "{answer}");
     let words = answer.to_string();
     assert!(words.contains("notebook") && words.contains("128 KiB") && !words.contains("apply_edit"), "{answer}");
+}
+
+/// rc.18 walk 2026-12-10 (project «programma-da-riga», job 20261210T142231448Z-2d88355c): the project held
+/// natale.py and the clock page index.html of the job before, and ARC.md named the page as the file the
+/// person opens. The next request asked for a window app and the job added pomodoro_timer.py alone. The
+/// delivery said «the project also has pomodoro_timer.py, another version: the one to open is index.html»,
+/// and ARC.md kept the page for the next change. What this job made or changed decides: the job lists
+/// those files (`changed_files`), says nothing of another version, and ARC.md no longer names the page.
+/// A job that changes the page keeps it named.
+#[test]
+fn an_earlier_jobs_page_is_not_this_jobs_delivery() {
+    use earendel_core::developer_intent::makes_new_program;
+    assert!(makes_new_program("Adesso fammi un'app per Mac con una finestra: un timer pomodoro da 25 minuti con i pulsanti Avvia e Pausa."));
+    assert!(makes_new_program("Ok, now make a game where a ball bounces."));
+    assert!(!makes_new_program("dopo il primo gol la palla resta nella porta: correggi"), "a change of the delivered program");
+    assert!(!makes_new_program("Metti l'orologio di Roma più grande."));
+    let temp = std::env::temp_dir().join(format!("earendel-earlier-page-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&temp);
+    std::fs::create_dir_all(&temp).unwrap();
+    std::fs::write(temp.join("index.html"), "<!DOCTYPE html>\n<title>Orologi Roma e Tokyo</title>\n").unwrap();
+    std::fs::write(temp.join("natale.py"), "print('Mancano 15 giorni a Natale.')\n").unwrap();
+    let memory = earendel_core::developer_memory::render(&json!({"open": "index.html", "summary": "Ho creato index.html: un orologio."}), &[]).unwrap();
+    std::fs::write(temp.join("ARC.md"), memory).unwrap();
+    let config = earendel_sandbox::workspace::HostConfig { python: "/usr/bin/python3".into(), support_dir: None };
+    let ws = crate::job_runner::RustWs::open_at(&temp, &config, None, Default::default(), "open").unwrap();
+    let cancel = Flag::default();
+    let h = host(&ws, &cancel, None, None, None);
+    let mut terms = contract("python");
+    terms["request"] = json!("Adesso fammi un'app per Mac con una finestra: un timer pomodoro da 25 minuti con i pulsanti Avvia e Pausa.");
+    terms["continues"] = json!(true);
+    let job = tool_job(terms);
+    block(job.init(&h, Value::Null)).unwrap();
+    job.init_tool_loop(20);
+    job.note_start_files(&h).unwrap();
+    let app = "import tkinter as tk\nradice = tk.Tk()\nradice.title('Timer Pomodoro')\nradice.mainloop()\n";
+    let written = guarded(&job, &h, "write_file", json!({"path": "pomodoro_timer.py", "content": app}), 1);
+    assert_eq!(written["ok"], json!(true), "{written}");
+    let notes = job.with_state(|st| st.tl.delivery_notes.clone());
+    assert!(!notes.iter().any(|n| n.contains("index.html")), "the clock page is not this job's: {notes:?}");
+    assert_eq!(job.changed_files(&h).unwrap(), vec!["pomodoro_timer.py".to_string()]);
+    assert_eq!(job.added_files(&h).unwrap(), vec!["pomodoro_timer.py".to_string()], "a file the project did not have");
+    job.save_memory(&h, 2).unwrap();
+    let kept = earendel_core::developer_memory::parse(&ws.read_memory().unwrap()).unwrap();
+    assert!(kept.get("open").is_none_or(|o| o.is_null() || o == ""), "ARC.md no longer steers a change to the page: {kept:?}");
+
+    // A later job that changes the page: it is still the file the person opens.
+    std::fs::write(temp.join("ARC.md"), earendel_core::developer_memory::render(&json!({"open": "index.html"}), &[]).unwrap()).unwrap();
+    let mut terms = contract("python");
+    terms["request"] = json!("Metti l'orologio di Roma più grande.");
+    terms["continues"] = json!(true);
+    let job = tool_job(terms);
+    block(job.init(&h, Value::Null)).unwrap();
+    job.init_tool_loop(20);
+    job.note_start_files(&h).unwrap();
+    let page = guarded(&job, &h, "apply_edit", json!({"path": "index.html", "old": "<title>Orologi Roma e Tokyo</title>", "new": "<title>Orologi Roma e Tokyo</title>\n<h1 style=\"font-size:9em\">Roma</h1>"}), 1);
+    assert_eq!(page["ok"], json!(true), "{page}");
+    assert_eq!(job.changed_files(&h).unwrap(), vec!["index.html".to_string()]);
+    assert!(job.added_files(&h).unwrap().is_empty(), "the page was there: changed, not added");
+    job.save_memory(&h, 2).unwrap();
+    let kept = earendel_core::developer_memory::parse(&ws.read_memory().unwrap()).unwrap();
+    assert_eq!(kept.get("open"), Some(&json!("index.html")), "{kept:?}");
+    let _ = std::fs::remove_dir_all(&temp);
 }

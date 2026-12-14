@@ -236,6 +236,52 @@ fn a_helper_replying_with_nothing_is_asked_for_its_report() {
     assert_eq!(ws.files.lock().unwrap().get("table.py").map(String::as_str), Some("X = 1\n"));
 }
 
+/// rc.14 walk, 2026-12-09: «…con i suoi test» was not read as asking for tests, so the job was told
+/// «do not write unit tests» and Inkling spent 19 minutes arguing the conflict without writing a file.
+/// Possessives, «relativi», «and tests for it» and plurals ask for tests in both languages; «test» as
+/// the thing the program is about does not.
+#[test]
+fn possessive_and_plural_requests_for_tests_are_read_as_asking_for_tests() {
+    use crate::tool_loop::asks_for_tests;
+    let asked = [
+        "Scrivimi un piccolo programma Python da riga di comando che converte temperature tra Celsius e Fahrenheit, con i suoi test.",
+        "Un parser di date in Python e i relativi test",
+        "Script Node che somma una colonna, con test",
+        "Fammi una CLI che rinomina file, con i suoi test unitari",
+        "Una funzione che valida un IBAN con i relativi test",
+        "Crea un convertitore di valute con dei test automatici",
+        "Programma che conta le righe di un file, con i propri test",
+        "Scrivi una CLI per il meteo e aggiungi anche i suoi test",
+        "Un tool che deduplica un CSV, includi i test",
+        "Write a small CLI that converts temperatures, with its tests.",
+        "A word counter in Python and tests for it",
+        "Build a URL shortener including tests",
+        "A Rust tool that parses logs, with their tests",
+        "Make a JSON formatter plus a few tests",
+        "Write a date parser and its tests",
+        "A script that renames photos, and write tests for it",
+        "A small calculator CLI with some unit tests",
+    ];
+    for request in asked {
+        assert!(asks_for_tests(request), "asks for tests: {request}");
+    }
+    let plain = [
+        "Scrivi un testo di prova per la mia newsletter",
+        "Fammi un test di velocità del Mac",
+        "Un programma che testa se un sito risponde",
+        "Riassumi i risultati del test di ingresso",
+        "A script that reads a URL list and tests whether each is up",
+        "Parse the test cases in cases.txt and print the totals",
+        "Convert this file using the test data in data.csv",
+        "Build a typing speed test game in the browser",
+        "Make a CLI that counts words",
+        "Un quiz sulle capitali europee",
+    ];
+    for request in plain {
+        assert!(!asks_for_tests(request), "does not ask for tests: {request}");
+    }
+}
+
 /// Audit 2026-11-29: every Python or Node command-line job was told «do not write unit tests» and its
 /// `_test` check was dropped at finish, also when the request asked for tests. A request that asks for
 /// tests keeps the test check and the «with tests» opening; a plain script keeps the measured default
@@ -371,7 +417,7 @@ fn a_failed_command_shows_its_error_and_all_its_output_can_be_read() {
     let server_id = job.with_state(|st| {
         st.tl.background_ids += 1;
         let id = st.tl.background_ids;
-        st.tl.background.push(crate::tool_loop::BackgroundRun { id, command: "python3 serve.py".into(), handle: server.clone(), read: 0, tail_shown: false, kept: false, noted: false });
+        st.tl.background.push(crate::tool_loop::BackgroundRun { id, command: "python3 serve.py".into(), handle: server.clone(), read: 0, tail_shown: false, kept: false, noted: false, moved: None });
         id
     });
     let ids: Vec<u64> = (0..4).map(|_| {

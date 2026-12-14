@@ -1,0 +1,60 @@
+== protocol 1.36.0
+   «The launch code is LYRA-58.» -> complete: 'I see no other chat.'
+   chat A: abc6f198221b4eb447e6dfb255620bcd, title 'The launch code is LYRA-58.'
+   «What is the launch code?» -> complete: 'The other chat says: LYRA-58 [1].'
+   the question as stored: [[{'conversation_id': 'abc6f198221b4eb447e6dfb255620bcd'}]]
+   «Repeat it, please.» -> complete: 'The other chat says: LYRA-58 [1].'
+   «Correction: the launch code is VEGA-12.» -> complete: 'I see no other chat.'
+   «Has it changed?» -> complete: 'The other chat says: LYRA-58, VEGA-12 [1].'
+   delete A: HTTP 204
+   «And now?» -> complete: 'I see no other chat.'
+stopped
+== what the engine read
+--- system message from <context>:
+(no <context>)
+--- answer: I see no other chat.
+--- system message from <context>:
+<context>
+<source id="1" name="The launch code is LYRA-58." resource-type="chat" resource-id="abc6f198221b4eb447e6dfb255620bcd">#### User
+The launch code is LYRA-58.
+
+#### Assistant
+I see no other chat.
+</source>
+</context>
+
+--- answer: The other chat says: LYRA-58 [1].
+--- system message from <context>:
+<context>
+<source id="1" name="The launch code is LYRA-58." resource-type="chat" resource-id="abc6f198221b4eb447e6dfb255620bcd">#### User
+The launch code is LYRA-58.
+
+#### Assistant
+I see no other chat.
+</source>
+</context>
+
+--- answer: The other chat says: LYRA-58 [1].
+--- system message from <context>:
+(no <context>)
+--- answer: I see no other chat.
+--- system message from <context>:
+<context>
+<source id="1" name="The launch code is LYRA-58." resource-type="chat" resource-id="abc6f198221b4eb447e6dfb255620bcd">#### User
+The launch code is LYRA-58.
+
+#### Assistant
+I see no other chat.
+
+#### User
+Correction: the launch code is VEGA-12.
+
+#### Assistant
+I see no other chat.
+</source>
+</context>
+
+--- answer: The other chat says: LYRA-58, VEGA-12 [1].
+--- system message from <context>:
+(no <context>)
+--- answer: I see no other chat.

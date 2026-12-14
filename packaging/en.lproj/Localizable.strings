@@ -1510,6 +1510,7 @@
 "Preparo i servizi locali." = "Preparing the local services.";
 "Servizi locali nel pacchetto: nessun Docker." = "Local services in the package: no Docker.";
 "Servizi locali disponibili." = "Local services available.";
+"Motore e modelli pronti: l'app avvia il servizio locale." = "Engine and models ready: the app starts the local service.";
 "Preparo il motore dei modelli." = "Preparing the model engine.";
 "Motore dei modelli disponibile." = "Model engine available.";
 "Preparo Arc Heavy e Arc Light." = "Preparing Arc Heavy and Arc Light.";
@@ -1746,7 +1747,6 @@
 "download disattivati" = "downloads turned off";
 "Da ora risponde %@ nelle chat e nei progetti che lo chiedono." = "From now on %@ answers in the chats and projects that ask for it.";
 "La ricerca nei documenti è pronta." = "Search in documents is ready.";
-"Arc ora può leggere le immagini." = "Arc can now read images.";
 "Cerchio di Earendel" = "Earendel circle";
 "Particelle" = "Particles";
 "Finito" = "Finished";

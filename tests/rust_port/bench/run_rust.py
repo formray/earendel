@@ -78,9 +78,11 @@ def make_job_runner(bench, binary, options):
                 **options}
         stderr = open(evidence / 'runner-stderr.log', 'wb')
         try:
+            # A bench run reads none of the person's learned skills and learns nothing (switch off).
+            env = {**os.environ, 'EARENDEL_SKILL_LEARNING': '0'}
             process = await asyncio.create_subprocess_exec(str(binary), stdin=asyncio.subprocess.PIPE,
                                                            stdout=asyncio.subprocess.PIPE, stderr=stderr,
-                                                           limit=256 * 1024 * 1024)
+                                                           limit=256 * 1024 * 1024, env=env)
             process.stdin.write(json.dumps(spec).encode())
             process.stdin.close()
             started, final = time.monotonic(), None

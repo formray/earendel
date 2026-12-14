@@ -761,3 +761,12 @@ pub fn clonefileat(src_dir: BorrowedFd<'_>, name: &str, dst_dir: BorrowedFd<'_>)
         Err(io::Error::from_raw_os_error(libc::ENOTSUP))
     }
 }
+
+/// When `pid` started, from `proc_pidinfo(PROC_PIDTBSDINFO)`.
+pub fn process_start(pid: i32) -> Option<std::time::SystemTime> {
+    let mut info: libc::proc_bsdinfo = unsafe { std::mem::zeroed() };
+    let size = std::mem::size_of::<libc::proc_bsdinfo>() as libc::c_int;
+    // SAFETY: `info` is a live, writable proc_bsdinfo of exactly `size` bytes.
+    let got = unsafe { libc::proc_pidinfo(pid, libc::PROC_PIDTBSDINFO, 0, (&mut info as *mut libc::proc_bsdinfo).cast(), size) };
+    (got == size).then(|| std::time::UNIX_EPOCH + std::time::Duration::from_secs(info.pbi_start_tvsec) + std::time::Duration::from_micros(info.pbi_start_tvusec))
+}

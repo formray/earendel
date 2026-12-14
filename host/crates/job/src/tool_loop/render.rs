@@ -246,7 +246,7 @@ pub(super) fn read_regular(path: &std::path::Path, max: usize) -> Option<Vec<u8>
 
 /// The member names of a ZIP, from its central directory; empty for anything that is not a whole
 /// archive as `export_zip` writes it.
-pub(super) fn zip_names(bytes: &[u8]) -> Vec<String> {
+pub fn zip_names(bytes: &[u8]) -> Vec<String> {
     let u16_at = |at: usize| bytes.get(at..at + 2).map(|b| u16::from_le_bytes([b[0], b[1]]) as usize);
     let u32_at = |at: usize| bytes.get(at..at + 4).map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]) as usize);
     let Some(end) = (0..bytes.len().saturating_sub(21)).rev().find(|&i| bytes[i..].starts_with(b"PK\x05\x06")) else { return Vec::new() };

@@ -1,0 +1,5 @@
+== protocol 1.23.0
+-- conversation {"model":"qwen3.6:35b-coding"}, «Hi!»: complete; engine saw: think=false
+-- conversation {"model":"qwen3.6:35b-coding"}, «Think carefully, step by step: compare two cache designs»: complete; engine saw: think=true
+-- conversation {"model":"qwen3.6:35b-coding","reasoning":"high"}, «Hi!»: complete; engine saw: think="high"
+stopped

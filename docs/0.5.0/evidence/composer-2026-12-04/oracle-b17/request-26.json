@@ -1,0 +1,83 @@
+{
+ "stream": true,
+ "model": "reviewer",
+ "messages": [
+  {
+   "role": "user",
+   "content": "Look it up [call:query_knowledge_files {\"query\": \"Which forklifts does Section 41 mention?\"}]"
+  }
+ ],
+ "params": {},
+ "features": {
+  "web_search": false
+ },
+ "variables": {
+  "{{USER_NAME}}": "Ada"
+ },
+ "session_id": "oracle-socket",
+ "chat_id": "local:oracle-26",
+ "id": "a26",
+ "parent_id": null,
+ "user_message": {
+  "id": "u26",
+  "role": "user",
+  "content": "Look it up [call:query_knowledge_files {\"query\": \"Which forklifts does Section 41 mention?\"}]",
+  "models": [
+   "reviewer"
+  ]
+ },
+ "background_tasks": {},
+ "model_item": {
+  "id": "reviewer",
+  "name": "Reviewer",
+  "object": "model",
+  "created": 1796428755,
+  "owned_by": "ollama",
+  "connection_type": "local",
+  "preset": true,
+  "loaded": false,
+  "info": {
+   "id": "reviewer",
+   "user_id": "f6b8b7e6-be9b-4b20-ad6b-467a8985161e",
+   "base_model_id": "qwen3.5:9b",
+   "name": "Reviewer",
+   "meta": {
+    "background_image_url": null,
+    "description": "Reviews code",
+    "i18n": null,
+    "capabilities": null,
+    "knowledge": [
+     {
+      "id": "0bb427fd-c79b-4b2a-98e4-280e7768e2a4",
+      "user_id": "f6b8b7e6-be9b-4b20-ad6b-467a8985161e",
+      "name": "Logistics manual",
+      "description": "Sites and procedures",
+      "meta": null,
+      "access_grants": [],
+      "created_at": 1796428760,
+      "updated_at": 1796428760,
+      "user": {
+       "id": "f6b8b7e6-be9b-4b20-ad6b-467a8985161e",
+       "name": "Ada",
+       "role": "admin",
+       "email": "ada@earendel.local"
+      },
+      "file_count": 1,
+      "write_access": true,
+      "type": "collection"
+     }
+    ],
+    "skillIds": [
+     "brevity"
+    ]
+   },
+   "access_grants": [],
+   "is_active": true,
+   "updated_at": 1796428790,
+   "created_at": 1796428755
+  },
+  "actions": [],
+  "filters": [],
+  "tags": []
+ }
+}

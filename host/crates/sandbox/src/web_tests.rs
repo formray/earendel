@@ -643,3 +643,22 @@ fn page_facts_measure_the_viewport_and_printed_tail() {
     assert_eq!(result["print"]["pages"], 1, "{result}");
     assert_eq!(result["print"]["last_nearly_empty"], false, "{result}");
 }
+
+/// `reload` loads the page again as a person would press ⌘R: what the page keeps (localStorage) is
+/// still there, what it held only in memory is gone, and the step reports the page text after it.
+#[test]
+fn a_reload_keeps_what_the_page_stored_and_drops_what_it_held_in_memory() {
+    let temp = Temp::new();
+    std::fs::write(temp.0.join("index.html"), "<!doctype html><button id=d>Dark theme</button><button id=c>Count</button><p id=t></p><p id=n></p>\
+<script>let n = 0; const show = () => { t.textContent = 'Theme: ' + (localStorage.getItem('theme') || 'light'); n_.textContent = 'Clicks: ' + n; };\
+const n_ = document.getElementById('n'); d.onclick = () => { localStorage.setItem('theme', 'dark'); show(); }; c.onclick = () => { n++; show(); }; show();</script>").unwrap();
+    let Some(mut ws) = open(&temp.0) else { return };
+    let steps = json!([step("click", "Dark theme", ""), step("click", "Count", ""), step("reload", "", "")]);
+    let result = ws.check_web("", &steps, None).unwrap();
+    assert_eq!(result["ok"], json!(true), "{result}");
+    let rows = result["steps"].as_array().unwrap();
+    assert!(rows[1]["page_text"].as_str().unwrap().contains("Clicks: 1"), "{result}");
+    let after = rows[2]["page_text"].as_str().unwrap();
+    assert!(after.contains("Theme: dark"), "the stored choice survives the reload: {result}");
+    assert!(after.contains("Clicks: 0"), "what was only in memory is gone, so it really reloaded: {result}");
+}

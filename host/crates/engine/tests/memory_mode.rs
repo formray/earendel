@@ -32,9 +32,11 @@ fn the_setting_reads_two_one_and_auto_and_defaults_to_auto() {
 #[test]
 fn auto_is_one_only_when_light_does_not_fit_beside_the_largest_level() {
     let budget = budget_gb(gib(64), None);
-    // Arc's own Q8_0 levels (2026-11-25): Light 6.5 + Heavy 42.11, each with 1.5 GB (51.6), do not fit 45.01.
+    // Arc's own Q8_0 levels with their projectors, MTP heads and Light's host part: Light 10.0 + Heavy 45.13 (55.13)
+    // do not fit the 53.5 GB macOS gives the GPU, less the router's margin (2026-12-11; counted at 6.87, Light was
+    // planned beside it, and the Mac swapped 7.5 GB live).
     assert!(MemoryMode::Auto.one_model(budget, &Catalog::pinned().entries));
-    // The Q4_K_M levels of before: Light 11.09 + Heavy 25.35 (Medium 26.56), with margins 40.65, fit.
+    // The Q4_K_M levels of before: Light 11.09 + Heavy 25.35 (Medium 26.56) fit.
     let mut c = Catalog::pinned();
     for e in &mut c.entries {
         e.memory_gb = match e.role {
@@ -45,8 +47,8 @@ fn auto_is_one_only_when_light_does_not_fit_beside_the_largest_level() {
         };
     }
     assert!(!MemoryMode::Auto.one_model(budget, &c.entries));
-    // Inkling 2 Mini Q8_0 as Heavy: 38.82 + 11.09 do not fit.
-    c.entries.iter_mut().find(|e| e.role == Role::Heavy).unwrap().memory_gb = Some((38.82, 0.0));
+    // A Heavy of 45.0 GB beside Light's 11.09 does not fit 53.5: one model.
+    c.entries.iter_mut().find(|e| e.role == Role::Heavy).unwrap().memory_gb = Some((45.0, 0.0));
     assert!(MemoryMode::Auto.one_model(budget, &c.entries));
     assert!(MemoryMode::One.one_model(budget, &Catalog::pinned().entries));
     assert!(!MemoryMode::Two.one_model(budget, &c.entries));
@@ -71,8 +73,8 @@ fn use_for_measures_a_level_without_light_in_one_model_mode() {
     let m = gib(64);
     assert!((role_files::room_gb_for(Role::Heavy, m, true) - budget_gb(m, None)).abs() < 1e-9);
     assert!((role_files::room_gb_for(Role::Heavy, m, false) - (budget_gb(m, None) - memory_gb(Role::Light, 1))).abs() < 1e-9);
-    // Light (Gemma 4 E4B, 6.0 GB) beside it leaves 39.0 of the 45.0.
-    assert!(role_files::fits_for(Role::Heavy, 42.0, m, true) && !role_files::fits_for(Role::Heavy, 42.0, m, false));
+    // Light (Gemma 4 E4B with its projector and head, 6.87 GB) beside it leaves 46.65 of the 53.5.
+    assert!(role_files::fits_for(Role::Heavy, 50.0, m, true) && !role_files::fits_for(Role::Heavy, 50.0, m, false));
 }
 
 fn model(id: &str, role: Role, gb: f64, loaded: bool, resident: bool) -> Model {
@@ -113,22 +115,22 @@ fn with_one_model_light_s_requests_go_to_the_loaded_level_and_light_never_comes_
 }
 
 /// 2026-11-24: this Mac's `memory_reserve_gb` 23.719 gives a 45 GB budget, which «Usa per» lets a
-/// 42.1 GB Heavy file use. Founder, 2026-11-26 15:40: on 64 GB the level the app keeps is Medium; a
-/// level is planned only when its cost and the 5 GB load margin fit the budget (42.1 + 5 = 47.1 > 45.0).
-/// «Raising the limit» is the reserve: 21.6 GB or less (budget 47.1) plans this Heavy again.
+/// 42.1 GB Heavy file use. Since 2026-12-11 a level is planned when its own cost fits the budget (the fixed
+/// 5 GB load margin of 2026-11-26 left the choice of model); the reserve, an override, still bounds it:
+/// 27.49 (41.2) keeps this Heavy out and Medium works, 23.719 (45.0) plans it, at one slot.
 #[test]
-fn a_configured_reserve_plans_a_heavy_file_the_default_would_refuse() {
+fn a_configured_reserve_bounds_the_level_the_plan_keeps() {
     let budget = budget_gb(gib(64), Some(23.719));
     assert!((budget - 45.0).abs() < 0.01, "{budget}");
     let mut c = Catalog::pinned();
     c.entries.iter_mut().find(|e| e.role == Role::Heavy).unwrap().memory_gb = Some((42.1, 4.7));
-    let plan = Plan::with_mode(budget, &c.entries, true);
-    assert_eq!(plan.working_level(), Some(Role::Medium), "45.0: Medium is kept, Heavy is the person's pick");
-    let raised = Plan::with_mode(budget_gb(gib(64), Some(21.6)), &c.entries, true);
+    let tight = Plan::with_mode(budget_gb(gib(64), Some(27.49)), &c.entries, true);
+    assert_eq!(tight.working_level(), Some(Role::Medium), "41.2: Heavy's 42.1 does not fit, Medium's 40.56 does");
+    let raised = Plan::with_mode(budget, &c.entries, true);
     let heavy = raised.resident.iter().find(|r| r.role == Role::Heavy).expect("Heavy resident with the limit raised");
     assert_eq!((heavy.slots, (heavy.gb * 10.0).round() / 10.0), (1, 42.1));
     assert!(role_files::fits_in(Role::Heavy, 42.1, budget, true));
-    assert!(role_files::fits_in(Role::Heavy, 42.1, budget_gb(gib(64), None), true), "the default 45.0 holds it");
+    assert!(role_files::fits_in(Role::Heavy, 42.1, budget_gb(gib(64), None), true), "the default 53.5 holds it");
     assert!(!role_files::fits_in(Role::Heavy, 42.1, budget_gb(gib(64), Some(27.49)), true), "the old 41.2 refused it");
 }
 
@@ -315,13 +317,13 @@ fn a_job_s_level_that_cannot_load_is_refused_not_answered_by_another_level() {
     }
 }
 
-/// The RAM rule measured by classifica-modelli (output/classifica-modelli/RAPPORTO.md, «Regola della
-/// RAM»): need = Metal cost with MTP + 1.5 GB, budget = RAM − 32.5 % since 2026-12-05 (34.5 % before; at least 8 GB); two models only
-/// when Light and the largest level fit together. Measured on this Mac at 256K, q8_0 KV: Heavy Qwen3.6
-/// 35B-A3B Q8_0 + MTP 42.11 GB, Medium Gemma 4 26B-A4B Q8_0 + MTP 32.67; Light Qwen3.5 4B Q8_0 + MTP
-/// 6.5 at 32K (the context it is measured at).
+/// The measured costs of classifica-modelli (output/classifica-modelli/RAPPORTO.md): at 256K, q8_0 KV, Heavy
+/// Qwen3.6 35B-A3B Q8_0 + MTP 42.11 GB, Medium Gemma 4 26B-A4B Q8_0 + MTP 32.67; Light Qwen3.5 4B Q8_0 + MTP 6.5
+/// at 32K. Since 2026-12-11 the budget is what macOS gives the GPU less the router's margin (measured on 64 GiB,
+/// a fixture of 3/4 of the RAM elsewhere), and a level works when its cost fits it; two models when Light fits
+/// beside the level that works (founder, 2026-11-29: if two fit, two run).
 #[test]
-fn auto_follows_the_measured_ram_rule_from_16_to_128_gb() {
+fn auto_follows_the_gpu_ceiling_from_16_to_128_gb() {
     let mut c = Catalog::pinned();
     for e in &mut c.entries {
         e.memory_gb = match e.role {
@@ -331,21 +333,19 @@ fn auto_follows_the_measured_ram_rule_from_16_to_128_gb() {
             _ => e.memory_gb,
         };
     }
-    // Since 2026-11-29 Light is weighed beside the level that works, not the largest (founder: if two fit,
-    // two run): with this lineup 64 GB works on Medium, and Light fits beside it (6.5 + 32.67 + 2 × 1.5 =
-    // 42.2 in 46.4), so two; it was one while Heavy, which cannot work there, kept Light out.
-    for (gib_ram, budget, one) in [(16, 9.18, true), (32, 23.19, true), (64, 46.39, false), (128, 92.77, false)] {
+    // 16 and 32 GB: neither Medium nor Heavy fits, Light alone. 64 GB: Heavy works and Light fits beside it
+    // (6.5 + 42.11 = 48.6 in 53.5).
+    for (gib_ram, budget, one) in [(16, 10.74, true), (32, 23.62, true), (64, 53.52, false), (128, 100.93, false)] {
         let b = budget_gb(gib(gib_ram), None);
         assert!((b - budget).abs() < 0.01, "{gib_ram} GB: budget {b}");
         assert_eq!(MemoryMode::Auto.one_model(b, &c.entries), one, "{gib_ram} GB");
     }
-    // 64 GB: Heavy alone (43.6 with its margin) fits the budget, but not with the 5 GB every load needs
-    // beside the apps (47.1 > 46.4): the level kept is Medium (founder, 2026-11-26 15:40).
+    // 64 GB: Heavy fits by its own cost, so it is the level kept; with the 5 GB margin of 2026-11-26 in the 46.4
+    // of the 32.5 % reserve (47.1 > 46.4) it was Medium.
     let b = budget_gb(gib(64), None);
     let plan = Plan::with_mode(b, &c.entries, true);
-    assert_eq!(plan.working_level(), Some(Role::Medium));
-    assert!(plan.resident.iter().all(|r| r.role != Role::Heavy), "{:?}", plan.resident);
-    // 128 GB: Light, Heavy and Medium stay loaded together, each with its margin.
+    assert_eq!(plan.working_level(), Some(Role::Heavy), "{:?}", plan.resident);
+    // 128 GB: Light, Heavy and Medium stay loaded together.
     let plan = Plan::with_mode(budget_gb(gib(128), None), &c.entries, false);
     let roles: Vec<Role> = plan.resident.iter().map(|r| r.role).collect();
     assert!(roles.contains(&Role::Light) && roles.contains(&Role::Heavy) && roles.contains(&Role::Medium), "{roles:?}");
@@ -458,8 +458,8 @@ fn with_one_model_a_level_loaded_for_the_classifier_while_heavy_is_missing_stand
     assert_eq!(p.tick(&v, now), Some(Action::Load { id: "heavy".into(), unload: vec!["light".into()] }));
 }
 
-/// The level that works is the largest whose measured cost plus the margin every load needs
-/// (AVAILABLE_MARGIN_GB, 5 GB beside the apps) fits the budget, from the engine's own numbers. Founder,
+/// The level that works is the largest whose measured cost fits the budget, from the engine's own numbers
+/// (since 2026-12-11; until then its cost plus the 5 GB margin, AVAILABLE_MARGIN_GB, as below). Founder,
 /// 2026-11-26 15:40: no Q4, ever; on a 64 GB Mac the app works on Medium (Gemma 4 26B-A4B Q8_0, 32.67 + 5
 /// in 45.0), Heavy (Qwen3.6 35B-A3B Q8_0, 42.11 + 5 = 47.1 > 45.0) is for Macs with more memory, or the
 /// person's pick. Measured that morning: Heavy needed 45.2 with the margin, macOS had 44.7 with ordinary
@@ -514,68 +514,27 @@ fn with_one_model_an_explicit_preload_of_a_level_is_the_person_s_pick() {
     assert_eq!(p.tick(&after, now + Duration::from_secs(60)), None);
 }
 
-/// The 64 GB default (2026-11-26): 45.0 GB for the models, Medium (32.67) planned and kept, Light
-/// on disk, the images model (26.73) outside the plan. `medium`/`vision`: which is loaded.
-fn photo_view(medium: bool, vision: bool) -> View {
+/// The 64 GB default: Medium planned and kept, Light on disk. `medium`: whether it is loaded.
+fn photo_view(medium: bool) -> View {
     View {
         budget_gb: Some(45.0),
         models: vec![
             model("light", Role::Light, 6.5, false, false),
             model("medium", Role::Medium, 32.67, medium, true),
-            model("vision", Role::Vision, 26.73, vision, false),
         ],
         reading: Reading { strict_gb: Some(60.0), macos_gb: Some(60.0), swap_growth_gb: None },
         light_held: false,
     }
 }
 
-/// Audit 2026-11-29: on the 64 GB default every attached photo was refused. The images model does
-/// not fit beside the kept level (32.67 + 26.73 > 45.0), the level has no projector to read the
-/// photo itself, and a resident never left for it: «Riprova tra qualche minuto» could never help.
-/// With one model in memory the idle level leaves for the photo, as levels leave for each other.
+/// Since 2026-12-11 (founder) the loaded level reads a photo itself with its own projector: no images model
+/// loads and nothing leaves for one. (Until then, with one model in memory, the idle level left for the images
+/// model and came back after it; the three tests of that rule went with the images model.)
 #[test]
-fn with_one_model_the_idle_level_leaves_for_a_photo() {
+fn with_one_model_a_photo_is_read_by_the_level_already_loaded() {
     let now = Instant::now();
     let mut p = Policy::with_mode(Duration::from_secs(600), true);
-    let d = p.admit(&photo_view(true, false), "vision", false, false, now);
-    assert!(matches!(&d, Decision::Use { id, unload, note: None } if id == "vision" && unload == &vec!["medium".to_string()]), "{d:?}");
-    assert_eq!(p.room_for(&photo_view(true, false), "vision", false), vec!["medium".to_string()], "the facade's own check agrees");
-    // With room for both (a larger Mac) nothing leaves.
-    let mut roomy = photo_view(true, false);
-    roomy.budget_gb = Some(70.0);
-    let d = p.admit(&roomy, "vision", false, false, now);
-    assert!(matches!(&d, Decision::Use { id, unload, .. } if id == "vision" && unload.is_empty()), "{d:?}");
-}
-
-/// A level at work stays: one answering now, and one a developer job has open between its turns
-/// (it looks idle then). The photo is refused with the numbers; nothing is unloaded.
-#[test]
-fn with_one_model_a_level_at_work_does_not_leave_for_a_photo() {
-    let now = Instant::now();
-    let mut p = Policy::with_mode(Duration::from_secs(600), true);
-    let mut busy = photo_view(true, false);
-    busy.models[1].busy = true;
-    assert!(matches!(p.admit(&busy, "vision", false, false, now), Decision::Refuse(_)));
-    let mut job = photo_view(true, false);
-    job.light_held = true;
-    assert!(matches!(p.admit(&job, "vision", false, false, now), Decision::Refuse(_)));
-    assert!(p.room_for(&job, "vision", false).is_empty());
-    // Two models in memory: as before, a resident does not leave for the images model.
-    let mut two = Policy::with_mode(Duration::from_secs(600), false);
-    assert!(matches!(two.admit(&photo_view(true, false), "vision", false, false, now), Decision::Refuse(_)));
-}
-
-/// After the photo: while the images model is still loaded no other level loads beside it in the
-/// planned level's place (Light fits there, and would be one more load to undo); the next chat on
-/// the level sends the idle images model away; and once that is gone the level comes back by itself.
-#[test]
-fn with_one_model_the_level_comes_back_after_a_photo() {
-    let now = Instant::now();
-    let mut p = Policy::with_mode(Duration::from_secs(600), true);
-    assert_eq!(p.tick(&photo_view(false, true), now), None, "nothing loads beside the images model");
-    assert_eq!(p.standing_in(), None);
-    let d = p.admit_level(&photo_view(false, true), "medium", true, false, false, now);
-    assert!(matches!(&d, Decision::Use { id, unload, note: None } if id == "medium" && unload == &vec!["vision".to_string()]), "{d:?}");
-    let later = now + Duration::from_secs(130);
-    assert_eq!(p.tick(&photo_view(false, false), later), Some(Action::Load { id: "medium".into(), unload: vec![] }));
+    let d = p.admit_level(&photo_view(true), "medium", true, false, false, now);
+    assert!(matches!(&d, Decision::Use { id, unload, note: None } if id == "medium" && unload.is_empty()), "{d:?}");
+    assert_eq!(p.tick(&photo_view(true), now), None, "nothing else loads");
 }

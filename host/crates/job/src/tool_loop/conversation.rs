@@ -168,6 +168,14 @@ impl Job {
             let lines: Vec<String> = skills.iter().map(|(name, t)| format!("- {name}: {t}")).collect();
             parts.push(format!("<skills>\n{}\n</skills>", lines.join("\n")));
         }
+        // Earendel's ARC.md for every project (`<support>/ARC.md`, written by the person), then the
+        // project's own AGENTS.md / CLAUDE.md (Giuseppe, 2026-12-08: as other coding agents read them).
+        if let Some(text) = system_arc_md() {
+            parts.push(format!("<earendel_instructions source=\"ARC.md\" note=\"The person's instructions for every project. The request wins where they disagree.\">\n{text}\n</earendel_instructions>"));
+        }
+        for (name, text) in h.workspace.agent_instructions() {
+            parts.push(format!("<project_instructions source=\"{name}\" note=\"The project's instructions for coding agents. The request wins where they disagree.\">\n{text}\n</project_instructions>"));
+        }
         let memory = self.with_state(|st| st.tl.memory_text.clone());
         if py::truthy(&memory) {
             parts.push(format!(
@@ -239,6 +247,9 @@ impl Job {
         }
         let system = if self.a().shell { dt::TOOL_INSTRUCTION } else { dt::NO_SHELL_INSTRUCTION };
         let mut system = dt::instruction_with(system, &h.workspace.terminal(), h.web.is_some());
+        if self.a().web_data {
+            system = dt::web_pages_are_data(&system, h.web.is_some());
+        }
         if self.a().small_toolset && self.a().shell {
             system = dt::small_toolset_instruction(&system);
         }
@@ -246,6 +257,12 @@ impl Job {
         if bound != dt::MAX_CALLS_PER_TURN {
             system = system.replace(&format!("Make at most {} tool calls", dt::MAX_CALLS_PER_TURN), &format!("Make at most {bound} tool calls"));
         }
+        // Use what was built as the person will, compare, fix, use it again (self_check, on by default).
+        if self.a().self_check && self.a().shell {
+            system = crate::self_check::opening(&system);
+        }
+        // The families of the host's steering that are off take their sentences with them (harness_rules).
+        system = self.a().rules.opening(&system);
         if py::truthy(&brief) {
             system = system.replace("Plan first: call update_plan with the steps you will take, and keep it current.",
                 "Start with the next action in the supplied brief. Call update_plan only when the steps change.");
@@ -335,4 +352,14 @@ impl Job {
     }
 
     // Tools --------------------------------------------------------------
+}
+
+/// `<support>/ARC.md`: the person's instructions for every project (like a global CLAUDE.md), at most
+/// 16 KB; None when it is missing or empty.
+pub fn system_arc_md() -> Option<String> {
+    let dir = std::env::var_os("EARENDEL_SUPPORT_DIR")?;
+    let path = std::path::Path::new(&dir).join("ARC.md");
+    std::fs::symlink_metadata(&path).ok().filter(|m| m.is_file() && m.len() as usize <= earendel_sandbox::workspace::INSTRUCTIONS_LIMIT)?;
+    let text = std::fs::read_to_string(&path).ok()?;
+    (!text.trim().is_empty()).then_some(text)
 }

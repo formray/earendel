@@ -1,0 +1,23 @@
+Settings › Appearance: the live preview pinned on the pages that change the chat (2026-12-04, session 6b)
+
+Real app: vite 5182 -> isolated host 1.34.0 on 47411, fake engine. Playwright 1.58.2, WebKit r2248, Chromium r1208.
+Probe: appearance-preview-probe.mjs. Every change made through the page's own controls (Light/Dark, Interface scale).
+
+webkit preview on Theme and color:yes Text:yes Code:yes Density:yes Chat:yes Motion:no Window:no
+webkit pinned (800x600): preview y 99 -> 99 after scrolling 309 px ok
+webkit focus inside the preview after 60 Tabs: 0 ok
+webkit scale 100 % Light: preview bg rgb(255, 255, 255) text rgb(8, 19, 33) height 103
+webkit scale 100 % Dark: preview bg rgb(23, 23, 23) text rgb(242, 245, 247) height 103
+webkit scale 110 % Light: preview bg rgb(255, 255, 255) text rgb(8, 19, 33) height 113
+webkit scale 110 % Dark: preview bg rgb(23, 23, 23) text rgb(242, 245, 247) height 113
+webkit scale 125 % Light: preview bg rgb(255, 255, 255) text rgb(8, 19, 33) height 130
+webkit scale 125 % Dark: preview bg rgb(23, 23, 23) text rgb(242, 245, 247) height 130
+chromium preview on Theme and color:yes Text:yes Code:yes Density:yes Chat:yes Motion:no Window:no
+chromium pinned (800x600): preview y 99 -> 99 after scrolling 316 px ok
+chromium focus inside the preview after 60 Tabs: 0 ok
+chromium scale 100 % Light: preview bg rgb(255, 255, 255) text rgb(8, 19, 33) height 105
+chromium scale 100 % Dark: preview bg rgb(23, 23, 23) text rgb(242, 245, 247) height 105
+chromium scale 110 % Light: preview bg rgb(255, 255, 255) text rgb(8, 19, 33) height 115
+chromium scale 110 % Dark: preview bg rgb(23, 23, 23) text rgb(242, 245, 247) height 115
+chromium scale 125 % Light: preview bg rgb(255, 255, 255) text rgb(8, 19, 33) height 130
+chromium scale 125 % Dark: preview bg rgb(23, 23, 23) text rgb(242, 245, 247) height 130

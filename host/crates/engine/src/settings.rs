@@ -79,6 +79,10 @@ pub struct Settings {
     pub kv_cache: BTreeMap<String, String>,
     /// Where Earendel keeps its models (default `<support>/models`).
     pub models_dir: Option<PathBuf>,
+    /// Settings › Models › External models folder: a second models folder (an external disk), searched
+    /// after the internal one; `external_models` names the catalog models kept there.
+    pub external_models_dir: Option<PathBuf>,
+    pub external_models: Vec<String>,
     /// Ollama's store to reuse read-only: a path or `true` (`~/.ollama/models`); default none.
     pub ollama_models: Option<Value>,
     /// «Usa per»: a GGUF file in place of a level's model (role_files.rs).
@@ -108,6 +112,8 @@ impl Default for Settings {
             allow_pull: true,
             kv_cache: BTreeMap::new(),
             models_dir: None,
+            external_models_dir: None,
+            external_models: Vec::new(),
             ollama_models: None,
             roles: Vec::new(),
             memory_mode: crate::plan::MemoryMode::Auto,
@@ -140,6 +146,8 @@ impl Settings {
             .filter(|(_, t)| KV_CACHE_TYPES.contains(&t.as_str()))
             .collect(),
             models_dir: value["models_dir"].as_str().filter(|p| !p.is_empty()).map(PathBuf::from),
+            external_models_dir: value["external_models_dir"].as_str().filter(|p| !p.is_empty()).map(PathBuf::from),
+            external_models: value["external_models"].as_array().map(|a| a.iter().filter_map(|v| v.as_str().map(str::to_string)).collect()).unwrap_or_default(),
             ollama_models: Some(value["ollama_models"].clone()).filter(|v| v.is_string() || v.is_boolean()),
             roles: crate::role_files::read(&value),
             memory_mode: value["memory_mode"].as_str().and_then(crate::plan::MemoryMode::parse).unwrap_or(crate::plan::MemoryMode::Auto),
@@ -167,4 +175,23 @@ impl Settings {
         let v = Value::from(self.keep_alive.as_deref()?);
         crate::facade::keep_alive(&v).flatten()
     }
+}
+
+/// Saves the external models folder (`None` removes it) and the names kept there in `file`, keeping
+/// every other key.
+pub fn save_external(file: &Path, dir: Option<&Path>, models: &[String]) -> std::io::Result<()> {
+    let mut value: Value = std::fs::read(file).ok().and_then(|b| serde_json::from_slice(&b).ok()).filter(Value::is_object).unwrap_or_else(|| serde_json::json!({}));
+    match dir {
+        Some(d) => value["external_models_dir"] = serde_json::json!(d),
+        None => {
+            value.as_object_mut().map(|m| m.remove("external_models_dir"));
+        }
+    }
+    value["external_models"] = serde_json::json!(models);
+    if let Some(parent) = file.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let temporary = file.with_extension("json.tmp");
+    std::fs::write(&temporary, serde_json::to_vec_pretty(&value).unwrap_or_default())?;
+    std::fs::rename(&temporary, file)
 }

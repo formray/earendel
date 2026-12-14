@@ -3,7 +3,322 @@
 Read all of this before working. Append new entries at the top of their section with date
 and evidence. Correct an entry that turns out wrong instead of adding a contradicting one.
 
+## 2026-12-12 — A model's own tests are not a look at the screen: a game job passed its tests while unplayable
+
+- Qwen4 35B-A3B (High, rc.20) built an 8-bit canvas game whose 21 Node tests passed while the real screen was almost
+  black, the player and pedestrians not visible and the menu over the logo; its tests teleported the player. Asked to
+  look at real screenshots, the same model made a readable three.js game; checked with real key presses, one of its
+  three missions was close to unwinnable and could not be retried. Evidence: docs/plans/rc20-live-game-job-2026-12-12.md.
+- Asked to prove a fix by playing with real keys, it spent about 45 of its remaining minutes rewriting its own play
+  script (8 runs, each with a `sleep` of 60–180 s); at step 65 of 80 it had not delivered, and the round was stopped by
+  hand at step 68 at the founder's request. A job that must
+  verify a game needs a ready way to play it, not a script the model writes from nothing each time.
+- An OCR helper can sit idle inside Vision (ANE semaphore wait) on a warm call; its limit is sized for the cold
+  compile (301 s), so one stuck image costs five minutes of a job.
+
+## 2026-12-11 — llama-server's memory measure counts the main model only; macOS says what the GPU may hold
+
+- The router's dry measure (`GET /models`, `memory.max.devices[MTL0]`, b12977) is `common_measure_memory` over the
+  main model alone. It does not count the picture projector: Qwen4 measured 41.370 GB with and without `mmproj`,
+  Inkling 2 Mini 39.055 with and without. It does not count the MTP head either: Qwen4 measured 41.377 with
+  `model-draft` against 41.370 without, though the head's file is 2.0 GB. A real load put the head at 2,720 MiB.
+  Add the projector and the head to the catalog's costs yourself (per model, `PartCost`, with source); never take the
+  router's figure as the whole footprint.
+- Metal's `recommendedMaxWorkingSetSize` is the ceiling macOS gives the GPU: 55,662,788,608 bytes on the 64 GiB
+  M2 Max with macOS 27 (81 %). The router reports the same as MTL0 `total`, but the engine needs it before the
+  router starts. Read it directly (`engine::metal`). A fixed share of RAM moved every time a model changed: the
+  32.5 % reserve stopped holding Qwen4 at 256K once its projector was counted.
+- A model's real memory is the rise of macOS wired memory once it has run, not right after its load: with Gemma 4
+  E4B and Qwen4 35B-A3B loaded, wired stayed 15.6 GB until the first picture, then 60.7; on another start Qwen4
+  alone was at 51.2 right after its load and a 194-token prewarm (45.1 GB over the 6.0 before). When the weights
+  become resident varies; read wired after the model has answered (2026-12-11, rc20-dynamic-memory).
+  llama-server's router measure (`memory.max.devices[MTL0]`) leaves out the projector, the
+  MTP head and the «Host» part; the Host part may or may not end up wired, per model: Gemma 4 E4B's 3.71 GB
+  per-layer table did (10.0 GB real against 6.87 counted, and the 64 GB plan with it swapped 7.5 GB), Qwen4's 12.06
+  GB did not (44.5-45.1 real against 45.13). Inkling 2 Mini: 40.27 real against 40.56. Measure each model alone, loaded
+  and after a picture, before trusting its cost.
+- With the founder's apps open (many sessions, Chrome, a VM, a simulator), the strict figure was 33.4-43.1 GB.
+  By that figure alone, not even Qwen4's 64K window (43.87 with the headroom) would load. macOS's own figure said
+  57-59 GB, and each Qwen4 load moved 1.2-3.0 GB of idle apps to swap. Closed by the founder on 2026-12-11:
+  «Qwen4 e Inkling devono entrare sempre» wins over «mai swap». The load goes ahead on macOS's figure, idle apps
+  go to swap, never the model (ROADMAP «Founder decisions»; test in load_window.rs).
+- Only the 64 GiB M2 Max is measured (Metal 55.66 GB). Every other Mac size in the plan, the tests and the
+  CHANGELOG uses a FIXTURE of 3/4 of the RAM and is not measured; check it on a real Mac of that size before
+  promising it (coordinator, 2026-12-11).
+- «Light leaves first» cannot be one call to `fit`: `fit` sends the smallest idle model first, and Light is the
+  smallest, so it left even when the level fitted once the others left. Two passes are needed: the others first,
+  then Light (`Policy::fit_light_last`). Light must also not leave on the reaper's turn, and not for an explicit
+  Medium while swap grows. Otherwise invariant 1 (no load grows swap) breaks, because Light's room counts as freed
+  against a strict figure floored at 0.
+
+## 2026-12-11 — A model's own picture projector: what it costs and what a reading must not send (claude/rc20-native-vision)
+- llama-server's router dry measure does not count `mmproj`: the same total with and without it. The projector's cost
+  is llama.cpp's «[mtmd] estimated worst-case memory usage» at load (`-lv 4`): Gemma 4 E4B 0.72 GB, Qwen4 35B-A3B
+  0.90 GB, Inkling 2 Mini 1.51 GB with flash attention off (0.47 GB with it). Planning from the file size alone is
+  wrong by up to 4×. Table and per-model figures: docs/plans/rc20-native-vision.md.
+- With the projector counted, Qwen4 at 256K no longer fits the 64 GB budget of the fixed reserve (0.90 GB short).
+  Not settled here: the founder moved the memory rule to a second phase (dynamic, from the machine); the per-tier
+  tests that pin 256K stay red until then.
+- A reading on the loaded model must send no `keep_alive` and no `num_ctx` of its own: a duration with no job open
+  replaces the engine's forever-keep, and another window reloads the model. The job's own look uses the job's window
+  and keep_alive, so it reuses the loaded model and its cache.
+- The engine answers 200 with its «not yet» sentence when a level's projector is not on disk. Without a check on
+  `/api/tags` (`earendel_vision`), the chat kept that sentence as the photo's reading for every later turn.
+- With the photo sent straight to the model (rule b) the host has no reading, so the table guard (gate A8) cannot
+  tell the photo's figures from invented table figures: a turn whose model sees a photo has no table note on figures.
+- A photo on the Ollama `images` field must be counted at the image reserve: counted as its base64 text it overflowed
+  Arc Light's 32K window (live rc.20, 2026-12-11, «request longer than the context» for a 19 KB picture).
+- An isolated test copy connects to any engine already serving 11434 instead of starting its own: check the port is
+  free before launching (rc.20 walk, 2026-12-11).
+- A cold OCR is macOS Vision compiling its text model for the Neural Engine: three bundles of about 22 s each, written
+  to ~/Library/Caches/earendel-media/com.apple.e5rt.e5bundlecache/<macOS build>/. It costs 45 to 67 s once per home
+  and macOS build, and again whenever macOS drops those bundles (this Mac's own were rewritten on 2026-12-11 though
+  made on 12-07; why, not established); 0.14 to 0.45 s afterwards. A copied helper at another path stays warm.
+  view_image now asks the model while it runs, which saves only the look (≈ 4 s): 49.5 → 46.2 s cold (2026-12-11).
+  The host warms it once at start in the background: the first view_image two minutes after launch took 4.9 s.
+- A look on the job's own model must not carry the job's answer tag: the engine would record it as the job's answer.
+
+## 2026-12-11 — An output cap on an always-thinking model returns nothing: jobs could not see pictures
+
+- Qwen3-VL 8B (our `qwen3-vl:8b` file) has no thinking switch (`thinking.rs`, Control::Fixed): `think: false` is
+  ignored and it thinks for 600-800 tokens about a screenshot before answering. The job's `view_image` sent
+  `num_predict: 600` (since the Rust port) and a video keyframe 200: the model stopped inside its thinking
+  (`done_reason: length`, empty content), the JSON parse failed, and the job read `vision_unavailable`.
+- Night trial rc.19 (8-bit game): 74 s for that failure (Qwen4 unloaded, vision loaded, Qwen4 reloaded), then the job
+  model wrote «Il titolo è renderizzato correttamente» without having seen it. Reproduced on the same 01.png; without
+  the cap: 772 tokens, `stop`, 22 s, the right text and `matches: true`. The chat's image path never sent a cap.
+- Rule of thumb: never cap a model whose thinking cannot be turned off; a cap there is not a length limit, it is
+  a switch that turns the answer off. Read `done_reason` and `thinking` before calling a model «unavailable».
+
+## 2026-12-11 — A copy without setup sends its jobs to the person's engine, and its window looks like theirs
+
+- An isolated copy launched with `EARENDEL_SHELL_SKIP_SETUP=1` while the person's own app runs has no engine of its
+  own: its host reaches the engine on 11434, the person's. A job sent from the copy's window ran on the person's
+  engine and changed their `engine.log`, `llama-server.log` and `engine/slots` (the isolated-launch diff named them).
+- The copy's window opened on the person's screen, identical to theirs: the founder typed a real request into it
+  believing it was his rc.18. Before opening a copy while the person uses the app, tell them a second window will
+  appear, and which it is; for a walk with no model, prefer the host alone in a browser tab (entry above).
+
+## 2026-12-10 — Learned skills never reached Arc: four breaks in one chain (claude/skill-learning-on)
+- `promote()` was the only way into `promoted/` (the folder Arc reads) and nothing outside tests called it: every draft
+  stopped in `candidates/` waiting for a bench run. Now a validated draft from a job the person confirmed goes straight
+  to `promoted/` in the drain (`learn()`); `/learn` source drafts still go to `candidates/`.
+- The native chat kept the job for learning under the turn's id while lessons.rs confirmed it under the chat job's id:
+  `person_outcome` never found it. Both now use the chat job id (`runner.rs` `learn_skill`).
+- `learn_skill` returned early when the job had no brief; native-chat jobs have none since 0.5.0, so none was kept.
+- Nothing started the drain when the person confirmed: it ran only at the next job's end. `person_spoke` now starts it
+  when `skills_queued > 0`.
+- Evidence: isolated copy of rc.18 with this host, its chat page driven from the browser pane (not the app window), fake engine on 47663: «Make a hello page…» then «Perfect, thanks.»
+  → `promoted/small-web-pages.md` in 15 s, the chat line under the latest ended answer, and the next job's first
+  request carried the guide (on) or did not (off, `skipped: disabled`). The fake engine starts a project for every
+  message, so «Perfect, thanks.» ran a second job; with a real model it gets a chat reply instead (not tried).
+## 2026-12-10 — macOS permission dialogs: who asks, and why a test copy is not in the lists
+- `scripts/build-mac-app.sh` builds the Swift app (com.formray.earendel); the app Giuseppe runs is the Tauri shell
+  (com.formray.earendel.shell, `shell/build-app.sh` with `EARENDEL_SHELL_RESOURCES_FROM=<Swift build>`). A live
+  check of a shell change needs the second build: the first live job of the day ran the Swift app.
+- The host is a helper detached from the app (ppid 1), but tccd credits its requests to the app (AUTHREQ_ATTRIBUTION
+  responsible = the app). For Screen Recording, tccd answers «does not allow prompting; returning denied» and
+  «Notifying for access»: that is how it hands the request to `universalAccessAuthWarn`, which shows the alert. It is
+  not a refusal. The alert process ran at 16:33 for the host's request and at 18:17 for the app's own.
+- A test copy in /private/tmp, signed ad hoc with its own bundle id, is unknown to LaunchServices: the alert process
+  logs «Failed to find application for bundle_id …isolated-launch-…», and System Settings lists no entry for it, so
+  a person cannot turn it on there. The installed app in /Applications is known to LaunchServices.
+- Kept: the app raises the dialogs itself, on every job that needs use_app while a permission is missing (the host
+  leaves `cua-driver/ask-permissions`), and Settings › Capacità asks again and opens the pane. The commit that made
+  this (a0087061b) says the host «cannot» raise the dialog: not proven, see above.
+
+## 2026-12-10 — Live test copies: weights folder, host port, stderr and window titles
+- A test copy started with an empty support folder runs setup, and setup downloads Heavy (Qwen4 35B-A3B Q8, ~41 GB)
+  into that folder unless its `model-engine.json` names the person's `models_dir` (here an external disk). The disk
+  had 74 GB free; the copy was stopped at 3 % and `isolated-launch.sh` gained `ISOLATED_MODELS_DIR`.
+- A copy launched through `open` with `EARENDEL_SHELL_PORT=47431` (in the Earendel process's environment, checked
+  with `ps eww`) still had its host listening on 47321, the person's port; `isolated-launch.sh` waited for 47431 and
+  failed. Not diagnosed. Until it is, a copy started through `open` is given 47321 on purpose and the person's own
+  Earendel stays closed while it runs.
+- A command's history row kept stdout only: `python3 -m unittest` reports on stderr, so its row showed nothing. Rows
+  now keep `stderr_tail` (last 12 lines).
+- Without Screen Recording, macOS hides other apps' window titles: `use_app launch` listed the tkinter window with an
+  empty title and the card read «window “”».
+- First live job with the self-check switch on (Qwen4 35B-A3B Q8, «a tip calculator… with a window», no word about
+  trying it): 90 s, 8 unit tests, then on its own `use_app launch` → read → close; with no permission it said so in
+  its summary and the card listed the missing permissions. Evidence: scratchpad live/job2/snapshot.json.
+
+## 2026-12-10 — cua-driver: 0.21 → 0.73 changed how controls are named, and its permission check prompts by default
+- Probed with no network (sandbox-exec deny remote ip) on a 30-line AppKit window, 0.21.0 vs 0.73.7 vs
+  0.74.2-nightly.20261209 (0.74.x exists only as a nightly): 0.73/0.74 have the same 63 MCP tools and behave the same.
+- 0.73's `get_window_state` has no `structuredContent.elements`: a control's token is `<snapshot_id>:<row>` from the
+  Markdown tree (`- [1] AXButton "Add one"`), and every new read makes older tokens stale («element_token is stale»).
+  Code that keeps tokens across reads must read again; `use_app` re-reads once for a label, never guesses a number.
+- `check_permissions` raises macOS's dialogs unless called with `prompt: false`; in embedded mode it reports the HOST
+  app's grants. `--host-bundle-id` is only a label in its output.
+- 0.21's `list_windows` gave an off-screen 500×500 helper window first; 0.73 does not. 0.73 does not open closed menus
+  (the menu bar shows titles only), so the Apple menu's Recent Items are no longer read; `invoke_menu` runs a path.
+- Without the sandbox, the driver checked GitHub for updates at its first start (seen 2026-12-10 in an early probe).
+  `CUA_DRIVER_RS_UPDATE_CHECK=0` plus the no-network profile stop it; telemetry needs `CUA_DRIVER_RS_TELEMETRY_ENABLED=0`.
+- A process started from a terminal or from Claude's shell inherits that app's TCC grants (macOS attributes it to the
+  responsible app): a test copy launched by `isolated-launch.sh` does not prove Earendel's own permission prompts.
+
+## 2026-12-09 — Inkling 2 Mini at its default level spends ~400 tokens on a 2-3 sentence chat answer (rc.13 walk)
+- Measured on rc.13 (8374fd931), Inkling picked in the chat, the host's path (47431, new chat): «B-tree vs binary search
+  tree, two sentences» 395 output tokens, «perché il cielo al tramonto diventa rosso, tre righe» 399; straight to Open
+  WebUI: a one-line translation 436, «mutex vs semaphore» 493, «capitale della Mongolia» 539. The visible answers are
+  2-3 sentences (well under 100 tokens): the rest is reasoning at the default level. At 9.5-10 tokens/s that is 47-69 s
+  per short answer, plus Inkling's router (88-111 tokens, 7.2-9.9 s warm). Not changed: the level is the person's pick
+  (founder 2026-11-29: capability first). Compare against this when the default level or the chat's level changes.
+- A develop job's saved message keeps «Preparing the local project.» until the end: by design, not a bug. The live line
+  goes as `chat:completion` events (`developer_runtime.rs` `post_live`), which Open WebUI's `get_event_emitter` only
+  forwards to the page's socket (it saves status, message, replace, embeds, files, source); `declare_message` writes the
+  outcome at the end (seen live: «Done. It is a project in Python…» and project.zip, 16 min 56 s). A client without the
+  socket (a script, the check) sees only the placeholder. A page reloaded in mid-job is not left on the placeholder until
+  the next step: the live view re-renders and re-posts every second with its timer (`live.rs` `flush`, `started_at` set
+  when the turn is made, so a queued job ticks too). Measured in the same job's open-webui.log: 1047 events for the
+  message in 17 min, median gap 1.0 s, largest 1.3 s. (An earlier line here said «nothing re-sends it»: wrong, written
+  before reading `flush`.) Not proven by host code: that the reloaded page applies those events to its saved reply.
+
+## 2026-12-09 — An external models folder needs a remembered list, or an unplugged disk starts a 28 GB download
+- With models on an external disk, «not on disk» has two meanings: never downloaded, or on a disk that is unplugged.
+  The engine's background downloads and the levels' «Download and set up» treat a missing level as one to fetch, so
+  without a memory of what lives outside, unplugging the disk would download Inkling 2 Mini again onto the Mac's disk.
+  `external_models` in model-engine.json names the levels kept outside (written when a download goes there or when the
+  engine finds one there); such a level with its folder missing is «disconnected» and `pull_tracked` refuses it.
+- The catalog's alternatives share their level's caller name (`qwen3.8:27b` is Inkling 2 Mini and Qwen3.8 27B), so the
+  list is filled from the levels in use only, never from the alternatives.
+- `Catalog::for_budget` still ranks by capability and memory only: skipping a model whose disk is unplugged would make
+  the next-best one the working model, and the background would download it onto the Mac's disk. The level stays and
+  reads «not available: disk not connected» until the disk is back.
+- A file copied to the external folder by hand has no `.sha256` marker, so it does not count; the engine hashes it once
+  (Store::adopt_external, on its own thread: 27.8 GB at SSD speed) and writes the marker only when the hash is the
+  catalog's. The start's checksum check never deletes a file on the external folder (it only leaves it unused).
+- Live, an isolated copy on the M2 990 PRO (2026-12-09 00:47-01:05): Inkling's 27.8 GB were hashed and adopted in
+  under a minute, Arc Medium answered «17 times 3 is 51.» loading from the M2, the folder gone read «disconnected» and
+  came back without a restart. A chat to the unplugged level first said «model not found», then «queued for download»
+  (a stand-in or the 503 named a download that never comes): `waiting_text` and `model()` now say «disk not connected».
+- Speed from the M2 under memory pressure is not a measurement: 0.5-0.7 tokens/s (expected ≈ 24) with 0.1 GB free,
+  swap 16 of 17 GB and the compressor at 7.8 GB from other sessions' builds; file-backed pages were 11.9 GB, less than
+  the 27.8 GB of weights, so llama.cpp's mmap read them again from the disk (iostat: the M2 at 200-275 MB/s while it
+  generated, partly another session's shasum). Measure an external model only on a quiet Mac.
+- The whole models folder can be moved to the disk too (`models_dir`, the real app since 2026-12-09). Unplugged, it
+  read «not on this Mac» and the background tried to download into it. «Unplugged» is told from «new» by the parent:
+  a chosen folder missing with its parent missing too (or a volume's root, `/Volumes/<disk>`) is a disk not connected;
+  a missing folder whose parent is there is created by its first download, as before. Only `models_dir` from the
+  settings counts: `EARENDEL_MODELS_DIR` (tests, bench) and the default `<support>/models` are never «not connected».
+- Regressions: tests/store.rs `a_model_kept_on_an_unplugged_disk_is_disconnected_not_missing`,
+  `a_chosen_models_folder_on_an_unplugged_disk_is_disconnected_not_missing`; tests/facade.rs
+  `a_level_kept_on_an_unplugged_disk_is_disconnected_and_never_downloaded_inside`,
+  `a_models_folder_on_an_unplugged_disk_is_disconnected_and_never_downloaded`.
+## 2026-12-09 — Quick check «medium» times out in the router, not in the answer (Inkling 2 Mini, llama.cpp b12977)
+- run12 (isolated copy, memory mode auto on 64 GB): the case loads Inkling 2 Mini cold from the external disk in 13.5 s;
+  in «one model» mode the classifier runs on the loaded level, so the router's compact call (JSON schema, num_predict 64,
+  thinking budget 0) went to Inkling. task-loop.log: «classifier tokens: prompt 169, cached 0, output 832; output ns
+  54333051000», then no «route … by» line; the case hit its 65 s limit at 69 s with no answer turn started.
+- 832 = 64 + Inkling's off_floor 768 (`thinking.rs`, the reasoning it may still write at «none»; `translate.rs` adds it
+  for a selected router call). Inkling used all of it and wrote no JSON.
+- Likely cause, found in the code (a unit test, no model): rc.13's 3d5537312 put `thinking_budget_tokens: 0` in the
+  router's options for Gemma 4 E4B, and the engine passed it to Inkling's sampler as well. Inkling 2 Mini at sampler
+  budget 0 was measured on b12649 to run to the output cap with no answer (the comment in `translate.rs` `common`), which
+  is what run12 shows.
+- Removing the zero was not enough (run13, live, the router's real prompt): with no budget Inkling reasoned 772 tokens
+  (78 s) before the JSON; at 1 it ran to the cap; at 64 it answered in 88-111 tokens with the right route. The engine now
+  sends 64 on Inkling's compact route (`EFFORT_ROUTE_THINKING`); run14: classifier output 90, «medium» passed.
+  Lesson: a short test prompt hid it (110 tokens with no budget): measure the router with its real system prompt.
+- The check's preload (an empty request before the case) did not load anything in run13/run14: the engine deferred
+  Gemma («it yields its room to Heavy») and failed Inkling's level switch («model limit reached», Qwen3-VL still in).
+- An earlier reading («the answer's reasoning») was wrong: the reply was never written. Read the classifier line first.
+- Side effect in the same run: «qwen3.8-27b: the template could not be probed (os error 35)». The probe (`slots.rs`
+  `render`, POST /apply-template, 10 s timeout) ran while the router was still loading Inkling; the router cancelled the
+  wait at exactly 10.0 s and the read ended in EAGAIN (35 on macOS). Not the disk. The failed probe is remembered for
+  the session (`early_variables`), so that model's slot cache treats reasoning on and off as one; it does not change
+  reasoning itself.
+
+## 2026-12-09 — The «only a JSON» limit is a routing choice: a switch keeps format answers in the chat
+- The router's line «file: create or edit a downloadable document; give its format» sends requests that name a format to
+  file even when they ask for an answer. Measured live (isolated copy, rc.13 app + host of ai/rc14-file-text-formats),
+  switch off: Gemma 4 E4B routed quick check «extraction» to file (fails), «…YAML…» (Italian) to develop (a project job
+  started), JSON and a table to chat; Inkling 2 Mini routed the YAML to file (it saved api-config.yaml instead of
+  answering), JSON and table to chat.
+- `format_answers_in_chat` (arc-settings.json, Settings › Chat › Personality, off by default) adds «an answer to read in the
+  chat is chat, even in a format such as JSON, YAML or a table» and «when the person asks for a file». On: quick check
+  15/15 («extraction» route chat, 26 tokens); the three format requests stayed in chat with both models; explicit file
+  requests still made files (quick check harmless-tool, pdf, csv; «Save a file called rivers.json…», «Crea un file
+  config.yaml…»). Router cost unchanged: Gemma 25-42 tokens, Inkling 88-105 tokens, 7-9 s warm.
+- Measure without other load: «medium» timed out once with the switch on while a `cargo test --release --workspace` ran
+  and swap was 16/17 GB (Inkling's router: the same 90 tokens in 45.5 s instead of 12.7 s); re-run without load, it passed.
+- Open: once, Inkling answering the JSON request in the chat path generated past 4980 tokens (8 tokens/s) and did not end;
+  the same request straight to the engine took 227 tokens, and a second chat attempt 646. Neither the host's
+  `/earendel/stop` (0 turns) nor Open WebUI's task stop (no task) reached it: only restarting the engine did. Cause not
+  read yet (llama-server log kept in the session's scratchpad, task 91).
+
+## 2026-12-09 — A file turn answered in words shows nothing: the chat filter drops its text (quick check «extraction», known limit)
+- Quick check run12 (isolated copy, tools pinned, 13/15 passed): «extraction» routes to «file» (the router's model call, not a
+  keyword), Light answers with the right fenced JSON (26 tokens, llama-server tasks 45 and 60, the same reply both times) and
+  calls no tool; the host reads an empty reply at step 1 and step 2 and sends the file-failure notice.
+- Cause: `scripts/context_budget.py` `Filter.stream()` pops `content`, `reasoning` and `reasoning_content` from every streamed
+  delta of a file-contract turn (`ece6fcdd5`, 2026-09-24: hide claims such as «Salvato sul Desktop.»; test
+  `test_stream_hides_claim_but_preserves_tool_call`). The engine itself returns the text (direct `/api/chat` and
+  `/v1/chat/completions`, streaming and not, with write_file offered).
+- So a host rule that publishes a file turn's words never acts in the app: 2e4d23b52 did that, passed its unit test, and was
+  reverted (d71651214). A unit test that feeds the host a visible reply on a file turn tests a state the app cannot reach.
+- Not fixed: narrowing the strip brings the false claims back, and re-running the turn as chat turns a real failed file into
+  prose. Both need a decision; until then a request the router sends to «file» that wants an answer in a format stays failed.
+
+## 2026-12-08 — An isolated copy's Open WebUI took the person's port 47322 (rc.12 walk)
+- A test copy launched with `shell/dev-checks/isolated-launch.sh` (own bundle id, HOME, support folder, host port 47521)
+  still started its Open WebUI on 47322; the real host then answered GET /jobs «Quit python3 (pid …) to free chat port
+  47322, then reopen Earendel.» and the founder's app could run no job until the copy quit.
+- Cause: the launcher. The shell gives the host a test's own Open WebUI port only with `EARENDEL_TEST_ISOLATION` and
+  `EARENDEL_SHELL_CHAT_PORT` (core `host_env` `chat_port`, tested), and the launcher set neither. The launcher now does
+  (port + 1 by default), refuses 47322 and a busy port, and fails if a port is still held after the quit.
+- An isolation check that compares files is not enough: list every port a copy listens on, too.
+
+## 2026-12-08 — WebKit goes back on Backspace, and the 0.6 window's history starts on the setup page (rc.12 walk)
+- Founder's rc.12: chat open, click on an empty area, Backspace → the window showed the setup page («Arc Heavy ready …
+  Starting…») for good; View › Reload and File › New session reloaded setup, only quitting helped.
+- Cause: WKPreferences' private `_backspaceKeyNavigationEnabled` is YES by default (macOS 27.0.1, read on a fresh
+  WKPreferences). With no editable element focused, WebKit's default key handler goes back (⇧Backspace forward). The
+  main window loads `earendel://` setup first and then `navigate`s to the chat, so «back» is the setup page, and
+  `open_chat` runs once (`chat_opened`), so nothing loads the chat again. An off-screen WKWebView harness (two http
+  pages of different origins, a real NSEvent keyDown 51) went back with the default and stayed with the switch set
+  *after* creation on `configuration.preferences` (the copy shares the view's preferences); text in a focused input
+  was still deleted.
+- Second path, no switch for it: WebKit's own right-click menu on a page's background offers «Back» (and «Reload»);
+  chat-ui has no page-wide `contextmenu` handler, so the chat's background shows it.
+- Fix: the main window and Open WebUI's window turn the switch off once built (`no_backspace_back`); and
+  `setup_page_loaded` reloads the chat (services' reload, fresh ticket) once the chat was opened, whatever took the
+  window back. The Browser panel keeps WebKit's defaults. A WKPreferences made in a `cargo test` thread gets the test
+  binary killed (SIGKILL): WebKit objects stay on the main thread, so the switch is proved live, the wiring by tests.
+- Any window that loads one page and then `navigate`s to another keeps the first in its history: Backspace, the
+  context menu and `history.back()` can all return to it.
+
+## 2026-12-07 — An untracked timer outlives its component and throws after the test file's window is gone (6a)
+- rc.6 check.sh on 558307972: chat-ui red with 1156/1156 tests passed and one unhandled error, «ReferenceError: window
+  is not defined» at react-dom resolveUpdatePriority ← requestUpdateLane ← setAt ← `Timeout._onTimeout`
+  src/ui/Composer.tsx:482, the field's `onBlur={() => setTimeout(() => (setAt(null), setTrig(null)), 150)}`; Vitest
+  pinned it on ChatVariables.test.tsx, the file that rendered the composer last. It did not come back in 5 runs of that
+  file and 3 full runs: only under check.sh's load (cargo tests beside it) did the 150 ms fall after the file's jsdom
+  teardown. Read the stack's `_onTimeout` frame first: it named the line the file name did not.
+- Fix: keep the timer in a ref, clear it on unmount (c752a4d46). Its test reproduces the teardown deterministically with
+  fake timers: unmount, `delete globalThis.window`, `vi.runAllTimers()` must not throw; it threw before the fix. Flush the
+  mount's own timers first (jsdom queues a `selectionchange` that also throws without a window).
+- Every `setTimeout` a component starts from a handler needs a cleanup on unmount, even when the update it makes would be
+  a no-op on an unmounted root: the call itself reads `window`.
+
+## 2026-12-06 — A background job ignores SIGINT, and every terminal below it inherits that (6a)
+- rc.5 chain c922103de: check.sh went red on two terminal tests (Rust `an_interrupt_stops_what_runs_in_the_foreground`,
+  Python `test_terminal_shell_tree_and_tabs`): ^C never stopped `sleep`. Both pass alone in a shell.
+- Cause: release-chain.sh ran check.sh as `( … ) &` in a non-interactive script. Such a job starts with SIGINT and
+  SIGQUIT ignored, bash cannot reset a signal ignored on entry, and the ignore passes through exec to the test's
+  host, its terminal's shell and `sleep`. Reproduced with `bash -c 'trap "" INT; cargo test …'`.
+- Fix: the host's terminal child sets the job-control signals to their defaults before exec, as Terminal.app does
+  (chat/src/terminal.rs; the test now ignores SIGINT first). The chain starts check.sh through
+  `perl -e '$SIG{INT}=$SIG{QUIT}="DEFAULT"; exec @ARGV'`, which also covers the 0.5 Swift panel's terminal test.
+- Rule: a test that sends a signal needs the signal's default disposition. Never start such tests from `cmd &` in a script without resetting it.
+
 ## Engine and models
+
+- **2026-12-06 — In llama-server b12977 a recurrent model gets context checkpoints only while a prompt is read; a small patch adds them during generation.** `create_checkpoint` (tools/server/server-context.cpp) is called only from the prompt loop, and only near the prompt's end or at a user message, at least `--checkpoint-min-step` (8192) apart. The restore (`server-slot-sched.cpp`) takes the latest checkpoint whose `pos_max` is within the common prefix, so any checkpoint in the slot's list is usable. At the start of a generation step, before drafting and before the sampled token joins the batch, the target memory holds exactly `slot.prompt` (after a partial MTP draft the server restores its speculative checkpoint and cuts `prompt.tokens` to it). So one call there, `create_checkpoint(slot, 0, pos_min, pos_max)` every N generated tokens, is enough. Option `--checkpoint-gen-step N`, off by default, 49 lines on tag b12977. Built Release Metal in the session-2 scratchpad (`optA/`) and not yet measured. The plan (`optA/MEASURE.md`): RAM per checkpoint at 256K and turn-2 time on replays of e7e91c21, 3 runs per setting, off vs N = 1024/512/256. What to expect: the saving ends at the first non-canonical split of the previous generation, so it is partial when the split comes early (≈1,500 tokens into e7e91c21's turn 1). Adopting it means building llama.cpp from source instead of the official tarball.
+- **2026-12-06 — On Qwen4 each job turn reads its previous generation again, because the model samples splits the tokenizer does not make.** Job e7e91c21 (rc.4, b12977): turn 2 reused 6,463 of 23,895 prompt tokens and turn 3 re-read 4,580 tokens against a turn-2 output of 4,469, so the whole previous generation is lost on every turn. The slot file's tokens are the canonical tokenization of the re-sent text, and the prefix breaks at token ≈7,958 (f_keep 0.344), inside turn 1's thinking, at «entita: [],(rng state)}». A teacher-forced probe on the same tokens settles it. At 7951 the model's top is the canonical « [],» (p 0.91). At 7952 the canonical «(» is not in its top 8 (its top is « rng» 0.67), while «(rng» as one token is (0.02). So the model wrote «(rng» as one token, and the tokenizer splits the same text into «(» + «rng». Qwen4 has recurrent layers, so llama-server can roll back only to a context checkpoint, and it makes those only while reading a prompt, never while generating. The last usable checkpoint is therefore the end of the previous prompt. Nothing is wrong on Earendel's side: the job sends the thinking back verbatim (`reasoning_content`), the template renders it unchanged, and a 771-token probe with no unusual split reused 100 %. Cost measured on the same engine: prompt reading ≈ 480 tokens/s, so about 9 s per turn and about 36 s on turn 2 of that job. The fixes are outside a small change: checkpoints during generation (a llama.cpp patch), or sending prompts as the sampled token ids. Probe scripts: the session-2 scratchpad's `prefix-probe/`.
+
+- **2026-12-05 — Every value the engine sends a template comes from the family table, probes included.** The slot cache's template probe (`variables_in_start`) built its own «off» and tried `reasoning_effort` «none» before «off» for every model; Qwen4-35B-A3B's template raises on «none», so llama-server.log showed «Unexpected reasoning effort none» at every load of rc.3 (the probe then fell back to «off», so nothing broke, but the log read as a fault). The fix and the earlier Qwen4 setup fault (35df7a16f) have one cause: a second place writing thinking variables by hand. The facade now tells the cache the family's own «off» (`thinking::apply(control, false)`); the fixed order stays only for a model no request has named yet. Regressions: `a_qwen4_probe_never_carries_none` (slots), `the_template_probe_of_a_qwen4_file_never_sends_none` (facade). A request's own off for `Control::Unknown | Both` still sends «none» with `enable_thinking` false (a template not read, or one reading both): left as is, since no shipped family takes that path.
 
 - **2026-12-05 — Qwen4 writes its reasoning level as the prompt's first line, so a level change re-reads the whole chat.** `/apply-template` on Qwen4-35B-A3B renders `<|im_start|>system\nReasoning effort is set to high.` (or `off.`) before every other message. Automatico chooses per message (`reasoning::choose`: a lookup off, a question on), so on candidate 7b26d9fb8 a 35K-token document chat read its whole prompt again on the follow-up (`.marks` of the two turns: same `tools`, `vars` `enable_thinking` false → true; engine.log «0 of 34722 prompt tokens reused»), ≈ 75 s instead of a few. The miss line's «tools changed» compared with the small request that held the slot in between, not with the chat's saved file: read the two `.marks` files. Inkling and Qwen3.8 also render the switch first, so 0.4.0 likely paid the same; a regression is not established.
 
@@ -1485,6 +1800,9 @@ and evidence. Correct an entry that turns out wrong instead of adding a contradi
 
 ## Product behavior
 
+- **2026-12-06 — What a menu says Auto does must be what the host does; a default shown by one side and applied by the other is lost when either side moves.** In 0.5 the page applied the model's `chat_default` itself (loader.js `fallback`: nothing chosen → send the default level). The new page shows «Uses High in chat» and sends no level, by design; the host's Automatico kept deciding per message, so under «Auto · Qwen4 · High» a short sum went out with thinking off and the answer corrected itself mid-way («7:07… no aspetta»; 6a's live loop on 5178). Seen first as `prompt_tokens: 73`, which looked like a bare prompt: it is not. The engine's `prompt_eval_count` is the tokens read fresh (`timings.prompt_n`), and a restored slot had the system prompt cached (`prompt_cached_count` holds the rest). Read the request that went out before trusting a count. Fix: the runner's `automatic_default`; regression `chat_auto_reasoning` replays the turn.
+
+- **2026-12-04 — The table guard reads a «€» after a figure only at the end of its window.** `SYMBOL_NEAR` in today's `earendel_tabular.py` reads `€\b`. «€» is not a word character, so it never matches before a full stop, a comma or a space, and the other branch needs nothing but up to two spaces after it in the 12 characters past the figure. So «Il residuo è di 1.650.000,00 €.» passes on its figure alone, with no currency check: a USD total written with € goes through when the figure itself was queried. A «€» before the figure («€ 1.650.000,00») or with nothing after it is read. The Rust port (`chat_tools::outlet`) keeps the rule as parity (coordinator, 2026-12-04). Evidence: the Python verdicts in `the_currency_written_must_be_the_rows` (chat_tools/tests/outlet.rs).
 - **2026-12-05 — A long computed spreadsheet is the wrong job for the file tool.** «Excel con il piano di ammortamento … 240 mesi» on Qwen4: the model writes every row's formulas as tokens (≈ 9,000 per attempt at ≈ 45 tokens/s). On f36f87c2a: 6 min 40 s, the rate turned into 32 by the tool (fixed, 969acd94e), wrong row references by the model. On 969acd94e: 18 min, three columns without «=», months skipping, then three more full rewrites, each refused as «the second write was not performed» after it had been generated. The develop path made a correct script in 41 s–1 min 33 s the same day. Candidate fix (not done): a file whose rows follow a rule goes to a job that writes and runs a program making it; or the xlsx format accepts one formula row filled down.
 
 - **2026-12-05 — One apostrophe moved a script request to «command» on Qwen4.** Live on candidate f36f87c2a, «Scrivimi uno script Python che … Provalo» routed to command: Arc ran a one-off program and no script was delivered. On the routing set Qwen4 is on a knife-edge for «write a script and try it»: the same request with the typed ’ instead of ' flipped between develop and command at temperature 0. The router prompt now says a script the person asks to write is develop, even if they ask to try it (c9f784142): 276/282 against 264/278 before, `bench/routing/results/2026-12-05-qwen4-script-to-keep.txt`. When a request family sits on an edge, test its variants (apostrophes, Italian/English, «try it»), not one wording.
@@ -2080,6 +2398,41 @@ within ten minutes from heat.
 
 ## Process
 
+- **2026-12-07 — No llama.cpp of our own for Qwen4's per-turn cache rebuild; wait for upstream.** With Qwen4 (a recurrent/hybrid model) llama-server b12977 re-reads the previous turn's generated text on every job turn, about 9 s per turn. It saves context checkpoints only while reading a prompt, and a generated token put back into the text can split into different tokens, so the cache stops matching. Option A (a 49-line patch adding checkpoints every N generated tokens, described in `a5c3c0676`, a commit not on main) was never measured and fixes only the first half: the saving ends at the first re-split, ≈1,500 tokens into the test job's turn 1. Keeping it means building and re-patching llama.cpp at every update. Decision by Giuseppe: option A stays parked, no own llama.cpp build. The hybrid/recurrent checkpoint problem is known upstream: issue ggml-org/llama.cpp#24055 (open since 2026-06) and PR #25592 (open, unmerged on 2026-12-07); a PR for checkpoints during generation was not found (search by «checkpoint» only). When a fix lands upstream, update the official build and measure turn-2 time on Qwen4. A public comment or PR upstream only with Giuseppe's OK.
+
+- **2026-12-06 — An app launched from Claude Code uses Claude Code's microphone access, with no prompt.** macOS (tccd)
+  attributes a TCC request to the responsible process: an isolated test copy started from Claude Code's shell is
+  allowed the microphone because Claude Code is (`AUTHREQ_ATTRIBUTION responsible=com.anthropic.claude-code`,
+  `authValue=2`). «It would ask first» is no safeguard: a test that must not record has to contain no capture code.
+  Replacing `navigator.mediaDevices.getUserMedia` on the instance in WKWebView did not take effect, and the real
+  capture ran for about 13 s (S7, rc.5 d5; nothing kept, see `docs/0.6.0/parity/walk-rc5-shell-s7.md` Incident).
+  An AX press is also no user gesture for an `AudioContext`, while a key posted to the process is.
+
+- **2026-12-06 — A global key reaches only the HID tap; the panel's AX tree comes ~3 s after it opens.** Checking
+  Quick Entry on an isolated copy without the screen (S7, rc.5 11.5): a key posted to the copy's pid
+  (`CGEvent.postToPid`) never fires a Carbon hot key, because macOS matches hot keys before an app gets the
+  event. One ⌃⌥Space posted at `.cghidEventTap` does, and goes nowhere else when the log says the copy
+  registered it («control+option+49 registered (status 0)»). Any other key posted there goes to the app in
+  front, so post only the hot key there. On the panel's first opening its web page is in the
+  accessibility tree after about 3 s; a read at 2.5 s found no button and looked like a bug (d3, d4).
+  The panel page on `tauri://localhost` is a secure context with `navigator.mediaDevices` and
+  `MediaRecorder` (a scratch build printed them into the button's label), so the microphone can work
+  there as in the chat. Evidence: `docs/0.6.0/parity/walk-rc5-shell-s7.md` row 11.5.
+
+- **2026-12-04 — WebKit can hold an SSE event until the next one arrives, on the served page too.** In the
+  web chat (`chat-ui/`, session 6a) a Stop from a chat's row left the row spinning. The host had sent
+  `conversation.updated` and, 30 ms later, `turn.finished` on the app stream. curl, listening at the same
+  time, got both at once. WebKit's `fetch` reader on the page the host serves itself got the second only
+  6.5 s later, together with the next event. This happened in 4 of 8 runs; two lone events 25 ms apart did
+  not trigger it. Through Vite's dev proxy the same thing had held an answer's edit. A first entry here
+  called that dev-only, which was wrong: it also happens on the served page, and the app's web view is
+  WebKit. A stream whose last event decides what the page shows needs a regular write after it (an SSE
+  comment every few seconds); a live check in WebKit passes only when nothing else follows the event under
+  test. Evidence: `scratchpad/webkit/sidebar2.mjs` of session 6a, with curl's arrival times beside the
+  page's. Fixed by the host (session 2, contract 1.15.2): both streams write `: keep-alive` about 250 ms
+  after each event, then every 2 s. With it the same WebKit check passed in 8 runs of 8, the row's spinner
+  gone at the first reading 0.5 s after the stop.
+- **2026-12-05 — A public release ZIP must leave the voice weights out, and the public repo moves by one audited commit.** The 0.5.0-rc.1 build with the voice weights inside zipped to 2.92 GB, over GitHub's 2 GiB limit per release asset; built with `EARENDEL_VOICE_WEIGHTS=download` (as rc.7) it is 868.7 MB, and the app downloads the voice (about 2 GB, SHA-256 checked) on first use. Public `formray/earendel` main is not the candidate's history (rc.2–rc.7 were added on top of it), so the release was one commit whose tree is the verified candidate's main tree, child of the public head, pushed as a fast-forward. The candidate policy still requires `claude/refactor-tappa-0-fece5d`, which no longer exists locally: it was recreated only in the scratch source clone (at bbb7b1574, already in main). earendel.io is `site/` on the private `codex/site-*` branches, deployed with the Vercel CLI to project `earendel` (team formray); that deploy needs the founder's permission in this harness.
 - **2026-12-05 — Notarize a build before you launch it; the running app writes into its own bundle.** Candidate f36f87c2a was launched from its dist folder for live tests, then notarized: Apple accepted it, but the script's local `codesign --verify --deep --strict` failed, because a chat command at the open level had made a venv with the bundled Python, and ensurepip wrote `__pycache__` into the signed app. Fix: the build now compiles ensurepip and the rest of the stdlib (`scripts/bundle_bytecode.py` skips only tests and site-packages, c9f784142). Order for every candidate: build, notarize, verify, then launch a copy or the notarized bundle.
 
 - **2026-12-05 — For speed, measure the model's own settings before engineering the harness.** Jobs never sent a reasoning level, so Inkling 2 Mini ran at its template default (high). At «low» it passed 5 of 5 quick-bench jobs in 32.8 min against 118.7 at the default (timesheet 4.5 vs 22.1, hexdump 7.1 vs 19.3, rate-limit 4.9 vs 23.2, kmeans 5.7 vs 25.4, page-replacement 10.7 vs 28.7; one run each, S3 `docs/0.5.0/s3-ab`). Three months of speed work (harness, engine path, APFS copies, thinking caps) never tried the level. Before a speed project, list what each request sends to the model (level, thinking on/off, context, sampling) and measure each knob on three real jobs. Jobs now default to «medium» on models with levels (founder decision, `host/crates/core/src/thinking.rs`).
@@ -3888,6 +4241,130 @@ or restore them right after the merge, and count the files before and after.
   with the same fetch wrapper, only `page.evaluate` (an SSH-launched Chrome cannot render: CVDisplayLink fails), and
   the delivered file fetched from the chat's file address when the page stops answering.
 
+
+## 2026-12-04 — Running an isolated host by hand (session 2, chat protocol)
+
+- `EARENDEL_SUPPORT_DIR` is not enough under `EARENDEL_TEST_ISOLATION=1`: the host also reads
+  `$HOME/Library/Application Support/Earendel` (Verification, RuntimeDiagnostics, the settings files) and
+  panics on the real one. Set `HOME` to a scratch folder too, plus `EARENDEL_SCRIPTS_DIR=<repo>/scripts`
+  (else `FileNotFoundError … (sources in host/target/debug)`), `EARENDEL_PROJECTS_DIR` and
+  `EARENDEL_TEST_TASK_LOOP_PORT`. `arc-settings.json` (approval mode) is read next to
+  developer-settings.json, i.e. under `$HOME`, not under `EARENDEL_SUPPORT_DIR`.
+- `target/debug/earendel-host` is built by `cargo build -p earendel-verify --bin earendel-host`; a
+  `cargo build -p earendel-host` does not refresh it.
+- macOS has no `timeout` command: `timeout 600 cargo build …` fails at once with "command not found" and a
+  following `; echo ok` makes it look like a build. Use the tool's own time limit instead.
+- The engine belongs to the app that started it: quitting the app stops the engine ("Earendel is no
+  longer running"), so a live run that relies on another session's app must check `/api/tags` right
+  before it starts, not only `/api/ps`.
+
+## 2026-12-04 — Tests that set a process environment variable race each other (session 2)
+
+- Rust integration tests of one binary run at once in one process. Two tests each calling
+  `std::env::set_var("EARENDEL_TABLES_CACHE", <own dir>)` and removing that dir at the end made the
+  other's table "not prepared" about one run in three (`chat_tools_turn.rs`). Set such a variable once
+  per binary (`std::sync::Once`) to a folder no test removes.
+- `cmd | grep …` reports grep's status, not the command's: a failed `cargo test` piped into grep and
+  chained with `&& git commit` committed anyway. Use `set -o pipefail`, or check the test result
+  before committing.
+
+## 2026-12-04 — macOS pgrep leaves out its own ancestors: a host under the Tauri shell stopped itself (session 7)
+
+- `app_watch::app_running_at` asks `/usr/bin/pgrep -x -U uid Earendel`. BSD pgrep excludes the pgrep
+  process and all its ancestors unless `-a` is given (man pgrep). The Swift app's host was detached by
+  mac-setup (parent launchd), so the app was not its ancestor; the Tauri shell starts the host as its
+  own child (key on fd 3), so pgrep exits 1 and the host stops itself after two checks (~10 s, «Earendel
+  is no longer running: stopping the host»). Evidence: a probe run by the shell as its child got rc=1
+  with its ppid being `…/Contents/MacOS/Earendel`; the same call from a terminal found it.
+- It stayed hidden for hours of dev runs because another process named Earendel (the Swift QA app)
+  was running, and a host outside a bundle counts any process of that name. A live test that depends
+  on "the app is running" must make sure the only such app is the one under test.
+- Fix (S2's host, 232294af5): `pgrep -a`, for the host, the engine and the resident monitor. Verified
+  under the shell launched with `open`, no other process named Earendel: the host was still up after
+  45 s (before: stopped after ~10 s).
+- A build copied over the same file keeps macOS's cached code signature: every new start of it is
+  killed («SIGKILL (Code Signature Invalid)», taskgated) although `codesign -v` passes. Write the new
+  build under a temporary name and `mv` it into place.
+
+## 2026-12-04 — An off-screen WKWebView never ends a CSS animation: Radix menus stay mounted (session 7)
+
+- A WKWebView in a window off screen runs no animation frames, so `animationend` never fires. Radix's Presence keeps a
+  closed menu mounted (`data-state="closed"`) until its exit animation ends, and the next menu then does not open: a
+  probe saw «nothing opened» for every menu after the first. Turn animations off in the probe page
+  (`* { animation: none !important }`: Presence unmounts at once when there is no animation) and count only elements
+  whose `data-state` is not `closed`. `shell/dev-checks/wk-menus/probe.js` does both.
+- Tauri's `generate_context!` refuses a PNG icon without alpha («icon … is not RGBA»); `sips` keeps the brand icon's
+  RGB. The `.icns` has no such check.
+
+## 2026-12-04 — Porting Settings to the web interface (session 6b, `chat-ui/`)
+
+- macOS file names are case-insensitive: `ModelSearch.tsx` next to `modelSearch.ts` makes Vite and
+  TypeScript resolve the wrong module. Give a component and its logic file different names.
+- `fetch` rejects a GET with a body; `hostSend` used to send `{}` on every method. A GET sends none.
+- A failed `hostSend` now carries `status` (0 when no answer came at all), so a page can tell
+  "the engine did not answer in time" from a refusal and read the state again instead of erroring.
+- The lint rule `react-hooks/set-state-in-effect` forbids a synchronous `setState` in an effect:
+  derive rows in render, put `setState` in `.then` callbacks, and use React 19.3 `useEffectEvent` so
+  an effect depends only on data. Any function named `use…` is linted as a hook: name actions
+  otherwise (`assignLevel`, not `use`).
+- While a Radix AlertDialog is open the rest of the page is `aria-hidden`: a test must read a
+  background element's title before it opens the dialog.
+- Every legacy host route answers 403 to the chat session (gap A in
+  `docs/0.6.0/settings-progress.md`), so the pages were verified against in-page fetch fixtures; a
+  Vite reload drops such a patch, re-inject it before reopening Settings.
+- The React Compiler memoizes a function called during render with no reactive argument (for example a
+  helper that reads zustand `getState()`), so the UI never updates: pass the values from a hook. It also
+  forbids `Date.now()` in render (`useState(() => Date.now())`). Texts kept in data tables escape the
+  i18n test unless they are marked `msg()`.
+- A Radix Dialog handles Escape on the document before an input's own `onKeyDown` runs, so
+  `stopPropagation` in the input does not keep the window open. Decide in the dialog's
+  `onEscapeKeyDown` (`preventDefault()` while a shortcut is being recorded or a search has text).
+- `ChatApi` keeps only 200 characters of a refusal without `error.message`, so a long JSON body (a 409
+  with a long description) no longer parses. Kept as an expected failure in
+  `chat-ui/src/settings/host.test.ts` (gap D.1); proposal: `ApiError` carries the parsed body.
+- 2026-12-04: macOS's disk ignores case, so `settings/cloudChip.ts` beside `settings/CloudChip.tsx` is one
+  name to Vite: `import { CloudChip } from "./CloudChip"` resolved to the `.ts` module, and the component was
+  `undefined` ("Element type is invalid") only in some tests. Never give a module and a component the same
+  name in different case (renamed to `cloudStatus.ts`).
+- 2026-12-04: before starting a scripted engine or proxy on a port, check that the port is free
+  (`lsof -iTCP:<port> -sTCP:LISTEN`) and that the start succeeded. A fake engine that failed with
+  EADDRINUSE left a proxy sending one session's isolated host to another session's fake engine.
+
+## 2026-12-04 — A person's shell inside the protected sandbox (host workspace session, G3b)
+
+- `sandbox-exec -f <protected policy> zsh -i` on a PTY works with one addition: the PTY's own device.
+  The protected policy allows only the literal `/dev/tty`, but a terminal's end is `/dev/ttysNNN`:
+  without `(allow file-read* file-write* file-ioctl (literal "/dev/ttysNNN"))` zsh says «can't set tty
+  pgrp: operation not permitted» (no job control) and `stty` fails (TIOCGETD). Allow only that
+  terminal's device, written after `openpty` (`fenced_shell::FencedShell::command`); a rule for every
+  `/dev/ttys*` would let the shell write to (and with TIOCSTI type into) the person's other terminals.
+  Left as is: `tty` says «not a tty» (ttyname cannot look the device up) and zsh warns «nice(5)
+  failed» on `&` (BG_NICE). Ctrl-C, writes, reads, `open` and the network behave as for a job's command.
+- Not a login shell when fenced: `/etc/zprofile`'s `path_helper` puts `/usr/bin` before the host's
+  program links, so `python3` would not be the project's.
+- A fenced shell's end is the shell's own exit (`child.wait`), not the PTY's EOF: a background command
+  keeps the PTY open, so ending the fence (the sweep by policy marker) only after EOF never came.
+- `pgrep -f "sleep 30123"` in a test matched the harness's own `zsh -c` whose command line held the
+  same text, and a correct sweep looked broken. Anchor it: `pgrep -f '^sleep 30123$'`.
+- A protected run's sweep by program (`Sweep::Programs`: sandboxed, working in the project, running
+  one of the run's programs) killed a `python3` the person had started in a fenced terminal of the same
+  project, whenever any job command there ended (reproduced 3/3). The sweep now spares every marker
+  `crate::live` holds for that root, not only the background and beside runs.
+- The fence's own environment must not go through the terminal's `EARENDEL_*` filter:
+  `EARENDEL_TEST_PORTS` (read by the leased-port preloads) and `EARENDEL_OFFLINE_PACKAGES` were lost.
+  Only the host's environment is filtered.
+
+## 2026-12-04 — Without the 0.5 app nobody tells the host its language (session 2)
+
+- The host's own texts (job phases, approval reasons, a delivery's notes) follow `<support>/language`,
+  which only the Swift app writes (`L10n.bootstrap`, at every start). With no file the host speaks
+  Italian; the new chat's store defaults to English. 6a's isolated host showed «Progetto: preparo il
+  brief…» and «parte dei comandi è girata nel terminale aperto…» in an English chat.
+- Fix (contract 1.14.1): the chat's `settings.language` is that file (read and written through
+  `Config.app_language`), a Mac with no file gets the chat's language once, and a delivery's notes are
+  said in the request's language (`earendel_i18n::said_in`), because the job writes them in the app's.
+- Any host text written at job time and shown later has this shape: translate what is a whole table
+  entry when it is shown; a text made from a template with values cannot be looked up.
 ## 2026-12-04 — APFS: clone the folder, not the files (0.5.0 session 5)
 
 - **One `clonefile` of a directory is the instant snapshot; a clone per file is not.** On Django 5.1.4
@@ -4007,6 +4484,56 @@ strings; the job receives the object the model meant, and arguments past repair 
   panic at `guard_support` (the real support folder refused): the guard working; use the isolated
   HOME (scripts/check.sh lines 41-56) for any full run.
 
+## 2026-12-04 — A route tested on a hand-made fixture missed that real jobs never wrote it (host workspace session, G4)
+
+- `GET /jobs/{id}/commands` read the journals in the project folder whose `job_start` names the chat,
+  and its tests wrote such a journal by hand. Every job of the new chat answered `{"commands": []}`
+  (session 6c, live on a debug build): `job_runner::run`, which the chat v1 runner uses, never opened a
+  journal; only the app's old path did (`runtime_env::run_job`: `defer_journal`, `open_journal`,
+  `finish_job`). The first fix opened the journal but still showed `[]`: the `command` rows are written
+  by the `journal::Journaled` workspace wrapper, which `runtime_env` gives the job and `job_runner` did
+  not; without it the journal holds only `intent` and `result`, which `commands_of` drops. Both are in
+  `job_runner::run` now, for jobs of a chat; bench and editor jobs (no chat) keep none, as before.
+  Regression: `job_runner::tests::a_chats_job_keeps_a_journal_of_its_commands_named_by_its_chat` (the
+  real `run` with a scripted engine: one `run_command`, its exit code and saved output read back).
+- Lesson: when a read route depends on a file another component writes, one test must produce that
+  file through the real writer, not by hand.
+
+## 2026-12-04 — An isolated host wrote Arc's settings into the person's real support folder (host workspace session)
+
+- `EARENDEL_SUPPORT_DIR` isolates a host (tests, the 0.6.0 sessions' debug hosts), but the
+  settings files did not follow it. `Resident::support_dir` was `$HOME/Library/Application
+  Support/Earendel`, so `developer_settings::current_path`, `arc_settings::path` and everything
+  built on them all resolved from `$HOME`. That covers the Settings page's PATCH, the command
+  approvals, the questions to the person and the chat bundle's `EARENDEL_ARC_SETTINGS`. The
+  Capacità switches (`capabilities::this_mac`) and core's skill learning (`Ctx::from_env`:
+  settings, learned skills, `SkillUsage`) also resolved from `$HOME`. Run with the person's real
+  HOME, an isolated host could overwrite their Arc settings. The tests set both variables to
+  scratch folders, so nothing showed it.
+- Fix: one resolver, `resident_model::io::support_dir`. It returns `EARENDEL_SUPPORT_DIR` when set,
+  else `$HOME`'s folder. `Resident::support_dir`, `cloud_gate`, `external` and `capabilities` use
+  it; core's `skill_usage::support_from_env` mirrors it. Regressions:
+  `host/tests/support_dir_isolated.rs` (an isolated host's PATCH and switch, nothing under
+  `$HOME`) and `core/tests/support_dir_isolated.rs`.
+- The same day, every other folder of the person's data was moved onto the same resolver:
+  - memory and lessons;
+  - connectors (state, key, the run ledger);
+  - the chat's sandboxes and session search;
+  - Open WebUI's data and `.env`;
+  - the native project access key and the Projects fallbacks (`services`, `mcp`, `acp`,
+    `developer_runtime`);
+  - runtime diagnostics and the host's web-search key;
+  - Verifica's reports (`earendel_verify::report::directory`), found later the same day when an
+    isolated debug host with the guard on stopped at start on the real `Verification` folder
+    (`verify/tests/isolation_guards.rs`).
+  Each keeps its own variable first. The same regression test exercises them: it checks every
+  resolver and writes the profiles and keys, and nothing appears under `$HOME`. Still from
+  `$HOME`, on purpose: the desktop apps' own folders that connectors use (Blender, Unity), REA's
+  tools folder (given a home by its caller) and the tables crate's cache
+  (`EARENDEL_TABLES_CACHE`).
+- Lesson: an isolation test keeps HOME and the support folder apart. With both pointing at
+  scratch folders, a path that follows the wrong one still passes.
+
 ## 2026-12-05 — The live kit read every answer as empty: the window had been renamed
 
 - **What happened.** The gate's picture and document cases on 0.4.0 b17 reported each answer as «» and
@@ -4054,3 +4581,411 @@ strings; the job receives the object the model meant, and arguments past repair 
   compared with the picks after it: identical on 16–128 GB. Only the models that are not in use changed.
 - **Watch.** A per-name override (`ctx` in model-engine.json, the `qwen3.8:27b` key) now applies to Inkling, not
   to Qwen3.8 27B. A stored chat that named Medium is answered by Inkling.
+
+## 2026-12-05 — WKWebView rects already include body zoom; background clicks don't type into the shell (session 7)
+
+- The page zooms with CSS `zoom` on body. In WebKit, `getBoundingClientRect()` already returns the zoomed size
+  (a probe: a 100 px box at zoom 1.25 measured `[125,125,250,62.5]`). So the Browser slot's rect, in CSS px, equals
+  window points, and the native child view needs no zoom correction. Multiplying by the zoom again would place it
+  wrong.
+- At launch the shell reads `/preferences` twice: once from the GET, once from the `preferences.updated` the
+  carry-over sends. Any action taken on those values must happen once per value, otherwise a refusal is logged and
+  acted on twice (1f8b4b798).
+- Background computer-use (`app_*`) can press the Tauri shell's menus and click its web buttons. Its typing does
+  not reach the web view's fields: the address stays empty. It also cannot press a global hot key, and a key
+  posted to the app's pid (`CGEvent.postToPid`) does nothing while the app is not in front: ⌘N did not open a chat.
+  Live checks of keys, Quick Entry and the Browser panel therefore need full-screen control. Plan them in one
+  sitting with Giuseppe present.
+  - But the accessibility API drives the web view from the background. Setting a field's `AXValue` updates React's
+    state, so the composer's Send becomes active. Then `AXPress` on Send sends it. `AXPress` on menu items runs
+    them, and `AXMenuItemCmdChar` and `AXMenuItemMarkChar` give each item's key and check mark. The test chats
+    and the menu walk of the checklist (§8, §9, §11) were made this way (S7, 2026-12-05).
+  - The Edit menu's actions (Undo, Copy…) go to the first responder. A background app has none, so they do
+    nothing there. Test them in front.
+- muda's `set_as_windows_menu_for_nsapp` (and the Help one) finds the copy of the submenu that hangs in
+  NSApp's *current* main menu. Called inside `menu::build`, before `set_menu`, it found none. So rc.1's Window
+  menu listed no windows, and had none of the items macOS adds (Fill, Move & Resize…). Register after every
+  `set_menu` (dc8562e66).
+- AppKit's own texts (the About panel's «Version», the open panel's buttons, the Edit menu's AutoFill,
+  Dictation and Emoji items) follow the app's `AppleLanguages`, not the app's menus. The Swift app wrote the
+  person's language choice there (L10n.swift `applyToSystem`). The shell must too, or Italian shows
+  English system texts (d3e3ef87d).
+- An isolated 0.6 launch on a test home with no `models` folder downloads the default models. It took 737 MB
+  in a minute, and `EARENDEL_SHELL_SKIP_SETUP=1` did not stop the engine's own downloads. Link the real `models`
+  folder into the test home, as `isolated-launch.sh` does.
+- Foundation caps an `NSHTTPCookie`'s expiry at 400 days from now (RFC 6265bis), so an imported cookie that
+  lives longer comes back with the cap; a test that compares the expiry must use a near date (found by
+  `an_imported_cookie_is_foundations`, 2026-12-05).
+- `HOME` alone does not isolate an app's macOS-side data. The Swift app also rewrites `language` and
+  `onboarding-seen` in the real home.
+  - `HOME` + `CFFIXED_USER_HOME` + `EARENDEL_SUPPORT_DIR` move the support folder, WebKit, Caches and
+    HTTPStorages under the test home.
+  - **They do not move preferences.** UserDefaults go through cfprefsd to the real
+    `~/Library/Preferences/<bundle id>.plist`. An rc.1 copy with all three variables still rewrote Giuseppe's
+    real `com.formray.earendel.plist` with its test chats' tabs (coordinator, 2026-12-05).
+  - A test copy of an installed app must get its own `CFBundleIdentifier`, re-signed ad hoc.
+  - Prove isolation by the domain's content (`defaults export <id> -`) and the file's hash, read again after
+    quit, not by mtimes alone.
+  - My own Dev Shell check passed only because it runs under another id and wrote no preferences in that
+    run: a pass under a different id says nothing about the id that matters.
+  - The 0.5.0's host port 47321 is fixed in its code.
+- Foundation caps an `NSHTTPCookie`'s expiry at 400 days from now (RFC 6265bis), so an imported cookie that
+  lives longer comes back with the cap; a test that compares the expiry must use a near date (found by
+  `an_imported_cookie_is_foundations`, 2026-12-05).
+- `HOME` alone does not isolate an app's macOS-side data. Preferences (cfprefsd), WebKit's website data,
+  Caches and HTTPStorages follow the bundle id into the real `~/Library`. A copy of Earendel 0.5.0 run with
+  only a test HOME writes the real `com.formray.earendel.plist` and the real chat page's WebKit storage. The
+  Swift app also rewrites `language` and `onboarding-seen` in the real home.
+  - Isolation takes `HOME`, `CFFIXED_USER_HOME` and `EARENDEL_SUPPORT_DIR` together, on the test home:
+    0 real files changed (6c). The Dev Shell's WebKit and Caches went under the test home (S7).
+  - Seen on 2026-12-05 with before/after snapshots of the real profile.
+  - The 0.5.0's host port 47321 is fixed in its code.
+- Foundation caps an `NSHTTPCookie`'s expiry at 400 days from now (RFC 6265bis), so an imported cookie that
+  lives longer comes back with the cap; a test that compares the expiry must use a near date (found by
+  `an_imported_cookie_is_foundations`, 2026-12-05).
+- `HOME` does not isolate an app's macOS-side data. Preferences (cfprefsd), WebKit's website data, Caches
+  and HTTPStorages follow the bundle id into the real `~/Library`. A copy of Earendel 0.5.0 run «isolated»
+  with a test HOME still writes the real `com.formray.earendel.plist` and the real chat page's WebKit storage.
+  Seen on 2026-12-05: a before/after snapshot during an rc.1 copy's run. A copy used for tests needs its own
+  `CFBundleIdentifier` (re-signed ad hoc). The 0.6 shell's own support files follow HOME (snapshot: nothing
+  in the real support folder changed).
+- A session's scratchpad can be emptied during the day (2026-12-05 09:13: kit, builds and processes gone). Keep the
+  launch kit small enough to rebuild in minutes. Start the host through the shell
+  (`EARENDEL_SHELL_SKIP_SETUP` + `EARENDEL_SHELL_HOST_BIN`), not by hand.
+
+## 2026-12-05 — Beside Qwen4 the documents model went on the CPU: the placement read another figure than the load (session 2)
+
+- Symptom (0.5.0, engine.log): «qwen3-embedding-4b loads for a request (3.8 GB on the CPU; 0.0 GB
+  read, 58.4 by macOS)», spawned with `--n-gpu-layers 0 --threads 4`; a 199 KB document (160
+  pieces) took about 7 minutes to index. The memory plan held it (46.4 GB with Heavy at 41.4).
+- Cause: `place_documents_model` decided with `fits(available_now, …)`, the strict figure alone,
+  while the load itself is judged by `policy::fit`, whose room is the larger of the strict figure
+  and macOS's own while swap is steady. The memory simulator (`tests/memory_sim.rs`, `Ev::Attach`)
+  already placed it with `policy::fit`; the engine had drifted from it. Fixed in f6a46f039 with
+  `facade::the_documents_model_is_placed_by_the_same_room_as_every_load` (live case → GPU,
+  no unload; no room by either figure, or swap growing with no strict room → CPU).
+- Why the strict figure was 0.0 (not changed): with swap ≥ 90 % full `available_gb` takes free +
+  file-backed + purgeable pages, and the engine then takes the loaded weights off as file-backed.
+  Measured beside a loaded Qwen4 Q8 (swap 8.6 of 9.2 GB, level 14 %): 49 GB wired, 2.8 GB
+  file-backed, 0.1 GB free. Metal holds the weights wired, so they are taken off a figure that never
+  counted them. It feeds every decision and Heavy's slots; correcting it needs its own measurements.
+- Lesson: when two places decide about the same load, they read the same view through the same
+  rule; a copy of the rule in a simulator does not protect the engine from drifting.
+
+## 2026-12-05 — A server started in the foreground cost the job 10 minutes when the model spelled the flag differently (session 2, from the video session's root cause)
+
+- Symptom (X video take x050rc1, 0.5.0-rc.1): Qwen4 35B-A3B at «high» called
+  `run_command {"command":"node game/server.js 8787","background":"True"}`. The server printed
+  «Star Catcher running at http://127.0.0.1:8787/» in its first second, and the job waited from
+  19:23:06 to 19:33:11Z (journal seq 39/40/53; the command record says `background:false`).
+- Cause, three things together: `dispatch.rs` and `developer_subagent.rs` matched only the string
+  `"true"`, so "True" took the foreground path; `starts_dedicated_server` knew only
+  `python -m http.server` and `php -S`; and only `COMMAND_WAIT_S` = 600 s ended the wait.
+- The idle stop does not skip a run because it printed once: the sandbox counts quiet from the last
+  byte of output, the last change in the run's CPU time or a process joining or leaving its group
+  (`exec.rs`, `active_at`). So in x050 the server's processes kept changing in one of those ways (not
+  checked which). A file server with no timers is stopped 300 s after its last request, in the
+  foreground or once moved by the 600 s window; an explicit background run never had the idle stop.
+- Cause underneath (founder review: «a newbie bug»): the flags were declared as the strings
+  "true"/"false" (since 21054a244), compared case-sensitively, and any other value silently took the
+  other branch. Fix: `background` and `stop` are JSON booleans in the schemas; `tool_arguments`
+  checks every flag and enum argument of the tool tables (`developer_tools::argument_values`, read
+  from the schemas) for the job and its helpers alike. A flag is JSON true/false, "true"/"false" in
+  any case, or 1/0 (`jobs_py::flag_value`); an enum value in another case is that value; anything
+  else is refused `invalid_argument_value`, naming what is accepted, before anything runs. The audit
+  found one more silent branch, `try_input_variants` how ("Stdin" ran the command with the input
+  neither as a file nor on standard input);
+  `on`, notebook mode and cell type, delegate kind and plan status were already refused, and
+  run_check's profile keeps its own check (the recipe profile is not in its enum). Tests:
+  `a_flag_is_true_false_or_neither`, `a_flag_or_a_choice_outside_its_values_is_refused_naming_them`,
+  `the_background_flag_is_read_in_every_spelling_of_true`, the helper refusal in
+  `refusal_boundaries`; the fenced tool pins changed only in these two schemas.
+- And the safety net: a foreground command that printed a loopback port, on which a process that
+  began after it listens (lsof and the process start time, so the engine or a database it only names
+  never counts), and that then printed nothing for `LISTEN_SETTLE_S` = 3 s, is moved to the background
+  at once and its idle stop is lifted, like an explicit background server
+  (`a_foreground_server_that_listens_is_moved_to_the_background_at_once` with a real node server:
+  without the change it reproduced the take, «Still running after 10 minutes» at 607 s;
+  `a_port_another_process_listens_on_does_not_move_the_command_early`,
+  `a_run_whose_idle_stop_is_lifted_while_it_runs_is_not_stopped`).
+- Known limit: a server that logs without pause (a request log under load, a tick printed every
+  second) never goes quiet, so it still waits the 600 s window; a test run that starts a server and
+  then sits silent for more than 3 s is moved, and is read to its end with command_status.
+- Lesson: a model's argument outside a declared enum is not a refusal unless the host makes it one;
+  otherwise it silently takes the other branch. Declare a flag as a boolean, check every declared
+  value where arguments are read, refuse the rest by name, and do not let a safety net depend on
+  knowing the runtime by name.
+
+## 2026-12-05 — A scratch tree that borrows node_modules breaks check.sh's npm ci (session 6a)
+
+- What happened: to work on the chat UI while check.sh ran on the trunk, a scratch worktree linked the
+  trunk's `chat-ui/node_modules`. Its vitest run wrote `node_modules/.vite/vitest` in the same second
+  check.sh's `npm ci` emptied that folder: `ENOTEMPTY ... rmdir .../node_modules/.vite/vitest`, then
+  `eslint: command not found`, so `chat-ui-install` and `chat-ui` failed (check-rc2-06d3be51a.log).
+- Fix: the check run was stopped, `npm ci` restored the trunk's modules, and the scratch tree got its own.
+- Lesson: a scratch tree runs `npm ci` into its own `node_modules`; never link another tree's while a
+  check or build may run there (vite and vitest write caches inside `node_modules`). Same rule as cargo
+  targets (temp worktree, own target).
+
+## 2026-12-05 — Copying a live SQLite database and its -wal as two files can tear; read it with VACUUM INTO (session 2)
+
+- What: the first-start import of a 0.5 install's Open WebUI chats (16311afe5) copied `webui.db`
+  and `webui.db-wal` with two `std::fs::copy` calls while Open WebUI, started by the same host, may
+  write and checkpoint them. On macOS each copy is an atomic clone, so the tear sits only in the gap
+  between the two: 0 of 20 runs tore with no gap, 8 of 20 with 50 ms between them
+  (`PRAGMA integrity_check`: "wrong # of entries in index sqlite_autoindex_chat_1"). A torn copy can
+  open cleanly with fewer or broken rows, and the import recorded it as done.
+- Fix (3f0b3f607): a read-only connection, URI `mode=ro&readonly_shm=1` (the database, its `-wal` and
+  `-shm` stay byte for byte, measured on the 0.5.0-rc.1 test profile), writes `VACUUM INTO` a
+  snapshot: one consistent state, its chat count checked against the source's before and after.
+- Correction (2026-12-06, rc.4 on Giuseppe's Mac: «unable to open database file», no chats): `readonly_shm=1`
+  cannot open a WAL database that nothing holds open, the state 0.5 leaves when it quits: no `-shm` and
+  `-wal` exist and the connection may not create them. Every test and the live clone read a source with
+  those files present (a writer open, or a copy of a running profile). Plain `mode=ro` reads it (SQLite
+  creates the two empty side files; the database's bytes stay). Test the state the person's Mac is
+  really in: an app that quit. Regression: `a_closed_wal_database_as_0_5_leaves_it_comes_over`.
+- Also learned: a chat may only count as imported once read back, and a run with failed chats is
+  not done (it ran again never: 16311afe5); ids given at random per run break references between
+  chats when a run stops midway (derive them from the source id).
+- Test trap: `GET /conversations` pages by 50; a test counting through it saw 51 of 93 and looked
+  like a tear. Count through the store.
+- Evidence: host/crates/chat/tests/import.rs `a_source_written_while_it_is_read_comes_over_consistent`
+  (writer invariant + integrity_check); live run on a clone of release-050-rc1-home: 9 of 9 chats,
+  18 messages, 7 files, second run 0 added, source hashes unchanged.
+
+## 2026-12-05 — The chat model's lead-in before a job promised a game the job did not make (session 2)
+
+- What: Giuseppe asked 0.6.0-rc.1 «ottimo mi realizzi un giochino veloce con three.js? scegli tu cosa»
+  (6c's copy, chat a58255b8…, job 4a1b6707…). qwen3.6:35b-coding wrote in 9 s, before `start_project`:
+  «…**"Orbital Dash"**… devi Collectare anelli luminosi avoiding le mine orbitanti. Scritte 4 righe di
+  comandi, particella dopo particella. Lo lancio subito.» The job made «Monete dal Cielo» (works, 299 s).
+- Cause: Automatico gave this request «spento» (`automatic_level`: no attachments, no earlier job), so
+  the lead-in was written with thinking off; nothing told the model the job decides the contents, and
+  with «scegli tu» it chose. The job never reads that text: it is given the person's request (its
+  brief's goal is the request word for word). The folder was named `slug(task)`, the model's own
+  15-word `task`, so it carried the invented game (three-js-mini-game-pilot-a-ship-orbiting).
+- 0.5 had no such text: the chat showed the host's «Preparo il progetto locale.» while the job
+  started, and named the folder `progetto-<hash of the message id>`.
+- Fix: the round that calls `start_project` ends with the host's line instead of the model's text (after
+  what earlier rounds said); the folder is named from the request; the system prompt says to call it
+  without writing first. Test: host/tests/chat_job_lead_in.rs replays the recorded turn (red before).
+- Lesson: a model's words about work another component will decide are a promise nobody keeps; let
+  the component that decides report it.
+
+## 2026-12-06 — ⌘= did not zoom on «Italian - Pro»: AppKit rewrites menu keys when the menu is installed (session 7)
+
+- Seen in the full-screen key walk on the 0.6 shell: neither ⌘= nor ⌘+ zoomed, while ⌘− and ⌘0 did. The menu
+  showed Zoom In as ⌘* and Help as ⌘⇧'. muda sets the key equivalent to the character itself («=», «/»), but
+  AppKit's automatic key-equivalent localization (macOS 12+) rewrites the item's `keyEquivalent` itself to the
+  key position on the current layout as soon as the menu is installed. So, read after `set_menu`, the property
+  was already «*». A first fix that searched the items by muda's key found only ⌘− and ⌘0 («menu keys: 2 of 4»).
+  It has to search by title.
+- The Swift app had paid for this already (AppShortcuts.swift `literalDefaults`, final26): it turns localization
+  off for ⌘= ⌘− ⌘0 while they keep their default keys, adds a hidden ⌘+ item (`allowsKeyEquivalentWhenHidden`),
+  and shows Help as ⌘? (`characterDefaults`). The shell now does the same after every `set_menu`
+  (core `shortcuts::literal_ids`, platform `literal_menu_keys`).
+- «Quit and Keep Windows» (⌥⌘Q) is AppKit's alternate of its own `terminate:` item. The shell's Quit runs the quit
+  sequence, so it is not AppKit's, and the alternate has to be added (core `menus::ALTERNATES`).
+- Checked by reading `AXMenuItemCmdChar` in EN and IT: Zoom In ⌘=, Help ⌘?, Quit and Keep Windows ⌥⌘Q. The keys
+  themselves need the full-screen slot, because background key events never reach a menu.
+- Quick Entry over a hidden Earendel: Tauri's `set_focus` activates the app, which unhides every window. The Swift
+  panel was non-activating. The shell now orders the main window out while the panel is up, and after
+  Esc/close puts it back at the back and hides the app (core `quick_entry::main_window_after`).
+- Two test copies of 0.6 on one Mac both register ⌃⌥Space, and one press opens both panels. Run one 0.6 copy at a
+  time when testing Quick Entry.
+- The 0.6 rc.1 copy that «quit by itself» at 23:50:08 during the slot did not crash: there is no crash report, its
+  log shows the normal quit sequence, and the system log has `Earendel[4141] (AppKit) perform action for menu item`
+  3.7 s after WindowServer made it the front process (23:50:04.38). So something chose Quit or pressed ⌘Q while it
+  was in front. It was not the ⌃⌥Space handler, and not S7's ⌘Q at 23:47:58, which went to S7's own copy. The
+  shell's log did not say which way a quit came from; now every quit logs «quit: asked by …» (the menu, the
+  close button, macOS, the page, the last window).
+- 2026-12-06, rc.4 check: test_leaderboard_aider_polyglot passed in every worktree and failed every time in the
+  release build's checkout on `/Volumes/M2 990 PRO/…`. The test passed `--runner f'{sys.executable} {FAKE}'`, the
+  adapter splits it like a shell (`shlex.split`), and the space cut the path, so the fake runner never started (exit 3,
+  «harness error», hidden by the test's redirect_stdout). A command-line string built from a path is `shlex.join`ed,
+  and an assertion on a captured run prints what the run printed.
+## 2026-12-06 — A deferred level waited the whole room window with nothing answering
+
+- rc.4 on Giuseppe's Mac: at launch another engine held Qwen4 (41 GB), so Heavy's preload was deferred
+  («needs 41.2 GB free and 7.6 are left … it loads by itself once it fits») and setup stayed at «Models».
+  That engine unloaded at about 01:24 and `memory_pressure` showed 81 % free; at 01:26 the app was
+  restarted and engine.log had no «loaded again» line.
+- Cause (most likely; the log has no timestamps, so a second blocker is not ruled out): the reaper does
+  recheck every 5 s, but `policy::Settle` counts the lowest room of the last `ROOM_WINDOW` (120 s), so
+  freed memory could not count for two minutes. The window exists for final27s (room free for a moment
+  while «Riavvia ora» restarts the apps); it also held a level nothing stands in for.
+- Fix: while no chat level is loaded and a kept one is not (`level_waits`), the lowest of the last
+  `WAITING_WINDOW` (15 s, three readings) decides; every other load keeps 120 s. Tests:
+  facade.rs `a_deferred_heavy_loads_by_itself_once_memory_frees` (red with the 120 s window),
+  `a_deferred_heavy_does_not_load_on_memory_free_for_a_moment`, memory_sim.rs
+  `a_waiting_level_counts_room_once_a_few_readings_held_it`. Fake router only; not yet seen live.
+- The free-memory figure (`memory::available_gb_with`) already counts what macOS gives back, not
+  «free» alone: the larger of macOS's own level (`kern.memorystatus_level`, the per cent
+  `memory_pressure` prints, times the RAM) and vm_stat's free + inactive + speculative + purgeable
+  pages. Only with swap almost full (≥ 90 %) does it take the stricter free + file-backed + purgeable.
+- Every engine stop in engine.log says «the stop did not end within 5 s (a load or a download was
+  waiting)» (35 of 35): that line is not evidence of a held request.
+
+## 2026-12-06 — A live preview must read the project as the page asks, node_modules included (6a)
+- rc.4, Giuseppe: a three.js job (NEON HORIZON) delivered a page whose importmap points at
+  `./node_modules/three/build/three.module.js`. The live preview served a snapshot of the
+  *listed* files, and the listing skips `node_modules` (artifacts.rs `SKIPPED`), so three never
+  loaded and the page would have stayed black even when it opened. The model had also opened
+  `http://127.0.0.1:8123` with its own `npm start` server, which the job stopped: the link in its
+  summary led to a dead port.
+- Now `earendel_sandbox::web::Server::start_private` takes a reader: each requested path, cleaned
+  (no hidden segment, no `..`), is read from the project folder without following links
+  (`dir_fd` → `subdir` → `open_file`, one link, ≤ 32 MiB). `check_web`'s snapshot server is
+  unchanged. A loopback link in a page job's card opens the same live preview at the same path.
+- Not found: why the card's button did nothing in the signed shell. In a plain browser the same
+  button on the same build opens the page; driving the shell needs computer-use approval at the Mac.
+- Test trap: the live slot is one global; tests that start a preview must take turns (`live_turn()`),
+  and a test reading a PNG through a TCP answer must not use `read_to_string`.
+
+## 2026-12-06 — The report needs the host's result sentence; a test host on the person's engine loads embeddings (6a)
+
+- 0.5's report opened with the host's sentence (`delivery_headline` plus `delivery_parts`: «Fatto.» and
+  what was made and how to open it, owned.rs). The 0.6 contract carries only the model's
+  `finish_summary`, which can be a bare file name: a 23 s three.js page job on Qwen4 delivered
+  `summary == "index.html"`. The UI can fold the report as 0.5 did (JobCard, 4cfbe84fe), but the
+  result sentence must come from the host (`Delivery.headline`, asked of S2).
+- «Thinking · N s» counts from `turn.started`. The host timed the folded «Thought for…» from the first
+  reasoning token: live it said 1.8 s where the line had shown 3 s, and 1.3 s against about 2.5 s. The
+  first round now counts from the turn's start (`turn()`), a later one from its send; a fake engine
+  that waits 1.5 s before thinking proves it (tests/chat_think_time.rs: 0 ms before, ≥ 1500 ms now).
+- `cargo build -p earendel-host` builds the library only. The `earendel-host` binary belongs to
+  `earendel-verify` (`cargo build --bin earendel-host`); two live checks ran on a stale binary before
+  its date gave it away.
+- A delivered project's ZIP is queued for document search: the indexer (`documents::start_indexer`,
+  `EngineEmbedder`) embeds its text through the engine. The three.js job's `progetto.zip` (239 KB, with
+  `three.min.js`) kept the engine busy for minutes after delivery and loaded `qwen3-embedding:4b` beside
+  the person's model; a host restarted while it was still `pending` starts it again. Seen on a test host
+  pointed at the person's engine (unloaded at once); the same queue runs in the app after every job.
+
+## 2026-12-06 — «Open the delivered page» left the shell's Browser empty: two causes, neither in the host (session 7)
+
+- Seen on rc.4 (Giuseppe): the Browser panel opened, its address bar stayed empty, no page. Reproduced on an
+  isolated copy of the signed rc.4 with NEON HORIZON's project and job copied into its own chat.db, read through
+  the accessibility tree (no screen control). The host answered and the page loaded: the native view held
+  «NEON HORIZON · vaporwave», PUNTEGGIO 0.
+- Cause 1, the view outside the window: the window spanned x 0–1280, the view sat at x 1281 (351×710, the
+  panel's size). `NativeSlot` measured its box once at mount, while the side panel was still sliding in from
+  the right edge (`Collapse`, 220 ms). A slide moves the box without resizing it, so neither `ResizeObserver`
+  nor `resize` fired again. Fix: the slot places the view again at the end of every slide (`SLID`).
+- Cause 2, the chat heard nothing from the shell: a second press, with the panel already listening, still left
+  the address empty. Tauri 2.11.5's `get_webview_window(label)` answers None once the window holds a second
+  webview (`Window::is_webview_window` wants every webview of the window to carry the window's label; same rule
+  for a command's `WebviewWindow` argument). With the Browser's view open, the shell's 23 lookups of "main"
+  went silent: page events, menu commands, the quit question, focus on a notification, sheet parents, the
+  title-bar double-click. Fix: `main_page` (`get_webview`) and `main_window` (`get_window`) everywhere; a test
+  holds a window with the Browser's view on Tauri's mock runtime, and a scan refuses the old lookup.
+- Why a plain browser on 5178 worked: there is no native view there (the panel shows an iframe), so neither
+  cause can happen. A shell-only path needs a shell-only check.
+
+## 2026-12-06 — A bridge method declared and never defined looks like «not in the app» to the page (session 7)
+
+- Seen in the rc.5 shell walk (EN and IT, isolated copy, accessibility tree): the introduction's «Yes, have a
+  look» showed only the «ALL» list, with Notion and Blender installed. `shell/bridge.d.ts` declared `scanMac`,
+  but `window.earendelShell` never defined it and no `scan_mac` command existed. The page asks
+  `shellCall("scanMac")`, gets undefined and quietly takes the shell for one without the feature; nothing failed,
+  so no test noticed. The browser walk could not see it either: there `earendelShell` is absent by design.
+- Rule: every method of `EarendelShell` and `ShellBrowser` is defined in the injected script, and every command
+  that script calls is in build.rs, `BRIDGE_PERMISSIONS` and `capabilities/local.json`
+  (`every_method_of_the_bridge_contract_is_in_the_page`).
+- Also learned: a copy opened with `open -n --env …` runs as a launchd application job, as from the Finder; there
+  Settings › Language › «Restart now» (Tauri's `restart()`, which spawns the app binary as a child, then exits)
+  still opened the new copy in 2 s: parent launchd, the old job's process group, the same isolated environment.
+  0.5 had seen its `Process` waiter die with the job (packaging/Relaunch.swift). Measured once, macOS 27; why the
+  two differ is not established.
+
+## 2026-12-09 — Most of the host's steering was added for one case each
+
+- **Fact.** Of the ~25 steering items in the developer job (inventory: docs/research/harness-rules-inventory.md),
+  most came from one failed job each (a spinning top, a JPEG renamer, a board-games job, collaudo-f72833bb), and
+  two only from other agents' designs (the plan from Claude Code, the reflect note from OpenHands). No commit
+  or PROGRESS entry found records an A/B of one of them on its own after it landed (searched by constant and
+  sentence; not exhaustive); together they make the opening longer and add text to tool results.
+- **So.** Each family is now a switch with today's default, and `EARENDEL_RULES_OFF` lets the quick bench run an
+  arm without any of it. A rule is kept, changed or turned off only by an A/B on the same model and tasks, k ≥ 3.
+- **Watch.** The bench runner never reads developer-settings.json: every new switch needs an environment variable
+  that the job crate reads, or the bench cannot measure it.
+
+## 2026-12-09 — A text swap must be tested in the order it is applied; a per-turn line rides on the newest tool result
+
+- **Swaps.** The Open, Strict and guide variants are `str::replace` folds (`OPEN_PASSAGES`, `STRICT_PASSAGES`,
+  `OPEN_SKILL_PASSAGES`, `OPEN_TOOL_WORDS`). The earlier checks looked for each source in the raw text, which
+  misses a swap whose source an earlier swap of the same fold ate, and the `||` over the shell and no-shell
+  instructions hid a passage lost from one of them. `developer_tools/passage_tests.rs` folds as the job does and
+  pins which instruction each Open swap changes (shell 0–3, no-shell 3–5). None was broken on 2026-12-09. Two
+  traps the first version of the test fell into: `observe_app` is taken out of `tools()` into
+  `WINDOW_OBSERVATION` and its words are swapped only when restored per job; the no-shell text already names the
+  offline mirror, so the Open Python swap is the shell job's only.
+- **Per-turn line.** `host_note` appends to the newest tool result, but with none it pushes a new user message,
+  which makes Qwen's renderer reread the prompt (M1.15). A line meant for every turn (the turn clock) must append
+  only to a tool result the turn sends for the first time, before the view is built, and skip the turn otherwise;
+  then each view is the previous one plus new messages (test
+  `the_turn_clock_rides_on_the_newest_tool_result_only_when_on`).
+- **Bench switches.** The bench runner builds `ClassAttrs::default()` and never reads developer-settings.json, so
+  a Settings switch reaches a bench job only through an environment variable read in that default; the app's
+  `configure_job` lets the variable win when it says on or off.
+
+## 2026-12-10 — Git: what a merge and an import must not assume
+
+- **A merge must refuse an untracked file on the side merged from.** `git status --untracked-files=no` is the
+  right «dirty» test for the side merged *into* (git keeps untracked files there and refuses if one would be
+  overwritten), but on the lane a new file not yet committed is work that a merge silently leaves behind: git says
+  «Already up to date» and exits 0. Live walk: README.md written by a lane job was «merged into main» and main did
+  not get it. Also refuse a lane the target already contains (`merge-base --is-ancestor`), or the person is told
+  «merged» for nothing (test `a_lane_with_only_new_untracked_files_or_nothing_new_is_not_reported_as_merged`).
+- **`git merge-tree --write-tree --name-only --no-messages <ours> <theirs>`** (git ≥ 2.38) answers «would this
+  conflict, and where» without touching either checkout: exit 1 and the conflicted paths after the tree id.
+- **The chat's undo knew only `Projects/chat/<name>`.** Every job in a project the person added (copied or in
+  place) was `workspace_refused` from the chat; nothing tested it because the tests made their projects in
+  `Projects/chat`. A new folder shape needs a chat review/undo test of its own
+  (`chat_git_lanes.rs`, the added-repository part).
+
+## 2026-12-10 — An isolated app copy still starts its engine and may download models
+
+- `shell/dev-checks/isolated-launch.sh` with `EARENDEL_SHELL_SKIP_SETUP=1` and `EARENDEL_OLLAMA_URL` set still
+  started the copy's own `earendel-engine serve` (on 11434, the port in the real `engine-port` file) and a
+  `llama-server`, and a setup step downloaded about 17 GB of weights into the copy's support folder. For a walk
+  that must run no model, run the bundle's `earendel-host` alone with an isolated HOME and support folder and a
+  fake engine, and open `/earendel/chat/` with a session ticket (`POST /session/ticket`, chat-protocol §2.1).
+- **Stop processes by exact PID read from the command line, never by a name in a traffic list.** During this walk
+  `nettop` showed `earendel-engine` and `earendel-setup` and I stopped them as mine: they belonged to another
+  session's release walk on another disk. `ps -o command= -p <pid>` before every kill.
+- An undo or redo changes files without a turn ending: whatever refreshes «on job end» must also listen to
+  `job.undone`/`job.redone`, or it shows the files that are gone.
+
+## 2026-12-11 — Two catalog models can share one router id; a «what if chosen» trial must count the loaded one as leaving
+
+- Qwen4 35B-A3B and Qwen3.6 35B-A3B MTP are both served as `qwen3.6-35b-coding`. Settings «adesso» for the MTP row ran
+  the memory trial with that id marked unloaded, so Qwen4's 45 GB never counted as freed and the row said «adesso non
+  entra» while choosing it would have replaced Qwen4 (rc.20 gate). Fix 9ef85b84e: the trial keeps the loaded model
+  under an id of its own, as a loaded model that may leave. Any per-model memory answer keyed by router id has the
+  same trap. Evidence: `host/crates/engine/tests/facade.rs`
+  `the_models_page_counts_the_loaded_level_as_leaving_for_a_choice_of_the_same_level`.
+- A test world must be one where the answer is true: at 12 GB free the MTP model does not fit even with Qwen4 gone
+  (12 + 29 − 2 < 43.3), so the first version of that test failed with the fix too. Work the arithmetic before
+  blaming the code.
+- Playwright drives the copy's server in its own Chromium, not the app's WKWebView: a real ⌘V or a Finder drag cannot
+  be sent (simulate `ClipboardEvent`/`DragEvent` and say so), and its localStorage is not the app window's.
+
+## 2026-12-11 — macOS keeps paging out for seconds after a model is «loaded»; a calculator answer drops engine notes
+
+- The swap guard took growth from the engine's own loads for outside pressure. Measuring from the moment the router
+  says a model is loaded was not enough: in four live loads swap still grew +0.99, +0.53, +0.44 and +0.19 GB within
+  2-6 s after «loaded» (rc.20 gate, upgrade from rc.18; Qwen4 reloaded with its projector at 96K on the +0.53, read as
+  0.504 GB against a 0.5 threshold). Fix da4a86afd, then cf79b7d4d (coordinator's decision): no growth counts for
+  `pressure_settle` (60 s, the grace memory pressure already had) after the engine's own change; a load planned inside
+  that grace is not guarded. Two more upgrades on the final build landed at 256K without reaching the threshold, so the
+  fix is proven by the replay, not live. Evidence: `load_window.rs` `swap_still_pushed_out_seconds_after_the_router_says_loaded_is_the_loads_own`
+  replays the live series. A test whose numbers come from the same assumption as the code (73c86a980's tests) cannot
+  catch this; replay the measured series.
+- One live run that lands on the right window proves nothing about a threshold bug: two of the four runs stayed under
+  0.5 GB by chance. Read the swap series around the decision before calling a run a pass.
+- `sysctl vm.swapusage` is in binary MiB; the engine turns it into decimal GB (`memory::swap_gb_in`).
+- The host's outlet replaced the whole answer with a value the calculator verified (`chat_tools/src/outlet.rs`), so
+  an engine note in front of it (window, download) was lost; fixed in 7b8151c2c (the engine's `_…_` lines stay). Test a
+  note with a question that is not a calculation too.
+

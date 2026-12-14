@@ -2,6 +2,8 @@ kind	component	version	licence	source	notices	existing bundle locations
 bundle-notice	calamine-MIT.txt	alpha	as provided	Resources/licenses	f0cf9b1c62bbe3bd3a69f5f79c7158f513f612b4940a0a812d1db39d605318bc.txt	licenses/calamine-MIT.txt
 bundle-notice	codemirror-6-MIT.txt	alpha	as provided	Resources/licenses	679cfd68de728a65a10de4e0b27057025b44315252fb0d86b459dfee68ad874c.txt	licenses/codemirror-6-MIT.txt
 bundle-notice	csv-MIT.txt	alpha	as provided	Resources/licenses	0f96a83840e146e43c0ec96a22ec1f392e0680e6c1226e6f3ba87e0740af850f.txt	licenses/csv-MIT.txt
+bundle-notice	cua-driver-MIT.txt	alpha	as provided	Resources/licenses	c0779290c1d4783169aa3dbfb55feb505e563ef8a004bbf55298ceffcfbda8d9.txt	licenses/cua-driver-MIT.txt
+bundle-notice	cua-driver-THIRD_PARTY_NOTICES.md	alpha	as provided	Resources/licenses	5860ee54b73d3d84f8af8a3c3fc996739755297d91e259314416378548ee8f6d.txt	licenses/cua-driver-THIRD_PARTY_NOTICES.md
 bundle-notice	duckdb-MIT.txt	alpha	as provided	Resources/licenses	e00a318e49c9ff90254194864b2b695efc04c0384a8682c93ef51518e77ff5ea.txt	licenses/duckdb-MIT.txt
 bundle-notice	encoding_rs-MIT.txt	alpha	as provided	Resources/licenses	3fa4ca83dcc9237839b1bdeb2e6d16bdfb5ec0c5ce42b24694d8bbf0dcbef72c.txt	licenses/encoding_rs-MIT.txt
 bundle-notice	encoding_rs-WHATWG.txt	alpha	as provided	Resources/licenses	838118388fe5c2e7f1dbbaeed13e1c7f3ebf88be91319c7c1d77c18e987d1a50.txt	licenses/encoding_rs-WHATWG.txt
@@ -33,6 +35,7 @@ bundled	Silero VAD	6.2.0	MIT	https://raw.githubusercontent.com/snakers4/silero-v
 bundled	Three.js	r128	MIT	scripts/licenses	7dddf7c5b8fd10ee654db8857d75d104b5557889aa5a91fc4ca545ea7c07062f.txt	licenses/three-r128-MIT.txt
 bundled	Twemoji graphics	v17.0.2 and v15.1.0 (content matches)	CC-BY-4.0	https://raw.githubusercontent.com/jdecked/twemoji/v17.0.2/LICENSE-GRAPHICS	8ae9438818c26e4873b91d8c6ad620526c011e27e125677f13031eda903f007c.txt	-
 bundled	Vazirmatn	33.003	OFL-1.1	https://raw.githubusercontent.com/rastikerdar/vazirmatn/v33.003/OFL.txt	17e355067c8284f47743a1ee3b1ef7ff684ff0601eda357f9353b10b3016ab31.txt	-
+bundled	cua-driver	0.73.7	MIT	scripts/bundle-cua-driver.sh	c0779290c1d4783169aa3dbfb55feb505e563ef8a004bbf55298ceffcfbda8d9.txt 5860ee54b73d3d84f8af8a3c3fc996739755297d91e259314416378548ee8f6d.txt	cua-driver/cua-driver
 bundled	espeak-ng	1.52.0	GPL-3.0-or-later	scripts/bundle-voice.sh	8ceb4b9ee5adedde47b31e975c1d90c73ad27b6b165a1dcd80c7c545eb65b903.txt	licenses/espeak-ng-GPL-3.0.txt
 bundled	llama.cpp	b12977	MIT	scripts/bundle-llama-cpp.sh	94f29bbed6a22c35b992c5c6ebf0e7c92f13b836b90f36f461c9cf2f0f1d010d.txt	licenses/llama.cpp-MIT.txt
 bundled	sherpa-onnx	v1.13.8	Apache-2.0	scripts/bundle-voice.sh	cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30.txt	licenses/sherpa-onnx-Apache-2.0.txt

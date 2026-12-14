@@ -91,6 +91,44 @@ may be re-based once, with the reason written here, after their first baseline r
 
 ## Now
 
+**0.6.0-rc.20 (2026-12-11, build 7b8151c2c, notarized, merged into main 2026-12-12).** Every chat model reads pictures with
+its own projector (Light reads them for a model without one; Qwen3-VL no longer downloaded); memory and context adapt to
+the Mac (no fixed 256K: the chosen model stays loaded, Light beside it if it fits, the window steps down to 64K and the
+chat says so; founder «A, si carica»); a swap guard that ignores the engine's own loads (60 s grace) and widens a window
+it alone made smaller. Live gate in docs/plans/rc20-gate.md: 6 defects found and fixed; check.sh 47 PASS, Rust 3868.
+Not seen live: the widen sentence in chat, a request sent during that reload. ZIP SHA-256 `1ddb3130…0c761a`, not
+published. Installed in /Applications on 2026-12-12 at Giuseppe's request (rc.12 moved to the Trash). Open before a public
+pre-release (founder's OK needed to push and publish): Giuseppe's own try; the up3 swap-guard series replayed live (the 60 s
+grace is proven by tests only); the widen sentence and a request during that reload seen live; gate findings A7 (Qwen4 thought
+8 min 51 s), a job's delivery missing the answer to the question asked, no Settings switch for the web search default. On his
+Mac Qwen4 first fell back to Light (3.4 GB short, an unknown 5 GB VM running), later loaded at 64K. Empty top-level folders on
+M2 990 PRO are his to remove. Live game jobs on 2026-12-12 found 7 more defects, not fixed: OCR helper idle 4 min on a warm
+view_image (limit 301 s), job cut at 80 steps before delivery, final checks «workspace_busy» while its command ran, chat view
+not updating until Reload, «command ended with an error» on passing tests, «Starting work» ×3, the game's sound kept playing;
+docs/plans/rc20-live-game-job-2026-12-12.md. Next: Giuseppe tries it on his Mac; then the per-Mac table measured beyond 64 GB.
+
+**use_app and the self-check loop (2026-12-10, branch `claude/cua-windows-46d27b`, merged with rc.20).** Arc sees and uses
+window apps through Cua's cua-driver 0.73.7 (any window, menus, whole screen, like Hermes; Capacità switch on by default);
+check_web reloads pages and its picture goes on the card. Unit and real-driver tests green; not yet tried in a real job in
+the app. Next: that live job, then the generic self-check instruction (switch default to decide) and every run on the card.
+**Git repositories, branches and worktree lanes (2026-12-10, branch `claude/git-worktrees-a409ca`, for rc.19).** Git in the
+project folders, with the founder's answers (merge into main offline, first commit with the files, added repositories in
+place, undo on the journal): host, chat routes (contract 1.61.0), and the app's sidebar lanes, project menu and composer
+branch row, walked in IT and EN with a fake engine. Next: add a folder with the native picker in the app window.
+
+**Switches `env_report` and `turn_clock` (2026-12-09, branch `claude/env-report-rc15`, merged).** `report_environment` lists the model's environment reports in the delivery; the turn clock shows «turn N of 80 · elapsed» on the newest tool result. Both off by default, both in Capacità, env `EARENDEL_ENV_REPORT` / `EARENDEL_TURN_CLOCK` for the bench. A fold-order test now guards every text swap. Next: the Qwen4 k=3 A/B off vs on (not measured yet), then the coordinator merges.
+
+**The host's steering as six switches (2026-12-09, `ai/rules-audit-switches-rc14`, on 0.6.0-rc.14, merged).** Every note, refusal,
+stop and case-born sentence the host adds to a developer job is listed with its origin in
+[docs/research/harness-rules-inventory.md](docs/research/harness-rules-inventory.md) and grouped into six families, each a
+Capacità switch («Regole del lavoro», default on = today); safety guards stay unswitched. Brief and small toolset are
+switches too (default off). Not measured yet: the all-on vs all-off quick bench on Qwen4 35B-A3B Q8 (k=3). Next: that A/B
+(`EARENDEL_RULES_OFF=all`) when the coordinator frees the engine, then family by family; no default changes without it.
+
+**0.6.0-rc.6 (2026-12-07, session 6a).** rc.5 (0f6970df7) plus 6c's setup window, sidebar and status bar, the ZIP's instructions for 0.6.0 and Qwen4, and codesign's own message in the build log. check.sh on 558307972 went red once on an unhandled «window is not defined» from the composer's blur timer (LEARNINGS 2026-12-07); the chain was run again at 248cd9cbf. Done: the timer's root cause, fixed with a deterministic test in c752a4d46 (not yet in a candidate). Next: c752a4d46 in the next candidate's chain; the founder tries rc.6.
+
+**0.5.0-rc.1 public pre-release (2026-12-05).** [GitHub pre-release](https://github.com/formray/earendel/releases/tag/v0.5.0-rc.1), public tag at 0fe65af49, ZIP SHA-256 `d0e71d302dfe074fc67a484530a88b58616179db4b62c9743b42d93bf94708bd`. earendel.io still shows rc.7 until the prepared rc.1 site (branch `claude/site-050-rc1`) is deployed; the founder decides. Next: 0.6.0.
+
 **0.5.0 delivered (2026-12-05, build 35c3caec8, notarized; notes in [docs/releases/0.5.0.md](docs/releases/0.5.0.md)).** Used by hand on the real screen; known limit: long computed spreadsheets. Next: 0.6.0, one usable signed build tried the same way, then parity row by row.
 
 **0.5.0 candidate (2026-12-05 night, build 37050e03a, signed, notarized, stapled).** All 0.5.0 branches merged on `ai/050-integration`; jobs think at «medium» by default; the basic chat cases clicked in the real window pass (picture, receipt, follow-up on the photo, PDF, Word, CSV, photo with CSV); two real faults found and fixed on the way (a follow-up after a photo got HTTP 500, a photo beside a table lost its answer). [Notes](docs/releases/0.5.0.md) Next: the founder tries one real job on it; Qwen4 measured by S1; then the 0.4.0 → 0.5.0 timing on a quiet Mac. Speed lead found: a chat message spends 20–35 s routing on 64 GB, because Inkling reasons even at «none» (classifier 300–765 output tokens): the largest chat latency left.
@@ -661,6 +699,26 @@ Switch = S1 ≥ 90 %, S2 and S3 passed, S4 5/5, S5 100 %.
 
 ## Founder decisions (newest first)
 
+- 2026-12-11: «Qwen4 e Inkling devono entrare sempre» wins over «mai swap». If the strict memory figure falls short
+  but macOS's own figure has room, Qwen4 35B-A3B and Inkling 2 Mini load anyway. macOS then moves idle apps to swap,
+  never the model. The load is refused, with the GB missing, only when macOS's figure is short too. On the 64 GB Mac
+  with the founder's apps open, each Qwen4 load moved 1-3 GB of swap (founder: «A, si carica»).
+- 2026-12-11: no 256K floor; memory and context adapt to the Mac Earendel runs on. Earendel uses as much memory as
+  macOS allows the GPU. The level the person chose is always loaded. Light loads beside it only when both fit, and
+  is the first to leave. Then the window steps down at once and the chat says so. On 64 GB and more, Qwen4 35B-A3B
+  and Inkling 2 Mini always fit alone. Settings tells the person, for each model, the most it can work at on this
+  Mac and what it gets now.
+- 2026-12-11: a job may open what it builds in the person's own browser (their real Chrome, with their tabs) and
+  photograph that window to check it. No separate browser window is required.
+- 2026-12-08: Earendel never stays behind upstream. The engine follows the newest llama.cpp release, and the
+  catalog follows the newest official model files (first case: Qwen's updated Qwen4 35B-A3B MTP head of
+  2026-12-07, and the llama.cpp MTP fixes #33778 and #33702). Each bump ships after targeted tests and a live check,
+  never as a blind pin. In Settings the person gets a «Check for updates» button and an automatic-update toggle for
+  models. Research: output/ricerca-2026-12-08/RAPPORTO.md.
+- 2026-12-08, roadmap: study improving models without fine-tuning. The model is frozen and closed-form maps are
+  fitted into a middle layer (Jackie's ridge from a frozen audio encoder into Inkling 2 Mini's layer 5; no paper or
+  code yet). Not applicable today, because it needs embedding injection that upstream llama.cpp lacks. Revisit when
+  a paper or code appears.
 - 2026-12-05: Qwen4 35B-A3B Q8_0 (with its MTP head) joins the catalog in 0.5.0 as Arc Heavy, ranked above Inkling
   2 Mini. On 64 GB it is the working model at 256K, alone. On 96 GB and more it takes Inkling's place beside Gemma 4
   E4B. Inkling 2 Mini becomes Arc Medium (Q8_0 at 256K, the same file and hashes, so an install that has it downloads
@@ -693,7 +751,7 @@ Switch = S1 ≥ 90 %, S2 and S3 passed, S4 5/5, S5 100 %.
   Radix), whose contract is generated from the Rust host's types; the shell is Tauri 2, macOS now and Windows
   later. Technology is chosen on merit, current and not heavy, not by a house standard.
 - 2026-12-03: defaults stay GGUF Q8_0. Q4 builds may be offered only as opt-in test options in Settings, measured.
-  The served context never goes below 256K.
+  The served context never goes below 256K (superseded 2026-12-11: memory and context adapt to the Mac).
 
 - 2026-11-29: the MODEL runs offline; TOOLS may download what they need from official sources. The engine's
   pinned Node and Rust builds are used by default on a Mac without them, and a job's pip, npm and cargo reach their official

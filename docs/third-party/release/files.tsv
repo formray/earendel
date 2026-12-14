@@ -4,6 +4,7 @@ brand/favicon.svg	Earendel repository / build-mac-app.sh
 chat-cards.js	Earendel repository / build-mac-app.sh
 code-editor/code-editor.js	bundled CodeMirror 6 view 6.40.0, state 6.6.0, language 6.12.2 (all packages and versions in the notice; packaging/code-editor/package-lock.json)
 composer.js	Earendel repository / build-mac-app.sh
+cua-driver/cua-driver	bundled cua-driver 0.73.7
 developer-support/bin/screen_pattern-6be8cf8f85c147bc	Earendel repository / build-mac-app.sh
 developer-support/bin/web_check-96f245cccad82f15	Earendel repository / build-mac-app.sh
 developer-support/leggi_dati.js	Earendel repository / build-mac-app.sh

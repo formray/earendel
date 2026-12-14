@@ -622,3 +622,131 @@ fn a_folder_that_holds_far_more_than_a_project_is_refused() {
     assert!(error.is("ProjectImportError") && error.message == "not_a_project_folder", "{error:?}");
     let _ = std::fs::remove_dir_all(&base);
 }
+
+/// Coordinator, 2026-12-04 (1.18.0): a project a job of the new chat made (`<projects>/chat/<name>`)
+/// is listed with the account's own and opens with the same actions, by the id `chat/<name>`,
+/// only when the chat's job table names that folder and only for the local person.
+#[test]
+fn a_new_chats_project_is_listed_and_opens_with_the_same_actions() {
+    let mut f = fixture();
+    let chat = f.controller.base.join("chat");
+    let made = chat.join("hello-4ac1e5");
+    std::fs::create_dir_all(made.join(".earendel")).unwrap();
+    std::fs::write(made.join("index.html"), "<title>Hello</title>").unwrap();
+    // A folder no job of the chat names: never listed, never opened.
+    std::fs::create_dir_all(chat.join("stray-000000")).unwrap();
+    std::fs::write(chat.join("stray-000000/index.html"), "x").unwrap();
+    let jobs = vec![
+        super::chat_projects::ChatJob { dir: made.clone(), conversation: "c1".into() },
+        super::chat_projects::ChatJob { dir: made.clone(), conversation: "c2".into() },
+        super::chat_projects::ChatJob { dir: made.clone(), conversation: "c1".into() },
+    ];
+    f.controller.chat = Box::new(move || Some(super::chat_projects::ChatProjects { person: "account".into(), jobs: jobs.clone() }));
+
+    let projects = f.controller.list_projects(&s("account")).unwrap()["projects"].as_array().unwrap().clone();
+    let row = projects.iter().find(|p| p["project_id"] == json!("chat/hello-4ac1e5")).unwrap_or_else(|| panic!("{projects:?}"));
+    assert_eq!(row["conversations"], json!(["c1", "c2"]), "which chats made it, each once");
+    assert_eq!(row["imported"], json!(false), "made by Arc: no static analysis");
+    assert_eq!((&row["file_count"], &row["kind"]), (&json!(1), &json!("web")));
+    assert!(!projects.iter().any(|p| p["project_id"] == json!("chat/stray-000000")), "{projects:?}");
+    assert!(projects.iter().any(|p| p["project_id"] == f.project_id), "the imported one stays");
+    let choices = f.controller.project_choices(&s("account")).unwrap()["projects"].as_array().unwrap().clone();
+    assert!(choices.iter().any(|p| p["project_id"] == json!("chat/hello-4ac1e5")), "{choices:?}");
+
+    let id = s("chat/hello-4ac1e5");
+    assert_eq!(f.controller.recipe(&s("account"), &id).unwrap()["project_id"], id);
+    let recorder = Recorder::default();
+    f.controller.start_preview(&recorder, &s("account"), &s(WINDOW), &id).unwrap();
+    f.controller.stop_window(&recorder, &s(WINDOW), Some(&s("account"))).unwrap();
+    assert_eq!(f.controller.inspect_selected_data(&s("account"), &id).unwrap()["selected_data"], Value::Null);
+
+    let refused = |user: &str, id: &str| f.controller.recipe(&s(user), &s(id)).unwrap_err().message;
+    assert_eq!(refused("account", "chat/made-up-123456"), "project_not_found");
+    assert_eq!(refused("account", "chat/stray-000000"), "project_not_found");
+    assert_eq!(refused("other-account", "chat/hello-4ac1e5"), "project_not_found");
+    for bad in ["chat/../chat/hello-4ac1e5", "chat/", "chat/a/b", "chat/.hidden", "chat/Hello"] {
+        assert_eq!(refused("account", bad), "invalid_project", "{bad}");
+        assert_eq!(f.controller.start_preview(&recorder, &s("account"), &s(WINDOW), &s(bad)).unwrap_err().message, "invalid_project", "{bad}");
+    }
+    assert!(f.controller.list_projects(&s("other-account")).unwrap()["projects"].as_array().unwrap().is_empty());
+}
+
+/// Giuseppe 2026-12-10: an added folder that is a repository is worked on in place, on a branch of
+/// Earendel's own, and the person's checkout (branch, history, uncommitted work) is left alone.
+#[test]
+fn an_added_repository_is_a_worktree_on_an_earendel_branch_not_a_copy() {
+    let base = std::env::temp_dir().join(format!("earendel-sessions-in-place-{}", crate::resident_model::io::uuid4_hex()));
+    let theirs = base.join("their-app");
+    std::fs::create_dir_all(&theirs).unwrap();
+    let base = base.canonicalize().unwrap();
+    let theirs = theirs.canonicalize().unwrap();
+    let git = |dir: &Path, args: &[&str]| {
+        let out = std::process::Command::new(crate::git::binary().expect("git on this Mac")).args(args).current_dir(dir).output().unwrap();
+        assert!(out.status.success(), "{args:?}: {}", String::from_utf8_lossy(&out.stderr));
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    };
+    git(&theirs, &["init", "-b", "main"]);
+    std::fs::write(theirs.join("app.js"), "export const x = 1;\n").unwrap();
+    git(&theirs, &["add", "-A"]);
+    git(&theirs, &["-c", "user.email=a@b", "-c", "user.name=A", "commit", "-m", "first"]);
+    std::fs::write(theirs.join("app.js"), "export const x = 2; // unsaved\n").unwrap();
+    let head = git(&theirs, &["rev-parse", "--short", "HEAD"]);
+    let host = HostConfig { python: "/usr/bin/python3".into(), support_dir: None };
+    let controller = ProjectSessions::new(&base.join("projects"), &base.join("native-access"), host, PathBuf::from("earendel-migrate"));
+    controller.prepare().unwrap();
+    let project = controller.import_selected(&s("account"), &s(WINDOW), &s(&theirs.to_string_lossy())).unwrap();
+    assert_eq!(project["git"]["branch"], "earendel/their-app", "{project}");
+    assert_eq!(project["git"]["head"], head.as_str());
+    assert_eq!(project["git"]["uncommitted_left"], 1);
+    assert_eq!(project["file_count"], 1);
+    let (workspace, _) = controller.project(&s("account"), &project["project_id"]).unwrap();
+    let root = workspace.root().to_path_buf();
+    assert_eq!(std::fs::read_to_string(root.join("app.js")).unwrap(), "export const x = 1;\n", "from their last commit");
+    assert!(root.join(".git").is_file(), "a worktree of their repository, not a copy");
+    assert_eq!(git(&root, &["branch", "--show-current"]), "earendel/their-app");
+    assert_eq!(git(&theirs, &["branch", "--show-current"]), "main");
+    assert_eq!(std::fs::read_to_string(theirs.join("app.js")).unwrap(), "export const x = 2; // unsaved\n");
+    // A subfolder of a repository is not its top level: copied as before.
+    std::fs::create_dir_all(theirs.join("sub")).unwrap();
+    std::fs::write(theirs.join("sub/a.js"), "a\n").unwrap();
+    let copied = controller.import_selected(&s("account"), &s(WINDOW), &s(&theirs.join("sub").to_string_lossy())).unwrap();
+    assert!(copied.get("git").is_none(), "{copied}");
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+/// The sidebar's projects (2026-12-10): a chat job's project is named by the person's request
+/// (`.earendel/project.json`, written when the job made the folder), not «write-a-python-prog-ab12cd»;
+/// the file is the host's, never one of the project's files. A damaged or foreign name is not shown:
+/// the folder's name (choices) and Arc's (the list) stay, as before.
+#[test]
+fn a_chat_projects_name_is_the_one_its_request_gave_it() {
+    let mut f = fixture();
+    let chat = f.controller.base.join("chat");
+    let named = chat.join("scrivi-un-programma-python-ab12cd");
+    let damaged = chat.join("damaged-000000");
+    for dir in [&named, &damaged] {
+        std::fs::create_dir_all(dir.join(".earendel")).unwrap();
+        std::fs::write(dir.join("main.py"), "print(1)").unwrap();
+    }
+    std::fs::write(named.join(".earendel/project.json"), r#"{"name": "Scrivi un programma Python che però…"}"#).unwrap();
+    std::fs::write(damaged.join(".earendel/project.json"), r#"{"name": "two\nlines"}"#).unwrap();
+    let jobs = vec![
+        super::chat_projects::ChatJob { dir: named.clone(), conversation: "c1".into() },
+        super::chat_projects::ChatJob { dir: damaged.clone(), conversation: "c2".into() },
+    ];
+    f.controller.chat = Box::new(move || Some(super::chat_projects::ChatProjects { person: "account".into(), jobs: jobs.clone() }));
+
+    let listed = f.controller.list_projects(&s("account")).unwrap()["projects"].as_array().unwrap().clone();
+    let row = |id: &str| listed.iter().find(|p| p["project_id"] == json!(id)).cloned().unwrap_or_else(|| panic!("{listed:?}"));
+    // A name from before defined names (a cut request) shows its short name; the old name is the tip's request.
+    assert_eq!(row("chat/scrivi-un-programma-python-ab12cd")["name"], json!("Programma Python"));
+    assert_eq!(row("chat/scrivi-un-programma-python-ab12cd")["request"], json!("Scrivi un programma Python che però…"));
+    assert_eq!(row("chat/scrivi-un-programma-python-ab12cd")["file_count"], json!(1), "the name file is not one of its files");
+    assert!(row("chat/damaged-000000")["name"].as_str().unwrap().starts_with("Arc · "), "{:?}", row("chat/damaged-000000"));
+    let choices = f.controller.project_choices(&s("account")).unwrap()["projects"].as_array().unwrap().clone();
+    let choice = |id: &str| choices.iter().find(|p| p["project_id"] == json!(id)).map(|p| p["name"].clone()).unwrap_or_else(|| panic!("{choices:?}"));
+    assert_eq!(choice("chat/scrivi-un-programma-python-ab12cd"), json!("Programma Python"));
+    let request = choices.iter().find(|p| p["project_id"] == json!("chat/scrivi-un-programma-python-ab12cd")).unwrap()["request"].clone();
+    assert_eq!(request, json!("Scrivi un programma Python che però…"));
+    assert_eq!(choice("chat/damaged-000000"), json!("damaged-000000"));
+}

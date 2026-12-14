@@ -211,6 +211,7 @@ private func setupLine(_ line: String) -> String? {
     case "Preparo i servizi locali.": return L("Preparo i servizi locali.")
     case "Servizi locali nel pacchetto: nessun Docker.": return L("Servizi locali nel pacchetto: nessun Docker.")
     case "Servizi locali disponibili.": return L("Servizi locali disponibili.")
+    case "Motore e modelli pronti: l'app avvia il servizio locale.": return L("Motore e modelli pronti: l'app avvia il servizio locale.")
     case "Preparo il motore dei modelli.": return L("Preparo il motore dei modelli.")
     case "Motore dei modelli disponibile.": return L("Motore dei modelli disponibile.")
     case "Preparo Arc Heavy e Arc Light.": return L("Preparo Arc Heavy e Arc Light.")

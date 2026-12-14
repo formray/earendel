@@ -1,0 +1,265 @@
+@import "tailwindcss";
+@import "katex/dist/katex.min.css";
+
+@custom-variant dark (&:where([data-theme="dark"], [data-theme="dark"] *));
+
+@theme {
+  --font-sans: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Inter", system-ui, sans-serif;
+  --font-mono: ui-monospace, "SF Mono", "JetBrains Mono", Menlo, monospace;
+  --color-accent: var(--accent);
+  --color-accent-soft: var(--accent-soft);
+  --color-bg: var(--bg);
+  --color-panel: var(--panel);
+  --color-raised: var(--raised);
+  --color-line: var(--line);
+  --color-edge: var(--edge);
+  --color-ink: var(--ink);
+  --color-muted: var(--muted);
+  --color-faint: var(--faint);
+  --color-ok: var(--ok);
+  --color-bad: var(--bad);
+  --color-warn: var(--warn);
+  --color-fill: var(--fill);
+  --color-on-fill: var(--on-fill);
+  --color-on-bad: var(--on-bad);
+
+  /* Type: one scale for the whole app (docs/0.6.0/ui-foundation.md). Text-caption … text-page. */
+  --text-caption: 11.5px;
+  --text-caption--line-height: 1.35;
+  --text-small: 12.5px;
+  --text-small--line-height: 1.45;
+  --text-ui: 13.5px;
+  --text-ui--line-height: 1.45;
+  --text-title: 15px;
+  --text-title--line-height: 1.35;
+  --text-page: 20px;
+  --text-page--line-height: 1.25;
+
+  /* Shape by hierarchy: a chip is tighter than a control, a control than a menu, a menu than a dialog. A button is a
+     pill, as in 0.5 (Giuseppe, 2026-12-05: «i tasti arrotondati ovunque»); fields and tabs keep the control's corner. */
+  --radius-chip: 4px;
+  --radius-control: 6px;
+  --radius-button: 9999px;
+  --radius-menu: 10px;
+  --radius-card: 12px;
+  --radius-dialog: 14px;
+
+  /* Depth: two levels, tinted with the ink colour rather than plain grey. */
+  --shadow-raised: 0 1px 2px color-mix(in srgb, var(--ink) 7%, transparent);
+  --shadow-pop: 0 1px 2px color-mix(in srgb, var(--ink) 6%, transparent), 0 8px 24px -6px color-mix(in srgb, var(--ink) 18%, transparent);
+
+  /* Motion answers an action: short, decelerating in, faster out; reduced motion turns it off (below). One set of
+     values for the whole app (docs/0.6.0/ui-foundation.md «Motion»): every `transition` utility takes --motion-fast and
+     the soft curve by default; panels, menus and dialogs use the tokens below, nothing else. */
+  --ease-out-soft: cubic-bezier(0.2, 0.8, 0.2, 1);
+  --ease-in-soft: cubic-bezier(0.4, 0, 1, 1);
+  --default-transition-duration: var(--motion-fast);
+  --default-transition-timing-function: var(--ease-out-soft);
+  --animate-pop-in: pop-in var(--motion-pop) var(--ease-out-soft);
+  --animate-fade-in: fade-in var(--motion-pop) var(--ease-out-soft);
+  --animate-sheet-in: sheet-in var(--motion-panel) var(--ease-out-soft);
+}
+
+/* The motion tokens. fast: hover, press, a toggle. pop: a menu, popover or dialog coming in (pop-out: going, faster).
+   panel: the sidebar, the side panel and the terminal opening (panel-out: closing).
+   wait: how long a wait goes unshown (a spinner comes after it). reveal: a found message's highlight fading back. */
+:root { --motion-fast: 100ms; --motion-pop: 140ms; --motion-pop-out: 90ms; --motion-panel: 220ms; --motion-panel-out: 160ms; --motion-wait: 300ms; --motion-reveal: 700ms; }
+
+@keyframes pop-in { from { opacity: 0; transform: translate(var(--pop-x, 0px), var(--pop-y, -2px)) scale(0.97); } }
+@keyframes pop-out { to { opacity: 0; transform: translate(var(--pop-x, 0px), var(--pop-y, -2px)) scale(0.97); } }
+@keyframes fade-in { from { opacity: 0; } }
+@keyframes fade-out { to { opacity: 0; } }
+@keyframes sheet-in { from { opacity: 0; transform: translateX(12px); } }
+@keyframes dialog-in { from { opacity: 0; scale: 0.97; } }
+@keyframes dialog-out { to { opacity: 0; scale: 0.97; } }
+
+/* Every Radix dialog and its backdrop, whoever drew it: in with a fade and a slight scale, out faster. Radix keeps a
+   closing one mounted until its animation ends. (`scale`, not `transform`, so a dialog centred with `translate` stays put.) */
+:is([role="dialog"], [role="alertdialog"])[data-state="open"] { animation: dialog-in var(--motion-pop) var(--ease-out-soft); }
+:is([role="dialog"], [role="alertdialog"])[data-state="closed"] { animation: dialog-out var(--motion-pop-out) var(--ease-in-soft) forwards; }
+[data-state="open"]:has(+ :is([role="dialog"], [role="alertdialog"])[data-state]) { animation: fade-in var(--motion-pop) var(--ease-out-soft); }
+[data-state="closed"]:has(+ :is([role="dialog"], [role="alertdialog"])[data-state]) { animation: fade-out var(--motion-pop-out) var(--ease-in-soft) forwards; }
+
+/* Every menu, popover, select and tooltip (a Radix popper), whoever drew it: in from its trigger's side, grown from the
+   trigger, out faster. After the dialog rules: a popover is a dialog too, and this one wins. */
+[data-radix-popper-content-wrapper] > * { transform-origin: var(--radix-popper-transform-origin); --pop-x: 0px; --pop-y: -4px; }
+[data-radix-popper-content-wrapper] > [data-side="top"] { --pop-y: 4px; }
+[data-radix-popper-content-wrapper] > [data-side="left"] { --pop-x: 4px; --pop-y: 0px; }
+[data-radix-popper-content-wrapper] > [data-side="right"] { --pop-x: -4px; --pop-y: 0px; }
+[data-radix-popper-content-wrapper] > :is([data-state="open"], [data-state="delayed-open"], [data-state="instant-open"]) { animation: pop-in var(--motion-pop) var(--ease-out-soft); }
+[data-radix-popper-content-wrapper] > [data-state="closed"] { animation: pop-out var(--motion-pop-out) var(--ease-in-soft) forwards; }
+
+/* Something that shows only when a wait is long (a spinner): it comes in after --motion-wait, so a quick answer never blinks. */
+.appear-late { animation: fade-in var(--motion-pop) var(--ease-out-soft) var(--motion-wait) both; }
+/* A message that arrives while the chat is open comes in with a short fade (never the ones already there on opening). */
+.arrive { animation: fade-in var(--motion-panel) var(--ease-out-soft); }
+
+/* Pressed: every button sinks a little while it is held, whoever drew it; it springs back in --motion-fast where its
+   transition lists scale (kit Button and IconButton, the `transition` utility). A row as wide as its column stays flat
+   (its hover colour is its feedback), and so does the trigger of an open menu. In the base layer: a utility overrides it. */
+@layer base {
+  :where(button:not(:disabled, [class~="w-full"], [class~="flex-1"], [data-state="open"])):active { scale: 0.96; }
+}
+
+/* The window's top bar is the page's (no system title bar in the Tauri shell): 52 px, and the first
+   92 px stay free for the traffic lights when the shell is there (frame/TopBar.tsx). In the shell both are the
+   window's own points at any page zoom (--shell-*, frame/shell.ts) and any interface scale: body's zoom multiplies
+   them by --ui-scale, so they are divided by it here (at 125% the bar was 65 points and the sidebar's buttons sat on
+   the chat's title, Giuseppe 2026-12-04; dev/check-titlebar.mjs measures it). */
+/* Settings › Appearance › Density (useLook sets data-density on <html>). Compact tightens the sidebar's rows, the
+   space between messages and around paragraphs, with 0.5's values (AppearanceSettings.swift: rows 4 px, messages
+   .25rem apart, paragraphs .3em); rc.12 had no rule for it, and Compact changed nothing. */
+:root { --row-y: 0.375rem; --message-y: 0.5rem; --prose-gap: 0.6em; }
+[data-density="compact"] { --row-y: 0.25rem; --message-y: 0.125rem; --prose-gap: 0.3em; }
+:root { --topbar: 52px; --traffic-inset: 0px; }
+:root[data-shell] {
+  --topbar: calc(var(--shell-topbar, 52px) / var(--ui-scale, 1));
+  --traffic-inset: calc(var(--shell-traffic-inset, 92px) / var(--ui-scale, 1));
+}
+
+/* Keyboard focus, the same everywhere: `focus-ring` on any control. */
+@utility focus-ring {
+  &:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+}
+
+/* Every other focused control has the same ring, in the theme's accent: WebKit's own is the Mac's blue (rc.12
+   walk, B4: a clicked sidebar row and the reasoning button). A control's own utilities still win. */
+@layer base {
+  :focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+}
+/* A control that took the focus from a click (frame/focusOnClick.ts) shows no ring, as a click shows none in
+   Chrome or in 0.5's native sidebar; the keyboard's next move brings it back. Outside the layers, so it wins
+   over a control's focus-visible utilities. */
+[data-click-focus]:focus-visible { outline: none; }
+
+:root {
+  /* The default look (Earendel theme, «Earendel» accent = the recommended brand candidate) as settings/look.ts
+     derives it, for the page before the look applies; contrast measured in settings/contrast.test.ts. */
+  --bg: #ffffff;
+  --panel: #f0f0f3;
+  --raised: #ffffff;
+  --line: #bcbfc3;
+  --edge: #d0d2d5;
+  --ink: #081321;
+  --muted: #3f4f5c;
+  --faint: #606d78;
+  --accent: #9a5800;
+  --accent-soft: #ecdfcf;
+  --ok: #276b42;
+  --bad: #b42318;
+  --warn: #845900;
+  --fill: #f2a516;
+  --on-fill: #081321;
+  --on-bad: #ffffff;
+  --chat-text-scale: 1;
+  --chat-line-height: 1.6;
+  --code-size: 12.5px;
+  color-scheme: light;
+}
+[data-theme="dark"] {
+  /* The light ink makes the menus' shadow a halo: kept, softer (founder, 2026-12-08: «troppa luminosità… ma meno»). */
+  --shadow-pop: 0 1px 2px color-mix(in srgb, var(--ink) 3%, transparent), 0 8px 24px -6px color-mix(in srgb, var(--ink) 7%, transparent);
+  --bg: #171717;
+  --panel: #222226;
+  --raised: #0f2236;
+  --line: #434344;
+  --edge: #363636;
+  --ink: #f2f5f7;
+  --muted: #b7cbd6;
+  --faint: #8a99a1;
+  --accent: #f8b93a;
+  --accent-soft: #44371e;
+  --ok: #6fcf97;
+  --bad: #ff8a80;
+  --warn: #e6b450;
+  --fill: #f5a524;
+  --on-fill: #081321;
+  --on-bad: #2b0b08;
+  color-scheme: dark;
+}
+
+html, body, #root { height: 100%; }
+body {
+  margin: 0;
+  background: var(--bg);
+  color: var(--ink);
+  font-family: var(--font-sans);
+  font-size: 14px;
+  -webkit-font-smoothing: antialiased;
+}
+::selection { background: var(--accent-soft); }
+
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after { animation-duration: 0.001ms !important; transition-duration: 0.001ms !important; }
+}
+
+/* Markdown answers */
+.prose-arc { line-height: 1.6; overflow-wrap: anywhere; }
+.prose-arc > :first-child { margin-top: 0; }
+.prose-arc > :last-child { margin-bottom: 0; }
+.prose-arc p, .prose-arc ul, .prose-arc ol, .prose-arc pre, .prose-arc table, .prose-arc blockquote { margin: var(--prose-gap) 0; }
+.prose-arc ul { list-style: disc; padding-left: 1.4em; }
+.prose-arc ol { list-style: decimal; padding-left: 1.6em; }
+.prose-arc li + li { margin-top: 0.2em; }
+.prose-arc h1, .prose-arc h2, .prose-arc h3, .prose-arc h4 { font-weight: 600; margin: 1em 0 0.4em; line-height: 1.3; }
+.prose-arc h1 { font-size: 1.35em; } .prose-arc h2 { font-size: 1.2em; } .prose-arc h3 { font-size: 1.07em; }
+.prose-arc a { color: var(--accent); text-decoration: underline; text-underline-offset: 2px; }
+.prose-arc code:not(pre code) { font-family: var(--font-mono); font-size: 0.88em; background: var(--panel); border: 1px solid var(--line); border-radius: 4px; padding: 0.05em 0.3em; }
+.prose-arc blockquote { border-left: 3px solid var(--line); padding-left: 0.9em; color: var(--muted); }
+.prose-arc table { border-collapse: collapse; display: block; overflow-x: auto; }
+.prose-arc th, .prose-arc td { border: 1px solid var(--line); padding: 0.35em 0.6em; text-align: left; }
+.prose-arc th { background: var(--panel); font-weight: 600; }
+.prose-arc hr { border: 0; border-top: 1px solid var(--line); margin: 1em 0; }
+.code-block pre.shiki { margin: 0; padding: 0.8em 1em; overflow-x: auto; font-size: 12.5px; line-height: 1.55; background: transparent !important; }
+.code-block pre.shiki code { font-family: var(--font-mono); }
+[data-theme="dark"] .shiki, [data-theme="dark"] .shiki span { color: var(--shiki-dark) !important; }
+
+@keyframes arc-spin { to { transform: rotate(360deg); } }
+.arc-spin { animation: arc-spin 0.9s linear infinite; }
+@keyframes arc-pulse { 0%, 100% { opacity: 0.45; } 50% { opacity: 1; } }
+.arc-pulse { animation: arc-pulse 1.6s ease-in-out infinite; }
+
+/* Code shows exactly what was typed: no `->` turned into an arrow by a font's ligatures. */
+code, pre, kbd, samp, .font-mono { font-variant-ligatures: none; font-feature-settings: "liga" 0, "calt" 0; }
+
+/* Settings › Appearance (src/settings/look.ts sets the variables on <html>). */
+/* On body, so the window and everything drawn outside #root (dialogs, menus, notices) scale together. With standard
+   zoom (WebKit, Chromium) a zoomed body's 100% is still the window's height: dividing it by the scale left an empty band
+   under the status bar (Giuseppe, 2026-12-04; dev/check-fill.mjs measures it at 1, 1.1 and 1.25 in both engines). */
+body { zoom: var(--ui-scale, 1); height: 100%; }
+#root { height: 100%; }
+/* A menu, popover or tooltip is placed by Radix in the window's pixels: its wrapper undoes the zoom it inherits from
+   body (else its place and size were scaled twice, and at 110% a menu opened over its own button), and what it holds
+   takes the zoom back, so it is drawn at the interface's scale where Radix put it. Still needed with body height 100%:
+   floating-ui places in window pixels and knows nothing of zoom; without these rules every menu at 110% and 125%
+   covered its button or left the window (6b, 903bd5d95; dev/check-fill.mjs checks the model menu at each scale). */
+[data-radix-popper-content-wrapper] { zoom: calc(1 / var(--ui-scale, 1)); }
+[data-radix-popper-content-wrapper] > * { zoom: var(--ui-scale, 1); }
+/* Reduce motion (Earendel's setting here, the Mac's in the media query below): transitions take no time at all (0s,
+   not 0.001ms). Every element's transition-property is `all` by
+   default, so any duration above 0 made every style change a transition: the Mac's WebKit (the shell's) then kept the
+   old value until a later frame, and in the app the top bar kept its padding when the sidebar was hidden, its button
+   and the chat's title on the traffic lights (Giuseppe, 2026-12-04; dev/wk-titlebar.swift). Animations keep a tiny
+   duration so the ones waited on (Radix's open and close) still end. */
+[data-reduce-motion="true"] *, [data-reduce-motion="true"] *::before, [data-reduce-motion="true"] *::after {
+  animation-duration: 0.001ms !important;
+  animation-iteration-count: 1 !important;
+  transition-duration: 0s !important;
+  scroll-behavior: auto !important;
+}
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after { animation-duration: 0.001ms !important; animation-iteration-count: 1 !important; transition-duration: 0s !important; }
+}
+
+/* Arc's introduction (onboarding/Onboarding.tsx): each word arrives out of a blur, the controls follow,
+   an answer settles into the row above. Reduce Motion shows them at once (the rules above). */
+@keyframes intro-word { from { opacity: 0; filter: blur(6px); transform: translateY(5px); } }
+@keyframes intro-rise { from { opacity: 0; transform: translateY(10px); } }
+@keyframes intro-chip { from { opacity: 0; transform: translateY(14px) scale(0.85); filter: blur(4px); } }
+.intro-word { display: inline-block; white-space: pre; animation: intro-word 420ms var(--ease-out-soft, ease-out) both; }
+.intro-control { animation: intro-rise 480ms var(--ease-out-soft, ease-out) 260ms both; }
+.intro-chip { animation: intro-chip 520ms var(--ease-out-soft, ease-out) both; }
+/* The setup screen's changing lines (setup/SetupScreen.tsx) rise in as the welcome's controls do, without their wait. */
+.setup-rise { animation: intro-rise 420ms var(--ease-out-soft, ease-out) both; }
+[data-reduce-motion="true"] :is(.intro-word, .intro-control, .intro-chip, .setup-rise) { animation: none; }
+@media (prefers-reduced-motion: reduce) { :is(.intro-word, .intro-control, .intro-chip, .setup-rise) { animation: none; } }

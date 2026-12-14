@@ -314,6 +314,17 @@ pub fn guard_support(path: &Path) {
     }
 }
 
+/// Earendel's support folder, the one every file of the person's settings and state is in:
+/// `EARENDEL_SUPPORT_DIR` when set (an isolated host: tests and the sessions' debug hosts), else
+/// `$HOME/Library/Application Support/Earendel`. The engine (`earendel_address::support_dir`), the
+/// chat bundle and the Swift app read the same variable.
+pub fn support_dir() -> PathBuf {
+    match std::env::var("EARENDEL_SUPPORT_DIR") {
+        Ok(dir) if !dir.is_empty() => PathBuf::from(dir),
+        _ => home().join("Library/Application Support/Earendel"),
+    }
+}
+
 /// `Path.home()`: `$HOME`, else the password database.
 pub fn home() -> PathBuf {
     match std::env::var_os("HOME") {

@@ -2,10 +2,12 @@
 
 pub mod app_watch;
 pub mod arc_settings;
+pub mod shell_key;
 pub mod at_references;
 pub mod capabilities;
 pub mod cloud_projects;
 pub mod chat_server;
+pub mod chat_v1;
 pub mod command_approval;
 pub mod cloud_gate;
 pub mod chat_agent;
@@ -19,12 +21,15 @@ pub mod developer_runtime;
 pub mod developer_sessions;
 pub mod developer_settings;
 pub mod external;
+pub mod git;
 pub mod heavy_model;
 pub mod language;
 pub mod lessons;
+pub mod learned_skills;
 pub mod literal_input;
 pub mod log_rotation;
 pub mod mcp;
+pub mod open_webui_session;
 pub mod model_roles;
 pub mod personal_memory;
 pub mod person_questions;

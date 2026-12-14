@@ -21,14 +21,17 @@ use pycompat::text;
 use serde_json::{json, Map, Value};
 use std::collections::HashSet;
 
-pub const FILE: &str = ".earendel/ARC.md";
+pub const FILE: &str = "ARC.md";
+/// The person's own section, kept as they wrote it at every rewrite, at most [`NOTES_BYTES`].
+pub const NOTES: &str = "## Your notes";
+pub const NOTES_BYTES: usize = 4096;
 pub const MAX_BYTES: usize = 2048;
 pub const CORRECTION_CHARS: usize = 300;
 pub const PREFERENCES_FILE: &str = ".earendel-preferences.json";
 pub const MAX_PREFERENCES_BYTES: usize = 512;
 
 const TITLE: &str = "# ARC.md\nProject memory kept by Earendel from earlier turns. The current files and the request \
-are authoritative.\n";
+are authoritative. Write your own notes under «## Your notes»: Earendel keeps them as they are.\n";
 /// (key, heading, character limit, one line?) in file order; the limits keep the fixed part near 1.5 KB.
 pub const SECTIONS: [(&str, &str, usize, bool); 6] = [
     // The one file the person was told to open: a later change they ask for goes there (collaudo-app,
@@ -209,7 +212,12 @@ pub fn render(fields: &Value, corrections: &[Value]) -> Result<String, String> {
         start += 1;
         text = compose(&kept[start..]);
     }
-    Ok(fit(&text, MAX_BYTES).to_string())
+    let mut text = fit(&text, MAX_BYTES).to_string();
+    let notes = get(fields, "notes").as_str().map(str::trim).unwrap_or("");
+    if !notes.is_empty() {
+        text.push_str(&format!("\n{NOTES}\n{}\n", fit(notes, NOTES_BYTES)));
+    }
+    Ok(text)
 }
 
 /// `parse(text)`: {key: text} for SECTIONS plus 'corrections', from a file written by render;
@@ -223,7 +231,7 @@ pub fn parse(value: &Value) -> Result<Map<String, Value>, String> {
             .iter()
             .find(|(_, heading, _, _)| *heading == line)
             .map(|(key, _, _, _)| *key)
-            .or(if line == CORRECTIONS { Some("corrections") } else { None });
+            .or(if line == CORRECTIONS { Some("corrections") } else if line == NOTES { Some("notes") } else { None });
         if let Some(key) = key {
             current = Some(key);
             match sections.iter_mut().find(|(k, _)| *k == key) {
@@ -245,6 +253,9 @@ pub fn parse(value: &Value) -> Result<Map<String, Value>, String> {
         .map(|l| json!(text::strip(&l[2..])))
         .collect();
     parsed.insert("corrections".into(), Value::Array(corrections));
+    // The person's notes, as written (only the blank lines around them go).
+    let notes = lines_of("notes").join("\n");
+    parsed.insert("notes".into(), json!(notes.trim_matches('\n')));
     Ok(parsed)
 }
 
@@ -409,4 +420,21 @@ mod tests {
         assert_eq!(parse(&json!(text)).unwrap()["open"], json!("index.html"));
     }
 
+}
+
+#[cfg(test)]
+mod notes_tests {
+    use super::*;
+
+    #[test]
+    fn the_persons_notes_survive_every_rewrite() {
+        let first = render(&json!({"open": "index.html", "note": "Built a page."}), &[]).unwrap();
+        let edited = format!("{first}\n{NOTES}\nUse the blue palette.\nNever add analytics.\n");
+        let parsed = parse(&json!(edited)).unwrap();
+        assert_eq!(parsed["notes"], "Use the blue palette.\nNever add analytics.");
+        let again = with_correction(&json!(edited), &json!("the title is too small"), "2026-12-08").unwrap();
+        assert!(again.contains("## Your notes\nUse the blue palette.\nNever add analytics.\n"), "{again}");
+        assert!(again.contains("the title is too small"));
+        assert!(!render(&json!({"note": "x"}), &[]).unwrap().lines().any(|l| l == NOTES), "no empty notes section");
+    }
 }

@@ -108,7 +108,7 @@ model_engine() {
 # chooses otherwise. Live 2026-11-02: «Torna al modello di Arc» wrote {"roles": {}}, and the file's
 # mere presence dropped this default, so the preparation opened the Ollama app.
 default_model_engine() {
-  local settings="${HOME}/Library/Application Support/Earendel/model-engine.json"
+  local settings="${EARENDEL_SUPPORT_DIR:-${HOME}/Library/Application Support/Earendel}/model-engine.json"
   if [ -z "${EARENDEL_MODEL_ENGINE:-}" ] && [ -x "${SCRIPT_DIR}/earendel-engine" ] \
     && ! grep -Eq '"engine"[[:space:]]*:[[:space:]]*"ollama"' "$settings" 2>/dev/null; then
     export EARENDEL_MODEL_ENGINE=embedded
@@ -218,7 +218,7 @@ task_host() {
 # Support, no Docker. The Docker chat of releases before 0.3.1 is gone: EARENDEL_CHAT=docker is
 # answered with one sentence, and an old install's conversations come over once (docker-chats).
 CHAT_BUNDLE="${SCRIPT_DIR}/open-webui"
-SUPPORT="${HOME}/Library/Application Support/Earendel"
+SUPPORT="${EARENDEL_SUPPORT_DIR:-${HOME}/Library/Application Support/Earendel}"
 chat_mode() {
   case "${EARENDEL_CHAT:-}" in
     ""|native) ;;
@@ -306,6 +306,8 @@ retire_stale_helpers() {
 }
 
 ensure_task_loop() {
+  # 0.6.0: the Tauri shell starts the host itself, with its confirmation key (N12.31).
+  if [ "${EARENDEL_SHELL_STARTS_HOST:-}" = "1" ]; then return 0; fi
   task_host >/dev/null || return 1
   if [ ! -x "$SETUP_BIN" ]; then
     failure "Manca earendel-setup nel pacchetto. Scarica di nuovo Earendel."
@@ -397,7 +399,7 @@ ensure_resident() {
   if [ ! -x "$HOST_BIN" ] || [ ! -x "${SCRIPT_DIR}/earendel-setup" ]; then
     return 0
   fi
-  local log="${HOME}/Library/Application Support/Earendel/resident-model.log"
+  local log="${EARENDEL_SUPPORT_DIR:-${HOME}/Library/Application Support/Earendel}/resident-model.log"
   mkdir -p "$(dirname "$log")"
   "${SCRIPT_DIR}/earendel-setup" mac-setup spawn-resident "$HOST_BIN" "$log"
 }
@@ -455,7 +457,7 @@ ensure_engine() {
   # Another program on 11434 (Ollama, most often) is not in the way: the engine binds the next free
   # port and records it (engine_port), which the wait below and every caller read.
   note "Avvio il motore integrato."
-  local support="${HOME}/Library/Application Support/Earendel"
+  local support="${EARENDEL_SUPPORT_DIR:-${HOME}/Library/Application Support/Earendel}"
   mkdir -p "$support"
   # EARENDEL_ENGINE_FOLLOW: the engine stops (downloads paused, partial files kept) once the app
   # has been gone for two checks, so Quit leaves nothing using memory, network or GPU.
@@ -794,6 +796,20 @@ fi
 # the chat are not touched (ensure_task_loop would replace a busy host it cannot read in 3 s).
 if [ "${1:-}" = "--engine" ]; then
   ensure_ollama
+  exit 0
+fi
+
+# 0.6.0: the Tauri shell starts earendel-host itself, with its confirmation key on a pipe (N12.31,
+# EARENDEL_SHELL_KEY_FD). Here only the engine and the models are prepared: no host, no Open WebUI
+# and no login are started, and a running host is left to the shell.
+shell_setup() {
+  ensure_ollama
+  prepare_models
+  note "Motore e modelli pronti: l'app avvia il servizio locale."
+}
+
+if [ "${EARENDEL_SHELL_STARTS_HOST:-}" = "1" ]; then
+  shell_setup
   exit 0
 fi
 

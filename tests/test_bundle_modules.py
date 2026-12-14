@@ -14,7 +14,7 @@ ROOT = Path(__file__).resolve().parents[1]
 class BundleModules(unittest.TestCase):
     PLUGIN_SOURCES = {'write_file_tool.py', 'see_image_filter.py', 'context_budget.py', 'reasoning.py',
                       'calculator.py', 'rea_intent.py', 'developer_intent.py', 'frontend_prototype.py',
-                      'file_contract.py'}
+                      'file_contract.py', 'earendel_bridge.py'}
 
     def bundled(self):
         build = (ROOT / 'scripts/build-mac-app.sh').read_text()

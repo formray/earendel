@@ -14,6 +14,7 @@ use crate::developer_jobs::{self as dj, Apply};
 use crate::pyshared::Fut;
 use crate::developer_tools::{self as dt, ToolsConfig};
 use crate::refusals::Reason;
+use crate::harness_rules::Family;
 use crate::write_diagnostics as wd;
 use crate::jobs_host::{monotonic, JobError, Scope, JR};
 use crate::jobs_py::{self as py, get, s};
@@ -23,12 +24,14 @@ use pycompat::text;
 use serde_json::{json, Map, Value};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
+mod app_use;
 mod check_feedback;
 mod commands;
 mod conversation;
 mod dispatch;
 mod discovery;
 mod edits;
+mod environment;
 mod finish;
 mod guarded_calls;
 mod inputs;
@@ -61,6 +64,10 @@ pub struct BackgroundRun {
     pub kept: bool,
     /// The terminal result has already been processed.
     pub noted: bool,
+    /// A foreground command moved to the background after the wait: the turn it ran at and whether it
+    /// read stdin. Its end leaves its run as any command's (a `command` history row); None for a run
+    /// started in the background, a server moved once it listened, or an output kept to be read.
+    pub moved: Option<(i64, bool)>,
 }
 
 impl std::fmt::Debug for BackgroundRun {
@@ -89,6 +96,7 @@ pub fn in_flight_subject(name: &str, arguments: &Value) -> String {
         "run_command" | "try_input_variants" => arg("command").lines().map(str::trim).find(|l| !l.is_empty() && !l.starts_with('#')).unwrap_or("").to_string(),
         "run_check" => format!("{} {}", arg("profile"), arg("path")).trim().to_string(),
         "delegate" => arg("task"),
+        "use_app" => ["command", "target", "action"].iter().map(|k| arg(k)).find(|v| !v.is_empty()).unwrap_or_default(),
         _ => ["path", "url", "query", "name"].iter().map(|k| arg(k)).find(|v| !v.is_empty()).unwrap_or_default(),
     };
     let subject = subject.split_whitespace().collect::<Vec<_>>().join(" ");
@@ -259,6 +267,14 @@ pub struct ToolState {
     pub delivery_notes: Vec<String>,
     /// The delivery note made of finish's `not_run`, replaced by a later finish.
     pub not_run_note: Option<String>,
+    /// The window apps use_app launched in this job, with what it clicked, read and saw
+    /// ([`crate::app_use`]); None until its first call.
+    pub apps: Option<crate::app_use::Shared>,
+    /// The picture of the page the last check_web opened (build/web-check), for the card; None when
+    /// that check made none.
+    pub web_shot: Option<String>,
+    /// Distinct `report_environment` notes listed in the delivery ([`crate::env_report::LISTED_PER_JOB`]).
+    pub environment_reports: usize,
     /// The delivery note made of finish's `how_to_use`, replaced by a later finish.
     pub how_to_use_note: Option<String>,
     /// The tool calls running now, oldest first ([`Job::tool_in_flight`]): the status the person sees
@@ -359,8 +375,9 @@ pub fn is_existing_test(path: &str) -> bool {
 /// word «test» as part of the domain («a script that tests whether…», «test data», «testo») is not.
 pub fn asks_for_tests(request: &str) -> bool {
     let named = pycompat::pyre!(r"(?i)\b(pytest|unittest|jest|vitest|mocha|node:test|node --test)\b");
-    let english = pycompat::pyre!(r"(?i)\b(with|plus|add|write|include|including)\s+(some\s+|unit\s+|automated\s+|integration\s+)?tests\b|\bunit[- ]tests?\b|\btest suite\b");
-    let italian = pycompat::pyre!(r"(?i)\bcon\s+(i\s+|dei\s+|gli\s+)?test\b(?!\s+data)|\btest\s+(unitari|automatici|di unità)\b|\b(scrivi|scrivere|aggiungi|aggiungere)\s+(anche\s+)?(i\s+|dei\s+)?test\b");
+    // Possessives and «relativi» too (rc.14 walk: «…con i suoi test» was told «do not write unit tests»).
+    let english = pycompat::pyre!(r"(?i)\b(with|plus|add|write|include|including)\s+(its\s+|their\s+|the\s+|some\s+|a\s+few\s+)?(own\s+)?(unit\s+|automated\s+|integration\s+)?tests\b|\band\s+(its|their|some)\s+(own\s+)?tests\b|\band\s+(write\s+)?tests\s+for\b|\bunit[- ]tests?\b|\btest suite\b");
+    let italian = pycompat::pyre!(r"(?i)\bcon\s+(i\s+|dei\s+|gli\s+)?(suoi\s+|propri\s+|relativi\s+)?test\b(?!\s+data)|\be\s+i\s+(suoi|propri|relativi)\s+test\b|\btest\s+(unitari|automatici|di unità)\b|\b(scrivi|scrivere|aggiungi|aggiungere|includi|includere)\s+(anche\s+)?(i\s+|dei\s+)?(suoi\s+|propri\s+|relativi\s+)?test\b");
     named.is_search(request) || english.is_search(request) || italian.is_search(request)
 }
 
@@ -466,6 +483,16 @@ fn catalog_tools(job: &Job, h: &Host<'_>, include_deferred: bool) -> Value {
             list.push(crate::developer_subagent::tool().clone());
         }
     }
+    if attrs.env_report {
+        if let Value::Array(list) = &mut tools {
+            list.push(crate::env_report::tool().clone());
+        }
+    }
+    if job.offers_use_app(h) {
+        if let Value::Array(list) = &mut tools {
+            list.push(crate::app_use::tool().clone());
+        }
+    }
     let connector_read = !job.with_state(|st| st.tl.connector_calls.is_empty());
     if h.web.is_some() && !connector_read {
         if let (Value::Array(list), Value::Array(web)) = (&mut tools, dt::web_tools()) {
@@ -476,9 +503,19 @@ fn catalog_tools(job: &Job, h: &Host<'_>, include_deferred: bool) -> Value {
         if let Some(list) = tools.as_array_mut() {
             let mut tool = dt::web_tool();
             if h.workspace.terminal() == "open" {
-                tool["function"]["parameters"]["properties"]["path"]["description"] = json!("Project-relative HTML path (optional for the only HTML page or index.html). For a running service use run_command with curl at the address the service prints.");
+                tool["function"]["parameters"]["properties"]["path"]["description"] = json!("Project-relative HTML path (optional for the only HTML page or index.html), or http://127.0.0.1:PORT/... for the page your background command serves on the port it listens on.");
             }
             list.push(tool);
+        }
+    }
+    // A family of the host's steering that is off takes its sentence out of the descriptions too.
+    if let Some(list) = tools.as_array_mut() {
+        for tool in list.iter_mut() {
+            let name = tool["function"]["name"].as_str().unwrap_or("").to_string();
+            let changed = tool["function"]["description"].as_str().and_then(|d| attrs.rules.tool_description(&name, d));
+            if let Some(description) = changed {
+                tool["function"]["description"] = json!(description);
+            }
         }
     }
     crate::connector_tool::extend(&mut tools, h.connectors);
@@ -598,9 +635,12 @@ impl Generator for BriefGenerator<'_> {
 
 
 
-/// `developer_checker.ollama_vision(self.chat)`: the vision model reads an image the program wrote.
+/// `developer_checker.ollama_vision(self.chat)`: `model` (the job's own, with its projector) reads an image the
+/// program wrote, at the window the job's turns use, so the loaded model serves it as it is.
 struct CheckerVision<'a> {
     h: &'a Host<'a>,
+    model: String,
+    num_ctx: i64,
 }
 
 impl crate::developer_checker::Vision for CheckerVision<'_> {
@@ -615,22 +655,26 @@ impl crate::developer_checker::Vision for CheckerVision<'_> {
                 Some(chat) => {
                     let mut kwargs = Map::new();
                     kwargs.insert("format_schema".into(), checker::vision_schema().clone());
-                    kwargs.insert("num_predict".into(), json!(600));
-                    kwargs.insert("num_ctx".into(), json!(8192));
-                    let pair = chat.call(vec![s(checker::VISION_MODEL), messages, json!([]), json!(checker::VISION_LIMIT_S)], kwargs, Scope::default()).await?;
+                    // No output cap (null): a model that thinks first ends inside its thinking with an empty
+                    // answer under a cap (night trial 2026-12-11, qwen3-vl: 600 tokens, all thinking).
+                    kwargs.insert("num_predict".into(), Value::Null);
+                    kwargs.insert("num_ctx".into(), json!(self.num_ctx));
+                    // Not the job's answer: the engine records no reasoning for it (job_runner `ChatFn`).
+                    kwargs.insert("look".into(), json!(true));
+                    let pair = chat.call(vec![s(&self.model), messages, json!([]), json!(checker::VISION_LIMIT_S)], kwargs, Scope::default()).await?;
                     py::unpack2(pair)?.0
                 }
                 None => {
                     let turn = crate::ollama::ChatTurn {
-                        model: checker::VISION_MODEL.into(),
+                        model: self.model.clone(),
                         messages,
                         tools: json!([]),
                         timeout: Some(checker::VISION_LIMIT_S as f64),
                         port: earendel_address::port(),
                         format_schema: Some(checker::vision_schema().clone()),
                         think: json!(false),
-                        num_predict: json!(600),
-                        num_ctx: json!(8192),
+                        num_predict: Value::Null,
+                        num_ctx: json!(self.num_ctx),
                         model_sampling: false,
                         think_budget: None,
                         actor_num_ctx: json!(dt::actor_num_ctx()),
@@ -638,6 +682,7 @@ impl crate::developer_checker::Vision for CheckerVision<'_> {
                         stream_limit: dt::STREAM_LIMIT_BYTES,
                         max_plan_bytes: dj::MAX_PLAN_BYTES,
                         silence_s: None,
+                        options: Default::default(),
                         wire: crate::ollama::Wire::Ollama,
                     };
                     let mut sink = earendel_core::ollama_stream::NoSink;
@@ -1040,12 +1085,16 @@ impl Job {
             if self.take_corrections() {
                 cycle = progress::EditCycle::default();
             }
+            // Before the view: the line rides on the tool result this turn sends for the first time.
+            self.turn_clock(turn, max_turns);
             let mut view = self.view()?;
             self.live(h, "turn", &turn.to_string());
             let left = max_turns - turn + 1;
-            if left == 10 || left == 3 {
+            if (left == 10 || left == 3) && self.rule(Family::HostNotes) {
                 // 2026-10-21: correct programs were lost because the actor kept polishing
                 // until the turn limit without calling finish again.
+                // Owned by the «Note del host» switch (rule_host_notes, harness_rules::Family::HostNotes);
+                // the env-report branch's «turn N of 80» line touches the same place: merge by hand.
                 self.host_note(&format!("{left} turns are left. If the program already does what the request asks on its examples, call finish now; otherwise fix only the most important remaining problem, then call finish."));
                 view = self.view()?;
             }
@@ -1448,7 +1497,11 @@ impl Job {
             // written and every check passed at its latest run, QUIET_TURNS_AFTER_PASS turns that change
             // no file deliver the files with the facts of what ran (finish runs the checks again on them).
             let written = self.with_state(|st| st.tl.start_state.as_deref().is_some_and(|start| start != state_after));
-            if written && green_before && state_after == state_before && self.checks_green(h)? {
+            // With the self-check on (founder 2026-12-10), a turn that uses the page or the window is
+            // the loop the opening asks for, not a quiet turn: it neither counts nor resets the count.
+            let used_it = self.a().self_check && calls.iter().any(|c| matches!(get(&get(c, "function").clone(), "name").as_str(), Some("use_app" | "check_web")));
+            if used_it {
+            } else if self.rule(Family::StopRules) && written && green_before && state_after == state_before && self.checks_green(h)? {
                 let (quiet, told) = self.tl(|t| {
                     t.quiet_turns += 1;
                     (t.quiet_turns, std::mem::replace(&mut t.quiet_told, true))
@@ -1464,7 +1517,7 @@ impl Job {
                         t.limit_reached = None;
                         t.quiet_turns = 0;
                     });
-                } else if !told {
+                } else if !told && self.rule(Family::HostNotes) {
                     self.host_note(&format!("Every check you ran passed at its last run, and your last turn changed no file. If the work is done, call finish now to deliver it. After {} more turns in a row that change no file, the job delivers the files as they are, with what ran.", QUIET_TURNS_AFTER_PASS - 1));
                 }
             } else {
@@ -1477,7 +1530,7 @@ impl Job {
                     t.idle_turns += 1;
                     t.idle_turns
                 });
-                if idle >= NO_PROGRESS_TURNS {
+                if idle >= NO_PROGRESS_TURNS && self.rule(Family::StopRules) {
                     self.history_push(json!({"step": turn, "phase": "no_progress", "turns": idle}));
                     if let Some(final_) = self.finish_at_limit(h, turn + 1, "no_progress").await? {
                         return Ok(self.with_summary(final_));
@@ -1485,7 +1538,7 @@ impl Job {
                     self.history_push(json!({"step": turn, "phase": "source", "ok": false, "reason": Reason::SourceCreationRequired.as_str()}));
                     return Ok(self.with_summary(self.stop_result(Reason::CorrectionLimit.as_str())));
                 }
-                if idle == NO_PROGRESS_TURNS - 2 {
+                if idle == NO_PROGRESS_TURNS - 2 && self.rule(Family::StopRules) && self.rule(Family::HostNotes) {
                     self.host_note(&format!("Your last {idle} turns changed nothing: every call was refused or repeated a call whose result you already have. After two more such turns the job ends and delivers the files as they are. Make a different call that moves the work on, or call finish."));
                 }
             }

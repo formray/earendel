@@ -232,7 +232,7 @@ fn support_names_in_the_code() -> std::collections::BTreeSet<String> {
         };
         for (at, _) in code.match_indices(".join(\"") {
             let before = code[..at].trim_end();
-            if before.ends_with("support") || before.ends_with("support_dir()") || before.ends_with("support()") || before.ends_with("support_dir()?") {
+            if before.ends_with("support") || before.ends_with("support_dir()") || before.ends_with("support()") || before.ends_with("support_dir()?") || before.ends_with("support_from_env()") {
                 names.extend(literal(&code[at + ".join(\"".len()..]));
             }
         }

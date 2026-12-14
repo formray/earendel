@@ -634,6 +634,12 @@ impl Host {
     pub fn active_values(&self) -> Vec<TurnRef> {
         lock(&self.active).iter().map(|(_, t)| t.clone()).collect()
     }
+    /// No run of the person's is working: the admission is free, no turn of the Open WebUI chat is
+    /// busy and Earendel's own chat writes no answer and runs no job. What background model work (a
+    /// lesson, learning a source) waits for, so it never runs beside them.
+    pub fn idle(&self) -> bool {
+        self.admission.try_lock().is_ok() && !self.active_values().iter().any(|t| turn_busy(Some(t))) && !crate::chat_v1::working()
+    }
     pub fn active_clear(&self) {
         lock(&self.active).clear();
     }

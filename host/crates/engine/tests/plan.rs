@@ -2,7 +2,7 @@
 //! numbers for the Macs Earendel runs on.
 
 use earendel_engine::catalog::{Catalog, Role};
-use earendel_engine::plan::{budget_gb, default_reserve_gb, Plan};
+use earendel_engine::plan::{budget_gb, budget_within, known_ceiling_bytes, Plan, FIXTURE_CEILING_SHARE, M2_MAX_64_CEILING_BYTES};
 use earendel_engine::preset::{router_args, RouterConfig};
 
 fn gib(n: u64) -> u64 {
@@ -31,28 +31,65 @@ fn near(a: f64, b: f64) -> bool {
     (a - b).abs() < 0.01
 }
 
-/// A 64 GiB Mac with the reserve these tests were written for (40 %, 27.49 GB: a 41.23 GB budget);
-/// the default is 32.5 % since 2026-12-05 ([`the_budget_is_the_mac_less_a_reserve_that_is_a_setting`]).
+/// A 64 GiB Mac with the reserve these tests were written for (27.49 GB: a 41.23 GB budget); the default
+/// is Metal's ceiling since 2026-12-11 ([`the_budget_is_what_macos_declares_for_the_gpu_less_the_routers_margin`]).
 fn mac64() -> f64 {
     budget_gb(gib(64), Some(27.49))
 }
 
+/// The router's margin (2048 MiB) in GB.
+const ROUTER_GB: f64 = 2048.0 * 1_048_576.0 / 1e9;
+
+/// Founder, 2026-12-11: the budget is what macOS declares the GPU may hold (Metal's
+/// `recommendedMaxWorkingSetSize`) less the router's margin, not a fixed share of the Mac. The 64 GiB M2 Max
+/// declares 55.66 GB (measured, macOS 27); every other size here is the 3/4 FIXTURE, not a measure.
 #[test]
-fn the_budget_is_the_mac_less_a_reserve_that_is_a_setting() {
-    // 32.5 % of the Mac, at least 8 GB (founder, 2026-12-05: Qwen4 at 256K on 64 GB; 34.5 % from 2026-11-25,
-    // output/classifica-modelli/RAPPORTO.md «Regola della RAM»).
-    assert!(near(default_reserve_gb(68.72), 22.33));
-    assert!(near(default_reserve_gb(17.18), 8.0));
-    assert!(near(budget_gb(gib(64), None), 46.39));
-    assert!(near(budget_gb(gib(32), None), 23.19));
-    assert!(near(budget_gb(gib(16), None), 9.18));
-    assert!(near(budget_gb(gib(128), None), 92.78));
+fn the_budget_is_what_macos_declares_for_the_gpu_less_the_routers_margin() {
+    assert!(near(budget_gb(gib(64), None), 55.663 - ROUTER_GB), "{}", budget_gb(gib(64), None));
+    assert!(near(budget_gb(gib(64), None), 53.52));
+    // The Mac's own figure, when read, decides.
+    assert!(near(budget_within(gib(64), Some(M2_MAX_64_CEILING_BYTES), None), 53.52));
+    assert!(near(budget_within(gib(64), Some(50_000_000_000), None), 50.0 - ROUTER_GB));
+    // Fixture sizes: 3/4 of the memory less the margin.
+    for (n, b) in [(16u64, 10.74), (24, 17.18), (32, 23.62), (36, 26.84), (48, 36.51), (96, 75.16), (128, 100.93), (192, 152.47)] {
+        assert!(near(budget_gb(gib(n), None), b), "{n} GiB: {}", budget_gb(gib(n), None));
+        assert!(near(budget_gb(gib(n), None), gib(n) as f64 * FIXTURE_CEILING_SHARE / 1e9 - ROUTER_GB));
+    }
+    // A person's reserve: the Mac less it, never above the ceiling (where the router would evict by itself).
     assert!(near(budget_gb(gib(64), Some(20.0)), 48.72));
+    assert!(near(budget_gb(gib(64), Some(5.0)), 53.52), "capped at the ceiling");
     // Unreadable memory or a reserve larger than the Mac leaves nothing, never a negative budget.
     assert_eq!(budget_gb(0, None), 0.0);
     assert_eq!(budget_gb(gib(32), Some(99.0)), 0.0);
-    // A nonsense setting falls back to the default.
-    assert!(near(budget_gb(gib(64), Some(-3.0)), 46.39));
+    // A nonsense setting falls back to the ceiling.
+    assert!(near(budget_gb(gib(64), Some(-3.0)), 53.52));
+}
+
+/// Founder, 2026-12-11: «qwen4 e inkling devono entrare sempre» on Macs of 64 GB and more. Each alone, Q8_0 at
+/// its full 256K window with its picture projector, fits the budget: on the 64 GiB M2 Max's measured ceiling, and
+/// on the 3/4 FIXTURE for 64 GB (another macOS may declare less than this one), 96, 128 and 192 GB. The plan
+/// makes Qwen4 the working model there, at 256K.
+#[test]
+fn qwen4_and_inkling_always_fit_alone_from_64_gb() {
+    use earendel_engine::catalog::entry_memory_gb;
+    let c = Catalog::pinned();
+    let qwen4 = c.entries.iter().find(|e| e.title() == "Qwen4 35B-A3B").unwrap();
+    let inkling = c.entries.iter().chain(c.alternatives.iter()).find(|e| e.title() == "Inkling 2 Mini").unwrap();
+    for e in [qwen4, inkling] {
+        assert!(e.ctx == 262_144 && e.hf.as_ref().is_some_and(|f| f.file.contains("Q8_0")), "{}: Q8_0 at 256K", e.title());
+        assert!(e.mmproj.is_some(), "{}: with its projector", e.title());
+    }
+    for n in [64u64, 96, 128, 192] {
+        let fixture = (gib(n) as f64 * FIXTURE_CEILING_SHARE) as u64;
+        for ceiling in [known_ceiling_bytes(gib(n)), fixture] {
+            let b = budget_within(gib(n), Some(ceiling), None);
+            for e in [qwen4, inkling] {
+                assert!(entry_memory_gb(e, 1) <= b, "{n} GiB, ceiling {:.2} GB: {} needs {:.2} of {b:.2}", ceiling as f64 / 1e9, e.title(), entry_memory_gb(e, 1));
+            }
+            let heavy = c.for_budget(b).entries.into_iter().find(|e| e.role == Role::Heavy).unwrap();
+            assert_eq!((heavy.title(), heavy.ctx), ("Qwen4 35B-A3B".to_string(), 262_144), "{n} GiB at {b:.2}");
+        }
+    }
 }
 
 #[test]
@@ -62,7 +99,7 @@ fn on_64_gb_light_and_heavy_with_two_slots_are_resident_and_the_documents_model_
     assert_eq!(resident, vec![(Role::Light, 1), (Role::Heavy, 2)]);
     assert!(near(plan.resident_gb(), 40.05));
     assert!(plan.is_resident("qwen3.5-9b") && plan.is_resident("qwen3.6-35b-coding"));
-    assert!(!plan.is_resident("qwen3.8-27b") && !plan.is_resident("qwen3-vl-8b") && !plan.is_resident("qwen3-embedding-4b"));
+    assert!(!plan.is_resident("qwen3.8-27b") && !plan.is_resident("qwen3-embedding-4b"));
     assert_eq!(plan.slots_for(Role::Heavy), Some(2));
 }
 
@@ -101,7 +138,7 @@ fn medium_fits_beside_light_alone_but_not_beside_the_residents() {
     assert!(!plan.fits(26.56, 40.05, 0.0));
     // Light alone: 30.14 left.
     assert!(plan.fits(26.56, 11.09, 0.0));
-    // An idle Vision model (26.73) that would leave counts as freed room.
+    // An idle model (26.73) that would leave counts as freed room.
     assert!(plan.fits(26.56, 11.09 + 26.73, 26.73));
 }
 
@@ -113,8 +150,8 @@ fn the_note_says_in_italian_what_did_not_fit_and_who_answers() {
         note,
         "_Arc Medium non entra adesso in memoria accanto ai modelli che restano caricati (servono 26,6 GB, ne restano 1,2 dei 41,2 per i modelli): rispondo con Arc Heavy._\n\n"
     );
-    let reason = plan.refusal(Role::Vision, 26.73, 1.18);
-    assert_eq!(reason, "Il modello Immagini non entra adesso in memoria accanto ai modelli che restano caricati (servono 26,7 GB, ne restano 1,2 dei 41,2 per i modelli). Non lo carico per non mandare il Mac in swap: aspetto che un modello non residente lasci la memoria. Riprova tra qualche minuto.");
+    let reason = plan.refusal(Role::Medium, 26.73, 1.18);
+    assert_eq!(reason, "Arc Medium non entra adesso in memoria accanto ai modelli che restano caricati (servono 26,7 GB, ne restano 1,2 dei 41,2 per i modelli). Non lo carico per non mandare il Mac in swap: aspetto che un modello non residente lasci la memoria. Riprova tra qualche minuto.");
 }
 
 #[test]

@@ -33,16 +33,39 @@ impl Job {
     /// The one file the person is told to open: the page of a page delivery, else the file a previous
     /// delivery of this project named (its ARC.md). None for a program run from the Terminal.
     pub fn delivered_entry(&self, h: &Host<'_>) -> Option<String> {
-        let paths = crate::developer_checker::source_paths(h.workspace);
-        if let Some(format) = self.inputs.static_format() {
-            let request = self.inputs.field(Field::Request);
-            if let Some(page) = crate::static_delivery::entry(format, &paths, request.as_str().unwrap_or(""), self.inputs.named_output()) {
-                return Some(page);
-            }
+        if let Some(page) = self.requested_page(h) {
+            return Some(page);
         }
+        let paths = crate::developer_checker::source_paths(h.workspace);
         let memory = h.workspace.read_memory().ok()?;
         let open = earendel_core::developer_memory::parse(&memory).ok()?.get("open").and_then(Value::as_str).map(str::to_string)?;
-        paths.iter().any(|p| *p == open).then_some(open)
+        if !paths.iter().any(|p| *p == open) {
+            return None;
+        }
+        (!self.left_earlier_entry(h, &open)).then_some(open)
+    }
+
+    /// An earlier job's file to open that this job is not about: the request makes a program of its own
+    /// and the job changed other files, not this one (rc.18 walk 2026-12-10: a window app asked for after a
+    /// clock page kept ARC.md naming the page, and its delivery said «another version: the one to open is
+    /// index.html»). A change request that wrote a new program beside the page (collaudo-app, build 23) is
+    /// still about the page.
+    fn left_earlier_entry(&self, h: &Host<'_>, entry: &str) -> bool {
+        let request = self.inputs.field(Field::Request);
+        if !earendel_core::developer_intent::makes_new_program(request.as_str().unwrap_or("")) || !self.with_state(|st| st.tl.start_state.is_some()) {
+            return false;
+        }
+        // Asked as the job writes its first file too: a new program beside the page.
+        let changed = self.changed_files(h).unwrap_or_default();
+        !changed.iter().any(|c| c == entry)
+    }
+
+    /// The page this job's request delivers (a page request's entry), never an earlier job's.
+    fn requested_page(&self, h: &Host<'_>) -> Option<String> {
+        let format = self.inputs.static_format()?;
+        let paths = crate::developer_checker::source_paths(h.workspace);
+        let request = self.inputs.field(Field::Request);
+        crate::static_delivery::entry(format, &paths, request.as_str().unwrap_or(""), self.inputs.named_output())
     }
 
     /// A second implementation of the same request in another technology (collaudo-app, build 23: the
@@ -75,21 +98,23 @@ impl Job {
             return Ok(());
         }
         let outcome = (|| -> JR<()> {
-            let previous = if self.inputs.continues() {
-                Value::Object(earendel_core::developer_memory::parse(&h.workspace.read_memory()?).map_err(JobError::value)?)
-            } else {
-                json!({})
-            };
+            let existing = Value::Object(earendel_core::developer_memory::parse(&h.workspace.read_memory()?).map_err(JobError::value)?);
+            let previous = if self.inputs.continues() { existing.clone() } else { json!({}) };
             let open = self.delivered_entry(h).map(|p| s(&p)).unwrap_or(Value::Null);
             let (note, summary, run, output, review) = self.with_state(|st| {
                 let run = st.tl.input_run.as_ref().map(|r| s(&dt::shown(py::list(get(r, "argv"))))).unwrap_or(Value::Null);
                 (st.tl.memory_note.clone(), st.tl.finish_summary.clone(), run, st.tl.input_output.clone(), get(&st.review_report, "summary").clone())
             });
+            // An earlier job's file to open is not carried past a job that is not about it.
+            let carried_open = get(&previous, "open").as_str().is_none_or(|o| !self.left_earlier_entry(h, o));
             let mut fields = Map::new();
             for (key, value) in [("open", open), ("note", note), ("summary", summary), ("run", run), ("output", output), ("review", review)] {
-                let value = if py::truthy(&value) { value } else { get(&previous, key).clone() };
+                let carry = key != "open" || carried_open;
+                let value = if py::truthy(&value) || !carry { value } else { get(&previous, key).clone() };
                 fields.insert(key.into(), value);
             }
+            // The person's own notes stay, whatever the job (ARC.md is in view since 0.6.0-rc.12).
+            fields.insert("notes".into(), get(&existing, "notes").clone());
             let corrections = if py::has(&previous, "corrections") { py::list(&previous["corrections"]).to_vec() } else { Vec::new() };
             let rendered = earendel_core::developer_memory::render(&Value::Object(fields), &corrections).map_err(JobError::value)?;
             h.workspace.write_memory(&rendered)?;

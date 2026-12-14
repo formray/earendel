@@ -1,0 +1,5 @@
+protocol: 1.36.1
+PATCH {language: it, languag: it}: {"error":{"code":"invalid","message":"the body is not valid: unknown field `languag`, expected one of `language`, `appearance`, `reasoning_default`, `tool_calls`, `avatar`, `voice`, `web_search_default`, `person`, `onboarding_seen`, `system_prompt`, `params`, `variables` at line 1 column 26"}} HTTP 400
+language after: en
+GET sent back whole: HTTP 200
+PATCH {language: it}: HTTP 200

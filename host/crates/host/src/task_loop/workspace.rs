@@ -36,6 +36,9 @@ pub const SESSIONS: &str = "/earendel/sessions";
 pub const DOWNLOADS_PAUSE: &str = "/earendel/downloads/pause";
 pub const DOWNLOADS_RESUME: &str = "/earendel/downloads/resume";
 pub const AGENTS: &str = "/earendel/agents";
+/// `GET`: the repositories under the person's folders (the new chat's `GET /workspace/repositories`),
+/// for the page's host client (Settings › Workspace).
+pub const REPOSITORIES: &str = "/earendel/workspace/repositories";
 
 /// Receipts read per listing, newest first (an account had 58 after a month of daily use).
 const RECEIPTS_READ: usize = 400;
@@ -44,7 +47,16 @@ const SEEN_FILE: &str = ".earendel-sessions.json";
 
 pub fn is_workspace_route(route: &str) -> bool {
     route == STATUS || route == SESSIONS || route.starts_with("/earendel/sessions/") || route == DOWNLOADS_PAUSE || route == DOWNLOADS_RESUME
-        || route == AGENTS || route.starts_with("/earendel/agents/")
+        || route == AGENTS || route.starts_with("/earendel/agents/") || route == REPOSITORIES
+}
+
+/// The new chat's repository list (contract 1.27.0), or 503 when the chat service did not open.
+pub fn repositories_reply(chat: Option<&earendel_chat::ChatService>) -> (i64, Value) {
+    match chat.map(|c| c.repositories()) {
+        Some(Ok(list)) => (200, serde_json::to_value(list).unwrap_or(Value::Null)),
+        Some(Err(e)) => (500, json!({"reason": e.code, "message": e.message})),
+        None => (503, json!({"reason": "chat_unavailable"})),
+    }
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -129,6 +141,23 @@ pub fn with_downloads(mut payload: Value, downloads: Option<&Value>) -> Value {
     let Some(d) = downloads.filter(|d| d.get("models").is_some_and(Value::is_array)) else { return payload };
     let models = d["models"].as_array().cloned().unwrap_or_default();
     let row = |name: &str| models.iter().find(|m| m["name"] == name).cloned();
+    // «Arc pronto · Qwen4 35B-A3B»: the bar names the model a level holds, the slot's word only when the
+    // engine gives no title (Giuseppe on 0.6.0-rc.5, 2026-12-07: it said «Arc pronto · Heavy»).
+    if payload["tone"] == "ready" {
+        let names: Vec<String> = payload["resident"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|r| r["chat"] == json!(true))
+            .map(|r| {
+                let title = r["model"].as_str().and_then(row).and_then(|m| m["title"].as_str().map(str::trim).filter(|t| !t.is_empty()).map(String::from));
+                title.unwrap_or_else(|| r["role"].as_str().unwrap_or("").to_string())
+            })
+            .collect();
+        if let Some((state, _)) = payload["line"].as_str().and_then(|l| l.split_once(" \u{b7} ")).map(|(a, b)| (a.to_string(), b.to_string())) {
+            payload["line"] = json!(format!("{state} \u{b7} {}", names.join(" + ")));
+        }
+    }
     if let Some(active) = d["active"].as_str().and_then(row) {
         let mut text = format!("{} {}", pick("Scarico", "Downloading"), active["label"].as_str().unwrap_or(""));
         if let Some(p) = active["percent"].as_f64() {
@@ -518,15 +547,46 @@ pub(super) fn chat_id_ok(id: &str) -> bool {
     (1..=64).contains(&id.len()) && id.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
 }
 
-/// The signed-in account's folder under Projects (`sha256(user id)[:24]`), as the job records use.
-pub(super) async fn account(host: &Host, auth: &Headers, projects: &Path) -> Res<Option<PathBuf>> {
-    let ex = host.exchange("GET", "/api/v1/auths/", auth, None, 3.0).await?;
-    if ex.status != 200 {
-        return Ok(None);
+/// The caller's account folder under Projects (`sha256(user id)[:24]`), as the job records use: the
+/// local person with the chat's session in `headers` (identity.rs), else the Open WebUI login `auth`.
+pub(super) async fn account(host: &Host, headers: &Headers, auth: &Headers, projects: &Path) -> Res<Option<PathBuf>> {
+    let id = if super::identity::chat_session(headers) {
+        Some(super::identity::local_id())
+    } else {
+        super::identity::open_webui_login(host, auth).await?.map(|p| p.id)
+    };
+    Ok(id.map(|id| projects.join(&pycompat::text::sha256_hex(id.as_bytes())[..24])))
+}
+
+/// The titles of the caller's chats by id: the chat's own conversations for the local person,
+/// Open WebUI's chats for its login.
+pub(super) async fn chat_titles(host: &Host, headers: &Headers, auth: &Headers) -> Res<Map<String, Value>> {
+    let rows = chats_of(host, headers, auth).await?;
+    Ok(rows.iter().filter_map(|c| Some((get(c, "id").as_str()?.to_string(), get(c, "title").clone()))).collect())
+}
+
+/// The caller's chats, as Open WebUI lists them (`id`, `title`, `updated_at` in seconds, `pinned`):
+/// with the chat's session the new chat's own conversations (Open WebUI is not asked), else Open
+/// WebUI's for that login.
+pub(super) async fn chats_of(host: &Host, headers: &Headers, auth: &Headers) -> Res<Vec<Value>> {
+    if super::identity::chat_session(headers) {
+        return Ok(v1_conversations(None));
     }
-    let user = view::loads_bytes(&ex.payload).ok();
-    let Some(id) = user.as_ref().and_then(|u| get(u, "id").as_str()) else { return Ok(None) };
-    Ok(Some(projects.join(&pycompat::text::sha256_hex(id.as_bytes())[..24])))
+    chats(host, auth).await
+}
+
+/// The new chat's conversations not archived (one: `only`), in Open WebUI's row shape.
+fn v1_conversations(only: Option<&str>) -> Vec<Value> {
+    let Some(chat) = crate::chat_v1::service() else { return Vec::new() };
+    chat.store()
+        .read(|c| {
+            let mut stmt = c.prepare("SELECT id, title, updated_at, pinned FROM conversations WHERE archived = 0 AND (?1 IS NULL OR id = ?1)")?;
+            let rows = stmt.query_map([only], |r| {
+                Ok(json!({"id": r.get::<_, String>(0)?, "title": r.get::<_, String>(1)?, "updated_at": r.get::<_, i64>(2)? / 1000, "pinned": r.get::<_, i64>(3)? != 0}))
+            })?;
+            Ok(rows.collect::<Result<Vec<_>, _>>()?)
+        })
+        .unwrap_or_default()
 }
 
 pub(super) async fn chats(host: &Host, auth: &Headers) -> Res<Vec<Value>> {
@@ -646,7 +706,7 @@ pub async fn handle(host: &Arc<Host>, method: &str, route: &str, headers: &Heade
 /// `handle` with the Projects folder given (tests pass a scratch one).
 pub async fn handle_in(host: &Arc<Host>, projects: &Path, method: &str, route: &str, headers: &Headers, writer: &Writer) -> Res<()> {
     let auth = auth_from(headers);
-    let Some(account) = account(host, &auth, projects).await? else {
+    let Some(account) = account(host, headers, &auth, projects).await? else {
         return writer.write(&reply_json(403, &text(&json!({"reason": "authentication_required"})))).await;
     };
     let reply = |code: i64, value: Value| reply_json(code, &text(&value));
@@ -660,21 +720,34 @@ pub async fn handle_in(host: &Arc<Host>, projects: &Path, method: &str, route: &
         })
         .await
         .map_err(|e| super::Fail::new("RuntimeError", e.to_string()))?;
-        let turns = status_turns(host, &auth, monotonic());
+        let mut turns = status_turns(host, &auth, monotonic());
+        // The local person's new chat works too (an answer, a job): «Arc is working» and keep-awake.
+        // Who the local person is is asked only when the open chat has work (it may write its file).
+        let chat = crate::chat_v1::working_turns();
+        if !chat.is_empty() && account.file_name().and_then(|n| n.to_str()) == Some(crate::routines::service::owner_of(&super::identity::local_id()).as_str()) {
+            turns.extend(chat);
+        }
         // With the embedded engine its downloads say what Heavy is doing (no second line).
         let heavy = if downloads.is_some() { json!({}) } else { heavy };
         let payload = with_downloads(status_payload(resident.as_deref(), &heavy, &turns), downloads.as_ref());
         // The selector follows the cloud models as they change, also those that arrive without a
         // config change (the ChatGPT plan's, read after the sign-in).
-        if let Some(c) = cloud.as_ref().filter(|c| crate::cloud_gate::selector_due(c)) {
+        // Open WebUI's model selector: only for an Open WebUI login (the new chat reads the models itself).
+        if let Some(c) = cloud.as_ref().filter(|c| !super::identity::chat_session(headers) && crate::cloud_gate::selector_due(c)) {
             if !super::handle::sync_selector(host, &auth, c).await {
                 crate::cloud_gate::selector_forget();
             }
         }
         return writer.write(&reply(200, with_cloud(payload, cloud.as_ref()))).await;
     }
+    if method == "GET" && route == REPOSITORIES {
+        let (code, value) = tokio::task::spawn_blocking(|| repositories_reply(crate::chat_v1::service()))
+            .await
+            .map_err(|e| super::Fail::new("RuntimeError", e.to_string()))?;
+        return writer.write(&reply(code, value)).await;
+    }
     if route == AGENTS || route.starts_with("/earendel/agents/") {
-        return agents_route(host, &account, &auth, method, route, writer).await;
+        return agents_route(host, &account, &auth, super::identity::chat_session(headers), method, route, writer).await;
     }
     if method == "POST" && (route == DOWNLOADS_PAUSE || route == DOWNLOADS_RESUME) {
         let h = host.clone();
@@ -687,7 +760,7 @@ pub async fn handle_in(host: &Arc<Host>, projects: &Path, method: &str, route: &
         .await;
     }
     if method == "GET" && route == SESSIONS {
-        let rows = chats(host, &auth).await?;
+        let rows = chats_of(host, headers, &auth).await?;
         let working = working_chats(host);
         let now = epoch();
         let (receipts, seen, routine_projects) = tokio::task::spawn_blocking(move || {
@@ -721,7 +794,12 @@ pub async fn handle_in(host: &Arc<Host>, projects: &Path, method: &str, route: &
         // chat was fetched on every poll, with a 3 s limit). A slow or unreachable Open WebUI is a
         // 503, not «not your chat».
         let key = stack_owner_key(&account, &auth, chat_id);
-        if !stack_owner_known(&key) {
+        if super::identity::chat_session(headers) {
+            // The new chat's own conversation: the local person's, no Open WebUI to ask.
+            if v1_conversations(Some(chat_id)).is_empty() {
+                return writer.write(&reply(404, json!({}))).await;
+            }
+        } else if !stack_owner_known(&key) {
             match host.exchange("GET", &format!("/api/v1/chats/{chat_id}"), &auth, None, 3.0).await {
                 Ok(own) if own.status == 200 => stack_owner_remember(key),
                 Ok(_) => return writer.write(&reply(404, json!({}))).await,
@@ -749,7 +827,7 @@ pub async fn handle_in(host: &Arc<Host>, projects: &Path, method: &str, route: &
         let service = crate::connectors::shared();
         let turn_time = std::time::Duration::from_millis(get(&live, "elapsed_ms").as_f64().unwrap_or(0.0).max(0.0) as u64 + 2000);
         let job_calls = job.as_ref().and_then(|j| j.get("connector_calls")).and_then(Value::as_array).cloned().unwrap_or_default();
-        let title = |id: &str| service.connector(id).map(|c| c.title.clone()).unwrap_or_else(|| id.to_string());
+        let title = |id: &str| service.connector(id).map(|c| c.shown_title()).unwrap_or_else(|| id.to_string());
         let lines = connector_lines(&job_calls, &service.activity_within(chat_id, turn_time), title);
         if !lines.is_empty() {
             payload["connectors"] = json!(lines);
@@ -804,11 +882,32 @@ pub fn running_step(tree: &mut Value, live: &Value) {
     }
 }
 
+/// The boards the caller sees, newest first: its account's, and for the local person (`chat`: the
+/// new chat's conversations) the new chat's jobs, whose folders lie outside the account (6d's G5).
+fn caller_boards(account: &Path, chat: Option<&std::collections::HashSet<String>>) -> Vec<Arc<earendel_job::agent_board::Board>> {
+    earendel_job::agent_board::boards_where(|b| {
+        b.root().is_some_and(|r| r.starts_with(account)) || chat.is_some_and(|ids| b.chat_id().is_some_and(|id| ids.contains(&id)))
+    })
+}
+
+/// The new chat's conversations (archived ones too: a job's row stays with its conversation).
+fn v1_conversation_ids() -> std::collections::HashSet<String> {
+    let Some(chat) = crate::chat_v1::service() else { return Default::default() };
+    chat.store()
+        .read(|c| {
+            let mut stmt = c.prepare("SELECT id FROM conversations")?;
+            let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
+            Ok(rows.collect::<Result<std::collections::HashSet<_>, _>>()?)
+        })
+        .unwrap_or_default()
+}
+
 /// The account's boards; a running one names its chat and, once briefed, its goal.
-async fn agents_route(host: &Arc<Host>, account: &Path, auth: &Headers, method: &str, route: &str, writer: &Writer) -> Res<()> {
-    use earendel_job::agent_board::{boards_under, Stop};
+async fn agents_route(host: &Arc<Host>, account: &Path, auth: &Headers, chat_session: bool, method: &str, route: &str, writer: &Writer) -> Res<()> {
+    use earendel_job::agent_board::Stop;
     let reply = |code: i64, value: Value| reply_json(code, &text(&value));
-    let boards = boards_under(account);
+    let conversations = chat_session.then(v1_conversation_ids);
+    let boards = caller_boards(account, conversations.as_ref());
     let turn_of = |board: &Arc<earendel_job::agent_board::Board>| {
         host.active_values().into_iter().find(|t| host.services.runtime.board(t).is_some_and(|b| Arc::ptr_eq(&b, board)))
     };
@@ -852,6 +951,14 @@ async fn agents_route(host: &Arc<Host>, account: &Path, auth: &Headers, method: 
         .await;
     }
     let Some(board) = boards.iter().find(|b| b.job_id() == id) else { return writer.write(&reply(404, json!({}))).await };
+    // A new chat's job stops as its conversation's Stop does (`POST /conversations/{id}/stop`).
+    if let Some(conversation) = board.chat_id().filter(|c| conversations.as_ref().is_some_and(|ids| ids.contains(c))) {
+        if !board.running() {
+            return writer.write(&reply(409, json!({"reason": "not_running"}))).await;
+        }
+        let stopped = crate::chat_v1::service().is_some_and(|chat| chat.stop(&conversation).is_ok());
+        return writer.write(&reply(if stopped { 200 } else { 502 }, json!({"stopped": stopped}))).await;
+    }
     // The whole job: only the account whose turn it is, through the chat Stop's own path.
     let caller = auth.get("authorization").filter(|v| truthy(v)).cloned();
     let turn = turn_of(board).filter(|t| caller.is_some() && get(get(&lock(&t.data), "auth"), "authorization") == caller.as_ref().unwrap());
@@ -912,6 +1019,26 @@ mod tests {
         // Ollama, or an engine that does not answer: no downloads field, the bar as before.
         let plain = status_payload(Some(&names), &json!({}), &[]);
         assert_eq!(with_downloads(plain.clone(), None), plain);
+    }
+
+    /// Giuseppe on 0.6.0-rc.5 (2026-12-07): the bar said «Arc pronto · Heavy», the slot alone. With the
+    /// engine's downloads it names the model each level holds, as every other screen does.
+    #[test]
+    fn the_bar_names_the_model_a_level_holds() {
+        let downloads = json!({"models": [
+            {"name": "qwen3.6:35b-coding", "label": "Arc Heavy", "role": "heavy", "title": "Qwen4 35B-A3B", "quant": "Q8_0"},
+            {"name": "qwen3.5:9b", "label": "Arc Light", "role": "light", "title": "Gemma 4 E4B", "quant": "Q8_0"}]});
+        let heavy = vec!["qwen3.6:35b-coding".to_string(), "qwen3-embedding:4b".to_string()];
+        assert_eq!(with_downloads(status_payload(Some(&heavy), &json!({}), &[]), Some(&downloads))["line"], json!("Arc pronto · Qwen4 35B-A3B"));
+        let both = vec!["qwen3.5:9b".to_string(), "qwen3.6:35b-coding".to_string()];
+        let working = with_downloads(status_payload(Some(&both), &json!({}), &[turn("c", "qwen3.5:9b")]), Some(&downloads));
+        assert_eq!(working["line"], json!("Arc al lavoro · Gemma 4 E4B + Qwen4 35B-A3B"));
+        // A level the engine gives no title for keeps its slot's word.
+        let bare = json!({"models": [{"name": "qwen3.6:35b-coding", "label": "Arc Heavy", "role": "heavy"}]});
+        assert_eq!(with_downloads(status_payload(Some(&heavy), &json!({}), &[]), Some(&bare))["line"], json!("Arc pronto · Heavy"));
+        // Not ready: the line is not about a model.
+        let idle = vec!["qwen3-embedding:4b".to_string()];
+        assert_eq!(with_downloads(status_payload(Some(&idle), &json!({}), &[]), Some(&downloads))["line"], json!("Arc · modello non caricato"));
     }
 
     #[test]
@@ -1295,6 +1422,26 @@ mod tests {
         (code, serde_json::from_str(body).unwrap_or(Value::Null))
     }
 
+    /// `GET /earendel/workspace/repositories` (the page's host client, 6b's Settings › Workspace): the
+    /// new chat's repository list, the repositories under the saved folders; no chat service: 503.
+    #[test]
+    fn the_repositories_route_answers_with_the_chats_list() {
+        let dir = super::super::testing::scratch("workspace-repositories");
+        let found = dir.join("Code/alpha");
+        std::fs::create_dir_all(found.join(".git")).unwrap();
+        let runner = crate::chat_v1::runner::ArcRunner { projects: dir.join("Projects"), engine_port: None, web: None };
+        let chat = earendel_chat::ChatService::open(&dir.join("chat"), earendel_chat::Config::default(), Arc::new(runner)).unwrap();
+        let roots = earendel_chat::model::PatchPreferences { repo_roots: Some(vec![dir.join("Code").to_string_lossy().into_owned()]), ..Default::default() };
+        chat.patch_preferences(roots).unwrap();
+        let (code, body) = repositories_reply(Some(&chat));
+        assert_eq!(code, 200, "{body}");
+        assert_eq!(body["repositories"], json!([{"name": "alpha", "path": found.to_string_lossy()}]));
+        assert_eq!(body["truncated"], json!(false));
+        assert_eq!(repositories_reply(None), (503, json!({"reason": "chat_unavailable"})));
+        assert!(is_workspace_route(REPOSITORIES));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn the_routes_answer_with_the_hosts_states_for_the_signed_in_account() {
         use super::super::state::Turn;
@@ -1341,8 +1488,10 @@ mod tests {
         assert_eq!((code, status["line"].clone()), (200, json!("Motore non raggiungibile")), "quiet services: no engine");
         assert_eq!(status["busy"][0]["chat_id"], json!("c1"));
 
+        assert_ne!(ask(&host, &projects, "GET", REPOSITORIES).0, 404, "the repositories are a route of this module");
         signed_in.store(false, std::sync::atomic::Ordering::SeqCst);
         assert_eq!(ask(&host, &projects, "GET", SESSIONS).0, 403, "only the local account sees its chats");
+        assert_eq!(ask(&host, &projects, "GET", REPOSITORIES).0, 403, "the repositories need the same sign-in");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -1419,6 +1568,30 @@ mod tests {
         assert_eq!(body["active"], json!(false));
         assert_eq!(body["jobs"][0]["agents"][1]["status_text"], "Fermato", "finished agents stay listed with their outcome");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 6d's G5: a job of the new chat (v1) lives in `Projects/chat/…`, outside the account folder,
+    /// and names its conversation on its board. The local person sees it; an Open WebUI login does
+    /// not, and neither does a board of a conversation the chat does not have.
+    #[test]
+    fn the_local_person_sees_the_new_chats_job_boards() {
+        use earendel_job::agent_board::{remember, Board};
+        let projects = std::path::PathBuf::from("/P-g5");
+        let account = projects.join(&pycompat::text::sha256_hex(b"local")[..24]);
+        let v1 = Arc::new(Board::default());
+        v1.begin(Some(&projects.join("chat/hello-abc123")), Some("conv-g5"), Some("job-g5"), "qwen3.6:35b-coding", "Write hello.py");
+        let stranger = Arc::new(Board::default());
+        stranger.begin(Some(&projects.join("chat/other-def456")), Some("conv-unknown"), Some("job-x"), "m", "not this chat's");
+        let legacy = Arc::new(Board::default());
+        legacy.begin(Some(&account.join("progetto-1")), None, None, "m", "the account's own");
+        remember(&v1);
+        remember(&stranger);
+        remember(&legacy);
+        let ids = |boards: Vec<Arc<Board>>| boards.iter().map(|b| b.job_id()).filter(|id| ["job-g5", "job-x"].contains(&id.as_str()) || id == &legacy.job_id()).collect::<Vec<_>>();
+        let conversations: std::collections::HashSet<String> = ["conv-g5".to_string()].into();
+        assert_eq!(ids(caller_boards(&account, Some(&conversations))), [legacy.job_id(), "job-g5".to_string()], "newest first");
+        assert_eq!(ids(caller_boards(&account, None)), [legacy.job_id()], "an Open WebUI login: the account's boards only");
+        assert_eq!(v1.snapshot(earendel_job::jobs_host::monotonic())["chat_id"], json!("conv-g5"));
     }
 
     /// final27j live: after a chat answer the bar read «Arc al lavoro · Heavy» while «IN CORSO»

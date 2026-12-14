@@ -102,7 +102,13 @@ fn own_catalog(s: &Settings) -> Catalog {
 
 /// GB every model loaded at once may take: the Mac less the reserve (`memory_reserve_gb`).
 fn models_budget(s: &Settings) -> f64 {
-    earendel_engine::plan::budget_gb(memory_bytes(), s.memory_reserve_gb)
+    earendel_engine::plan::budget_within(memory_bytes(), metal_ceiling(), s.memory_reserve_gb)
+}
+
+/// What macOS declares the GPU may hold on this Mac (Metal's `recommendedMaxWorkingSetSize`), read once.
+fn metal_ceiling() -> Option<u64> {
+    static CEILING: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
+    *CEILING.get_or_init(earendel_engine::metal::recommended_max_working_set_bytes)
 }
 
 /// The Mac's memory (`sysctl -n hw.memsize`); 0 when it cannot be read (then one slot each).
@@ -166,12 +172,15 @@ fn verify_all_with(models: &[Resolved], store: &Store, cache_file: &std::path::P
     for r in models {
         let mut files: Vec<(PathBuf, String, earendel_engine::store::Origin)> = vec![];
         if let (Some(h), None) = (&r.entry.hf, &r.entry.file) {
-            files.push((r.model.clone(), h.sha256.clone(), earendel_engine::store::Origin::Own));
+            // A file on the external models folder is never removed here: only left unused (the person's disk).
+            let origin = |p: &PathBuf| if store.is_external(p) { earendel_engine::store::Origin::File } else { earendel_engine::store::Origin::Own };
+            files.push((r.model.clone(), h.sha256.clone(), origin(&r.model)));
             for part in &r.entry.parts {
-                files.push((part.path(&store.own), part.sha256.clone(), earendel_engine::store::Origin::Own));
+                let path = store.hf_present(part).unwrap_or_else(|| part.path(&store.own));
+                files.push((path.clone(), part.sha256.clone(), origin(&path)));
             }
             if let (Some(d), Some(p)) = (&r.entry.draft, &r.draft) {
-                files.push((p.clone(), d.sha256.clone(), earendel_engine::store::Origin::Own));
+                files.push((p.clone(), d.sha256.clone(), origin(p)));
             }
             files.retain(|(path, hex, _)| !marker_vouches(path, hex));
         } else {
@@ -327,6 +336,18 @@ fn serve() -> i32 {
     cfg.keep_alive_default = keep_default;
     // One budget for every model loaded at the same time (Light and Heavy kept side by side).
     cfg.memory_budget_gb = Some(memory_bytes()).filter(|b| *b > 0).map(|_| models_budget(&s));
+    match metal_ceiling() {
+        Some(b) => log(&format!("memory ceiling: macOS declares {:.2} GB for the GPU (Metal recommendedMaxWorkingSetSize); the models may take {:.2} GB, that less the router's 2 GiB margin", b as f64 / 1e9, models_budget(&s))),
+        None => log(&format!("memory ceiling: Metal's figure could not be read; the models may take {:.2} GB by the fixture share of the Mac's memory", models_budget(&s))),
+    }
+    // Which costs are estimates (coordinator, 2026-12-11: a model with no measure uses its estimate and says so).
+    for e in catalog(&s).entries.iter().chain(earendel_engine::catalog::Catalog::pinned().alternatives.iter()) {
+        for (part, c) in [("projector", &e.projector_cost), ("MTP head", &e.head_cost)] {
+            if let Some(c) = c.as_ref().filter(|c| !c.measured) {
+                log(&format!("memory cost: {}'s {part} counted at {:.2} GB, not measured ({})", e.title(), c.gb, c.source));
+            }
+        }
+    }
     log(&format!("memory plan: {:.1} GB for the models, resident {}", models_budget(&s), earendel_engine::plan::Plan::with_mode(models_budget(&s), &c.entries, s.memory_mode.one_model(models_budget(&s), &c.entries)).resident.iter().map(|r| format!("{} ({} slot{}, {:.1} GB)", r.id, r.slots, if r.slots == 1 { "" } else { "s" }, r.gb)).collect::<Vec<_>>().join(", ")));
     cfg.memory_bytes = Some(memory_bytes()).filter(|b| *b > 0);
     cfg.one_model = s.memory_mode.one_model(models_budget(&s), &c.entries);
@@ -687,7 +708,7 @@ fn main() {
                 (Some(a), Some(b)) => Some(a.max(b)),
                 (a, b) => a.or(b),
             };
-            let check = earendel_engine::plan::mac_fits(bytes, s.memory_reserve_gb, &catalog(&s).entries)
+            let check = earendel_engine::plan::mac_fits_within(bytes, metal_ceiling(), s.memory_reserve_gb, &catalog(&s).entries)
                 .filter(|_| bytes > 0)
                 .map(|fit| earendel_engine::plan::mac_check(&fit, s.memory_reserve_gb, free));
             match check {

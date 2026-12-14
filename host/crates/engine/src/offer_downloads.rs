@@ -37,8 +37,30 @@ pub fn folder(models: &Path, offer: &Offer) -> PathBuf {
 /// SHA-256 recorded at download time (`<file>.sha256`).
 /// Models found and downloaded from Hugging Face (not in the catalog): each verified `.gguf` under
 /// `<models>/offers/`, with a verified projector of the same folder when there is one.
+/// The parts of a split GGUF by its name (`<stem>-0000i-of-0000N.gguf`, llama.cpp's `gguf-split` names), from
+/// any one of them: every part's path, first to last, and which one `path` is (1-based). None for a whole file.
+pub fn split_parts(path: &Path) -> Option<(Vec<PathBuf>, u32)> {
+    let name = path.file_name()?.to_str()?;
+    let body = name.strip_suffix(".gguf")?;
+    let (head, count) = body.rsplit_once("-of-")?;
+    let (stem, index) = head.rsplit_once('-')?;
+    let digits = |s: &str| s.len() == 5 && s.bytes().all(|b| b.is_ascii_digit());
+    if !digits(index) || !digits(count) {
+        return None;
+    }
+    let (index, count): (u32, u32) = (index.parse().ok()?, count.parse().ok()?);
+    if count < 2 || index == 0 || index > count {
+        return None;
+    }
+    Some(((1..=count).map(|i| path.with_file_name(format!("{stem}-{i:05}-of-{count:05}.gguf"))).collect(), index))
+}
+
 pub fn found(models: &Path) -> Vec<Value> {
-    let catalog: Vec<&str> = OFFERS.iter().flat_map(|o| std::iter::once(o.file).chain(o.mmproj.map(|m| m.0))).collect();
+    // The offers' files and every file of the catalog's own models (a level's Qwen4 35B-A3B has no offer): each
+    // has its row in the library, never one here (bug060 A2).
+    let pinned = crate::catalog::Catalog::pinned();
+    let catalog: Vec<&str> = OFFERS.iter().flat_map(|o| std::iter::once(o.file).chain(o.mmproj.map(|m| m.0)))
+        .chain(pinned.entries.iter().chain(pinned.alternatives.iter()).flat_map(|e| e.hf_files()).map(|f| f.file.as_str())).collect();
     let mut out = Vec::new();
     let Ok(dirs) = std::fs::read_dir(models.join("offers")) else { return out };
     for dir in dirs.flatten().map(|d| d.path()).filter(|p| p.is_dir()) {
@@ -48,9 +70,12 @@ pub fn found(models: &Path) -> Vec<Value> {
         let projector = files.iter().find(|p| name(p).to_ascii_lowercase().contains("mmproj")).cloned();
         // A model's separate MTP head is not a model (measuring one crashed llama-server, 2026-11-29).
         let head = |p: &PathBuf| crate::gguf::is_mtp_head(p).unwrap_or(false);
-        for f in files.iter().filter(|p| !name(p).to_ascii_lowercase().contains("mmproj") && !catalog.contains(&name(p).as_str()) && !head(p)) {
+        // A split model is one row, its first part, with the bytes of every part (bug060 A2).
+        let later_part = |p: &PathBuf| split_parts(p).is_some_and(|(_, i)| i > 1);
+        let bytes = |p: &PathBuf| split_parts(p).map_or_else(|| vec![p.clone()], |(all, _)| all).iter().map(|q| std::fs::metadata(q).map(|m| m.len()).unwrap_or(0)).sum::<u64>();
+        for f in files.iter().filter(|p| !name(p).to_ascii_lowercase().contains("mmproj") && !catalog.contains(&name(p).as_str()) && !later_part(p) && !head(p)) {
             let repo = dir.file_name().map(|n| n.to_string_lossy().replacen("--", "/", 1)).unwrap_or_default();
-            out.push(json!({"repo": repo, "file": name(f), "path": f, "mmproj_path": projector, "size_bytes": std::fs::metadata(f).map(|m| m.len()).unwrap_or(0)}));
+            out.push(json!({"repo": repo, "file": name(f), "path": f, "mmproj_path": projector, "size_bytes": bytes(f)}));
         }
     }
     out
@@ -81,6 +106,17 @@ pub fn remove(models: &Path, gguf: &Path, protected: &HashSet<PathBuf>) -> Resul
     let mut freed = size(&file);
     std::fs::remove_file(&file).map_err(|e| earendel_i18n::trf!("non rimosso: {}", e))?;
     let _ = std::fs::remove_file(file.with_extension("gguf.sha256"));
+    // A split model leaves whole: its other parts with it, never part by part (bug060 A2).
+    for part in split_parts(&file).map(|(all, _)| all).unwrap_or_default().into_iter().filter(|p| *p != file && p.is_file()) {
+        if part.canonicalize().is_ok_and(|f| protected.contains(&f)) {
+            continue;
+        }
+        let bytes = size(&part);
+        if std::fs::remove_file(&part).is_ok() {
+            freed += bytes;
+            let _ = std::fs::remove_file(part.with_extension("gguf.sha256"));
+        }
+    }
     let left: Vec<PathBuf> = std::fs::read_dir(&dir).into_iter().flatten().flatten().map(|e| e.path()).collect();
     let model_left = left.iter().any(|p| {
         let n = p.file_name().map(|n| n.to_string_lossy().to_ascii_lowercase()).unwrap_or_default();

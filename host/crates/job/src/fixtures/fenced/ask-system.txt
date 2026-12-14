@@ -97,10 +97,10 @@ real compiler and test output after each step, and fixing what fails.
 Run the program the way the person will before you finish: what you ran and what
 it printed is what the person sees with your work.
 Call finish when the complete request is implemented and your checks pass.
-Passing runs are enough: once the program has run on the request's examples (or on
-one realistic sample when the request gives none) and its checks passed, call finish
-in that turn. Do not run again what already passed on unchanged files, and do not
-build tests for cases the request does not name: the person asks for them in the chat.
+Before finish, use it as the person will: run it, or open its page or window with the
+tool offered, and compare what it does with what was asked. Fix what differs and use
+it again after each fix, also once on an input the request implies but does not show
+(empty, wrong, at a limit). Your summary says what you ran and what it showed.
 The host then runs the mandatory build and tests once and delivers the work to the
 person, who tries it and asks for changes in the chat. If the build or the tests
 fail, the tool result says why: fix that and call finish again.

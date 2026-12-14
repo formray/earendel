@@ -54,8 +54,15 @@ fn r1_boundaries_a_helper_without_a_project_root_leaves_the_job_available() {
     let args = json!({"kind":"build","task":"Write","files":["a"],"check":{"profile":"python_check"}});
     assert_eq!(block(crate::developer_subagent::delegate(&job, &h, &args, 1)).unwrap().to_string(), r#"{"ok":false,"reason":"builder_unavailable"}"#);
     let helper = crate::developer_subagent::Subagent::new(&job, &h, "Inspect".into(), "diagnose", 2, job.board().open("diagnose", "Inspect", "m"));
-    let background = call("run_command", json!({"command":"printf ready","background":"true"}));
-    assert_eq!(block(helper.execute(&background, true)).unwrap().to_string(), r#"{"ok":false,"reason":"background_not_for_subagent"}"#);
+    // Every spelling of the flag (take x050rc1: Qwen4 sent "True").
+    for flag in [json!("true"), json!("True"), json!("TRUE"), json!("1"), json!(true)] {
+        let background = call("run_command", json!({"command":"printf ready","background":flag}));
+        assert_eq!(block(helper.execute(&background, true)).unwrap().to_string(), r#"{"ok":false,"reason":"background_not_for_subagent"}"#, "{flag}");
+    }
+    // A value that is no flag is refused with the accepted ones, never read as false.
+    let unclear = block(helper.execute(&call("run_command", json!({"command":"printf ready","background":"yes"})), true)).unwrap();
+    assert_eq!(unclear["reason"], "invalid_argument_value", "{unclear}");
+    assert!(py::str_of(&unclear["detail"]).contains("true or false"), "{unclear}");
     let corrected = call("read_file", json!({"path":"a"}));
     assert_eq!(block(helper.execute(&corrected, true)).unwrap()["content"], "readable");
 }

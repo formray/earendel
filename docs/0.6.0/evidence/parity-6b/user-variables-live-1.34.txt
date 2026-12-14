@@ -1,0 +1,19 @@
+Live test of the person's variables (6b, 2026-12-04). Host: host-workspace's debug build of b0eae8b20 (protocol 1.34.0),
+copied (sha256 72f8e338…) and run isolated (scratch support folder, scripted engine logging each chat request).
+Everything was done on the page (Settings › Chat › User variables and System prompt) in the browser pane; the host's
+answer read back with GET /settings; each "engine saw" line is the person's prompt in the system message of a chat answer.
+
+1. Add: key sede_6b, value Trieste-VAR6B, Done. GET /settings variables: {'sede_6b': 'Trieste-VAR6B'}.
+   System prompt on the page: «MARKER-6B-VARS: you work from {{user.variables.sede_6b}}.» (saved as written).
+   Page reloaded: the list shows «User variables · 1», sede_6b, Trieste-VAR6B (user-variables-live-1.34.jpg).
+   New chat «Where do I work from, in a few words?»
+   engine saw: 'MARKER-6B-VARS: you work from Trieste-VAR6B.'
+2. Edit sede_6b, value Udine-VAR6B, Done. GET /settings variables: {'sede_6b': 'Udine-VAR6B'}.
+   Same chat «And now, after the change?»
+   engine saw: 'MARKER-6B-VARS: you work from Udine-VAR6B.'
+3. Add with key «Sede», Enter: the window says «Variable keys must use lowercase snake case.»; no PATCH sent; Cancel.
+4. Edit sede_6b, Delete. The list says «No user variables configured.»; GET /settings variables: {}.
+   Same chat «And with the variable gone?»
+   engine saw: 'MARKER-6B-VARS: you work from .'
+Every PATCH /settings answered 200.
+Not tried live: the 100,000 limit (the page counts it as the host does, json.dumps length, in its tests).

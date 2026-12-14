@@ -263,12 +263,12 @@ fn the_engine_downloads_a_piece_in_the_background_and_lists_it_with_the_levels()
 /// the voice, and only then the working model): Light, the working model at once, the pieces after it.
 #[test]
 fn the_working_model_comes_right_after_light_and_the_pieces_after_it() {
-    let models: Vec<String> = ["qwen3.5:9b", "qwen3.6:35b-coding", "qwen3-embedding:4b", "qwen3-vl:8b"].map(String::from).to_vec();
+    let models: Vec<String> = ["qwen3.5:9b", "qwen3.6:35b-coding", "qwen3-embedding:4b", "qwen3.8:27b"].map(String::from).to_vec();
     let pieces: Vec<String> = ["packages-python", "packages-npm", "packages-cargo", "voice-stt", "voice-tts"].map(String::from).to_vec();
     let order = earendel_engine::downloads::background_order(&models, Some("qwen3.6:35b-coding"), &pieces);
     assert_eq!(&order[..2], &["qwen3.5:9b", "qwen3.6:35b-coding"], "{order:?}");
     assert_eq!(&order[2..7], &pieces[..], "{order:?}");
-    assert_eq!(&order[7..], &["qwen3-embedding:4b", "qwen3-vl:8b"], "{order:?}");
+    assert_eq!(&order[7..], &["qwen3-embedding:4b", "qwen3.8:27b"], "{order:?}");
     // A small Mac whose working model is Light: the pieces after Light.
     let small: Vec<String> = ["qwen3.5:9b", "qwen3-embedding:4b"].map(String::from).to_vec();
     assert_eq!(earendel_engine::downloads::background_order(&small, Some("qwen3.5:9b"), &pieces[3..]), ["qwen3.5:9b", "voice-stt", "voice-tts", "qwen3-embedding:4b"]);

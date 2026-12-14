@@ -88,6 +88,28 @@ pub fn str_or_empty(v: &Value) -> String {
     }
 }
 
+/// A tool's flag: JSON true/false, and for a model that still sends text, "true"/"false" in any case
+/// or 1/0. Anything else is None: the call is refused naming the accepted values, never read as
+/// false (take x050rc1: `"background":"True"` took the foreground branch and waited 10 minutes).
+pub fn flag_value(v: &Value) -> Option<bool> {
+    match v {
+        Value::Bool(b) => Some(*b),
+        Value::Number(n) if n.as_f64() == Some(1.0) => Some(true),
+        Value::Number(n) if n.as_f64() == Some(0.0) => Some(false),
+        Value::String(s) => match s.trim().to_ascii_lowercase().as_str() {
+            "true" | "1" => Some(true),
+            "false" | "0" => Some(false),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// A flag the call's arguments already passed ([`flag_value`] checked it in `tool_arguments`).
+pub fn flag(v: &Value) -> bool {
+    flag_value(v) == Some(true)
+}
+
 /// The text of a str value (lone surrogates replaced).
 pub fn text_of(v: &Value) -> Option<String> {
     pyobj::py_str(v).map(|s| s.lossy())
@@ -461,6 +483,25 @@ pub fn repr(v: &Value) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
+
+    /// Take x050rc1 (2026-12-05): Qwen4 sent `"background":"True"`, read as false, and its server ran
+    /// in the foreground for 10 minutes. A flag is JSON true/false, or a string a model may send for
+    /// it in any case, or 1/0; anything else is no flag at all (the call is refused, never read as false).
+    #[test]
+    fn a_flag_is_true_false_or_neither() {
+        for yes in [json!("true"), json!("True"), json!("TRUE"), json!(" true "), json!("1"), json!(true), json!(1)] {
+            assert_eq!(flag_value(&yes), Some(true), "{yes}");
+            assert!(flag(&yes), "{yes}");
+        }
+        for no in [json!("false"), json!("False"), json!("FALSE"), json!("0"), json!(false), json!(0)] {
+            assert_eq!(flag_value(&no), Some(false), "{no}");
+            assert!(!flag(&no), "{no}");
+        }
+        for neither in [json!(""), json!("yes"), json!("yes please"), json!("on"), json!(2), Value::Null, json!(["true"])] {
+            assert_eq!(flag_value(&neither), None, "{neither}");
+        }
+    }
 
     #[test]
     fn bytes_value_preserves_the_ordered_wire_for_every_byte() {

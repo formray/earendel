@@ -140,7 +140,7 @@ fn kind_of(tool: &str) -> Option<&'static str> {
         "run_check" => "check",
         "web_search" => "search",
         "read_web_page" => "page",
-        "observe_app" | "check_web" | "view_image" => "app",
+        "observe_app" | "check_web" | "view_image" | "use_app" => "app",
         _ => return None,
     })
 }

@@ -48,6 +48,17 @@ pub trait Backend: Send + Sync {
     fn open(&self, auth: &Val, run_id: &str, t: &mut Turn) -> Res<()>;
     /// `await asyncio.wait_for(backend.execute(case, runner), timeout)`.
     fn execute(&self, case: &Val, runner: &dyn RunnerRef, timeout: &Val, t: &mut Turn) -> Res<Val>;
+    /// Before the case's own time starts: load the case's model, bounded by `bound` (the run's remaining
+    /// seconds), and say how long it took and from which disk. Its limit does not count the load (founder,
+    /// 2026-12-09).
+    fn prepare(&self, _case: &Val, _runner: &dyn RunnerRef, _bound: f64, _t: &mut Turn) -> Res<Val> {
+        Ok(Val::Dict(vec![]))
+    }
+    /// What the backend saw of the case that did not pass (its step, the turn's phase and route): read
+    /// before the stop, so a timed-out case says where it was.
+    fn case_evidence(&self, _t: &mut Turn) -> Res<Val> {
+        Ok(Val::Dict(vec![]))
+    }
     fn stop(&self, t: &mut Turn) -> Res<Val>;
     fn release_resources(&self, t: &mut Turn) -> Res<Val>;
     fn close(&self, t: &mut Turn) -> Res<Val>;
@@ -114,7 +125,8 @@ pub fn status(env: &dyn RunnerEnv) -> PyResult<Val> {
     let a = env.attrs();
     let report = a.get("report")?;
     if !truthy(&report) {
-        return Ok(dict(vec![("state", s("idle"))]));
+        let root = path_of(&a.get("root")?)?;
+        return Ok(saved(&root).unwrap_or_else(|| dict(vec![("state", s("idle"))])));
     }
     let mut result = report;
     result.set("cleanup_pending", env.backend()?.unsafe_value()?);
@@ -122,6 +134,39 @@ pub fn status(env: &dyn RunnerEnv) -> PyResult<Val> {
         result.set("elapsed_ms", elapsed_since(&a.get("started")?)?);
     }
     Ok(result)
+}
+
+/// The latest report saved under `root` (`<run_id>/report.json`, newest first), for the status after
+/// a restart (V.2, as the Swift window restored it): marked `restored`; a run the restart cut while
+/// it ran reads `cancelled` with `stop_reason` `host_restarted`. A damaged report is passed over;
+/// links and files past 8 MiB are never read.
+fn saved(root: &std::path::Path) -> Option<Val> {
+    const LIMIT: u64 = 8 << 20;
+    let mut reports: Vec<(std::time::SystemTime, PathBuf)> = std::fs::read_dir(root)
+        .ok()?
+        .flatten()
+        .filter(|e| e.file_name().to_str().is_some_and(|n| n.len() == 32 && n.bytes().all(|b| b.is_ascii_hexdigit())))
+        .filter_map(|e| {
+            let file = e.path().join("report.json");
+            let meta = std::fs::symlink_metadata(&file).ok()?;
+            let fits = meta.is_file() && meta.len() <= LIMIT && e.file_type().ok()?.is_dir();
+            fits.then_some((meta.modified().ok()?, file))
+        })
+        .collect();
+    reports.sort_by(|x, y| y.0.cmp(&x.0));
+    reports.into_iter().find_map(|(_, file)| {
+        let value: serde_json::Value = serde_json::from_slice(&std::fs::read(file).ok()?).ok()?;
+        let mut report = io::value_to_val(&value);
+        if !matches!(report, Val::Dict(_)) {
+            return None;
+        }
+        if report.get("state").and_then(Val::as_str) == Some("running") {
+            report.set("state", s("cancelled"));
+            report.set("stop_reason", s("host_restarted"));
+        }
+        report.set("restored", Val::Bool(true));
+        Some(report)
+    })
 }
 
 /// `save()`.
@@ -372,10 +417,22 @@ fn run_cases(env: &dyn RunnerEnv, auth: &Val, failure: &mut Option<String>, t: &
         let case_started = io::monotonic();
         let mut evidence = Val::Dict(vec![]);
         let backend = env.backend()?;
-        let timeout = py_min(&item(&case, "timeout")?, &Val::Float(remaining))?;
         let runner = env.runner_ref();
+        // The model's load is measured apart: the case's limit starts once the model is ready.
+        let prepared = match backend.prepare(&case, runner.as_ref(), remaining, t) {
+            Ok(found) => found,
+            Err(Raise::Case(..)) => Val::Dict(vec![]),
+            Err(e) if e.is_timeout() || e.is_exception() => Val::Dict(vec![]),
+            Err(e) => return Err(e),
+        };
+        let remaining = (deadline - io::monotonic()).max(0.0);
+        let timeout = py_min(&item(&case, "timeout")?, &Val::Float(remaining))?;
         let (mut outcome, mut reason): (String, Val);
-        match backend.execute(&case, runner.as_ref(), &timeout, t) {
+        let result = backend.execute(&case, runner.as_ref(), &timeout, t);
+        // Where a case that did not pass was, read before any stop changes it (run12: «medium» timed
+        // out in the router with nothing in its evidence).
+        let seen = if result.is_ok() { Val::Dict(vec![]) } else { backend.case_evidence(t).unwrap_or(Val::Dict(vec![])) };
+        match result {
             Ok(value) => {
                 evidence = value;
                 outcome = "passed".into();
@@ -404,6 +461,7 @@ fn run_cases(env: &dyn RunnerEnv, auth: &Val, failure: &mut Option<String>, t: &
             Err(e) if e.is_exception() => {
                 outcome = "failed".into();
                 reason = s("backend_error");
+                evidence = dict(vec![("error", s(&case_error(&e)))]);
                 if !truthy(&env.backend()?.stop(t)?) {
                     *failure = Some("stop_unacknowledged".into());
                     a.set("stop_reason", s("stop_unacknowledged"))?;
@@ -422,6 +480,15 @@ fn run_cases(env: &dyn RunnerEnv, auth: &Val, failure: &mut Option<String>, t: &
             outcome = "cancelled".into();
             reason = stop_reason;
         }
+        for found in [&prepared, &seen] {
+            if let (Val::Dict(found), Val::Dict(_)) = (found, &evidence) {
+                for (key, value) in found {
+                    if evidence.get(key).is_none() {
+                        evidence.set(key, value.clone());
+                    }
+                }
+            }
+        }
         let mut case_row = row(&case, &outcome, &reason, Val::Float(round_to((io::monotonic() - case_started) * 1000.0, 3)))?;
         case_row.set("evidence", evidence);
         case_row.set("resource_samples", a.get("samples")?);
@@ -429,6 +496,21 @@ fn run_cases(env: &dyn RunnerEnv, auth: &Val, failure: &mut Option<String>, t: &
         save(env)?;
     }
     Ok(())
+}
+
+/// Why a case raised, for the person's own report (`evidence.error`): the exception's kind and message, the home
+/// folder written `~`. The export's allowlist (`report::clean_report`) never copies it.
+fn case_error(e: &Raise) -> String {
+    let text = match e {
+        Raise::Exc(x) => format!("{}: {}", x.kind(), x.message),
+        Raise::Case(outcome, reason) => format!("{outcome}: {}", report::py_str(reason)),
+        Raise::Timeout => "TimeoutError".into(),
+        Raise::Cancelled => "CancelledError".into(),
+    };
+    match std::env::var("HOME") {
+        Ok(home) if home.len() > 1 => text.replace(&home, "~"),
+        _ => text,
+    }
 }
 
 // ----------------------------------------------------------------------------- the app's runner
@@ -603,6 +685,7 @@ mod tests {
         released: AtomicBool,
         unsafe_: AtomicBool,
         release_fails: bool,
+        bounds: Mutex<Vec<f64>>,
     }
 
     impl Backend for FakeBackend {
@@ -639,8 +722,28 @@ mod tests {
                 }
                 "error" => Err(PyExc::new("OSError", "SECRET /Users/private").into()),
                 "unavailable" => Err(Raise::case("skipped", "model_unavailable")),
+                "not-downloaded" => Err(Raise::case("skipped", "model_not_downloaded")),
+                "pdf-without-text" => Err(Raise::case("failed", "pdf_without_text")),
                 _ => Ok(dict(vec![("matched", Val::Bool(true))])),
             })
+        }
+        fn prepare(&self, case: &Val, _runner: &dyn RunnerRef, bound: f64, t: &mut Turn) -> Res<Val> {
+            self.bounds.lock().unwrap().push(bound);
+            if case.get("id").and_then(Val::as_str) != Some("cold") {
+                return Ok(Val::Dict(vec![]));
+            }
+            t.sleep(0.1)?;
+            Ok(dict(vec![("load_ms", int(100)), ("load_disk", s("external")), ("model_ready", s("loaded")), ("load_volume", s("SECRET disk"))]))
+        }
+        fn case_evidence(&self, _t: &mut Turn) -> Res<Val> {
+            Ok(dict(vec![
+                ("step", s("forward")),
+                ("phase", s("instradamento")),
+                ("route", s("chat")),
+                ("answer_tokens", int(832)),
+                ("reasoning_chars", int(3100)),
+                ("note", s("SECRET words of the reply")),
+            ]))
         }
         fn stop(&self, _t: &mut Turn) -> Res<Val> {
             self.stops.fetch_add(1, Ordering::SeqCst);
@@ -699,6 +802,43 @@ mod tests {
             .collect()
     }
 
+    /// V.2 (6b): after a restart the status is the latest saved report, as the Swift window restored
+    /// it; a run the restart cut reads «cancelled» (host_restarted); no report is idle.
+    #[test]
+    fn after_a_restart_the_status_is_the_latest_saved_report() {
+        let root = scratch();
+        let fresh = runner(Arc::new(FakeBackend::default()), &["ok"], 3, &root);
+        assert_eq!(fresh.status().unwrap().get("state").and_then(Val::as_str), Some("idle"), "nothing saved yet");
+        let (code, _) = fresh.start(&Val::Dict(vec![]), &s("window"), &Val::Null).unwrap();
+        assert_eq!(code, 202);
+        fresh.join();
+        let run = fresh.report().unwrap().get("run_id").and_then(Val::as_str).unwrap().to_string();
+        drop(fresh);
+
+        let restarted = runner(Arc::new(FakeBackend::default()), &["ok"], 3, &root);
+        let status = restarted.status().unwrap();
+        assert_eq!(status.get("run_id").and_then(Val::as_str), Some(run.as_str()));
+        assert_eq!(status.get("state").and_then(Val::as_str), Some("finished"));
+        assert!(matches!(status.get("restored"), Some(Val::Bool(true))));
+
+        // A newer run the restart cut while it ran.
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        let cut = "c".repeat(32);
+        std::fs::create_dir_all(root.join(&cut)).unwrap();
+        std::fs::write(root.join(&cut).join("report.json"), r#"{"run_id": "cccccccccccccccccccccccccccccccc", "state": "running", "cases": []}"#).unwrap();
+        let status = restarted.status().unwrap();
+        assert_eq!(status.get("run_id").and_then(Val::as_str), Some(cut.as_str()));
+        assert_eq!(status.get("state").and_then(Val::as_str), Some("cancelled"));
+        assert_eq!(status.get("stop_reason").and_then(Val::as_str), Some("host_restarted"));
+        // A damaged newest report: the one before it.
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        let bad = "d".repeat(32);
+        std::fs::create_dir_all(root.join(&bad)).unwrap();
+        std::fs::write(root.join(&bad).join("report.json"), "{not json").unwrap();
+        assert_eq!(restarted.status().unwrap().get("run_id").and_then(Val::as_str), Some(cut.as_str()));
+        let _ = std::fs::remove_dir_all(root);
+    }
+
     /// test_portable_verification.RunnerTests.test_timeout_error_skip_and_recovery
     #[test]
     fn timeout_error_skip_and_recovery() {
@@ -713,11 +853,97 @@ mod tests {
         assert!(backend.released.load(Ordering::SeqCst));
         assert!(!r.is_busy());
         let run = r.report().unwrap().get("run_id").and_then(Val::as_str).unwrap().to_string();
-        assert!(!std::fs::read_to_string(root.join(run).join("report.json")).unwrap().contains("SECRET"));
+        // The person's own report keeps why a case failed (the rc.12 walk, 2026-12-08: eleven «backend_error» rows and
+        // no way to tell why); the export's allowlist (report::clean_report) still drops the text.
+        let saved = std::fs::read_to_string(root.join(&run).join("report.json")).unwrap();
+        let raw = io::loads_str(&saved).unwrap();
+        let error = report::list_of(&item(&raw, "cases").unwrap()).into_iter().find(|c| c.get("id").and_then(Val::as_str) == Some("error")).unwrap();
+        assert_eq!(item(&item(&error, "evidence").unwrap(), "error").unwrap().as_str(), Some("OSError: SECRET /Users/private"));
+        assert!(!crate::val::dumps(&report::clean_report(&raw).unwrap()).contains("SECRET"));
         let groups = report::list_of(&item(&r.report().unwrap(), "timing_groups").unwrap());
         let n: i64 = groups.iter().map(|g| num_traits::ToPrimitive::to_i64(g.get("n").unwrap().as_exact_int().unwrap()).unwrap()).sum();
         assert_eq!(n, 4);
         let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// Quick check run12 (2026-12-09): «medium» timed out with empty evidence, and only the host's log said the
+    /// turn was still routing. A case that times out keeps what the backend saw: the check's own step, the turn's
+    /// phase and route, the answer's tokens and its reasoning's length; the export keeps those and nothing else.
+    #[test]
+    fn a_timed_out_case_keeps_the_phase_route_and_tokens_it_reached() {
+        let root = scratch();
+        let r = runner(Arc::new(FakeBackend::default()), &["timeout"], 3, &root);
+        r.start(&Val::Dict(vec![]), &s("window"), &Val::Null).unwrap();
+        r.join();
+        assert_eq!(outcomes(&r), ["timed_out"]);
+        let run = r.report().unwrap().get("run_id").and_then(Val::as_str).unwrap().to_string();
+        let raw = io::loads_str(&std::fs::read_to_string(root.join(&run).join("report.json")).unwrap()).unwrap();
+        let case = report::list_of(&item(&raw, "cases").unwrap()).remove(0);
+        let evidence = item(&case, "evidence").unwrap();
+        assert_eq!(item(&evidence, "step").unwrap().as_str(), Some("forward"));
+        assert_eq!(item(&evidence, "phase").unwrap().as_str(), Some("instradamento"));
+        assert_eq!(item(&evidence, "route").unwrap().as_str(), Some("chat"));
+        let exported = report::list_of(&item(&report::clean_report(&raw).unwrap(), "cases").unwrap()).remove(0);
+        let clean = item(&exported, "evidence").unwrap();
+        assert_eq!(clean.get("step").and_then(Val::as_str), Some("forward"));
+        assert_eq!(clean.get("phase").and_then(Val::as_str), Some("instradamento"));
+        assert_eq!(clean.get("route").and_then(Val::as_str), Some("chat"));
+        assert!(crate::val::dumps(&clean).contains("\"answer_tokens\": 832"), "{}", crate::val::dumps(&clean));
+        assert!(crate::val::dumps(&clean).contains("\"reasoning_chars\": 3100"));
+        assert!(!crate::val::dumps(&clean).contains("SECRET"));
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// Founder decision 2026-12-09 (run12: Inkling 2 Mini loaded cold from the external disk in 13.5 s of the
+    /// case's 65 s): the model's load is measured apart, bounded by the run's remaining time, and the case's own
+    /// limit starts once the model is ready. The load's time and disk go into the evidence.
+    #[test]
+    fn the_model_load_does_not_count_in_the_case_limit() {
+        let root = scratch();
+        let backend = Arc::new(FakeBackend::default());
+        let r = runner(backend.clone(), &["cold"], 3, &root);
+        r.start(&Val::Dict(vec![]), &s("window"), &Val::Null).unwrap();
+        r.join();
+        // The load took 0.1 s, the case's limit is 0.03 s: it still passes.
+        assert_eq!(outcomes(&r), ["passed"]);
+        let bound = backend.bounds.lock().unwrap()[0];
+        assert!(bound > 2.0 && bound <= 3.0, "the load's bound is the run's remaining time: {bound}");
+        let run = r.report().unwrap().get("run_id").and_then(Val::as_str).unwrap().to_string();
+        let raw = io::loads_str(&std::fs::read_to_string(root.join(&run).join("report.json")).unwrap()).unwrap();
+        let case = report::list_of(&item(&raw, "cases").unwrap()).remove(0);
+        let evidence = item(&case, "evidence").unwrap();
+        assert_eq!(item(&evidence, "model_ready").unwrap().as_str(), Some("loaded"));
+        assert_eq!(item(&evidence, "load_volume").unwrap().as_str(), Some("SECRET disk"), "the person's own report names the disk");
+        let exported = report::list_of(&item(&report::clean_report(&raw).unwrap(), "cases").unwrap()).remove(0);
+        let clean = crate::val::dumps(&item(&exported, "evidence").unwrap());
+        assert!(clean.contains("\"load_ms\": 100") && clean.contains("\"load_disk\": \"external\"") && clean.contains("\"model_ready\": \"loaded\""), "{clean}");
+        assert!(!clean.contains("SECRET"), "the export does not name the disk: {clean}");
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// rc.12: a model that is not on the Mac is a skipped case that says so, in the report and in its export.
+    #[test]
+    fn a_model_not_downloaded_is_skipped_and_says_so() {
+        let root = scratch();
+        let r = runner(Arc::new(FakeBackend::default()), &["not-downloaded", "pdf-without-text"], 3, &root);
+        r.start(&Val::Dict(vec![]), &s("window"), &Val::Null).unwrap();
+        r.join();
+        assert_eq!(outcomes(&r), ["skipped", "failed"]);
+        let run = r.report().unwrap().get("run_id").and_then(Val::as_str).unwrap().to_string();
+        let raw = io::loads_str(&std::fs::read_to_string(root.join(&run).join("report.json")).unwrap()).unwrap();
+        let exported = report::list_of(&item(&report::clean_report(&raw).unwrap(), "cases").unwrap());
+        assert_eq!(exported[0].get("reason").and_then(Val::as_str), Some("model_not_downloaded"));
+        // And a PDF without a text layer says so (founder, 2026-12-09).
+        assert_eq!(exported[1].get("reason").and_then(Val::as_str), Some("pdf_without_text"));
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// The error a case keeps names the home folder as `~`, never the person's name.
+    #[test]
+    fn a_case_error_shows_the_home_folder_as_a_tilde() {
+        let home = std::env::var("HOME").unwrap();
+        let e: Raise = PyExc::new("FileNotFoundError", format!("no file {home}/Library/x.json")).into();
+        assert_eq!(case_error(&e), "FileNotFoundError: no file ~/Library/x.json");
     }
 
     /// final26: a refusal for memory carries the engine's reason, which the window shows.

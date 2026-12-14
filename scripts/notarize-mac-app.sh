@@ -25,7 +25,8 @@ codesign --verify --deep --strict "$app"
 spctl --assess --type execute --verbose=2 "$app"
 mkdir "$work/Earendel-${version}"
 ditto "$app" "$work/Earendel-${version}/Earendel.app"
-cp packaging/INSTRUCTIONS.txt "$work/Earendel-${version}/"
+# The first line names the build: «@VERSION@» becomes VERSION (rc.15 shipped «release candidate 6»).
+sed "1s/@VERSION@/${version}/" packaging/INSTRUCTIONS.txt > "$work/Earendel-${version}/INSTRUCTIONS.txt"
 ditto -c -k --keepParent "$work/Earendel-${version}" "$work/Earendel-${version}.zip"
 mv "$work/Earendel-${version}.zip" "${dist}/Earendel-${version}.zip"
 (cd "$dist" && shasum -a 256 "Earendel-${version}.zip" > "Earendel-${version}.zip.sha256")

@@ -341,14 +341,17 @@ fn npm_test_summaries_are_read() {
 /// first said «After the examples pass, run at least these» (empty, malformed, missing file, bad option,
 /// 300,000-line input, boundaries), and nothing said that passing runs are enough. What the model reads
 /// now: once the program runs as the person will and its checks pass, finish; nothing that already
-/// passed is run again; a passing check says it passed.
+/// passed is run again; a passing check says it passed. Since 2026-12-10 (founder) that sentence is
+/// read with the self-check switch off; on, the default, the job uses what it built, fixes and uses it
+/// again, and tries one input the request implies, not a list (tests/self_check.rs).
 #[test]
 fn the_model_is_told_that_passing_checks_are_enough_to_finish() {
     for level in ["open", "protected", "strict"] {
         let (system, _, _, guides) = what_the_model_reads_for(level, "python", "Write a Python script that renames every .jpg in a folder to its date taken.");
         let finishing = system.split("<finishing>").nth(1).unwrap_or("");
-        assert!(finishing.contains("Passing runs are enough"), "{level}: {finishing}");
-        assert!(finishing.contains("Do not run again what already passed"), "{level}: {finishing}");
+        let sentence = if crate::self_check::from_env() { crate::self_check::CHECKED } else { crate::self_check::PASSING };
+        assert!(finishing.contains(sentence), "{level}: {finishing}");
+        assert!(finishing.contains("also once on an input") || finishing.contains("Do not run again what already passed"), "{level}: {finishing}");
         let verify = &guides.iter().find(|(name, _)| name == "verify-like-the-user").expect("the guide is offered").1;
         assert!(!verify.contains("run at least these"), "{level}: the guide still asks for every edge case");
         assert!(verify.contains("call finish"), "{level}: {verify}");
@@ -404,8 +407,10 @@ fn a_media_request_is_not_sent_to_look_at_the_picture_and_keeps_one_python_envir
 /// really installed there, read when the note is built, in one line.
 #[test]
 fn the_kept_python_is_named_quoted_with_the_packages_it_really_has() {
+    // A long folder in the path, as a long TMPDIR or support folder gives (rc.14 targeted run, 2026-12-09:
+    // the note was over 600 characters only because of where the test ran).
     let base = std::env::temp_dir().join(format!("earendel-kept python {}", std::process::id()));
-    let kept = base.join("media/python");
+    let kept = base.join("a".repeat(200)).join("media/python");
     let missing = crate::tool_loop::media_env_note(&kept);
     assert!(missing.contains(&format!("python3 -m venv \"{}\"", kept.display())), "{missing}");
     let site = kept.join("lib/python3.15/site-packages");
@@ -417,7 +422,9 @@ fn the_kept_python_is_named_quoted_with_the_packages_it_really_has() {
     std::fs::write(&python, "#!/bin/sh\necho ran \"$@\"\n").unwrap();
     std::fs::set_permissions(&python, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
     let note = crate::tool_loop::media_env_note(&kept);
-    assert!(!note.contains('\n') && note.len() < 600, "one short line: {note}");
+    // Short is the note's own text: the path is the Mac's, and its length is not the note's.
+    let own = note.replace(&kept.display().to_string(), "KEPT");
+    assert!(!note.contains('\n') && own.len() < 600, "one short line: {own}");
     assert!(note.contains("matplotlib, numpy, pillow"), "the installed packages, sorted, pip left out: {note}");
     assert!(!note.contains("path=") && !note.contains("-m venv"), "no bare path to copy, nothing to create: {note}");
     // The command as the note writes it runs as written in a shell, the space in the path included.
@@ -759,7 +766,8 @@ fn open_level_leftovers_reports_actual_server_errors_and_browser_scope() {
     block(job.init(&h, Value::Null)).unwrap();
     job.init_tool_loop(10);
     let web = guarded(&job, &h, "check_web", json!({"path":"http://127.0.0.1:3000/","steps":[]}), 1);
-    assert!(web["detail"].as_str().unwrap_or("").contains("curl") && !web.to_string().contains("leased"), "{web}");
+    // The open level's refusal names the job's own server (coordinator 2026-12-06), never a lease.
+    assert!(web["detail"].as_str().unwrap_or("").contains("background command") && !web.to_string().contains("leased"), "{web}");
     let result = guarded(&job, &h, "run_check", json!({"profile":"node_test","path":""}), 2);
     assert!(result["sandbox"].is_null() && result.to_string().contains("EPERM"), "{result}");
 }
@@ -996,6 +1004,24 @@ fn programs_multiple_outputs_and_imported_projects_keep_their_source_archive() {
         assert_eq!(artifact["name"], "progetto.zip", "{request}");
         assert_eq!(artifact["declared_output"], "", "{request}");
         assert_eq!(artifact["delivered_files"], json!(["counts.csv", "details.json", "processor.py"]), "{request}");
+    }
+}
+
+/// 6a, 2026-12-04: with the app in English the delivered archive was still `progetto.zip`.
+#[test]
+fn the_project_archive_is_named_in_the_apps_language() {
+    for (english, name) in [(true, "project.zip"), (false, "progetto.zip")] {
+        let request = "Create counts.csv and details.json.";
+        let contract = crate::job_runner::contract_for(&json!({"language":"python"}), request).unwrap();
+        let mut ws = MemWs::with(&[("processor.py", "print(2)"), ("counts.csv", "count\n2\n"), ("details.json", "{}")]);
+        ws.zip_exports = true;
+        let cancel = Flag::default();
+        let h = host(&ws, &cancel, None, None, None);
+        let job = tool_job(contract);
+        block(job.init(&h, Value::Null)).unwrap();
+        job.init_tool_loop(4);
+        let artifact = earendel_i18n::in_language(english, || block(job.deliver(&h, 1))).unwrap().1.unwrap();
+        assert_eq!(artifact["name"], name, "english: {english}");
     }
 }
 

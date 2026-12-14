@@ -30,11 +30,11 @@ fn embedded_unless_ollama_is_chosen_by_name() {
 fn settings_carry_slots_margin_and_context_overrides() {
     let dir = scratch("settings2");
     let file = dir.join("model-engine.json");
-    std::fs::write(&file, r#"{"engine": "embedded", "models_max": 3, "memory_margin_mib": 4096, "ctx": {"qwen3-vl:8b": 32768}, "keep_alive": "10m"}"#).unwrap();
+    std::fs::write(&file, r#"{"engine": "embedded", "models_max": 3, "memory_margin_mib": 4096, "ctx": {"qwen3.8:27b": 32768}, "keep_alive": "10m"}"#).unwrap();
     let s = Settings::read(&file);
     assert_eq!(s.models_max, Some(3));
     assert_eq!(s.memory_margin_mib, Some(4096));
-    assert_eq!(s.ctx.get("qwen3-vl:8b"), Some(&32768));
+    assert_eq!(s.ctx.get("qwen3.8:27b"), Some(&32768));
     assert_eq!(s.keep_alive.as_deref(), Some("10m"));
     let empty = Settings::read(&dir.join("absent.json"));
     assert_eq!(empty.models_max, None);
@@ -96,25 +96,28 @@ fn slots_come_from_the_override_and_stay_between_one_and_four() {
 fn heavy_gets_the_slots_left_after_light_within_one_budget_for_all_models() {
     use earendel_engine::catalog::{memory_gb, models_budget_gb, slots_for_memory, Role};
     let gib = |n: u64| n << 30;
-    // The 64 GB M2 Max (46.4 GB budget, 32.5 % reserve): Heavy Inkling 2 Mini Q8_0 (38.82 GB) beside Light
-    // (6.0) fills the budget with no room for a second slot, and not with each load's margin (plan.rs
-    // NEED_MARGIN_GB): one slot, and memory_mode «auto» keeps one model.
+    // The 64 GB M2 Max (53.5 GB budget since 2026-12-11: the 55.66 GB macOS gives the GPU less the router's 2 GiB):
+    // `memory_gb`'s Heavy (the registry Heavy's 38.82 GB, 4.7 per more slot) beside Light (10.0 with its host part,
+    // measured 2026-12-11) takes one slot (48.82); two would be 53.52, 0.005 over. Qwen4 35B-A3B's own plan has no
+    // Light beside it on 64 GB (default_models.rs).
     let budget = models_budget_gb(gib(64));
-    assert!(memory_gb(Role::Light, 1) + memory_gb(Role::Heavy, 2) > budget, "{budget}");
+    assert!(memory_gb(Role::Light, 1) + memory_gb(Role::Heavy, 1) <= budget && memory_gb(Role::Light, 1) + memory_gb(Role::Heavy, 2) > budget, "{budget}");
     assert_eq!(slots_for_memory(Role::Heavy, gib(64)), 1);
     assert_eq!(slots_for_memory(Role::Heavy, gib(32)), 1);
-    // 128 GB: three slots beside Light (6.0 + 48.22), and never more.
+    // 128 GB: three slots beside Light, and never more.
     assert_eq!(slots_for_memory(Role::Heavy, gib(128)), 3);
     assert!(memory_gb(Role::Light, 1) + memory_gb(Role::Heavy, 3) <= models_budget_gb(gib(128)));
-    // The system, Docker and the apps always keep at least 8 GB, and 32.5 % of a larger Mac (34.5 % until
-    // 2026-12-05, output/classifica-modelli/RAPPORTO.md, «Regola della RAM»).
+    // The models never get more than macOS gives the GPU less the router's margin; the rest of the RAM stays
+    // macOS's and the apps' (the 32.5 % reserve and its 8 GB floor until 2026-12-11).
+    use earendel_engine::plan::{known_ceiling_bytes, ROUTER_MARGIN_MIB};
     for n in [16, 32, 64, 128, 192] {
-        let ram = gib(n) as f64 / 1e9;
-        assert!(ram - models_budget_gb(gib(n)) >= 8.0_f64.min(ram) && models_budget_gb(gib(n)) <= ram * 0.675 + 1e-9, "{n} GiB");
+        let ceiling = known_ceiling_bytes(gib(n)) as f64 / 1e9;
+        let budget = models_budget_gb(gib(n));
+        assert!((budget - (ceiling - f64::from(ROUTER_MARGIN_MIB) * 1_048_576.0 / 1e9)).abs() < 1e-9 && ceiling < gib(n) as f64 / 1e9, "{n} GiB");
     }
     assert_eq!(models_budget_gb(0), 0.0);
     assert_eq!(slots_for_memory(Role::Heavy, 0), 1);
-    for role in [Role::Light, Role::Medium, Role::Vision] {
+    for role in [Role::Light, Role::Medium] {
         assert_eq!(slots_for_memory(role, gib(128)), 1);
     }
 }
@@ -284,4 +287,28 @@ fn a_full_but_steady_swap_does_not_stop_a_small_start_and_a_growing_one_does() {
     assert_eq!(low.reason, "libera adesso 1,2 GB, ne servono 2,1");
     assert!(room_for(need, None, Some(44.6), swap, None).allowed, "macOS's estimate alone is enough");
     assert!(!room_for(need, None, None, None, None).allowed, "fail closed");
+}
+
+/// An install from before 2026-12-11 whose `model-engine.json` still names the images model (its role, its
+/// window, its KV type): the file is read as before, the three levels' choices kept, the images role ignored
+/// (there is no such level any more), nothing refused.
+#[test]
+fn a_settings_file_naming_the_old_images_model_still_reads() {
+    let dir = scratch("settings-rc18-vision");
+    let file = dir.join("model-engine.json");
+    let light = dir.join("light.gguf");
+    let old = dir.join("qwen3-vl.gguf");
+    let body = serde_json::json!({
+        "engine": "embedded",
+        "memory_reserve_gb": 20.5,
+        "ctx": {"qwen3-vl:8b": 32768, "qwen3.6:35b-coding": 262144},
+        "kv_cache": {"qwen3-vl:8b": "q8_0"},
+        "roles": {"vision": {"gguf": old.to_str().unwrap()}, "light": {"gguf": light.to_str().unwrap()}},
+    });
+    std::fs::write(&file, body.to_string()).unwrap();
+    let s = Settings::read(&file);
+    assert_eq!(s.memory_reserve_gb, Some(20.5));
+    assert_eq!(s.ctx.get("qwen3.6:35b-coding"), Some(&262144));
+    assert_eq!(s.roles.len(), 1, "only the light level's choice: {:?}", s.roles);
+    assert_eq!(s.roles[0].1.gguf, light);
 }

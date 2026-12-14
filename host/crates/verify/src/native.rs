@@ -417,6 +417,18 @@ impl BackendEnv for LoopBackend {
         // The task loop's seams: under test isolation the live Ollama is refused.
         rd::Seams::urlopen(&tl::app::HostSeams, request)
     }
+    fn urlopen_background(&self, request: HttpRequest) -> std::sync::mpsc::Receiver<PyResult<Vec<u8>>> {
+        let (send, answer) = std::sync::mpsc::channel();
+        let spawned = std::thread::Builder::new().name("earendel-verify-load".into()).spawn(move || {
+            let _ = send.send(rd::Seams::urlopen(&tl::app::HostSeams, &request));
+        });
+        if let Err(e) = spawned {
+            let (send, failed) = std::sync::mpsc::channel();
+            let _ = send.send(Err(PyExc::from_io(&e, None)));
+            return failed;
+        }
+        answer
+    }
     fn check_output(&self, argv: &[&str], timeout: f64) -> PyResult<Vec<u8>> {
         io::native_check_output(argv, Some(timeout))
     }
@@ -497,6 +509,15 @@ impl Backend for LoopBackend {
     fn execute(&self, case: &Val, runner: &dyn RunnerRef, timeout: &Val, t: &mut Turn) -> Res<Val> {
         let seconds = val::to_float(timeout)?;
         t.wait_for(seconds, |t| backend::execute(self, case, runner, t))
+    }
+    fn prepare(&self, case: &Val, runner: &dyn RunnerRef, bound: f64, t: &mut Turn) -> Res<Val> {
+        match self.fixed("prepare") {
+            Some(v) => t.awaited(|| Ok(v)),
+            None => backend::load_case_model(self, case, runner, bound, t),
+        }
+    }
+    fn case_evidence(&self, _t: &mut Turn) -> Res<Val> {
+        backend::case_evidence(self)
     }
     fn stop(&self, t: &mut Turn) -> Res<Val> {
         match self.fixed("stop") {

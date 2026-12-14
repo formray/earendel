@@ -197,7 +197,8 @@ fn world(cfg: Option<CloudConfig>, keys: &[(Provider, &str)]) -> World {
 fn world_with(cfg: Option<CloudConfig>, keys: &[(Provider, &str)], adapt: impl FnOnce(Cloud) -> Cloud) -> World {
     let dir = scratch("cloud");
     let ollama = FakeOllama::new(&dir.join("ollama"));
-    let light = ollama.model_v2("qwen3.5", "9b", b"L", None, json!({"temperature": 1}));
+    // Light reads pictures itself with its projector (2026-12-11): the fallback answers the chat that carries one.
+    let light = ollama.model_v2("qwen3.5", "9b", b"L", Some(b"LP"), json!({"temperature": 1}));
     let catalog = Catalog::new(vec![Entry::new("qwen3.5:9b", Role::Light, "qwen3.5", "9b-q4_K_M", &light.manifest)]);
     let (router_port, router) = fake_router();
     let support = dir.join("support");

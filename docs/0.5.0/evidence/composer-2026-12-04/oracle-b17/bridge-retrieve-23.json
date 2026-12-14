@@ -1,0 +1,61 @@
+{
+ "ok": true,
+ "sources": [
+  {
+   "source": {
+    "type": "file",
+    "id": "61439472-e9d9-467f-a325-7fe8bf934a10",
+    "name": "big.txt"
+   },
+   "document": [
+    "Section 11. BETA-2.11 is the code of the second warehouse, in Bologna. It works in two shifts and ships most of the orders for the south. Its loading bay has four doors; door three is reserved for refrigerated trucks, which must be unloaded within twenty minutes. The Bologna team keeps a daily log of temperatures and returns, and sends it to head office every Friday afternoon.  \nSection 12. GAMMA-3.12 is the code of the third site, a small depot in Bari used only in summer. It has no forklifts, so heavy items are never routed there. It stores seasonal goods, mostly garden furniture and fans, and closes at the end of September. Its keys are kept by the Bologna team, which sends one person down to open it each June and to close it again in autumn.",
+    "Section 41. BETA-2.41 is the code of the second warehouse, in Bologna. It works in two shifts and ships most of the orders for the south. Its loading bay has four doors; door three is reserved for refrigerated trucks, which must be unloaded within twenty minutes. The Bologna team keeps a daily log of temperatures and returns, and sends it to head office every Friday afternoon.  \nSection 42. GAMMA-3.42 is the code of the third site, a small depot in Bari used only in summer. It has no forklifts, so heavy items are never routed there. It stores seasonal goods, mostly garden furniture and fans, and closes at the end of September. Its keys are kept by the Bologna team, which sends one person down to open it each June and to close it again in autumn.",
+    "Section 49. ALFA-1.49 is the code of the first warehouse, in Turin. It opens at seven in the morning and closes at six in the evening. The forklifts there are electric and are charged overnight; the team of twelve people handles incoming pallets from the northern suppliers and checks every delivery against its paper slip before it is shelved. Questions about stock in Turin go to the shift lead.  \nSection 50. BETA-2.50 is the code of the second warehouse, in Bologna. It works in two shifts and ships most of the orders for the south. Its loading bay has four doors; door three is reserved for refrigerated trucks, which must be unloaded within twenty minutes. The Bologna team keeps a daily log of temperatures and returns, and sends it to head office every Friday afternoon."
+   ],
+   "metadata": [
+    {
+     "embedding_config": "{'engine': 'ollama', 'model': 'qwen3-embedding:4b'}",
+     "name": "big.txt",
+     "file_hash": "0e3efe9a79d03eed8b1b033729201566561fa4f1579790f67c0d1297b410bf9e",
+     "start_index": 3856,
+     "created_by": "1068e27b-d03e-4659-ba66-0e56878be9c4",
+     "source": "big.txt",
+     "content_type": "text/plain",
+     "size": 23081,
+     "file_id": "61439472-e9d9-467f-a325-7fe8bf934a10",
+     "hash": "0e3efe9a79d03eed8b1b033729201566561fa4f1579790f67c0d1297b410bf9e"
+    },
+    {
+     "size": 23081,
+     "name": "big.txt",
+     "embedding_config": "{'engine': 'ollama', 'model': 'qwen3-embedding:4b'}",
+     "hash": "0e3efe9a79d03eed8b1b033729201566561fa4f1579790f67c0d1297b410bf9e",
+     "content_type": "text/plain",
+     "start_index": 15436,
+     "file_hash": "0e3efe9a79d03eed8b1b033729201566561fa4f1579790f67c0d1297b410bf9e",
+     "source": "big.txt",
+     "created_by": "1068e27b-d03e-4659-ba66-0e56878be9c4",
+     "file_id": "61439472-e9d9-467f-a325-7fe8bf934a10"
+    },
+    {
+     "file_hash": "0e3efe9a79d03eed8b1b033729201566561fa4f1579790f67c0d1297b410bf9e",
+     "file_id": "61439472-e9d9-467f-a325-7fe8bf934a10",
+     "source": "big.txt",
+     "size": 23081,
+     "content_type": "text/plain",
+     "created_by": "1068e27b-d03e-4659-ba66-0e56878be9c4",
+     "name": "big.txt",
+     "start_index": 18510,
+     "hash": "0e3efe9a79d03eed8b1b033729201566561fa4f1579790f67c0d1297b410bf9e",
+     "embedding_config": "{'engine': 'ollama', 'model': 'qwen3-embedding:4b'}"
+    }
+   ],
+   "distances": [
+    0.6510913968086243,
+    0.6427212953567505,
+    0.6354135274887085
+   ]
+  }
+ ],
+ "version": 1
+}

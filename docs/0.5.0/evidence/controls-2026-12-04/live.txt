@@ -1,0 +1,12 @@
+== protocol 1.31.0
+== a new chat: {'system_prompt': None, 'params': {}}
+   answer: complete; engine saw: chat after_date='026, time zone Europe/Rome. Coming days: Saturday 5, Sunday 6, Monday 7, Tuesday 8, Wednesday 9, Thursday 10, Friday 11.' options={"num_ctx": 32768, "num_predict": 8192}
+== PATCH the Controls: {'system_prompt': 'Rispondi sempre in rima (ctl-81).', 'params': {'temperature': 0.15, 'top_k': 9, 'stop': ['FINE'], 'num_predict': 321}}
+   answer: complete; engine saw: chat after_date='days: Saturday 5, Sunday 6, Monday 7, Tuesday 8, Wednesday 9, Thursday 10, Friday 11.\n\nRispondi sempre in rima (ctl-81).' options={"num_ctx": 32768, "num_predict": 321, "stop": ["FINE"], "temperature": 0.15, "top_k": 9}
+== refused: num_ctx -> 400, temperature as text -> 400
+== restart the host
+   kept: {'system_prompt': 'Rispondi sempre in rima (ctl-81).', 'params': {'temperature': 0.15, 'top_k': 9, 'stop': ['FINE'], 'num_predict': 321}}
+   answer: complete; engine saw: chat after_date='days: Saturday 5, Sunday 6, Monday 7, Tuesday 8, Wednesday 9, Thursday 10, Friday 11.\n\nRispondi sempre in rima (ctl-81).' options={"num_ctx": 32768, "num_predict": 321, "stop": ["FINE"], "temperature": 0.15, "top_k": 9}
+== cleared: {'system_prompt': None, 'params': {}}
+   answer: complete; engine saw: chat after_date='026, time zone Europe/Rome. Coming days: Saturday 5, Sunday 6, Monday 7, Tuesday 8, Wednesday 9, Thursday 10, Friday 11.' options={"num_ctx": 32768, "num_predict": 8192}
+stopped

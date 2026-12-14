@@ -1,0 +1,100 @@
+import { useState } from "react";
+import { Globe, Save, WrapText } from "lucide-react";
+import { useT } from "@/i18n/i18n";
+import { Button, ConfirmDialog, cx, IconButton, Spinner } from "@/kit";
+import { project } from "../api";
+import { showHtml } from "../browser/delivered";
+import { CodeEditor } from "../editor/CodeEditor";
+import { lockReason, openRefusal, saveRefusal } from "./refusals";
+import type { DocState } from "./useDocument";
+
+/**
+ * The left of Files: the selected file at once. Text in the editor (saved with ⌘S or Save),
+ * images, PDF, audio and video in a viewer, and a sentence for anything else.
+ */
+export function FilePreview({ conversation, doc, arcWorking, edit, save, resolve }: {
+  conversation: string;
+  doc: DocState;
+  arcWorking: boolean;
+  edit: (text: string) => void;
+  save: () => Promise<boolean>;
+  resolve: (keepMine: boolean) => void;
+}) {
+  const t = useT();
+  const [wrap, setWrap] = useState(false);
+  if (doc.status === "none") return <Quiet text={t("Opened files appear here")} />;
+  if (doc.status === "loading") return <div className="flex h-full items-center justify-center text-muted"><Spinner /></div>;
+  if (doc.status === "failed") {
+    return <Quiet text={openRefusal(t, doc.httpStatus, doc.code)} />;
+  }
+  const { file, path } = doc;
+  const name = path.split("/").pop() ?? path;
+  const url = project.contentUrl(conversation, path);
+  if (file.kind === "binary") return <Quiet text={t("Binary file: no preview.")} />;
+  if (file.kind === "too_large") return <Quiet text={t("The file is too large for the editor (over 10 MB).")} />;
+  if (file.kind === "media") return <Media url={url} type={file.media_type} name={name} />;
+
+  const locked = lockReason(t, doc, arcWorking);
+  const html = /\.html?$/i.test(name);
+  const status = doc.refused ? saveRefusal(t, doc.refused) : locked;
+  return (
+    <div className="flex h-full min-h-0 flex-col">
+      <div className="flex h-8 shrink-0 items-center gap-1 border-b border-line px-2 text-small">
+        <span className={cx("min-w-0 truncate font-medium", doc.dirty && "text-ink")} title={doc.dirty ? t("Unsaved changes") : path}>
+          {doc.dirty && <span className="mr-1 text-accent">●</span>}
+          {name}
+        </span>
+        {status && <span className={cx("min-w-0 truncate", doc.refused ? "text-bad" : "text-muted")} title={status}>· {status}</span>}
+        <span className="ml-auto" />
+        {html && (
+          <Button variant="quiet" size="xs" onClick={() => showHtml(doc.text, name, url)}>
+            <Globe size={12} />
+            {t("Open in browser")}
+          </Button>
+        )}
+        <IconButton label={t("Line wrap") + " (⌥⌘Z)"} aria-pressed={wrap} className={cx(wrap && "text-accent")} onClick={() => setWrap(!wrap)}>
+          <WrapText size={14} />
+        </IconButton>
+        <Button variant="quiet" size="xs" className={cx(doc.dirty && !locked && "text-accent")} disabled={!doc.dirty || !!locked || doc.saving} title={t("Save the file (⌘S)")} onClick={() => void save()}>
+          <Save size={12} />
+          {t("Save")}
+        </Button>
+      </div>
+      <div className="min-h-0 flex-1">
+        <CodeEditor docKey={path} name={name} text={doc.text} readOnly={!!locked} wrap={wrap} onEdit={edit} onSave={() => !locked && void save()} onToggleWrap={() => setWrap((w) => !w)} />
+      </div>
+      {doc.conflict && (
+        <ConfirmDialog
+          title={t("“{name}” changed on disk while you were editing it.", { name })}
+          text={t("Keep your changes (a save overwrites the version on disk) or take the version on disk (your changes are lost).")}
+          action={t("Keep my changes")}
+          cancel={t("Use the disk version")}
+          onConfirm={() => resolve(true)}
+          onCancel={() => resolve(false)}
+          onClose={() => undefined}
+        />
+      )}
+    </div>
+  );
+}
+
+function Media({ url, type, name }: { url: string; type: string; name: string }) {
+  const box = "max-h-full max-w-full";
+  return (
+    <div className="flex h-full items-center justify-center overflow-auto bg-panel p-3">
+      {type.startsWith("image/") ? (
+        <img src={url} alt={name} className={cx(box, "object-contain")} />
+      ) : type.startsWith("video/") ? (
+        <video src={url} controls className={box} />
+      ) : type.startsWith("audio/") ? (
+        <audio src={url} controls />
+      ) : (
+        <iframe title={name} src={url} className="h-full w-full border-0" />
+      )}
+    </div>
+  );
+}
+
+export function Quiet({ text }: { text: string }) {
+  return <p className="flex h-full items-center justify-center p-6 text-center text-small text-faint">{text}</p>;
+}

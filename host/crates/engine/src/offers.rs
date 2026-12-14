@@ -28,6 +28,21 @@ impl Origin {
     }
 }
 
+/// Each offered projector's memory in GB by its SHA-256: llama.cpp b12977's own estimate (`[mtmd] estimated
+/// worst-case memory usage of mmproj`, `--image-min-tokens 1024`) on the M2 Max, 2026-12-11. Inkling's is with
+/// flash attention off, as it runs. The same figures as the catalog's [`crate::catalog::Entry::with_projector`].
+pub const PROJECTOR_GB: [(&str, f64); 9] = [
+    ("9257f21a0f5358204b4a612cff83fad2e56412f4f607f0049331ce60c0cf9d34", crate::catalog::LIGHT_PROJECTOR_GB), // Gemma 4 E4B
+    ("cbb841a9ee0636b2ec172f5bb8df2ea8dfeb01e90fe7c6126581d662a0b4e43e", 1.21), // Qwen3.8 27B, F16
+    ("cc4e855736da450bf1e162d8cccfe0ad685727d0c9e04ef7dd8d884f3121039b", 0.97), // Gemma 4 26B-A4B
+    ("91f086971e56d7a7d8d39e271873fccdb49541bd259d6e02c401a4f1cb7a219e", 0.35), // Gemma 4 12B, F16
+    ("233287272ec5ac39b4168677aba54a4c024f202410f5629fac1830e1059f8abb", 1.51), // Inkling 2 Mini
+    ("a62390d25b4b4a2d8afd7cc3c90021c11935c1fdd48d7cb0723ab71cd02a598e", 1.19), // Qwen3.6 35B-A3B (registry)
+    ("e799380f596d152ff4026a72d409ecc89c96cd437676804bc3f2ab3bd6b486ec", 0.93), // Ministral 3 8B, BF16
+    ("dd184a692287f0d7e8fa56c8744df20c46667818efc04e6d48996d18d9521a4e", 0.92), // Qwen3.6 27B
+    ("e84f2f9abeec73dd876a5a4ed1e0181224df0f2343e37675aa302ccf2222955b", 1.16), // Ling-3.2-air, F16
+];
+
 pub struct Offer {
     pub role: Role,
     pub name: &'static str,
@@ -70,7 +85,7 @@ pub const OFFERS: &[Offer] = &[
     // that day (downloads.log, candidati/), licence apache-2.0.
     Offer { role: L, name: "Gemma 4 E4B", about: "Il modello di Arc Light: veloce, smista le richieste; usato a 32K con la sua testa MTP.", repo: "ggml-org/gemma-4-E4B-it-GGUF",
             origin: Origin::HuggingFace("8903cb408c7df39cde2ed15fac397e6d7be92951"), file: "gemma-4-E4B-it-Q8_0.gguf", size_bytes: 8_031_237_344,
-            sha256: "49008e7cc7edadf154c8748904a89ee86eb6905d220aac568f6b7b92ca6aa0c6", mmproj: None,
+            sha256: "49008e7cc7edadf154c8748904a89ee86eb6905d220aac568f6b7b92ca6aa0c6", mmproj: Some(("mmproj-gemma-4-E4B-it-Q8_0.gguf", 559_874_848, "9257f21a0f5358204b4a612cff83fad2e56412f4f607f0049331ce60c0cf9d34")),
             license: "apache-2.0", params: "7,5 miliardi", context: 32_768, recommended: true, arc: Some("qwen3.5:9b"), measured_gb: Some(6.0), ubatch: None, test_option: false },
     Offer { role: L, name: "Qwen3.5 4B", about: "Il Light fino al 29/11/2026: smista peggio di Gemma 4 E4B; usato a 32K.", repo: "ggml-org/Qwen3.5-4B-GGUF",
             origin: Origin::HuggingFace("8d43d974efc48399cb58957ad49c8b26bf5a109c"), file: "Qwen3.5-4B-Q8_0.gguf", size_bytes: 4_482_403_264,
@@ -97,15 +112,15 @@ pub const OFFERS: &[Offer] = &[
     // measured that day; Gemma 4 26B-A4B and Gemma 4 12B stay, the faster choices.
     Offer { role: M, name: "Qwen3.8 27B", about: "Arc Medium fino al 5/12/2026: denso, ragiona a livelli (basso, medio, altissimo); lento, 10-12 parole al secondo.", repo: "unsloth/Qwen3.8-27B-GGUF",
             origin: Origin::HuggingFace("4af51b3542f775b0a8e4b310bfb3f17e01c306c9"), file: "Qwen3.8-27B-Q8_0.gguf", size_bytes: 29_047_086_048,
-            sha256: "a680f44a06920e5d689774823782006aa3acc8db95750323373b24139b67e348", mmproj: None,
+            sha256: "a680f44a06920e5d689774823782006aa3acc8db95750323373b24139b67e348", mmproj: Some(("mmproj-F16.gguf", 927_607_488, "cbb841a9ee0636b2ec172f5bb8df2ea8dfeb01e90fe7c6126581d662a0b4e43e")),
             license: "apache-2.0", params: "27 miliardi", context: 262_144, recommended: false, arc: Some("qwen3.8:27b"), measured_gb: Some(38.0), ubatch: None, test_option: false },
     Offer { role: M, name: "Gemma 4 26B-A4B", about: "Il Medium fino al 29/11/2026: esperti misti, la scelta veloce (61-72 parole al secondo), con la sua testa MTP.", repo: "ggml-org/gemma-4-26B-A4B-it-GGUF",
             origin: Origin::HuggingFace("1ca99aae748b4b01f609fa51eb23682ee5f00b85"), file: "gemma-4-26B-A4B-it-Q8_0.gguf", size_bytes: 26_859_860_992,
-            sha256: "b5108fd13147d1c866bb595295bc9d56f5fe744d7209f18421031d0cc47009c6", mmproj: None,
+            sha256: "b5108fd13147d1c866bb595295bc9d56f5fe744d7209f18421031d0cc47009c6", mmproj: Some(("mmproj-gemma-4-26B-A4B-it-Q8_0.gguf", 806_408_320, "cc4e855736da450bf1e162d8cccfe0ad685727d0c9e04ef7dd8d884f3121039b")),
             license: "apache-2.0", params: "26 miliardi, 4 attivi", context: 262_144, recommended: false, arc: None, measured_gb: Some(32.67), ubatch: Some(128), test_option: false },
     Offer { role: M, name: "Gemma 4 12B", about: "Denso, per i Mac da 32 e 48 GB: entra con il contesto pieno; 44-46 parole al secondo.", repo: "unsloth/gemma-4-12b-it-GGUF",
             origin: Origin::HuggingFace("fc034cfff751157913579611efad8462ac1be606"), file: "gemma-4-12b-it-Q8_0.gguf", size_bytes: 12_669_647_680,
-            sha256: "f20e7ff1be28c283eeeb18fc895733791c56a5851d5cd3fe9691b7f7d12afa72", mmproj: None,
+            sha256: "f20e7ff1be28c283eeeb18fc895733791c56a5851d5cd3fe9691b7f7d12afa72", mmproj: Some(("mmproj-F16.gguf", 175_115_840, "91f086971e56d7a7d8d39e271873fccdb49541bd259d6e02c401a4f1cb7a219e")),
             license: "apache-2.0", params: "12 miliardi", context: 262_144, recommended: false, arc: None, measured_gb: Some(16.1), ubatch: None, test_option: false },
     Offer { role: M, name: "Qwen3.6 27B", about: "Generazione precedente del Medium, stessa architettura.", repo: "ggml-org/Qwen3.6-27B-GGUF",
             origin: Origin::HuggingFace("1132d03976d88e30a09ab0ddbf1531d5e1b46e7c"), file: "Qwen3.6-27B-Q4_K_M.gguf", size_bytes: 19_095_766_304,
@@ -249,11 +264,15 @@ impl Offer {
 
     /// GB it takes loaded at its context, at most Earendel's 256K.
     pub fn need_gb(&self, own_bytes: Option<u64>) -> f64 {
-        if let Some(gb) = self.measured_gb {
-            return gb;
-        }
         let share = (self.context.min(262_144) as f64 / 262_144.0).min(1.0);
-        self.total_bytes() as f64 / 1e9 + overhead_gb(self.role, own_bytes) * share
+        let model = self.measured_gb.unwrap_or_else(|| self.total_bytes() as f64 / 1e9 + overhead_gb(self.role, own_bytes) * share);
+        model + self.projector_gb()
+    }
+
+    /// The memory of the picture projector loaded with the model (0 without one): llama.cpp's own estimate
+    /// ([`PROJECTOR_GB`]), which llama-server's dry measure (`measured_gb`) leaves out.
+    pub fn projector_gb(&self) -> f64 {
+        self.mmproj.map_or(0.0, |(file, _, sha)| PROJECTOR_GB.iter().find(|(s, _)| *s == sha).map_or_else(|| panic!("{file}: no measured projector memory"), |(_, gb)| *gb))
     }
 
     /// The room this level has: the models' budget, less Light kept loaded beside Medium or Heavy.
@@ -369,15 +388,19 @@ mod tests {
     #[test]
     fn badges_follow_this_macs_budget() {
         let heavy = OFFERS.iter().find(|o| o.name == "Qwen3.6 35B-A3B").unwrap();
-        // 64 GiB: 46.4 GB for the models since 2026-12-05 (45.0 before); this Q8_0 Heavy (36.9 GB file, about
-        // 40.3 GB at 256K) fits beside Light's 6.0 GB with 0.08 GB to spare; on 48 GiB it does not.
-        let big = heavy.row(Some(crate::catalog::models_budget_gb(64 * 1024 * 1024 * 1024)), None);
+        // 64 GiB: 53.5 GB for the models since 2026-12-11 (what macOS gives the GPU less the router's margin; 46.4
+        // with the 32.5 % reserve before); this Q8_0 Heavy (36.9 GB file, about 40.3 GB at 256K) fits alone and beside
+        // Light (6.72, 47.0 in all). On 48 GiB (36.5, a fixture) it does not fit at all.
+        let b64 = Some(crate::catalog::models_budget_gb(64 * 1024 * 1024 * 1024));
+        assert_eq!(heavy.row(b64, None)["fits"], json!(true), "beside Light");
+        let big = heavy.row_for(b64, None, true);
         assert_eq!(big["fits"], json!(true));
         assert_eq!(big["badges"], json!(["Ci sta sul tuo Mac", "Contesto 256K pieno"]));
         assert_eq!(heavy.row(Some(crate::catalog::models_budget_gb(48 * 1024 * 1024 * 1024)), None)["badges"][0], "Troppo grande per questo Mac");
         assert!((heavy.need_gb(None) - 40.31).abs() < 0.01, "{}", heavy.need_gb(None));
         assert_eq!(heavy.row(Some(crate::catalog::models_budget_gb(96 * 1024 * 1024 * 1024)), None)["fits"], json!(true));
-        // 32 GiB: 18,4 GB for the models; Heavy is too big, Light still fits.
+        assert!(heavy.row(b64, None)["badges"].as_array().unwrap().iter().all(|b| b != "Vede le immagini"), "this file has no projector");
+        // 32 GiB: 23.6 GB for the models (a fixture); Heavy is too big, Light still fits.
         let small = crate::catalog::models_budget_gb(32 * 1024 * 1024 * 1024);
         assert_eq!(heavy.row(Some(small), None)["badges"][0], "Troppo grande per questo Mac");
         let light = OFFERS.iter().find(|o| o.name == "Qwen3 8B").unwrap();
@@ -385,11 +408,11 @@ mod tests {
         assert_eq!(light.row(Some(small), None)["badges"][1], "Contesto fino a 40K");
         assert_eq!(light.row(None, None)["fits"], Value::Null, "no budget known: no fit badge");
         // A 256K Light offer counts the margin Light takes at 256K, not Arc's own Light at 32K:
-        // Ministral 3 8B needs about 11.5 GB, too big for a 16 GiB Mac (9.2 GB budget).
+        // Ministral 3 8B needs about 11.5 GB and its projector 0.93, too big for a 16 GiB Mac (10.7 GB budget, a fixture).
         let ministral = OFFERS.iter().find(|o| o.name == "Ministral 3 8B").unwrap();
-        assert!((ministral.need_gb(None) - 11.5).abs() < 0.1, "{}", ministral.need_gb(None));
+        assert!((ministral.need_gb(None) - (11.52 + 0.93)).abs() < 0.1, "{}", ministral.need_gb(None));
         assert_eq!(ministral.row(Some(crate::catalog::models_budget_gb(16 * 1024 * 1024 * 1024)), None)["fits"], json!(false));
-        assert_eq!(OFFERS.iter().find(|o| o.name == "Gemma 4 E4B").unwrap().need_gb(None), 6.0, "Arc's own Light, measured");
+        assert!((OFFERS.iter().find(|o| o.name == "Gemma 4 E4B").unwrap().need_gb(None) - 6.72).abs() < 1e-9, "Arc's own Light, measured, with its projector");
         assert!(catalog(Some(small), &|_| None)["offers"].as_array().unwrap().len() == OFFERS.len());
         // Medium's margin for an unmeasured offer: Gemma 4 26B-A4B's 32,67 GB measured less its 27,3 GB of
         // files, on disk or not.
@@ -397,15 +420,33 @@ mod tests {
         assert_eq!(overhead_gb(Role::Medium, None), overhead_gb(Role::Medium, arc_file_bytes(Role::Medium)));
         // Inkling 2 Mini: llama-server's own measure, not the estimate; its context is what fits here.
         let inkling = OFFERS.iter().find(|o| o.name == "Inkling 2 Mini").unwrap();
-        assert_eq!(inkling.need_gb(None), 38.82);
+        assert!((inkling.need_gb(None) - (38.82 + 1.51)).abs() < 1e-9, "{}", inkling.need_gb(None));
         let row = inkling.row_for(Some(crate::catalog::models_budget_gb(64 * 1024 * 1024 * 1024)), None, true);
         assert_eq!(row["badges"], json!(["Ci sta sul tuo Mac", "Contesto 256K pieno", "Vede le immagini", "Consigliato"]),
-                   "Q8 at 256K: 38.82 GB, alone on 64 GiB (one model, 46.4 GB)");
+                   "Q8 at 256K: 38.82 GB and its projector 1.51, alone on 64 GiB (one model, 53.5 GB)");
         assert_eq!(row["ubatch"], json!(128));
         assert_eq!(inkling.row(Some(small), None)["fits"], json!(false), "32 GiB: too big");
     }
+    /// Every offered projector has its measured memory, and an offer that is a catalog model downloads the catalog's
+    /// projector (same repository, revision and file), so a copy chosen with «Usa per» reads pictures as the level does.
+    #[test]
+    fn offered_projectors_are_measured_and_match_the_catalogs() {
+        for o in OFFERS.iter().filter(|o| o.mmproj.is_some()) {
+            assert!(o.projector_gb() > 0.3, "{}", o.name);
+        }
+        let c = crate::catalog::Catalog::pinned();
+        for e in c.entries.iter().chain(c.alternatives.iter()).filter(|e| e.hf.is_some() && e.role.chat()) {
+            let h = e.hf.as_ref().unwrap();
+            for o in OFFERS.iter().filter(|o| o.repo == h.repo && o.file == h.file && o.origin.revision() == h.revision) {
+                let p = e.mmproj.as_ref().unwrap();
+                let (file, size, sha) = o.mmproj.unwrap_or_else(|| panic!("{}: no projector", o.name));
+                assert_eq!((file, size, sha), (p.file.as_str(), p.size, p.sha256.as_str()), "{}", o.name);
+            }
+        }
+    }
+
     /// 2026-12-05: a level may run another model under the same name (Qwen4 35B-A3B in Heavy, Inkling 2 Mini
-    /// moved to Medium, Gemma 4 12B in Medium on 48 GB), so an offer's `arc` (the level's name) does not say by
+    /// moved to Medium, Gemma 4 12B in Medium on 24 to 36 GB), so an offer's `arc` (the level's name) does not say by
     /// itself that the level runs that model: the title must match too.
     #[test]
     fn an_offer_is_a_levels_own_model_only_when_the_level_runs_it() {
@@ -417,10 +458,11 @@ mod tests {
         assert!(offer("Inkling 2 Mini").is_model_of(level(Role::Medium)));
         assert!(offer("Gemma 4 E4B").is_model_of(level(Role::Light)));
         assert!(!offer("Qwen3.8 27B").is_model_of(level(Role::Medium)), "Medium's model until 2026-12-05, now a choice");
-        let at48 = crate::catalog::Catalog::pinned().for_budget(crate::catalog::models_budget_gb(48 << 30));
-        let medium48 = at48.entries.iter().find(|e| e.role == Role::Medium).unwrap();
-        assert_eq!(medium48.title(), "Gemma 4 12B");
-        assert!(!offer("Inkling 2 Mini").is_model_of(medium48), "where Medium runs another model");
+        // 32 GB (a fixture): Medium runs Gemma 4 12B (on 48 GB, since 2026-12-11, Inkling 2 Mini at 128K).
+        let at32 = crate::catalog::Catalog::pinned().for_budget(crate::catalog::models_budget_gb(32 << 30));
+        let medium32 = at32.entries.iter().find(|e| e.role == Role::Medium).unwrap();
+        assert_eq!(medium32.title(), "Gemma 4 12B");
+        assert!(!offer("Inkling 2 Mini").is_model_of(medium32), "where Medium runs another model");
         assert!(!offer("Gemma 4 E4B").is_model_of(level(Role::Heavy)), "another level");
     }
 

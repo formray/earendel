@@ -96,6 +96,9 @@ impl Job {
     /// Counts the call and, every [`PLAN_REMINDER_CALLS`] calls without a plan update, adds the plan
     /// to its result ([`plan_reminder`]).
     pub fn remind_plan(&self, name: &str, result: &mut Value) {
+        if !self.rule(Family::PlanReminders) {
+            return;
+        }
         let reminder = self.tl(|t| {
             if name == "update_plan" {
                 t.calls_since_plan = 0;
@@ -224,7 +227,7 @@ impl Job {
     /// the same files can become stale when an external command or background process ran.
     pub(super) fn advise_restored_check(&self, cycle: &mut progress::EditCycle, files: &str, turn: i64) {
         let background = self.check_background();
-        if background.ends_with('+') {
+        if background.ends_with('+') || !self.rule(Family::HostNotes) {
             return;
         }
         let cached = self.tl(|state| {
@@ -281,7 +284,7 @@ impl Job {
         // command_status answers with what was printed since the last read: the same call is a new
         // question every time, never a repeat.
         // The connected hosts and their permissions may also change without a file edit.
-        if name != "finish" && name != dt::COMMAND_STATUS && name != "find_tools" {
+        if name != "finish" && name != dt::COMMAND_STATUS && name != "find_tools" && self.rule(Family::StopRules) {
             if let Some((seen_state, seen_turn, short)) = &seen {
                 if *seen_state == state_met {
                     self.history_push(json!({"step": turn, "phase": "repeat", "tool": name, "of_turn": seen_turn}));
@@ -387,7 +390,7 @@ impl Job {
             }
         }
         let short = py::dumps_default(&Value::Object(short_map))?;
-        if let Some(note) = self.note_same_failure(name, &key, &result, turn) {
+        if let Some(note) = self.note_same_failure(name, &key, &result, turn).filter(|_| self.rule(Family::HostNotes)) {
             result = py::merge(&result, &json!({"same_failure": note}));
         }
         if matches!(name, "run_check" | "run_command") && !py::truthy(get(&result, "ok")) {
@@ -433,7 +436,7 @@ impl Job {
                     t.failing_checks += 1;
                     t.failing_checks
                 });
-                if failing % 3 == 0 {
+                if failing % 3 == 0 && self.rule(Family::HostNotes) {
                     result = py::merge(&result, &Value::from_iter([(
                         "reflect",
                         Value::String(format!("Checks have now failed {failing} times in a row. Stop editing for one turn: list 3 to 5 different possible causes of this failure, check the likeliest by reading the code or running the program on a small input, then change one thing. If a test itself may be wrong, compare it with the request, not with your code.")),
@@ -453,7 +456,7 @@ impl Job {
         }
         if after != state {
             let earlier = self.with_state(|st| st.tl.states_seen.get(&after).copied());
-            if let Some(earlier) = earlier.filter(|e| *e < turn) {
+            if let Some(earlier) = earlier.filter(|e| *e < turn && self.rule(Family::HostNotes)) {
                 result = py::merge(&result, &Value::from_iter([(
                     "note",
                     Value::String(format!("The project files are now exactly as they were in turn {earlier}: this change undoes your later changes. Decide what the real cause of the failure is before editing again.")),

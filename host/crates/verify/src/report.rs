@@ -31,12 +31,12 @@ pub const LIMITS: [&str; 8] = [
     "external Ollama clients are not observable by the Earendel task registry",
 ];
 
-const REASONS: [&str; 26] = [
+const REASONS: [&str; 28] = [
     "deterministic_match", "stop", "user_activity", "window_closed", "run_budget", "case_timeout", "backend_error",
     "runner_error", "cleanup_error", "stop_unacknowledged", "interrupted", "not_completed_at_export",
-    "memory_unavailable", "model_unavailable", "tool_unavailable", "residency_unavailable", "completed_before_stop",
+    "memory_unavailable", "model_unavailable", "model_not_downloaded", "tool_unavailable", "residency_unavailable", "completed_before_stop",
     "message_unavailable", "backend_not_succeeded", "artifact_receipt_or_bytes", "artifact_retrieval",
-    "artifact_changed", "artifact_content", "duplicate_replay", "deterministic_mismatch", "resource_release_failed",
+    "artifact_changed", "artifact_content", "pdf_without_text", "duplicate_replay", "deterministic_mismatch", "resource_release_failed",
 ];
 
 /// `SUITES`: `{'quick': SUITE, 'extended': ...}` (parsed once).
@@ -64,9 +64,10 @@ pub fn list_of(v: &Val) -> Vec<Val> {
     }
 }
 
-/// `Path.home() / 'Library/Application Support/Earendel/Verification'`.
+/// `Verification` in the host's support folder (`EARENDEL_SUPPORT_DIR`, else
+/// `~/Library/Application Support/Earendel`).
 pub fn directory() -> PathBuf {
-    let dir = io::home().join("Library/Application Support/Earendel/Verification");
+    let dir = io::support_dir().join("Verification");
     // Test isolation: never the founder's verification reports.
     io::guard_support(&dir);
     dir
@@ -516,7 +517,7 @@ pub fn clean_report(raw: &Val) -> PyResult<Val> {
         case.set("model", s(if get(&def, "medium")?.truthy() { CHAT_MODELS[1] } else { CHAT_MODELS[0] }));
         let evidence = get_or(&r, "evidence", Val::Dict(vec![]))?;
         let mut clean = Val::Dict(vec![]);
-        for key in ["bytes", "artifacts", "fixture_bytes", "sample_count", "idle_seconds", "stop_ms"] {
+        for key in ["bytes", "artifacts", "fixture_bytes", "sample_count", "idle_seconds", "stop_ms", "answer_tokens", "reasoning_chars", "load_ms", "load_attempts"] {
             let n = number(&get(&evidence, key)?)?;
             if !n.is_none() {
                 clean.set(key, number(&item(&evidence, key)?)?);
@@ -530,6 +531,14 @@ pub fn clean_report(raw: &Val) -> PyResult<Val> {
         for (key, size) in [("sha256", 64), ("fixture_sha256", 64), ("request_id", 32)] {
             if let Val::Str(t) = &get(&evidence, key)? {
                 if hex_of(t, size) {
+                    clean.set(key, Val::Str(t.clone()));
+                }
+            }
+        }
+        // Where the case was: the check's step, the turn's phase and route (short names only, never text).
+        for key in ["step", "phase", "route", "model_ready", "load_disk"] {
+            if let Val::Str(t) = &get(&evidence, key)? {
+                if !t.is_empty() && t.len() <= 32 && t.chars().all(|c| c.is_alphanumeric() || c == '_' || c == '-') {
                     clean.set(key, Val::Str(t.clone()));
                 }
             }

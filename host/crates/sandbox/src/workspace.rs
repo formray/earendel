@@ -94,9 +94,12 @@ pub const SHELL_COMMAND: &[&str] = &["/bin/zsh", "--emulate", "sh", "--no-rcs", 
 /// `MAX_COMMAND_ARG_CHARS = 4096`
 pub const MAX_COMMAND_ARG_CHARS: usize = 4096;
 /// `developer_memory.FILE`
-pub const MEMORY_FILE: &str = ".earendel/ARC.md";
+/// The project's ARC.md, in view at the project's top (Giuseppe, 2026-12-08: «mettilo in vista»).
+pub const MEMORY_FILE: &str = "ARC.md";
+/// Where it was kept before 0.6.0-rc.12 (hidden); read when the top one is missing, removed on write.
+pub const LEGACY_MEMORY_FILE: &str = ".earendel/ARC.md";
 /// `developer_memory.MAX_BYTES`
-pub const MEMORY_MAX_BYTES: usize = 2048;
+pub const MEMORY_MAX_BYTES: usize = 8192;
 /// Left in a project once its commands may write anywhere in it: see `Workspace::tolerant`.
 pub const TOLERANT_MARK: &str = ".earendel/tolerant-listing";
 /// `developer_data.MAX_SECONDS`
@@ -297,6 +300,9 @@ pub(crate) struct Shared {
     /// (its leased ports, its policy marker, whether it holds its place: true from its start until it
     /// begins to end; a run at the open level holds no ports).
     pub background: Option<(Vec<u16>, Option<String>, bool)>,
+    /// When the running background command began: at the open level no port is leased, and the
+    /// servers it starts are the listeners that began after it ([`crate::ports::own_listener`]).
+    pub background_started: Option<std::time::SystemTime>,
     /// A command runs beside the background one: its run marker, once known.
     pub beside: Option<Option<String>>,
     /// Stops the command beside: the background run sets it before it gives its ports back.
@@ -346,6 +352,18 @@ impl StateHandle {
     pub fn background_ports(&self) -> Option<Vec<u16>> {
         self.lock().background.as_ref().map(|(ports, _, _)| ports.clone()).filter(|p| !p.is_empty())
     }
+    /// Whether a server the running background command started listens on loopback `port`: at the
+    /// open level, where no port is leased (coordinator, 2026-12-06: check_web of the job's own page).
+    pub fn background_listens_on(&self, port: u16) -> bool {
+        let started = {
+            let state = self.lock();
+            match (&state.background, state.background_started) {
+                (Some((_, _, true)), Some(started)) => started,
+                _ => return false,
+            }
+        };
+        crate::ports::own_listener(port, started)
+    }
 }
 
 /// What the host gives a workspace that Python took from its own process.
@@ -357,6 +375,9 @@ pub struct HostConfig {
     /// `scripts/developer-support` (for `screen_pattern.swift`).
     pub support_dir: Option<PathBuf>,
 }
+
+/// The most of one instructions file a job reads ([`Workspace::agent_instructions`]).
+pub const INSTRUCTIONS_LIMIT: usize = 16 * 1024;
 
 pub struct Workspace {
     pub(crate) root: Root,
@@ -394,6 +415,10 @@ pub struct Workspace {
     /// Seconds without output and without CPU time after which a run is stopped
     /// ([`crate::runs::IDLE_STOP_S`]; tests shorten it).
     pub idle_stop_s: f64,
+    /// Once set, the idle stop no longer applies to a run already going: a foreground command the
+    /// job found listening on a port it printed, and moved to the background, is a server that
+    /// waits for visitors (an explicit background run never had the idle stop).
+    pub idle_lifted: Option<crate::exec::Event>,
     /// A tolerant listing's file contents by path: (size, mtime, ctime, inode) when read, its
     /// SHA-256 and whether it is UTF-8 text. A file whose stamp is unchanged is not read again.
     pub(crate) hashes: crate::hash_cache::HashCache,
@@ -793,6 +818,7 @@ impl Workspace {
             host_tools: None,
             tolerant: false,
             idle_stop_s: crate::runs::IDLE_STOP_S,
+            idle_lifted: None,
             hashes: crate::hash_cache::HashCache::default(),
             persist_hashes: true,
             registries: crate::registry_proxy::Reach::Auto,
@@ -852,6 +878,7 @@ impl Workspace {
             terminal: self.terminal,
             tolerant: self.tolerant,
             idle_stop_s: self.idle_stop_s,
+            idle_lifted: self.idle_lifted.clone(),
             hashes: crate::hash_cache::HashCache::default(),
             persist_hashes: false,
             registries: self.registries,
@@ -956,6 +983,19 @@ impl Workspace {
     /// `self.root`
     pub fn root(&self) -> &Path {
         self.root.path()
+    }
+
+    /// The person's instructions for agents at the project's top (AGENTS.md, the open format coding
+    /// agents read, then CLAUDE.md): name and text of each that is a plain file under 16 KB.
+    pub fn agent_instructions(&self) -> Vec<(&'static str, String)> {
+        ["AGENTS.md", "CLAUDE.md"]
+            .into_iter()
+            .filter_map(|name| {
+                let bytes = self.root.bytes(name, false, INSTRUCTIONS_LIMIT).ok()?;
+                let text = String::from_utf8(bytes).ok()?;
+                (!text.trim().is_empty()).then_some((name, text))
+            })
+            .collect()
     }
 
     /// A handle on the cross-thread state (`_running`, `_api_sessions`) that does not borrow the

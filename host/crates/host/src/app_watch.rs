@@ -46,7 +46,8 @@ fn executable(pid: i32) -> Option<PathBuf> {
     (n > 0).then(|| PathBuf::from(std::ffi::OsStr::from_bytes(&buffer[..n as usize])))
 }
 
-/// This program's own app runs: a process of this user named exactly `name` (`pgrep -x`) whose
+/// This program's own app runs: a process of this user named exactly `name` (`pgrep -a -x`: its own
+/// ancestors too, since the Tauri shell starts the host as its child) whose
 /// executable is [`own_app`] (live 2026-11-30: a monitor that counted any app named Earendel outlived
 /// its own by hours beside a newer build). A failed check counts as running.
 pub fn app_running(name: &str) -> bool {
@@ -57,7 +58,7 @@ pub fn app_running(name: &str) -> bool {
 pub fn app_running_at(name: &str, app: Option<&Path>) -> bool {
     // SAFETY: getuid has no preconditions.
     let uid = unsafe { libc::getuid() }.to_string();
-    let out = match earendel_child::command("/usr/bin/pgrep").args(["-x", "-U", &uid, name]).stderr(std::process::Stdio::null()).output() {
+    let out = match earendel_child::command("/usr/bin/pgrep").args(["-a", "-x", "-U", &uid, name]).stderr(std::process::Stdio::null()).output() {
         Ok(out) => out,
         Err(_) => return true,
     };
@@ -110,6 +111,20 @@ mod tests {
     #[test]
     fn a_process_that_does_not_exist_is_not_running() {
         assert!(!app_running("earendel-no-such-process-name"));
+    }
+
+    /// S7 (Tauri shell, 2026-12-04): the shell starts the host as its own child, so the app is the
+    /// host's ancestor, and macOS `pgrep` leaves out its own ancestors unless asked (`-a`): the host
+    /// stopped itself ten seconds after start. Here this test process is the ancestor of `pgrep`.
+    #[test]
+    fn an_app_that_is_an_ancestor_of_the_check_is_running() {
+        let mut name = [0u8; 64];
+        // SAFETY: the buffer is as long as said; proc_name writes at most that many bytes.
+        let len = unsafe { libc::proc_name(std::process::id() as i32, name.as_mut_ptr().cast(), name.len() as u32) };
+        assert!(len > 0, "this process's name");
+        let name = String::from_utf8_lossy(&name[..len as usize]).to_string();
+        let exe = std::env::current_exe().unwrap();
+        assert!(app_running_at(&name, Some(&exe)), "{name} at {}", exe.display());
     }
 
     /// Only the app at the bundle's own path counts: a process of the same name from elsewhere does not.

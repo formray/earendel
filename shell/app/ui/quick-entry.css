@@ -1,0 +1,24 @@
+:root { color-scheme: light dark; --bg: #1c1f26; --fg: #e8ebf1; --muted: #9aa3b2; --line: #333a47; --accent: #8fb4ff; }
+@media (prefers-color-scheme: light) { :root { --bg: #f6f7f9; --fg: #161a22; --muted: #5d6575; --line: #dde1e8; --accent: #2f62d6; } }
+* { box-sizing: border-box; }
+html, body { margin: 0; height: 100%; background: var(--bg); color: var(--fg); font: 13px/1.4 -apple-system, BlinkMacSystemFont, "SF Pro Text", system-ui, sans-serif; -webkit-user-select: none; user-select: none; overflow: hidden; }
+main { display: flex; flex-direction: column; gap: 12px; padding: 22px 20px 14px; height: 100%; }
+#field { font: inherit; font-size: 17px; flex: 1; min-width: 0; border: 0; outline: none; background: transparent; color: var(--fg); padding: 0; -webkit-user-select: text; user-select: text; }
+#field::placeholder { color: var(--muted); }
+.bottom { display: flex; align-items: center; gap: 8px; }
+.spacer { flex: 1; }
+.muted { color: var(--muted); font-size: 12px; margin: 0; }
+select { font: inherit; max-width: 260px; color: var(--fg); background: transparent; border: 1px solid var(--line); border-radius: 6px; padding: 3px 6px; }
+button { font: inherit; padding: 4px 14px; border-radius: 6px; border: 1px solid transparent; background: var(--accent); color: #fff; cursor: default; }
+button:disabled, #field:disabled { opacity: .5; }
+.top { display: flex; align-items: center; gap: 8px; }
+/* The microphone (the Swift panel's mic / mic.fill in red / ellipsis). */
+.mic { flex: none; width: 28px; height: 28px; padding: 4px; border-radius: 6px; background: transparent; color: var(--muted); display: grid; place-items: center; }
+.mic[hidden] { display: none; }
+.mic:hover { background: var(--line); }
+.mic svg { width: 18px; height: 18px; fill: none; stroke: currentColor; stroke-width: 1.7; stroke-linecap: round; }
+.mic .dots { display: none; fill: currentColor; stroke: none; }
+.mic[data-state="listening"] { color: #ff453a; }
+.mic[data-state="listening"] .capsule { fill: currentColor; }
+.mic[data-state="transcribing"] .capsule, .mic[data-state="transcribing"] path { display: none; }
+.mic[data-state="transcribing"] .dots { display: inline; }

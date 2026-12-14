@@ -1375,7 +1375,26 @@ fn compact_router_uses_one_stable_prefix_and_constrained_decisions() {
     assert_eq!(ordinary["think"], false);
     assert!(ordinary["format"]["properties"]["route"]["enum"].as_array().unwrap().contains(&json!("command")));
     assert!(!restricted["format"]["properties"]["route"]["enum"].as_array().unwrap().contains(&json!("command")));
-    assert!(ordinary["messages"][0]["content"].as_str().unwrap().len() < 700);
+    // The default prompt carries the rule for answers in a format (on by default since 0.6.0-rc.15): 807 bytes.
+    assert!(ordinary["messages"][0]["content"].as_str().unwrap().len() < 900);
+}
+
+/// Quick check «extraction» (rc.12-rc.14): «Restituisci soltanto un oggetto JSON …» routed to file, where the model
+/// answers with the JSON and calls no tool, and the person gets «nessun file salvato». With the switch on
+/// (`format_answers_in_chat` in arc-settings.json) the router reads that an answer to read in the chat is chat
+/// whatever its format; off, the prompt is the one before the switch, byte for byte. On by default since
+/// 0.6.0-rc.15 (founder 2026-12-09).
+#[test]
+fn the_router_keeps_format_answers_in_chat_only_with_the_switch() {
+    let today = router_system(false);
+    let on = router_system(true);
+    assert!(today.contains("file: create or edit a downloadable document; give its format. "));
+    assert!(!today.contains("JSON"));
+    assert!(on.contains("JSON") && on.contains("YAML") && on.contains("table"), "{on}");
+    assert!(on.contains("file: create or edit a downloadable document"), "file stays a route: {on}");
+    assert!(on.len() < 900, "the router's prompt stays short: {}", on.len());
+    let make = |q: &str| compact_payload(&json!([{"role":"user","content":q}]), &json!(ROUTER_MODEL), false).unwrap();
+    assert_eq!(make("How tall is the mountain?")["messages"][0]["content"], json!(on), "no settings file: the switch is on");
 }
 
 #[test]
@@ -1449,6 +1468,19 @@ fn compact_primer_and_turn_share_the_prefix_and_request_no_thinking() {
     assert!(script.sent.iter().all(|p| p["think"] == false));
 }
 
+/// rc.12's quick check (2026-12-08 23:09): on llama.cpp b12977 Gemma 4 E4B reasons under a JSON schema even with
+/// `enable_thinking` false, spent the 64 tokens before any JSON and the route failed («could not route this
+/// message»). A thinking budget of 0, which the engine forwards, closes it: «Scrivi soltanto PRONTO.» then took 21
+/// tokens; Qwen4 35B-A3B answers the same with or without it.
+#[test]
+fn the_compact_route_and_its_primer_allow_no_thinking_tokens() {
+    let mut script = Script { compact: true, ..Script::new(vec![text_reply(""), text_reply(r#"{"route":"chat"}"#)]) };
+    prime_router(&mut script).unwrap();
+    compact_action(&json!([{"role":"user","content":"Scrivi soltanto PRONTO."}]), &json!(ROUTER_MODEL), false, 90.0, &mut script).unwrap();
+    assert_eq!(script.sent.len(), 2);
+    assert!(script.sent.iter().all(|p| p["options"]["thinking_budget_tokens"] == 0), "{:?}", script.sent);
+}
+
 #[test]
 fn a_single_resident_can_read_the_compact_prefix_using_idle_prewarm() {
     assert!(router_may_prime_at(&fake_engine_protocol("one", 2, true)));
@@ -1464,4 +1496,17 @@ fn compact_classification_bounds_only_the_route_not_command_preparation() {
     compact_action(&messages, &json!(ROUTER_MODEL), false, 90.0, &mut stream).unwrap();
     assert_eq!(stream.sent[0]["options"]["num_predict"], 64);
     assert!(stream.sent[1]["options"]["num_predict"].is_null());
+}
+
+/// rc.12 quick check: Gemma 4 E4B routed «Scrivi soltanto PRONTO.» as command, then wrote no command, and the
+/// message failed with invalid_response. A command route that runs no command answers in the chat.
+#[test]
+fn a_command_route_that_writes_no_command_answers_in_the_chat() {
+    let messages = json!([{"role":"user","content":"Scrivi soltanto PRONTO."}]);
+    for follow_up in [text_reply("PRONTO"), text_reply("")] {
+        let mut stream = Script::new(vec![text_reply(r#"{"route":"command"}"#), follow_up]);
+        let result = compact_action(&messages, &json!(ROUTER_MODEL), false, 90.0, &mut stream).unwrap();
+        assert_eq!(result["route"], "chat", "{result}");
+        assert_eq!(result["reply"], "answer", "{result}");
+    }
 }

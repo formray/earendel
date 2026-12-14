@@ -102,8 +102,8 @@ impl Prepare for Fake {
         self.reports.borrow_mut().push((phase.into(), message.into(), detail.into(), percent));
     }
 
-    fn report_download(&self, _model: &str, label: &str, done: f64, total: f64, percent: Val) {
-        self.report("downloading", &format!("Scarico {label}…"), &download_detail(label, done, total), percent);
+    fn report_download(&self, _model: &str, label: &str, title: &str, done: f64, total: f64, percent: Val) {
+        self.report("downloading", &format!("Scarico {}…", named(label, title)), &download_detail(label, done, total), percent);
     }
 
     fn installed(&self) -> PyResult<Models> {
@@ -279,6 +279,15 @@ fn test_download_does_not_start_without_disk_space() {
     fake.disk = Some(1);
     let error = fake.pull(MEDIUM).unwrap_err();
     assert!(error.message.contains("Spazio insufficiente"), "{}", error.message);
+}
+
+/// Since 2026-12-11 (founder) every chat model reads pictures itself with its projector: the images model
+/// qwen3-vl:8b is never downloaded (an old install keeps its files untouched).
+#[test]
+fn test_no_images_model_is_downloaded() {
+    let fake = run_preparation(true, &[LIGHT, MEDIUM], vec![], vec![]);
+    assert!(!fake.pull_calls.borrow().iter().any(|m| m == "qwen3-vl:8b"), "{:?}", fake.pull_calls.borrow());
+    assert_eq!(*fake.pull_calls.borrow(), vec![LIGHT, MEDIUM, "qwen3-embedding:4b"]);
 }
 
 #[test]
@@ -826,10 +835,10 @@ fn test_download_progress_is_for_the_whole_model_in_mb() {
 #[test]
 fn test_download_line_carries_model_and_bytes_for_speed_and_time_left() {
     // The setup window derives speed and time left from done_bytes between two lines.
-    let line = download_line(LIGHT, "Arc Light", 3_200_000_000.0, 6_550_000_000.0, Val::Float(48.9));
+    let line = download_line(LIGHT, "Arc Light", "Gemma 4 E4B", 3_200_000_000.0, 6_550_000_000.0, Val::Float(48.9));
     assert_eq!(
         line,
-        r#"EARENDEL_MODEL {"phase": "downloading", "message": "Scarico Arc Light…", "detail": "Arc Light: 3200 / 6550 MB", "percent": 48.9, "model": "qwen3.5:9b", "label": "Arc Light", "done_bytes": 3200000000, "total_bytes": 6550000000}"#
+        r#"EARENDEL_MODEL {"phase": "downloading", "message": "Scarico Arc Light (Gemma 4 E4B)…", "detail": "Arc Light: 3200 / 6550 MB", "percent": 48.9, "model": "qwen3.5:9b", "label": "Arc Light", "done_bytes": 3200000000, "total_bytes": 6550000000}"#
     );
 }
 
@@ -995,6 +1004,18 @@ fn test_embedded_engine_starts_on_medium_when_heavy_does_not_fit_now() {
     assert!(reports.iter().any(|r| r.0 == "loading" && r.1.contains("livello più grande")), "the wait is said: {reports:?}");
 }
 
+/// 2026-12-07, Giuseppe on 0.6.0-rc.5: the step said «Carico Arc Heavy in memoria…». A level is
+/// always named with its model, as its «pronto» line is.
+#[test]
+fn test_the_loading_line_names_the_model_a_level_holds() {
+    let (fake, _) = run_heavy_short(vec![vec![], vec![], vec![MEDIUM], vec![MEDIUM]], HEAVY_WAITS);
+    let reports = fake.reports.borrow();
+    let loading: Vec<&str> = reports.iter().filter(|r| r.0 == "loading").map(|r| r.1.as_str()).collect();
+    assert!(loading.contains(&"Carico Arc Heavy (Qwen4 35B-A3B) in memoria…"), "{loading:?}");
+    assert!(loading.contains(&"Carico Arc Light (Gemma 4 E4B) in memoria…"), "{loading:?}");
+    assert!(!loading.iter().any(|l| l.contains("Arc Heavy in memoria") || l.contains("Arc Light in memoria")), "{loading:?}");
+}
+
 #[test]
 fn test_embedded_engine_starts_on_light_when_only_light_fits() {
     let (fake, result) = run_heavy_short(vec![vec![], vec![LIGHT], vec![LIGHT]], HEAVY_WAITS);
@@ -1139,7 +1160,7 @@ fn test_a_slow_load_is_followed_through_the_engine() {
     let progress = fake.progress.lock().unwrap().clone();
     assert!(!progress.is_empty(), "nothing was said while it waited");
     let (message, detail) = &progress[0];
-    assert_eq!(message, "Carico Arc Light in memoria…");
+    assert_eq!(message, "Carico Arc Light (Gemma 4 E4B) in memoria…");
     assert!(detail.starts_with("Da ") && detail.ends_with(": il motore lo sta ancora caricando. Aspetto finché il motore lavora, senza limite di tempo."), "{detail}");
 }
 

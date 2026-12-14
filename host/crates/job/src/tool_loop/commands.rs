@@ -2,6 +2,12 @@ use super::*;
 use super::project_files::workspace_text;
 use std::borrow::Cow;
 
+/// The characters of a command's output a history row keeps for the job card (`stdout_long`).
+pub const STDOUT_LONG: usize = 4000;
+/// The last lines (and at most this many characters) of a command's stderr a history row keeps (`stderr_tail`).
+pub const STDERR_TAIL_LINES: usize = 12;
+pub const STDERR_TAIL_CHARS: usize = 2000;
+
 /// The sandbox returns a JSON object with boolean flags and text streams. Older
 /// workspace adapters can return Python-tagged values for individual fields.
 pub(super) struct WorkspaceReply<'a>(Option<&'a Map<String, Value>>);
@@ -96,6 +102,20 @@ fn starts_dedicated_server(command: &str) -> bool {
     }
 }
 
+/// The ports a run's output names on this Mac: an address (`http://127.0.0.1:8787/`, `localhost:3000`,
+/// `0.0.0.0:5000`, `[::1]:8080`, `[::]:80`) or a «port N» phrase («listening on port 3000»). No runtime
+/// is named: whether a printed port is the run's own server is decided by [`own_listener`].
+pub(crate) fn printed_ports(output: &str) -> BTreeSet<u16> {
+    let address = pycompat::pyre!(r"(?:localhost|127\.0\.0\.1|0\.0\.0\.0|\[::1?\]):(\d{2,5})\b", pycompat::re::I);
+    let phrase = pycompat::pyre!(r"\bport\s*[:=]?\s*(\d{2,5})\b", pycompat::re::I);
+    address.finditer(output).into_iter().chain(phrase.finditer(output))
+        .filter_map(|m| m.group(1)?.parse::<u16>().ok())
+        .filter(|port| *port > 0)
+        .collect()
+}
+
+use earendel_sandbox::ports::own_listener;
+
 impl Job {
     /// A recorded run: ['/bin/sh', '-c', line] goes through the shell, anything else is one
     /// program.
@@ -137,6 +157,9 @@ impl Job {
         // `cargo build|test|run` is not a program the sandbox starts by name (build 22, m3: exit 127):
         // it runs as the cargo checks, offline on the mirror, and `cargo run` then runs build/app.
         // Where the terminal is a normal one (protected, ask, open) cargo is cargo: no detour.
+        if crate::developer_tools::opens_on_screen(command) {
+            return Ok(Reason::OpensOnScreen.with_detail(&self.opens_on_screen_detail(h)));
+        }
         let strict = h.workspace.terminal() == "strict";
         if let Some((verb, rest)) = cargo_verb(command).filter(|_| strict) {
             let profile = if verb == "test" { CheckProfile::CargoTest } else { CheckProfile::CargoBuild }.as_str();
@@ -216,7 +239,7 @@ impl Job {
         self.tl(|t| {
             t.background_ids += 1;
             let id = t.background_ids;
-            t.background.push(BackgroundRun { id, command: command.to_string(), handle, read: 0, tail_shown: true, kept: true, noted: false });
+            t.background.push(BackgroundRun { id, command: command.to_string(), handle, read: 0, tail_shown: true, kept: true, noted: false, moved: None });
             // Only kept outputs give way: a background command's unread end stays.
             let kept: Vec<u64> = t.background.iter().filter(|r| r.kept).map(|r| r.id).collect();
             if kept.len() > KEPT_OUTPUTS {
@@ -239,6 +262,12 @@ impl Job {
         self.with_state(|st| st.tl.background.iter().find(|r| r.handle.finished().is_none()).map(|r| r.id))
     }
 
+    /// The running background command, when it is a foreground command moved after the wait (not a
+    /// server the model started or one moved once it listened).
+    pub fn moved_running(&self) -> Option<u64> {
+        self.with_state(|st| st.tl.background.iter().find(|r| r.handle.finished().is_none() && r.moved.is_some()).map(|r| r.id))
+    }
+
     /// Keep a terminal result once, independently of who asked for Stop or read the output.
     /// A killed service has a cancellation report, not a natural exit.
     fn note_background_result(&self, run: &BackgroundRun, result: &Value, root: &str) {
@@ -249,9 +278,31 @@ impl Job {
         let ran = dt::without_comments(&run.command);
         if !ran.is_empty() {
             let (all, _, _) = run.handle.bytes_since(0);
-            let fact = json!({"ok": report.flag("ok"), "exit_code": report.field("exit_code"),
-                              "stdout": String::from_utf8_lossy(&all).replace(root, "")});
+            let printed = String::from_utf8_lossy(&all).replace(root, "");
+            let fact = json!({"ok": report.flag("ok"), "exit_code": report.field("exit_code"), "stdout": printed.clone()});
             self.note_ran(&ran_key(&ran), &ran, &fact);
+            // A foreground command moved after the wait leaves its run as one that ended in time does,
+            // for the delivery to quote (rc.18: the wait became 30 s, and a slow program's only run was
+            // a moved one).
+            if let Some((turn, with_stdin)) = run.moved {
+                let mut row = Value::from_iter([("step", json!(turn)), ("phase", s("command")), ("program", s("sh"))]);
+                if let Some(m) = report.0 {
+                    for (k, v) in m {
+                        if !["artifacts", "stdout", "stderr"].contains(&k.as_str()) {
+                            row[k] = v.clone();
+                        }
+                    }
+                }
+                row["command"] = s(run.command.trim());
+                row["with_stdin"] = json!(with_stdin);
+                row["moved"] = json!(true);
+                row["stdout_head"] = s(text::head(&printed, 200));
+                if text::len(&printed) > 200 {
+                    let long = text::head(&printed, STDOUT_LONG);
+                    row["stdout_long"] = json!(if text::len(&printed) > STDOUT_LONG { format!("{long}\n…") } else { long.to_string() });
+                }
+                self.history_push(row);
+            }
         }
     }
 
@@ -274,6 +325,8 @@ impl Job {
 
     /// Release every process at the end of a job and retain completed, unread results.
     pub fn stop_background(&self, h: &Host<'_>) {
+        // The windows use_app opened end with the job's other processes.
+        self.close_apps();
         let runs = self.tl(|t| std::mem::take(&mut t.background));
         if runs.is_empty() {
             return;
@@ -305,6 +358,9 @@ impl Job {
         if let Some(id) = self.background_running() {
             return Ok(Reason::BackgroundRunning.with_detail(&format!("Background command {id} is still running: read it with command_status, or stop it first.")));
         }
+        if crate::developer_tools::opens_on_screen(command) {
+            return Ok(Reason::OpensOnScreen.with_detail(&self.opens_on_screen_detail(h)));
+        }
         if text::strip(command).is_empty() || command.contains('\0') {
             return Ok(Reason::InvalidCommand.with_detail("The command line could not be read: give one command line with balanced quotes, such as python3 main.py \"a b\"."));
         }
@@ -334,13 +390,16 @@ impl Job {
         let id = self.tl(|t| {
             t.background_ids += 1;
             let id = t.background_ids;
-            t.background.push(BackgroundRun { id, command: command.to_string(), handle, read: 0, tail_shown: false, kept: false, noted: false });
+            t.background.push(BackgroundRun { id, command: command.to_string(), handle, read: 0, tail_shown: false, kept: false, noted: false, moved: None });
             id
         });
         self.history_push(Value::from_iter([("step", json!(turn)), ("phase", s("background")), ("id", json!(id)), ("command", s(text::head(&text::split_ws(command).join(" "), 200)))]));
         let mut detail = format!("Started. Read its output with command_status id=\"{id}\". It runs until it ends, until finish, or until you stop it with command_status stop=\"true\"; run_command and file edits can go on beside it.");
         // The open terminal is the Mac's: a server listens where it likes, and no port is leased to it.
         let ports = if h.workspace.terminal() == "open" { Vec::new() } else { ports };
+        if h.workspace.terminal() == "open" {
+            detail.push_str(" A page a server of it serves opens with check_web at its address, http://127.0.0.1:PORT/ on the port it listens on.");
+        }
         if let Some(first) = ports.first() {
             detail.push_str(&format!(" A server it starts must listen on 127.0.0.1 at one of ports (its $EARENDEL_TEST_PORTS); a Node or Python server that asks for another port is served on one of them and prints which (read it with command_status). While it runs, run_command can connect to these numbers, e.g. http://127.0.0.1:{first}/ (a later command's own $EARENDEL_TEST_PORTS are other ports)."));
         }
@@ -354,11 +413,25 @@ impl Job {
     /// `command_status`: what a background command printed since the last call and, once it has
     /// ended, how; `stop` ends it first. An ended command is reported once, then forgotten.
     pub fn command_status(&self, h: &Host<'_>, id: &str, stop: bool) -> Value {
+        self.read_background(h, id, stop, true)
+    }
+
+    /// [`Self::command_status`]; `wait`: a moved run's end is waited for (not when it was just moved).
+    fn read_background(&self, h: &Host<'_>, id: &str, stop: bool, wait: bool) -> Value {
         let found = id.trim().parse::<u64>().ok().and_then(|n| self.with_state(|st| st.tl.background.iter().find(|r| r.id == n).cloned()));
         let Some(run) = found else {
             let ids: Vec<u64> = self.with_state(|st| st.tl.background.iter().map(|r| r.id).collect());
             return json!({"ok": false, "reason": Reason::UnknownCommandId.as_str(), "running": ids});
         };
+        if wait && !stop && run.moved.is_some() && run.handle.finished().is_none() {
+            // A foreground command moved after the wait: wait for its end up to the same time, so a long
+            // build costs a turn per wait, not one per poll. The job's stop ends the wait.
+            let started = std::time::Instant::now();
+            let wait = std::time::Duration::from_secs_f64(self.tcfg().command_wait_s.max(0.0));
+            while run.handle.finished().is_none() && started.elapsed() < wait && !h.cancel.is_set() {
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            }
+        }
         if stop && run.handle.finished().is_none() {
             run.handle.stop();
             // The process group is killed at once; wait briefly for the run to report.
@@ -533,11 +606,16 @@ impl Job {
         let line = Self::shell_line(words);
         let limit = timeout.max(1.0);
         h.workspace.prepare_background(&line).await?;
+        let began = std::time::SystemTime::now();
         let Some(handle) = h.workspace.start_shell_idle(&line, limit, stdin.map(<[u8]>::to_vec), earendel_sandbox::runs::IDLE_STOP_S)? else {
             return foreground().await;
         };
-        let wait = self.tcfg().command_wait_s;
+        let (wait, settle) = (self.tcfg().command_wait_s, self.tcfg().listen_settle_s);
         let started = monotonic();
+        // A server waiting for visitors (take x050rc1): the ports it printed, the end of its output
+        // read so far (with the line it was printing), when it last printed and when lsof was last asked.
+        let (mut ports, mut read, mut carry, mut printed_at, mut asked_at) = (BTreeSet::new(), 0usize, String::new(), started, f64::NEG_INFINITY);
+        let mut listening = None;
         loop {
             if let Some(result) = handle.finished() {
                 return Ok(Ran::Done(result, Some(handle)));
@@ -557,7 +635,30 @@ impl Job {
                 }
                 break;
             }
+            let (text, next, _) = handle.output_since(read);
+            if next != read {
+                let joined = format!("{carry}{text}");
+                ports.extend(printed_ports(&joined));
+                carry = joined.rsplit_once('\n').map_or(joined.as_str(), |(_, rest)| rest).chars().rev().take(512).collect::<Vec<_>>().into_iter().rev().collect();
+                (read, printed_at) = (next, monotonic());
+            }
+            let now = monotonic();
+            if !ports.is_empty() && now - printed_at >= settle && now - asked_at >= settle {
+                asked_at = now;
+                if let Some(port) = ports.iter().take(8).copied().find(|port| own_listener(*port, began)) {
+                    if let Some(result) = handle.finished() {
+                        return Ok(Ran::Done(result, Some(handle)));
+                    }
+                    listening = Some(port);
+                    break;
+                }
+            }
             tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        if listening.is_some() {
+            // A server waits for visitors without printing or computing: as an explicit background
+            // run, it is stopped by the model, the person or the job's end, never by the idle stop.
+            handle.lift_idle_stop();
         }
         if h.workspace.terminal() == "open" {
             self.delivery_note(tr(crate::developer_checker::OPEN_TERMINAL_NOTE).to_string());
@@ -566,22 +667,33 @@ impl Job {
         let id = self.tl(|t| {
             t.background_ids += 1;
             let id = t.background_ids;
-            t.background.push(BackgroundRun { id, command: command.to_string(), handle, read: 0, tail_shown: false, kept: false, noted: false });
+            t.background.push(BackgroundRun { id, command: command.to_string(), handle, read: 0, tail_shown: false, kept: false, noted: false, moved: listening.is_none().then_some((turn, stdin.is_some())) });
             id
         });
-        self.history_push(Value::from_iter([("step", json!(turn)), ("phase", s("background")), ("id", json!(id)), ("moved", json!(true)), ("command", s(text::head(&text::split_ws(command).join(" "), 200)))]));
-        let mut out = self.command_status(h, &id.to_string(), false);
-        let minutes = (wait / 60.0).round() as i64;
-        let mut detail = format!(
-            "Still running after {} so the host moved it to the background instead of stopping it: it goes on. Read the rest of its output and its exit code with command_status id=\"{id}\"; stop it with stop=\"true\". Files can be edited while it runs. It is stopped only if it prints nothing and uses no CPU for {} s.",
-            if minutes >= 1 { format!("{minutes} minutes,") } else { format!("{} s,", wait.round() as i64) },
+        let mut row = Value::from_iter([("step", json!(turn)), ("phase", s("background")), ("id", json!(id)), ("moved", json!(true)), ("command", s(text::head(&text::split_ws(command).join(" "), 200)))]);
+        if let Some(port) = listening {
+            row["listening"] = json!(port);
+        }
+        self.history_push(row);
+        let mut out = self.read_background(h, &id.to_string(), false, false);
+        let mut detail = if let Some(port) = listening {
+            format!(
+                "It is listening on port {port} and waiting for visitors, so the host moved it to the background instead of waiting for it to end: it goes on until you stop it with command_status id=\"{id}\" stop=\"true\", or until the job ends. Read what it prints with command_status id=\"{id}\". Files can be edited while it runs. Start a server with background=\"true\" next time."
+            )
+        } else { format!(
+            "Still running after {} s, so the host moved it to the background instead of stopping it: it goes on. Read the rest of its output and its exit code with command_status id=\"{id}\", which waits up to {} s for it to end; stop it with stop=\"true\" (a window or a program waiting for input does not end by itself). Files can be edited while it runs. It is stopped only if it prints nothing and uses no CPU for {} s.",
+            wait.round() as i64,
+            wait.round() as i64,
             earendel_sandbox::runs::IDLE_STOP_S.round() as i64
-        );
+        ) };
         if out["more"] == true {
             detail.push_str(" More of what it printed so far follows: command_status reads it in order.");
         }
         out["moved_to_background"] = json!(true);
         out["detail"] = s(&detail);
+        if let Some(port) = listening {
+            out["listening"] = json!(port);
+        }
         if !ports.is_empty() {
             out["ports"] = json!(ports);
         }
@@ -708,7 +820,22 @@ impl Job {
         let stdout = report.text("stdout");
         row["command"] = s(command.trim());
         row["with_stdin"] = json!(!stdin.is_null());
-        row["stdout_head"] = s(text::head(&stdout.replace(&root, ""), 200));
+        let printed = stdout.replace(&root, "");
+        row["stdout_head"] = s(text::head(&printed, 200));
+        // More of it for the job card's face, which shows a delivered program's output (rc.18 gate: a table
+        // cut at 200 characters): only when it is longer than the head, «…» when cut again.
+        if text::len(&printed) > 200 {
+            let long = text::head(&printed, STDOUT_LONG);
+            row["stdout_long"] = json!(if text::len(&printed) > STDOUT_LONG { format!("{long}\n…") } else { long.to_string() });
+        }
+        // The last lines it wrote to stderr, for the card's runs (G2, 2026-12-10: `python3 -m unittest`
+        // reports there, and its row had nothing to show).
+        let errors = report.text("stderr").replace(&root, "");
+        let lines: Vec<&str> = errors.trim_end().lines().collect();
+        if !lines.is_empty() {
+            let last = lines[lines.len().saturating_sub(STDERR_TAIL_LINES)..].join("\n");
+            row["stderr_tail"] = s(text::tail(&last, STDERR_TAIL_CHARS));
+        }
         self.history_push(row);
         if h.cancel.is_set() || report.flag("cancelled") {
             return Err(JobError::cancelled());

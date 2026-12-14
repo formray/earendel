@@ -270,6 +270,16 @@ pub async fn delivered_program(host: &Host, body: &Value, headers: &Headers) -> 
     Ok(program)
 }
 
+/// The sentence above the project's ZIP: its name and how many files it holds, one file in the
+/// singular (C9, bug-060: «the project's 1 files», «con i 1 file»). The 0.6 chat says it too.
+pub(crate) fn archive_sentence(name: &str, count: usize) -> String {
+    if count == 1 {
+        earendel_i18n::trf!("Ecco `{}`, con l'unico file del progetto: scaricalo dall'allegato qui sotto ed estrailo", name)
+    } else {
+        earendel_i18n::trf!("Ecco `{}`, con i {} file del progetto: scaricalo dall'allegato qui sotto ed estrailo", name, count)
+    }
+}
+
 pub(crate) fn program_for_route(root: &std::path::Path, receipt: &Value) -> Option<Value> {
     let files = crate::chat_commands::delivered_sources(root);
     if let Some(request) = receipt["unfinished"]["request"].as_str() {
@@ -1121,17 +1131,25 @@ pub(crate) fn hand_over_payload(root: &std::path::Path, file: Option<&str>, as_s
         return Some((name.clone(), crate::developer_runtime::answer::document_type(&name), data, 1, page(relative).then(|| relative.to_string())));
     }
     let sources = crate::chat_commands::archive_sources(root)?;
+    let (data, count) = files_archive(root, &sources)?;
+    let first_page = sources.iter().find(|p| p.as_str() == "index.html").or_else(|| sources.iter().find(|p| !p.contains('/') && page(p))).cloned();
+    Some((earendel_i18n::project_archive().to_string(), "application/zip", data, count, first_page))
+}
+
+/// A ZIP of the project files `sources` (project paths), read from `root` and never written, and how
+/// many it holds; None when one cannot be read or there are none.
+pub(crate) fn files_archive(root: &std::path::Path, sources: &[String]) -> Option<(Vec<u8>, usize)> {
+    const MAX_BYTES: u64 = 32 * 1024 * 1024;
     let mut archive = crate::runtime_diagnostics::zip::ZipWriter::default();
     let stamp = crate::resident_model::io::local_time(crate::resident_model::io::now());
     let (mut total, mut count) = (0u64, 0usize);
-    for relative in &sources {
+    for relative in sources {
         let data = super::artifacts::project_source_bytes(root, relative, MAX_BYTES - total)?;
         total += data.len() as u64;
         archive.writestr(relative, &data, stamp);
         count += 1;
     }
-    let first_page = sources.iter().find(|p| p.as_str() == "index.html").or_else(|| sources.iter().find(|p| !p.contains('/') && page(p))).cloned();
-    (count > 0).then(|| ("progetto.zip".to_string(), "application/zip", archive.finish(), count, first_page))
+    (count > 0).then(|| (archive.finish(), count))
 }
 
 /// One file stored in the chat through Open WebUI's files API and read back, as a job stores its
@@ -1208,7 +1226,7 @@ async fn hand_over(host: &Arc<Host>, writer: &Writer, body: &Value, headers: &He
     } else {
         let Some(root) = root else { return Ok(false) };
         let folder = root.clone();
-        let payload = tokio::task::spawn_blocking(move || hand_over_payload(&folder, file.as_deref(), as_saved))
+        let payload = tokio::task::spawn_blocking(move || earendel_i18n::in_language(english, || hand_over_payload(&folder, file.as_deref(), as_saved)))
             .await
             .map_err(|e| Fail::new("RuntimeError", e.to_string()))?;
         let card = match &payload {
@@ -1218,8 +1236,8 @@ async fn hand_over(host: &Arc<Host>, writer: &Writer, body: &Value, headers: &He
         let slug = root.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
         let text = earendel_i18n::in_language(english, || match (&payload, &card) {
             (Some((name, _, _, count, page)), Some(_)) => {
-                let what = if name == "progetto.zip" {
-                    earendel_i18n::trf!("Ecco `progetto.zip`, con i {} file del progetto: scaricalo dall'allegato qui sotto ed estrailo", count)
+                let what = if earendel_i18n::is_project_archive(name) {
+                    archive_sentence(name, *count)
                 } else {
                     earendel_i18n::trf!("Ecco `{}`, il file del progetto: scaricalo dall'allegato qui sotto", name)
                 };
@@ -1590,7 +1608,7 @@ pub async fn handle_completion(host: &Arc<Host>, writer: &Writer, path: &str, he
     if let Some(body) = requested.as_ref().filter(|_| !chat_id.is_empty()) {
         let text = super::learn_source::user_text(body);
         let (host2, scripts) = (host.clone(), host.scripts.clone());
-        let idle = Box::new(move || host2.admission.try_lock().is_ok() && !host2.active_values().iter().any(|t| turn_busy(Some(t))));
+        let idle = Box::new(move || host2.idle());
         let lease = Some(host.admission.clone());
         // A job the person let stand is queued for a learned skill (lessons.rs); it is drafted by the
         // drain the next job's end starts, never ahead of the request that queued it.

@@ -40,3 +40,4 @@ generic-api-key	tests/test_chat_commands.py
 generic-api-key	tests/test_setup_screen.py
 jwt	host/crates/host/src/task_loop/prewarm.rs
 jwt	host/crates/setup/src/session.rs
+generic-api-key	shell/core/src/verification.rs

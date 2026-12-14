@@ -237,6 +237,7 @@ fn a_job_turn_becomes_the_same_llama_server_request_on_both_wires_for_every_cont
         stream_limit: 1 << 26,
         max_plan_bytes: 1 << 20,
         silence_s: None,
+        options: Default::default(),
         wire,
     };
     let schemas = [None, Some(earendel_job::developer_brief::brief_schema().clone()), Some(earendel_job::developer_brief::check_schema().clone())];

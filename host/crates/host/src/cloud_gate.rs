@@ -37,6 +37,8 @@ pub const DOWNLOAD_CANCEL: &str = "/earendel/models/download/cancel";
 pub const INSPECT: &str = "/earendel/models/inspect";
 /// «Rimuovi» on a downloaded model (the engine refuses any file it did not download).
 pub const REMOVE: &str = "/earendel/models/remove";
+/// Settings › Models › External models folder: choose or remove it (admin).
+pub const EXTERNAL: &str = "/earendel/models/external";
 pub const CHAT: &str = "/earendel/cloud/chat";
 pub const CHATGPT_CONNECT: &str = "/earendel/cloud/chatgpt/connect";
 pub const CHATGPT_DISCONNECT: &str = "/earendel/cloud/chatgpt/disconnect";
@@ -48,15 +50,12 @@ pub const ADMIN_FILE: &str = "engine-admin-key";
 const MAX_CHOICES: usize = 2000;
 
 pub fn is_route(route: &str) -> bool {
-    route == ROUTE || route == CONFIG || route == KEY || route == CHAT || route == CONNECT || route == USE_FOR || route == DOWNLOAD || route == DOWNLOAD_CANCEL || route == INSPECT || route == REMOVE || route == CHATGPT_CONNECT || route == CHATGPT_DISCONNECT
+    route == ROUTE || route == CONFIG || route == KEY || route == CHAT || route == CONNECT || route == USE_FOR || route == DOWNLOAD || route == DOWNLOAD_CANCEL || route == INSPECT || route == REMOVE || route == EXTERNAL || route == CHATGPT_CONNECT || route == CHATGPT_DISCONNECT
 }
 
 /// Earendel's support folder (`EARENDEL_SUPPORT_DIR`, as the engine reads it).
 pub fn support_dir() -> PathBuf {
-    match std::env::var("EARENDEL_SUPPORT_DIR") {
-        Ok(d) if !d.is_empty() => PathBuf::from(d),
-        _ => PathBuf::from(earendel_sandbox::workspace::home()).join("Library/Application Support/Earendel"),
-    }
+    crate::resident_model::io::support_dir()
 }
 
 /// The account's key: the first 24 hex digits of SHA-256 of the Open WebUI user id (as
@@ -179,6 +178,19 @@ fn engine_port() -> Option<u16> {
     (!crate::resident_model::io::refuse_live_ollama(port)).then_some(port)
 }
 
+/// Earendel's own chat's selector (chat protocol §4.2): the engine downloads one of Arc's models by
+/// its caller name, as the native app's selector asks (`{"model": …}`). The chat's session token is
+/// the gate (one person, this Mac); the engine's admin token is the host's.
+pub fn download_chat_model(model: &str) -> Result<Value, (u16, String)> {
+    let port = engine_port().ok_or((503, "the engine is not reachable".to_string()))?;
+    let admin = admin_token(&support_dir()).ok_or((503, "the engine's admin token is missing".to_string()))?;
+    match engine_call_within(port, "POST", DOWNLOAD, Some(&json!({"model": model})), Some(&admin), engine_read_timeout(DOWNLOAD)) {
+        Some((200, v)) => Ok(v),
+        Some((status, v)) => Err((status, v["error"].as_str().or(v["detail"].as_str()).or(v["reason"].as_str()).unwrap_or("the engine refused").to_string())),
+        None => Err((503, "the engine is not reachable".into())),
+    }
+}
+
 /// One request to the engine on loopback: (status, JSON body).
 pub fn engine_call(port: u16, method: &str, path: &str, body: Option<&Value>, admin: Option<&str>) -> Option<(u16, Value)> {
     engine_call_within(port, method, path, body, admin, Duration::from_secs(10))
@@ -290,7 +302,7 @@ pub fn answer_in(dir: &Path, port: Option<u16>, account: &str, method: &str, rou
                 Err(e) => (500, json!({"reason": "not_saved", "detail": e.to_string()})),
             }
         }
-        ("GET", ROUTE) | ("POST", CONFIG) | ("POST", KEY) | ("POST", CONNECT) | ("POST", USE_FOR) | ("POST", DOWNLOAD) | ("POST", DOWNLOAD_CANCEL) | ("POST", INSPECT) | ("POST", REMOVE) | ("POST", CHATGPT_CONNECT) | ("POST", CHATGPT_DISCONNECT) => {
+        ("GET", ROUTE) | ("POST", CONFIG) | ("POST", KEY) | ("POST", CONNECT) | ("POST", USE_FOR) | ("POST", DOWNLOAD) | ("POST", DOWNLOAD_CANCEL) | ("POST", INSPECT) | ("POST", REMOVE) | ("POST", EXTERNAL) | ("POST", CHATGPT_CONNECT) | ("POST", CHATGPT_DISCONNECT) => {
             let Some(port) = port else { return (404, json!({"reason": "engine_unavailable"})) };
             let admin = if method == "POST" {
                 match admin_token(dir) {
@@ -514,7 +526,7 @@ mod selector_tests {
 
     #[test]
     fn only_an_admin_changes_the_engine() {
-        for route in [CONFIG, KEY, CONNECT, USE_FOR, DOWNLOAD, DOWNLOAD_CANCEL, INSPECT, REMOVE, CHATGPT_CONNECT, CHATGPT_DISCONNECT] {
+        for route in [CONFIG, KEY, CONNECT, USE_FOR, DOWNLOAD, DOWNLOAD_CANCEL, INSPECT, REMOVE, EXTERNAL, CHATGPT_CONNECT, CHATGPT_DISCONNECT] {
             assert!(admin_only("POST", route), "{route}");
         }
         assert!(!admin_only("POST", CHAT) && !admin_only("GET", ROUTE) && !admin_only("GET", CHAT));
@@ -718,6 +730,18 @@ mod tests {
         assert_eq!(load_choices(&dir, &a).get(NEW_CHAT).map(String::as_str), Some("cloud/anthropic/claude-opus-5-5"));
         assert_eq!(answer_in(&dir, None, "../x", "GET", CHAT, b"").0, 403, "no account, no file");
         assert!(any_choices(&dir));
+    }
+
+    #[test]
+    fn every_admin_route_goes_to_the_engine() {
+        // A route the gate takes (is_route) but does not forward answered 404 with an empty body, and
+        // Settings › Models › External models folder said «Not saved: {}» (rc.14 screen walk, 2026-12-09).
+        let dir = scratch("forwarded");
+        let me = account_key("user-1");
+        for route in [CONFIG, KEY, CONNECT, USE_FOR, DOWNLOAD, DOWNLOAD_CANCEL, INSPECT, REMOVE, EXTERNAL, CHATGPT_CONNECT, CHATGPT_DISCONNECT] {
+            let (code, v) = answer_in(&dir, None, &me, "POST", route, br#"{}"#);
+            assert_eq!((code, v["reason"].clone()), (404, json!("engine_unavailable")), "{route} is sent to the engine");
+        }
     }
 
     #[test]

@@ -71,7 +71,7 @@ pub fn now_s() -> i64 {
 pub fn dir() -> PathBuf {
     match std::env::var_os(ENV).filter(|v| !v.is_empty()) {
         Some(dir) => PathBuf::from(dir),
-        None => PathBuf::from(earendel_sandbox::workspace::home()).join("Library/Application Support/Earendel").join(DIR),
+        None => crate::resident_model::io::support_dir().join(DIR),
     }
 }
 

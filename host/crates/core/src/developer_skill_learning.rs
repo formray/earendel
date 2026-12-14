@@ -7,7 +7,8 @@
 //! Earendel has what Hermes lacks, the person's own reaction: since the founder's decision of
 //! 2026-11-25 the host gives no verdict, so a native-chat job waits in awaiting/ until the person's
 //! next message in that chat (or a thumb) says how it went (lessons.rs): a correction declines it,
-//! anything else queues it ([`person_outcome`]). Bench runs never reach this module (only developer_runtime calls it), and the setting
+//! anything else queues it ([`person_outcome`]). Bench runs never write here (only developer_runtime calls it) and read no learned skill
+//! (tests/rust_port/bench/run_rust.py sets EARENDEL_SKILL_LEARNING=0), and the setting
 //! `skill_learning: false` in developer-settings.json (or EARENDEL_SKILL_LEARNING=0) turns it off, for
 //! the human test gate: a skill learned there would carry sealed requests into Arc's prompt.
 //!
@@ -16,8 +17,12 @@
 //!    the job (steps, failures it fixed, skills it read), with Hermes's rules for a good skill;
 //! 2. validate: the host refuses drafts it can prove wrong (size, paths, the person's own content, text
 //!    of a bench task, a patch of a skill the job did not read);
-//! 3. the draft lands in candidates/; promote() moves it to promoted/, where Arc's skill index reads it,
-//!    only when the bench with it does not score lower than without it (the ratchet, AGENTS.md section 3);
+//! 3. a draft from a job the person confirmed goes straight to promoted/, where Arc's skill index reads
+//!    it (Giuseppe 2026-12-10: the person's confirmation is the approval, no bench run; a skill it
+//!    replaces is archived). A draft from a source (`/learn`) lands in candidates/ and waits for the
+//!    person's approval and promote(). The person archives a learned skill and undoes it from
+//!    Memoria › Cosa ho imparato ([`archive`], [`restore`]). Switched off, nothing is drafted and Arc
+//!    reads no learned skill;
 //! 4. every native job's skill reads and the person's outcome go to skill_usage (session E's module, after
 //!    Hermes's telemetry); curate() moves to archived/ the learned skills its suggestions name as
 //!    unhelpful or idle. Nothing is ever deleted.
@@ -123,12 +128,14 @@ impl Ctx {
     pub fn from_env(scripts_dir: &Path, today: &str) -> Ctx {
         let var = |k: &str| std::env::var(k).ok();
         let home = std::env::var_os("HOME").map(PathBuf::from).unwrap_or_default();
+        // An isolated host's support folder (`EARENDEL_SUPPORT_DIR`) holds its learned skills too.
+        let isolated = var("EARENDEL_SUPPORT_DIR").filter(|d| !d.is_empty()).map(|d| PathBuf::from(d).join("learned-skills").display().to_string());
         Ctx {
-            learned_dir: var(ENV_DIR),
+            learned_dir: var(ENV_DIR).or(isolated),
             candidates: var(ENV_CANDIDATES).unwrap_or_default(),
             switch: var(ENV_SWITCH).unwrap_or_default(),
             usage_default: skill_usage::default_file(),
-            settings: Some(support(&home).join("developer-settings.json")),
+            settings: Some(skill_usage::support_from_env().join("developer-settings.json")),
             home,
             module_dir: scripts_dir.to_path_buf(),
             skills_dir: scripts_dir.join("developer-skills"),
@@ -483,8 +490,8 @@ pub fn skill_text(description: &str, body: &str) -> String {
     format!("description: {}\n\n{}\n", text::strip(description), text::strip(body))
 }
 
-/// {name: path} of the learned skills Arc reads, plus the candidates a bench run names in
-/// EARENDEL_CANDIDATE_SKILLS (to measure them before promotion). Dict order: the promoted
+/// {name: path} of the learned skills Arc reads (none while learning is off), plus the candidates a
+/// bench run names in EARENDEL_CANDIDATE_SKILLS (to measure them before promotion). Dict order: the promoted
 /// folder's listing order, then the named candidates (a name already present keeps its place).
 pub fn promoted(ctx: &Ctx) -> PyResult<Vec<(String, PathBuf)>> {
     let mut found: Vec<(String, PathBuf)> = Vec::new();
@@ -493,7 +500,8 @@ pub fn promoted(ctx: &Ctx) -> PyResult<Vec<(String, PathBuf)>> {
         None => found.push((name, path)),
     };
     let folder = base(ctx)?.join("promoted");
-    if folder.is_dir() {
+    // Switched off (the person, a bench run, the human test gate): Arc reads no learned skill.
+    if folder.is_dir() && enabled(ctx)? {
         if let Ok(entries) = std::fs::read_dir(&folder) {
             for entry in entries.flatten() {
                 let file = entry.file_name().to_string_lossy().into_owned();
@@ -1117,6 +1125,10 @@ fn write_one(ctx: &Ctx, host: &mut dyn Host, model: &Value, item: &Py, hand_writ
 /// Draft skills for queued jobs (the person's successes), oldest first, one writer call at a time. Returns the records.
 pub fn drain(ctx: &Ctx, host: &mut dyn Host, wait_s: f64, poll_s: f64, hand_written: Option<&Py>) -> Result<Vec<Value>, Failure> {
     let mut records = Vec::new();
+    // Switched off after the job was queued: it stays in pending/ for when learning is on again.
+    if !enabled(ctx)? {
+        return Ok(records);
+    }
     let pending = base(ctx)?.join("pending");
     let mut paths: Vec<(f64, PathBuf)> = Vec::new();
     if pending.is_dir() {
@@ -1201,9 +1213,23 @@ pub fn drain(ctx: &Ctx, host: &mut dyn Host, wait_s: f64, poll_s: f64, hand_writ
                 continue;
             }
         };
-        record.insert("outcome".into(), json!(if skill.is_some() { "candidate" } else { "refused" }));
+        let source = sources::is_source(&item)?;
+        record.insert("outcome".into(), json!(match (&skill, source) {
+            (None, _) => "refused",
+            (Some(_), true) => "candidate",
+            (Some(_), false) => "learned",
+        }));
         record.insert("reason".into(), json!(reason));
-        if let Some(skill) = skill {
+        if let (Some(skill), false) = (&skill, source) {
+            // The person confirmed this job before it was queued (person_outcome): that is the
+            // approval, so the skill goes straight where Arc reads it, no bench run (Giuseppe,
+            // 2026-12-10). The host's validation above still refused what it can prove wrong.
+            record.insert("name".into(), json!(skill.name));
+            record.insert("action".into(), json!(skill.action));
+            record.insert("description".into(), json!(skill.description));
+            learn(ctx, skill, &model, &item)?;
+        }
+        if let (Some(skill), true) = (skill, source) {
             record.insert("name".into(), json!(skill.name));
             record.insert("action".into(), json!(skill.action));
             let candidates = folder(ctx, "candidates")?;
@@ -1217,9 +1243,7 @@ pub fn drain(ctx: &Ctx, host: &mut dyn Host, wait_s: f64, poll_s: f64, hand_writ
                 (Py::s("skills_read"), item.getitem("skills_read")?.clone()),
                 (Py::s("status"), Py::s("candidate")),
             ];
-            if sources::is_source(&item)? {
-                meta.push((Py::s("source"), item.get("source", Py::None)?));
-            }
+            meta.push((Py::s("source"), item.get("source", Py::None)?));
             let meta = Py::Dict(meta);
             let candidates = folder(ctx, "candidates")?;
             write(&candidates.join(format!("{}.json", skill.name)), &crate::skill_usage::pyval::dumps(&meta, Some(1))?)?;
@@ -1440,6 +1464,124 @@ pub fn curate(ctx: &Ctx, now: &Value) -> PyResult<Vec<String>> {
     Ok(moved)
 }
 
+// Learned at once, archive and undo ----------------------------------------------
+
+/// A validated draft from a job the person confirmed, into promoted/ with its metadata. A skill of
+/// that name already there (a patch) is archived first: its text is kept, never overwritten.
+fn learn(ctx: &Ctx, skill: &Skill, model: &Value, item: &Py) -> PyResult<()> {
+    let promoted_dir = folder(ctx, "promoted")?;
+    if is_file(&promoted_dir.join(format!("{}.md", skill.name))) {
+        archive_from(ctx, &promoted_dir, &skill.name, "replaced")?;
+    }
+    write(&promoted_dir.join(format!("{}.md", skill.name)), &skill_text(&skill.description, &skill.body))?;
+    let meta = Py::Dict(vec![
+        (Py::s("created"), Py::Str(ctx.today.clone())),
+        (Py::s("action"), Py::Str(skill.action.clone())),
+        (Py::s("why"), Py::Str(skill.why.clone())),
+        (Py::s("model"), Py::from_value(model)?),
+        (Py::s("job"), item.get("job", Py::None)?),
+        (Py::s("skills_read"), item.getitem("skills_read")?.clone()),
+        (Py::s("status"), Py::s("learned")),
+        (Py::s("confirmed_by"), Py::s("person")),
+    ]);
+    write(&promoted_dir.join(format!("{}.json", skill.name)), &crate::skill_usage::pyval::dumps(&meta, Some(1))?)
+}
+
+/// Moves `dir/<name>.md` and its `.json` into archived/ (`why` in the metadata). An archived copy of
+/// that name already there moves aside first, as `<name>.<n>`: kept, out of the lists.
+fn archive_from(ctx: &Ctx, dir: &Path, name: &str, why: &str) -> PyResult<()> {
+    let archived = folder(ctx, "archived")?;
+    if is_file(&archived.join(format!("{name}.md"))) {
+        let n = (1..).find(|n| !archived.join(format!("{name}.{n}.md")).exists()).unwrap_or(1);
+        for extension in ["md", "json"] {
+            let old = archived.join(format!("{name}.{extension}"));
+            if is_file(&old) {
+                rename(&old, &archived.join(format!("{name}.{n}.{extension}")))?;
+            }
+        }
+    }
+    let source = dir.join(format!("{name}.md"));
+    let meta_path = source.with_extension("json");
+    let mut meta = load_meta(&meta_path)?;
+    let was = or(meta.get("status", Py::None)?, Py::s("learned"));
+    rename(&source, &archived.join(format!("{name}.md")))?;
+    meta.setitem("was", was)?;
+    meta.setitem("status", Py::s("archived"))?;
+    meta.setitem("archived", Py::Str(ctx.today.clone()))?;
+    meta.setitem("archived_why", Py::s(why))?;
+    write(&archived.join(format!("{name}.json")), &crate::skill_usage::pyval::dumps(&meta, Some(1))?)?;
+    if is_file(&meta_path) {
+        std::fs::remove_file(&meta_path).map_err(|e| os_error(&e, &meta_path))?; // now beside the archived skill
+    }
+    Ok(())
+}
+
+fn log_person(ctx: &Ctx, outcome: &str, name: &str) {
+    let mut record = Map::new();
+    record.insert("date".into(), Value::String(ctx.today.clone()));
+    record.insert("outcome".into(), json!(outcome));
+    record.insert("name".into(), json!(name));
+    log(ctx, &record);
+}
+
+/// The person archives the learned skill `name` (Memoria › Cosa ho imparato): out of what Arc reads,
+/// into archived/, never deleted. False when no learned skill of that name is in use.
+pub fn archive(ctx: &Ctx, name: &str) -> PyResult<bool> {
+    let dir = base(ctx)?.join("promoted");
+    let path = dir.join(format!("{name}.md"));
+    if !name_re().is_fullmatch(name) || !is_file(&path) || is_symlink(&path) {
+        return Ok(false);
+    }
+    archive_from(ctx, &dir, name, "person")?;
+    log_person(ctx, "archived", name);
+    Ok(true)
+}
+
+/// Undo of [`archive`]: the archived skill `name` back where Arc reads it, with its metadata. False
+/// when nothing of that name is archived, or a skill of that name is in use again.
+pub fn restore(ctx: &Ctx, name: &str) -> PyResult<bool> {
+    let archived = base(ctx)?.join("archived");
+    let path = archived.join(format!("{name}.md"));
+    if !name_re().is_fullmatch(name) || !is_file(&path) || is_symlink(&path) {
+        return Ok(false);
+    }
+    let promoted_dir = folder(ctx, "promoted")?;
+    if promoted_dir.join(format!("{name}.md")).exists() {
+        return Ok(false);
+    }
+    let meta_path = path.with_extension("json");
+    let mut meta = load_meta(&meta_path)?;
+    let was = or(meta.get("was", Py::None)?, Py::s("learned"));
+    rename(&path, &promoted_dir.join(format!("{name}.md")))?;
+    meta.setitem("status", was)?;
+    meta.setitem("restored", Py::Str(ctx.today.clone()))?;
+    write(&promoted_dir.join(format!("{name}.json")), &crate::skill_usage::pyval::dumps(&meta, Some(1))?)?;
+    if is_file(&meta_path) {
+        std::fs::remove_file(&meta_path).map_err(|e| os_error(&e, &meta_path))?;
+    }
+    log_person(ctx, "restored", name);
+    Ok(true)
+}
+
+/// The learned skills in use, for the person's page, by name: name, its one line, the day it was
+/// learned and the job it came from (`null` for a skill from a document, which names its `source`).
+pub fn in_use(ctx: &Ctx) -> PyResult<Vec<Value>> {
+    let mut rows = Vec::new();
+    for learned in sources::learned(ctx)?.into_iter().filter(|l| l.status == "promoted") {
+        let meta = load_meta(&base(ctx)?.join("promoted").join(format!("{}.json", learned.name))).unwrap_or(Py::Dict(vec![]));
+        let job = match meta.get("job", Py::None)? {
+            Py::Str(j) => json!(j),
+            _ => Value::Null,
+        };
+        let mut row = json!({"name": learned.name, "description": learned.description, "created": learned.created, "job": job});
+        if let Some(source) = learned.source {
+            row["source"] = json!(source);
+        }
+        rows.push(row);
+    }
+    Ok(rows)
+}
+
 // Bridge -------------------------------------------------------------------
 
 #[cfg(test)]
@@ -1537,7 +1679,7 @@ mod tests {
     }
 
     #[test]
-    fn a_queued_job_yields_then_becomes_one_candidate() {
+    fn a_queued_job_yields_then_becomes_one_learned_skill() {
         let dir = tmp("drain");
         let c = ctx(&dir);
         let body = "1. Read the exact output rules first and write them as tests before the parser.\n2. Build, then run the program on every example with run_command and compare character by character; a mismatch means the program is wrong.\n- Pitfall: decode the whole input as UTF-8 first.";
@@ -1556,9 +1698,111 @@ mod tests {
         assert_eq!((records[0]["outcome"].as_str(), records[0]["attempts"].as_i64()), (Some("yielded"), Some(1)));
         fake.cancel = false;
         let records = drain(&c, &mut fake, IDLE_WAIT_S, IDLE_POLL_S, None).unwrap();
-        assert_eq!(records[0]["outcome"], "candidate", "{records:?}");
-        assert!(dir.join("learned/candidates/strict-format-reports.md").is_file());
+        // The person confirmed the job before it was drafted: the draft is learned at once, no bench run
+        // (Giuseppe 2026-12-10, as Hermes's review). It goes where Arc reads skills.
+        assert_eq!(records[0]["outcome"], "learned", "{records:?}");
+        assert_eq!(records[0]["name"], "strict-format-reports");
+        assert!(dir.join("learned/promoted/strict-format-reports.md").is_file());
+        assert!(!dir.join("learned/candidates/strict-format-reports.md").exists());
         assert!(dir.join("learned/done/j_1.json").is_file());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    const BODY: &str = "1. Read the exact output rules first and write them as tests before the parser.\n2. Build, then run the program on every example with run_command and compare character by character; a mismatch means the program is wrong.\n- Pitfall: decode the whole input as UTF-8 first.";
+
+    /// A job confirmed by the person and drained with `draft`: the drain's records.
+    fn learn(c: &Ctx, job: &str, history: Value, draft: Value) -> Vec<Value> {
+        after_job(c, &json!(job), &py(json!({"ok": true})), &py(history), &py(json!("x")), &py(json!("rust")), &json!("heavy"), &Py::None).unwrap();
+        assert_eq!(person_outcome(c, job, true).unwrap()["outcome"], "queued");
+        drain(c, &mut Fake { cancel: false, idle: true, resident: true, draft }, IDLE_WAIT_S, IDLE_POLL_S, None).unwrap()
+    }
+
+    #[test]
+    fn a_skill_learned_from_a_confirmed_job_reaches_arc() {
+        let dir = tmp("reaches");
+        let c = ctx(&dir);
+        let draft = json!({"action": "create", "name": "strict-format-reports", "description": "Programs whose output format is fixed.", "body": BODY, "why": "w"});
+        let records = learn(&c, "job_7", json!([]), draft);
+        assert_eq!((records[0]["outcome"].as_str(), records[0]["job"].as_str()), (Some("learned"), Some("job_7")), "{records:?}");
+        assert_eq!(records[0]["description"], "Programs whose output format is fixed.");
+        let index = crate::developer_skills::index_with(&c.skills_dir, &c).unwrap();
+        assert!(index.iter().any(|(n, d)| n == "strict-format-reports" && d == "Programs whose output format is fixed."), "{index:?}");
+        let read = crate::developer_skills::read_with(&c.skills_dir, &json!("strict-format-reports"), &c).unwrap();
+        assert!(read.contains("compare character by character"));
+        let meta: Value = serde_json::from_str(&std::fs::read_to_string(dir.join("learned/promoted/strict-format-reports.json")).unwrap()).unwrap();
+        assert_eq!((meta["status"].as_str(), meta["job"].as_str(), meta["confirmed_by"].as_str()), (Some("learned"), Some("job_7"), Some("person")), "{meta}");
+        let page = in_use(&c).unwrap();
+        assert_eq!(page, vec![json!({"name": "strict-format-reports", "description": "Programs whose output format is fixed.", "created": "2026-10-26", "job": "job_7"})]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_patch_keeps_the_text_it_replaces() {
+        let dir = tmp("patch-keeps");
+        let c = ctx(&dir);
+        let first = json!({"action": "create", "name": "strict-format-reports", "description": "Programs whose output format is fixed.", "body": BODY, "why": "w"});
+        learn(&c, "job_1", json!([]), first);
+        let read = json!([{"step": 1, "phase": "skill_read", "name": "strict-format-reports"}]);
+        let body = format!("{BODY}\n- Pitfall: a trailing newline counts as output.");
+        let patch = json!({"action": "patch", "name": "strict-format-reports", "description": "Programs whose output format is fixed.", "body": body, "why": "w"});
+        let records = learn(&c, "job_2", read, patch);
+        assert_eq!(records[0]["outcome"], "learned", "{records:?}");
+        assert!(std::fs::read_to_string(dir.join("learned/promoted/strict-format-reports.md")).unwrap().contains("trailing newline"));
+        let kept: Vec<String> = std::fs::read_dir(dir.join("learned/archived")).unwrap().flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect();
+        let old = kept.iter().find(|f| f.ends_with(".md")).expect("the replaced text is archived");
+        assert!(!std::fs::read_to_string(dir.join("learned/archived").join(old)).unwrap().contains("trailing newline"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_person_archives_a_skill_and_undoes_it() {
+        let dir = tmp("archive");
+        let c = ctx(&dir);
+        let draft = json!({"action": "create", "name": "strict-format-reports", "description": "Programs whose output format is fixed.", "body": BODY, "why": "w"});
+        learn(&c, "job_1", json!([]), draft);
+        assert!(archive(&c, "strict-format-reports").unwrap());
+        assert!(!dir.join("learned/promoted/strict-format-reports.md").exists());
+        assert!(dir.join("learned/archived/strict-format-reports.md").is_file() && dir.join("learned/archived/strict-format-reports.json").is_file());
+        assert!(in_use(&c).unwrap().is_empty());
+        assert!(!crate::developer_skills::index_with(&c.skills_dir, &c).unwrap().iter().any(|(n, _)| n == "strict-format-reports"));
+        assert!(!archive(&c, "strict-format-reports").unwrap(), "not in use any more");
+        assert!(!archive(&c, "../archived/strict-format-reports").unwrap(), "only a skill name");
+        assert!(restore(&c, "strict-format-reports").unwrap());
+        assert!(dir.join("learned/promoted/strict-format-reports.md").is_file() && !dir.join("learned/archived/strict-format-reports.md").exists());
+        assert_eq!(in_use(&c).unwrap()[0]["job"], "job_1", "the metadata came back with it");
+        assert!(!restore(&c, "strict-format-reports").unwrap(), "nothing archived of that name");
+        // Archived twice: the older archived copy is kept beside, never overwritten.
+        assert!(archive(&c, "strict-format-reports").unwrap());
+        learn(&c, "job_3", json!([]), json!({"action": "create", "name": "strict-format-reports", "description": "Programs whose output format is fixed.", "body": BODY, "why": "w"}));
+        assert!(archive(&c, "strict-format-reports").unwrap());
+        let kept = std::fs::read_dir(dir.join("learned/archived")).unwrap().flatten().filter(|e| e.file_name().to_string_lossy().ends_with(".md")).count();
+        assert_eq!(kept, 2);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn switched_off_nothing_is_drafted_and_no_learned_skill_is_read() {
+        let dir = tmp("switched-off");
+        let mut c = ctx(&dir);
+        let draft = json!({"action": "create", "name": "strict-format-reports", "description": "Programs whose output format is fixed.", "body": BODY, "why": "w"});
+        learn(&c, "job_1", json!([]), draft.clone());
+        // Queued while on, drained after the person turned it off (settings file) or a bench run (environment).
+        after_job(&c, &json!("job_2"), &py(json!({"ok": true})), &py(json!([])), &py(json!("x")), &py(json!("rust")), &json!("heavy"), &Py::None).unwrap();
+        person_outcome(&c, "job_2", true).unwrap();
+        let settings = dir.join("developer-settings.json");
+        std::fs::write(&settings, r#"{"skill_learning": false}"#).unwrap();
+        c.settings = Some(settings);
+        let mut fake = Fake { cancel: false, idle: true, resident: true, draft: draft.clone() };
+        assert!(drain(&c, &mut fake, IDLE_WAIT_S, IDLE_POLL_S, None).unwrap().is_empty());
+        assert!(dir.join("learned/pending/job_2.json").is_file(), "kept for when it is on again");
+        assert!(!crate::developer_skills::index_with(&c.skills_dir, &c).unwrap().iter().any(|(n, _)| n == "strict-format-reports"));
+        assert!(crate::developer_skills::read_with(&c.skills_dir, &json!("strict-format-reports"), &c).is_err());
+        c.settings = None;
+        c.switch = "0".into();
+        assert!(drain(&c, &mut fake, IDLE_WAIT_S, IDLE_POLL_S, None).unwrap().is_empty());
+        assert!(!crate::developer_skills::index_with(&c.skills_dir, &c).unwrap().iter().any(|(n, _)| n == "strict-format-reports"));
+        c.switch = String::new();
+        assert!(crate::developer_skills::index_with(&c.skills_dir, &c).unwrap().iter().any(|(n, _)| n == "strict-format-reports"), "on again: read again");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

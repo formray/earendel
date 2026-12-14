@@ -64,6 +64,10 @@ static SLOT_PROCESSING: std::sync::atomic::AtomicBool = std::sync::atomic::Atomi
 /// Whether GET /health answers; false: it accepts the connection and never answers in time (a dead server).
 static HEALTH_UP: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
 
+/// "senza fine": llama-server reasons forever; set once a write fails because the engine closed the
+/// connection (its caller went away), with how many pieces it had sent by then.
+static ENDLESS_CUT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 /// The embedding server refuses one connection while busy ("server occupato"), once per test run.
 static BUSY_ONCE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
@@ -131,12 +135,19 @@ fn serve_one(mut stream: TcpStream, log: &Seen, loaded: &Mutex<Vec<String>>, slo
             // After "die-load:" and "stale-load:" below: a child that exited while loading is listed
             // as llama-server's router lists it, `unloaded` with `failed` and `exit_code`.
             let mut l = loaded.lock().unwrap();
-            let data: Vec<Value> = ["qwen3.6-35b-coding", "qwen3.5-9b", "qwen3-vl-8b", "qwen3.8-27b"]
+            let data: Vec<Value> = ["qwen3.6-35b-coding", "qwen3.5-9b", "qwen3.8-27b"]
                 .iter()
                 .map(|m| {
                     let failed = json!({"id": m, "status": {"value": "unloaded", "failed": true, "exit_code": 1}});
                     let slowing = format!("slowing:{m}:");
-                    if let Some(i) = l.iter().position(|x| x.starts_with(&slowing)) {
+                    let stopping = format!("stopping:{m}:");
+                    if let Some(i) = l.iter().position(|x| x.starts_with(&stopping)) {
+                        // Unload accepted, its server still exiting: llama-server lists it `loaded` until the child
+                        // is gone (server-models.cpp `unload`: «status change will be handled by the monitor»).
+                        let left: u32 = l[i][stopping.len()..].parse().unwrap();
+                        if left <= 1 { l.remove(i); } else { l[i] = format!("{stopping}{}", left - 1); }
+                        json!({"id": m, "status": {"value": "loaded"}})
+                    } else if let Some(i) = l.iter().position(|x| x.starts_with(&slowing)) {
                         // Loading for as many more looks as the marker says, then loaded.
                         let left: u32 = l[i][slowing.len()..].parse().unwrap();
                         l[i] = if left <= 1 { m.to_string() } else { format!("{slowing}{}", left - 1) };
@@ -254,6 +265,19 @@ fn serve_one(mut stream: TcpStream, log: &Seen, loaded: &Mutex<Vec<String>>, slo
             stream.set_read_timeout(Some(Duration::from_secs(limit))).unwrap();
             let _ = stream.read(&mut [0]);
         }
+        // "senza fine": reasoning that never ends (a model that loops), one piece every 50 ms until the
+        // engine closes the connection; ENDLESS_CUT records it.
+        ("POST", "/v1/chat/completions") if body["messages"].to_string().contains("senza fine") => {
+            write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n").unwrap();
+            let piece = format!("data: {}\n\n", json!({"choices": [{"index": 0, "delta": {"reasoning_content": "ancora "}}]}));
+            for n in 1..=1200u64 {
+                if write!(stream, "{:x}\r\n{piece}\r\n", piece.len()).and_then(|_| stream.flush()).is_err() {
+                    ENDLESS_CUT.store(n, std::sync::atomic::Ordering::SeqCst);
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            }
+        }
         // "pensiero lungo": one piece of reasoning, then nothing streams for 1.5 s (reasoning or a long
         // prompt batch llama-server does not stream), then the answer.
         ("POST", "/v1/chat/completions") if body["messages"].to_string().contains("pensiero lungo") => {
@@ -295,6 +319,12 @@ fn serve_one(mut stream: TcpStream, log: &Seen, loaded: &Mutex<Vec<String>>, slo
             loaded.lock().unwrap().retain(|m| *m != marker);
             json_reply(&mut stream, "500 Internal Server Error", json!({"error": {"code": 500, "message": "mlock failed"}}))
         }
+        // While a model's server is still exiting, llama-server refuses an explicit load (server-models.cpp
+        // `load`: «model limit reached, try again later»); the refusal is written to the log as a reply.
+        ("POST", "/models/load") if loaded.lock().unwrap().iter().any(|m| m.starts_with("stopping:")) => {
+            log.lock().unwrap().push(("REPLY".into(), "/models/load refused".into(), body.clone()));
+            json_reply(&mut stream, "500 Internal Server Error", json!({"error": {"code": 500, "message": "model limit reached, try again later", "type": "server_error"}}))
+        }
         ("POST", "/models/load") => {
             loaded.lock().unwrap().push(body["model"].as_str().unwrap().to_string());
             json_reply(&mut stream, "200 OK", json!({"success": true}))
@@ -305,6 +335,15 @@ fn serve_one(mut stream: TcpStream, log: &Seen, loaded: &Mutex<Vec<String>>, slo
             let once = format!("refuse-unload-once:{}", body["model"].as_str().unwrap_or(""));
             loaded.lock().unwrap().retain(|m| *m != once);
             json_reply(&mut stream, "500 Internal Server Error", json!({"error": {"code": 500, "message": "failed to stop the model's server"}}))
+        }
+        // "slow-unload:<id>": the unload is accepted at once and the model's server takes three looks to exit.
+        ("POST", "/models/unload") if loaded.lock().unwrap().iter().any(|m| *m == format!("slow-unload:{}", body["model"].as_str().unwrap_or(""))) => {
+            let id = body["model"].as_str().unwrap().to_string();
+            let mut l = loaded.lock().unwrap();
+            l.retain(|m| *m != id && *m != format!("slow-unload:{id}"));
+            l.push(format!("stopping:{id}:3"));
+            drop(l);
+            json_reply(&mut stream, "200 OK", json!({"success": true}))
         }
         ("POST", "/models/unload") => {
             loaded.lock().unwrap().retain(|m| m != body["model"].as_str().unwrap());
@@ -496,17 +535,20 @@ fn world_with(loaded: Vec<&'static str>, tweak: impl FnOnce(&mut FacadeConfig)) 
 }
 
 fn world_with_gate(loaded: Vec<&'static str>, tweak: impl FnOnce(&mut FacadeConfig), gate: Option<FirstChatGate>) -> World {
+    world_with_heavy_file(b"H", loaded, tweak, gate)
+}
+
+/// [`world_with_gate`] whose Heavy model's file holds `heavy_file` (a GGUF header names its family).
+fn world_with_heavy_file(heavy_file: &[u8], loaded: Vec<&'static str>, tweak: impl FnOnce(&mut FacadeConfig), gate: Option<FirstChatGate>) -> World {
     let dir = scratch("facade");
     let ollama = FakeOllama::new(&dir.join("ollama"));
-    let heavy = ollama.model_v2("qwen3.6", "35b-coding", b"H", Some(b"HP"), json!({"temperature": 0.6, "top_k": 20, "draft_num_predict": 2}));
+    let heavy = ollama.model_v2("qwen3.6", "35b-coding", heavy_file, Some(b"HP"), json!({"temperature": 0.6, "top_k": 20, "draft_num_predict": 2}));
     let light = ollama.model_v2("qwen3.5", "9b", b"L", Some(b"LP"), json!({"temperature": 1, "presence_penalty": 1.5}));
     let emb = ollama.model_v2("qwen3-embedding", "4b", b"E", None, json!({}));
     let catalog = Catalog::new(vec![
         Entry::new("qwen3.6:35b-coding", Role::Heavy, "qwen3.6", "35b-a3b-coding-mtp-q4_K_M", &heavy.manifest),
         Entry::new("qwen3.5:9b", Role::Light, "qwen3.5", "9b-q4_K_M", &light.manifest),
         Entry::new("qwen3-embedding:4b", Role::Embedding, "qwen3-embedding", "4b", &emb.manifest),
-        // Pinned but absent: never listed.
-        Entry::new("qwen3-vl:8b", Role::Vision, "qwen3-vl", "8b", &"cd".repeat(32)),
     ]);
     let (router, seen, slot_dir) = fake_router_with_gate(TcpListener::bind("127.0.0.1:0").unwrap(), loaded, gate);
     let mut catalog = catalog;
@@ -723,6 +765,33 @@ fn a_stuck_server_whose_slots_cannot_be_read_is_stopped_at_its_silence_limit() {
 /// process gone, or /slots unreadable and /health not answering, or /slots showing nothing processing for
 /// the whole limit. Reasoning or a long prompt batch with no counter moving, a slot restore or a busy
 /// /slots are work, for streamed and whole answers alike.
+/// 2026-12-09 (rc.14 walk): an Inkling answer reasoned past 4,980 tokens and nothing stopped it but an
+/// engine restart. A caller that hangs up mid-answer (the chat's Stop drops its connection) must cut
+/// llama-server's request at once, while the model is still producing pieces, so its slot is freed.
+#[test]
+fn a_caller_that_hangs_up_mid_answer_cuts_an_endless_generation() {
+    let w = world(vec![]);
+    let mut s = TcpStream::connect(("127.0.0.1", w.port)).unwrap();
+    s.set_read_timeout(Some(Duration::from_secs(20))).unwrap();
+    let b = json!({"model": "qwen3.6:35b-coding", "stream": true, "messages": [{"role": "user", "content": "senza fine"}]}).to_string();
+    write!(s, "POST /api/chat HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{b}", b.len()).unwrap();
+    // The answer streams: a few frames of reasoning arrive.
+    let mut seen = Vec::new();
+    let mut chunk = [0u8; 4096];
+    while String::from_utf8_lossy(&seen).matches("ancora").count() < 3 {
+        let n = s.read(&mut chunk).unwrap();
+        assert!(n > 0, "the stream ended early: {}", String::from_utf8_lossy(&seen));
+        seen.extend_from_slice(&chunk[..n]);
+    }
+    assert_eq!(ENDLESS_CUT.load(std::sync::atomic::Ordering::SeqCst), 0);
+    drop(s);
+    let hung_up = std::time::Instant::now();
+    while ENDLESS_CUT.load(std::sync::atomic::Ordering::SeqCst) == 0 && hung_up.elapsed() < Duration::from_secs(3) {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(ENDLESS_CUT.load(std::sync::atomic::Ordering::SeqCst) > 0, "llama-server still generating {:?} after its caller hung up", hung_up.elapsed());
+}
+
 #[test]
 fn a_server_that_works_without_streaming_is_never_stopped_for_silence() {
     let _one = SLOTS_SET.lock().unwrap_or_else(|e| e.into_inner());
@@ -906,13 +975,16 @@ fn whole_chat_answer_and_alias_and_source_names() {
 
 #[test]
 fn unknown_model_is_ollamas_404() {
-    let w = world(vec![]);
+    // Pinned but absent: never listed (an images model until 2026-12-11; the rule is any pinned model's).
+    let w = world_with(vec![], |cfg| cfg.catalog.entries.push(Entry::new("qwen3.8:27b", Role::Medium, "qwen3.8", "27b", &"cd".repeat(32))));
+    let (_, body) = request(w.port, "GET", "/api/tags", None);
+    assert!(!String::from_utf8_lossy(&body).contains("qwen3.8:27b"));
     let (status, body) = request(w.port, "POST", "/api/chat", Some(json!({"model": "nope:1b", "messages": []})));
     assert_eq!(status, 404);
     let v: Value = serde_json::from_slice(&body).unwrap();
     assert!(v["error"].as_str().unwrap().contains("not found"));
     // Pinned but not on disk is not found either.
-    let (status, _) = request(w.port, "POST", "/api/chat", Some(json!({"model": "qwen3-vl:8b", "messages": []})));
+    let (status, _) = request(w.port, "POST", "/api/chat", Some(json!({"model": "qwen3.8:27b", "messages": []})));
     assert_eq!(status, 404);
 }
 
@@ -1123,30 +1195,142 @@ fn closed_port() -> u16 {
     probe.local_addr().unwrap().port()
 }
 
+/// Since 2026-12-11 (founder) the chat model reads the picture itself with its own projector (mmproj), loaded
+/// with it: the image goes to llama-server as an OpenAI image_url part of the user message, to that model.
+/// (Until then this was the images model qwen3-vl:8b, the only one that loaded a projector.)
 #[test]
-fn an_attached_image_reaches_the_vision_model_with_its_projector() {
-    // qwen3-vl:8b from the registry has separate weights and projector (mmproj); the image
-    // goes to llama-server as an OpenAI image_url part of the user message.
+fn an_attached_image_reaches_the_chat_model_with_its_own_projector() {
     let dir = scratch("facade-vision");
     let ollama = FakeOllama::new(&dir.join("ollama"));
-    let vision = ollama.model_v2("qwen3-vl", "8b", b"V", Some(b"VP"), json!({}));
-    let catalog = Catalog::new(vec![Entry::new("qwen3-vl:8b", Role::Vision, "qwen3-vl", "8b", &vision.manifest)]);
+    let heavy = ollama.model_v2("qwen3.6", "35b-coding", b"H", Some(b"HP"), json!({}));
+    let catalog = Catalog::new(vec![Entry::new("qwen3.6:35b-coding", Role::Heavy, "qwen3.6", "35b-coding", &heavy.manifest)]);
     let store = Store::new(dir.join("own"), Some(dir.join("ollama")));
     let resolved = store.resolve(&catalog.entries[0]).unwrap();
-    assert_eq!(resolved.projector.as_deref(), vision.projector_path.as_deref(), "the preset gets mmproj");
-    let (router, seen, _) = fake_router(vec!["qwen3-vl-8b"]);
+    assert_eq!(resolved.projector.as_deref(), heavy.projector_path.as_deref(), "the preset gets mmproj");
+    let (router, seen, _) = fake_router(vec!["qwen3.6-35b-coding"]);
     let mut cfg = FacadeConfig::new(catalog, store, router);
     cfg.listen_port = 0;
     let facade = Facade::start(cfg).unwrap();
     let png = "iVBORw0KGgo=";
     let (status, body) = request(facade.port(), "POST", "/api/chat",
-        Some(json!({"model": "qwen3-vl:8b", "stream": false, "messages": [{"role": "user", "content": "cosa vedi?", "images": [png]}]})));
+        Some(json!({"model": "qwen3.6:35b-coding", "stream": false, "messages": [{"role": "user", "content": "cosa vedi?", "images": [png]}]})));
     assert_eq!(status, 200, "{}", String::from_utf8_lossy(&body));
     let seen = seen.lock().unwrap();
     let chat = seen.iter().find(|(_, p, _)| p == "/v1/chat/completions").map(|(_, _, b)| b.clone()).unwrap();
-    assert_eq!(chat["model"], "qwen3-vl-8b");
+    assert_eq!(chat["model"], "qwen3.6-35b-coding");
     let parts = chat["messages"][0]["content"].as_array().unwrap();
     assert!(parts.iter().any(|p| p["image_url"]["url"] == format!("data:image/png;base64,{png}")), "{parts:?}");
+    assert!(!seen.iter().any(|(_, p, b)| p == "/models/load" && b["model"] != "qwen3.6-35b-coding"), "no other model loads for the picture");
+    drop(seen);
+    // /api/tags says which models read pictures, for the host (a job's view_image, a chat's photo).
+    let tags: Value = serde_json::from_slice(&request(facade.port(), "GET", "/api/tags", None).1).unwrap();
+    assert_eq!(tags["models"][0]["earendel_vision"], true, "{tags}");
+}
+
+/// An install from before 2026-12-11: Light loaded without its projector (not yet downloaded). Once the projector
+/// is on disk, the next picture finds the loaded instance blind: it is loaded again (with the projector the preset
+/// now names) before the picture reaches it, never sent to an instance that would answer HTTP 500.
+#[test]
+fn a_model_loaded_before_its_projector_arrived_is_loaded_again_for_a_picture() {
+    use earendel_engine::catalog::HfFile;
+    let dir = scratch("facade-blind");
+    let own = dir.join("own");
+    let mut light = Catalog::pinned().find("qwen3.5:9b").unwrap().clone();
+    let small = |f: &HfFile, hex: &str| HfFile::new(&f.repo, &f.revision, &f.file, 4, &hex.repeat(32));
+    let (model, head, projector) = (small(light.hf.as_ref().unwrap(), "aa"), small(light.draft.as_ref().unwrap(), "bb"), small(light.mmproj.as_ref().unwrap(), "cc"));
+    let put = |f: &HfFile| {
+        let at = f.path(&own);
+        std::fs::create_dir_all(at.parent().unwrap()).unwrap();
+        std::fs::write(&at, b"GGUF").unwrap();
+        std::fs::write(at.with_extension("gguf.sha256"), &f.sha256).unwrap();
+    };
+    put(&model);
+    put(&head);
+    (light.hf, light.draft, light.mmproj) = (Some(model), Some(head), Some(projector.clone()));
+    let id = light.router_id();
+    let (router, seen, _) = fake_router(vec!["qwen3.5-9b"]);
+    let mut cfg = FacadeConfig::new(Catalog::new(vec![light]), Store::new(own.clone(), None), router);
+    cfg.listen_port = 0;
+    cfg.registry = String::new();
+    let facade = Facade::start(cfg).unwrap();
+    let ask = |content: Value| request(facade.port(), "POST", "/api/chat", Some(json!({"model": "qwen3.5:9b", "stream": false, "messages": [content]})));
+    assert_eq!(ask(json!({"role": "user", "content": "ciao"})).0, 200);
+    put(&projector);
+    let before = seen.lock().unwrap().len();
+    let (status, body) = ask(json!({"role": "user", "content": "cosa vedi?", "images": ["iVBORw0KGgo="]}));
+    assert_eq!(status, 200, "{}", String::from_utf8_lossy(&body));
+    let after: Vec<String> = seen.lock().unwrap()[before..].iter().filter(|(_, _, b)| b["model"] == id.as_str()).map(|(_, p, _)| p.clone()).collect();
+    let at = |p: &str| after.iter().position(|x| x == p).unwrap_or_else(|| panic!("no {p}: {after:?}"));
+    assert!(at("/models/unload") < at("/v1/chat/completions"), "{after:?}");
+    // Loaded with its projector now: the next picture goes straight to it.
+    let before = seen.lock().unwrap().len();
+    assert_eq!(ask(json!({"role": "user", "content": "e questa?", "images": ["iVBORw0KGgo="]})).0, 200);
+    assert!(!seen.lock().unwrap()[before..].iter().any(|(_, p, _)| p == "/models/unload"));
+}
+
+/// An install from before 2026-12-11 (rc.18): a level's weights on disk, its picture projector not yet. The level
+/// stays usable and listed as a model (never «pending»), and the bar shows the projector's own download, not
+/// «downloaded 100 %» while it arrives.
+#[test]
+fn a_level_whose_projector_downloads_stays_usable_and_shows_that_download() {
+    use earendel_engine::catalog::HfFile;
+    let dir = scratch("facade-upgrade");
+    let own = dir.join("own");
+    let mut light = Catalog::pinned().find("qwen3.5:9b").unwrap().clone();
+    let small = |f: &HfFile, hex: &str, size: u64| HfFile::new(&f.repo, &f.revision, &f.file, size, &hex.repeat(32));
+    let (model, head, projector) = (small(light.hf.as_ref().unwrap(), "aa", 4), small(light.draft.as_ref().unwrap(), "bb", 4), small(light.mmproj.as_ref().unwrap(), "cc", 1000));
+    for f in [&model, &head] {
+        let at = f.path(&own);
+        std::fs::create_dir_all(at.parent().unwrap()).unwrap();
+        std::fs::write(&at, b"GGUF").unwrap();
+        std::fs::write(at.with_extension("gguf.sha256"), &f.sha256).unwrap();
+    }
+    (light.hf, light.draft, light.mmproj) = (Some(model), Some(head), Some(projector));
+    let (router, _seen, _) = fake_router(vec![]);
+    let mut cfg = FacadeConfig::new(Catalog::new(vec![light]), Store::new(own, None), router);
+    cfg.listen_port = 0;
+    cfg.registry = "http://127.0.0.1:1".into();
+    let downloads = cfg.downloads.clone();
+    downloads.set_state("qwen3.5:9b", earendel_engine::downloads::State::Downloading);
+    downloads.on_event_at("qwen3.5:9b", &json!({"digest": "sha256:cc", "total": 1000, "completed": 250}), std::time::Instant::now());
+    let facade = Facade::start(cfg).unwrap();
+    let tags: Value = serde_json::from_slice(&request(facade.port(), "GET", "/api/tags", None).1).unwrap();
+    assert_eq!(tags["models"][0]["details"]["format"], "gguf", "{tags}");
+    assert!(tags["models"][0]["earendel_vision"].is_null(), "no picture yet: {tags}");
+    let v: Value = serde_json::from_slice(&request(facade.port(), "GET", "/earendel/downloads", None).1).unwrap();
+    let row = &v["models"][0];
+    assert_eq!(row["usable"], true, "{row}");
+    assert_eq!((row["state"].as_str(), row["done_bytes"].as_u64(), row["total_bytes"].as_u64()), (Some("downloading"), Some(250), Some(1000)), "{row}");
+}
+
+/// A picture sent to a model with no projector is answered by the engine in one sentence, never with
+/// llama-server's 500 («image input is not supported»), and no model loads for it.
+#[test]
+fn a_picture_for_a_model_without_a_projector_gets_a_sentence_not_an_error() {
+    let dir = scratch("facade-no-projector");
+    let ollama = FakeOllama::new(&dir.join("ollama"));
+    let heavy = ollama.model_v2("qwen3.6", "35b-coding", b"H", None, json!({}));
+    let catalog = Catalog::new(vec![Entry::new("qwen3.6:35b-coding", Role::Heavy, "qwen3.6", "35b-coding", &heavy.manifest)]);
+    let (router, seen, _) = fake_router(vec![]);
+    let mut cfg = FacadeConfig::new(catalog, Store::new(dir.join("own"), Some(dir.join("ollama"))), router);
+    cfg.listen_port = 0;
+    cfg.registry = String::new();
+    let facade = Facade::start(cfg).unwrap();
+    let (status, body) = request(facade.port(), "POST", "/api/chat",
+        Some(json!({"model": "qwen3.6:35b-coding", "stream": false, "messages": [{"role": "user", "content": "cosa vedi?", "images": ["iVBORw0KGgo="]}]})));
+    assert_eq!(status, 200, "{}", String::from_utf8_lossy(&body));
+    let v: Value = serde_json::from_slice(&body).unwrap();
+    let text = v["message"]["content"].as_str().unwrap();
+    assert!(text.contains("non legge le immagini"), "{text}");
+    let tags: Value = serde_json::from_slice(&request(facade.port(), "GET", "/api/tags", None).1).unwrap();
+    assert!(tags["models"][0]["earendel_vision"].is_null(), "{tags}");
+    let seen = seen.lock().unwrap();
+    assert!(!seen.iter().any(|(_, p, _)| p == "/v1/chat/completions" || p == "/models/load"), "{seen:?}");
+    // Words alone still reach the model.
+    drop(seen);
+    let (status, _) = request(facade.port(), "POST", "/api/chat",
+        Some(json!({"model": "qwen3.6:35b-coding", "stream": false, "messages": [{"role": "user", "content": "ciao"}]})));
+    assert_eq!(status, 200);
 }
 
 /// A chat with a long document: its slot is saved only when needed (2026-11-01: after every answer
@@ -1194,13 +1378,32 @@ fn a_chats_slot_is_saved_only_when_another_chat_takes_it_an_unload_or_an_idle_wh
     // just restored, a few tokens more are cheaper to reread than the slot to write again.
     let before = w.seen.lock().unwrap().len();
     request(w.port, "POST", "/api/generate", Some(json!({"model": "qwen3.6:35b-coding", "keep_alive": 0})));
-    let paths: Vec<String> = w.seen.lock().unwrap()[before..].iter().map(|(_, p, _)| p.clone()).collect();
+    // The looks at `/models` after the unload wait for the model's server to exit (bug060 A3): no slot moves.
+    let paths: Vec<String> = w.seen.lock().unwrap()[before..].iter().map(|(_, p, _)| p.clone()).filter(|p| p != "/models").collect();
     assert_eq!(paths, vec!["/models/unload".to_string()]);
     drop(w);
 
     // A new engine (restart): the saved slot is restored before the chat's next question.
     let w = world_with(vec!["qwen3.6-35b-coding"], with_slots);
     assert_eq!(chat(&w, "registro", &["Chi amministra?", "E il tetto?"]), vec![restore(&a), completion]);
+}
+
+/// rc.3 (6a, 2026-12-05): with Qwen4-35B-A3B loaded, llama-server.log showed «Unexpected reasoning effort
+/// none»: the slot cache's template probe tried «none» for «off» whatever the model, and Qwen4's template
+/// takes only off, low, high, xhigh. The engine tells the cache what the file's family reads for «off»
+/// (Qwen4: `enable_thinking` false), so no probe of a Qwen4 file carries «none».
+#[test]
+fn the_template_probe_of_a_qwen4_file_never_sends_none() {
+    use earendel_engine::slots::SlotCache;
+    let dir = scratch("slots-qwen4");
+    let qwen4 = gguf_with(&[("general.architecture", "qwen4exp"), ("general.name", "Qwen4-35B-A3B")]);
+    let w = world_with_heavy_file(&qwen4, vec!["qwen3.6-35b-coding"], |cfg| cfg.slots = Some(Arc::new(SlotCache::new(dir.clone(), 1 << 30, 0))), None);
+    let (status, body) = request(w.port, "POST", "/api/chat", Some(json!({"model": "qwen3.6:35b-coding", "stream": false, "think": "high",
+        "messages": [{"role": "system", "content": "Arc."}, {"role": "user", "content": "Chi amministra?"}]})));
+    assert_eq!(status, 200, "{}", String::from_utf8_lossy(&body));
+    let probes: Vec<Value> = w.seen.lock().unwrap().iter().filter(|(_, p, _)| p == "/apply-template").map(|(_, _, b)| b["chat_template_kwargs"].clone()).collect();
+    assert!(probes.iter().any(|k| k["enable_thinking"] == json!(false)), "the template was probed with reasoning off: {probes:?}");
+    assert!(probes.iter().all(|k| k["reasoning_effort"] != json!("none")), "no probe sends «none» to Qwen4: {probes:?}");
 }
 
 /// A chat left idle is saved once by the reaper, so an engine restart finds it.
@@ -1219,7 +1422,7 @@ fn an_idle_chat_is_saved_once() {
     assert_eq!(saves(), 1, "saved once after the idle time");
 }
 
-/// Light on disk; Heavy, vision and the embedding model still to download (downloads on, the
+/// Light on disk; Heavy and the embedding model still to download (downloads on, the
 /// background thread off so nothing reaches the network).
 fn world_pending() -> (u16, Seen, Facade, std::sync::Arc<earendel_engine::downloads::Downloads>) {
     let dir = scratch("facade-pending");
@@ -1229,7 +1432,6 @@ fn world_pending() -> (u16, Seen, Facade, std::sync::Arc<earendel_engine::downlo
         Entry::new("qwen3.6:35b-coding", Role::Heavy, "qwen3.6", "35b-a3b-coding-mtp-q4_K_M", &"ab".repeat(32)),
         Entry::new("qwen3.5:9b", Role::Light, "qwen3.5", "9b-q4_K_M", &light.manifest),
         Entry::new("qwen3-embedding:4b", Role::Embedding, "qwen3-embedding", "4b", &"ef".repeat(32)),
-        Entry::new("qwen3-vl:8b", Role::Vision, "qwen3-vl", "8b", &"cd".repeat(32)),
     ]);
     let (router, seen, _) = fake_router(vec!["qwen3.5-9b"]);
     let mut cfg = FacadeConfig::new(catalog, Store::new(dir.join("own"), Some(dir.join("ollama"))), router);
@@ -1251,7 +1453,7 @@ fn models_still_downloading_are_listed_as_pending() {
     assert_eq!(by_name("qwen3.5:9b").unwrap()["details"]["format"], "gguf");
     // Listed so the chat accepts Heavy now; "pending" so setup still downloads it.
     assert_eq!(by_name("qwen3.6:35b-coding").unwrap()["details"]["format"], "pending");
-    assert_eq!(by_name("qwen3-vl:8b").unwrap()["details"]["format"], "pending");
+    assert_eq!(by_name("qwen3-embedding:4b").unwrap()["details"]["format"], "pending");
 }
 
 #[test]
@@ -1290,15 +1492,18 @@ fn preloading_heavy_while_it_downloads_keeps_light_ready() {
 }
 
 #[test]
-fn images_and_documents_say_clearly_that_their_model_is_still_downloading() {
+fn a_picture_for_a_downloading_model_is_read_by_the_one_that_answers_and_documents_say_they_wait() {
+    // Since 2026-12-11 no model is only for pictures: the model answering in Heavy's place reads it itself.
     let (port, seen, _f, _d) = world_pending();
     let (status, body) = request(port, "POST", "/api/chat",
-        Some(json!({"model": "qwen3-vl:8b", "stream": false, "messages": [{"role": "user", "content": "cosa vedi?", "images": ["iVBORw0KGgo="]}]})));
+        Some(json!({"model": "qwen3.6:35b-coding", "stream": false, "messages": [{"role": "user", "content": "cosa vedi?", "images": ["iVBORw0KGgo="]}]})));
     assert_eq!(status, 200);
     let v: Value = serde_json::from_slice(&body).unwrap();
-    let text = v["message"]["content"].as_str().unwrap();
-    assert!(text.contains("immagini") && text.contains("Immagini") && text.contains("in coda per il download"), "{text}");
-    assert!(seen.lock().unwrap().iter().all(|(_, p, _)| p != "/v1/chat/completions"), "no model answers in its place");
+    assert!(v["message"]["content"].as_str().unwrap().starts_with("_Arc Heavy si sta ancora scaricando"), "{v}");
+    let seen_now = seen.lock().unwrap().clone();
+    let chat = seen_now.iter().find(|(_, p, _)| p == "/v1/chat/completions").map(|(_, _, b)| b.clone()).unwrap();
+    assert_eq!(chat["model"], "qwen3.5-9b");
+    assert!(chat["messages"][0]["content"].as_array().unwrap().iter().any(|p| p["image_url"]["url"].as_str().is_some_and(|u| u.starts_with("data:image/png"))), "{chat}");
     let (status, body) = request(port, "POST", "/api/embed", Some(json!({"model": "qwen3-embedding:4b", "input": ["x"]})));
     assert_eq!(status, 503);
     assert!(String::from_utf8_lossy(&body).contains("Documenti"), "{}", String::from_utf8_lossy(&body));
@@ -1318,8 +1523,8 @@ fn download_status_lists_every_model_for_the_bar() {
     assert_eq!(m("qwen3.6:35b-coding")["done_bytes"], 450);
     assert_eq!(m("qwen3.5:9b")["state"], "loaded");
     assert_eq!(m("qwen3.5:9b")["usable"], true);
-    assert_eq!(m("qwen3-vl:8b")["state"], "queued");
-    assert_eq!(m("qwen3-vl:8b")["label"], "Immagini");
+    assert_eq!(m("qwen3-embedding:4b")["state"], "queued");
+    assert_eq!(m("qwen3-embedding:4b")["label"], "Documenti");
     assert_eq!(m("qwen3.6:35b-coding")["title"], "Qwen3.6 35B-A3B coding", "Impostazioni › Arc's card names the model");
     // Impostazioni › Modelli di Arc: the model itself beside its download.
     let light = m("qwen3.5:9b");
@@ -1351,7 +1556,7 @@ fn a_model_too_large_for_this_mac_is_skipped_not_queued() {
     let light = ollama.model_v2("qwen3.5", "9b", b"L", Some(b"LP"), json!({}));
     let catalog = Catalog::new(vec![
         Entry::new("qwen3.5:9b", Role::Light, "qwen3.5", "9b-q4_K_M", &light.manifest),
-        Entry::new("qwen3-vl:8b", Role::Vision, "qwen3-vl", "8b", &"cd".repeat(32)),
+        Entry::new("qwen3.8:27b", Role::Medium, "qwen3.8", "27b", &"cd".repeat(32)),
     ]);
     let (router, _seen, _) = fake_router(vec!["qwen3.5-9b"]);
     let mut cfg = FacadeConfig::new(catalog, Store::new(dir.join("own"), Some(dir.join("ollama"))), router);
@@ -1361,8 +1566,8 @@ fn a_model_too_large_for_this_mac_is_skipped_not_queued() {
     let facade = Facade::start(cfg).unwrap();
     let (_, body) = request(facade.port(), "GET", "/earendel/downloads", None);
     let v: Value = serde_json::from_slice(&body).unwrap();
-    let vision = v["models"].as_array().unwrap().iter().find(|x| x["name"] == "qwen3-vl:8b").cloned().unwrap();
-    assert_eq!((vision["state"].clone(), vision["usable"].clone()), (json!("skipped"), json!(false)), "{vision}");
+    let medium = v["models"].as_array().unwrap().iter().find(|x| x["name"] == "qwen3.8:27b").cloned().unwrap();
+    assert_eq!((medium["state"].clone(), medium["usable"].clone()), (json!("skipped"), json!(false)), "{medium}");
 }
 
 /// A registry on loopback that records the paths asked and answers 404: proof that a download
@@ -1527,7 +1732,7 @@ fn choosing_medium_downloads_it_before_a_turn_and_heavy_answers_until_it_is_read
     let w = world_with(vec!["qwen3.6-35b-coding"], |cfg| {
         cfg.catalog.entries.push(entry);
         // A second background transfer sorts before the chosen model in the engine's map.
-        cfg.downloads.set_state("qwen3-vl:8b", earendel_engine::downloads::State::Downloading);
+        cfg.downloads.set_state("qwen3-embedding:4b", earendel_engine::downloads::State::Downloading);
         cfg.memory_budget_gb = Some(60.0);
         cfg.available_memory = Some(Arc::new(|| Some(64.0)));
         cfg.disk_free_gb = Some(Arc::new(|| Some(100.0)));
@@ -1875,6 +2080,71 @@ fn a_heavy_file_short_of_memory_answers_at_once_with_the_reason() {
     assert!(text.contains("40,8") && text.contains("si carica da solo"), "one slot's 38.8 + 2.0 GB, and what happens next: {text}");
     assert!(text.contains("Qwen3.6 35B-A3B coding") && text.contains("Chiudi un'app"), "the model's name and what the person can do: {text}");
     assert!(started.elapsed() < Duration::from_secs(5), "{:?}", started.elapsed());
+}
+
+/// rc.4 on Giuseppe's Mac (2026-12-06): at launch another engine held Qwen4 (41 GB), so Heavy's preload
+/// was deferred («it loads by itself once it fits») and the setup's questions were refused. That engine
+/// unloaded at about 01:24 and macOS had 81 % free, yet nothing had loaded when the app was restarted
+/// two minutes later: the room counted only once it had held for the whole window (120 s). While the
+/// person's level waits with no chat level loaded, a few steady readings are enough.
+fn deferred_heavy_world(free: Arc<Mutex<f64>>) -> World {
+    let w = world_with(vec![], move |c| {
+        for e in &mut c.catalog.entries {
+            if e.role == Role::Heavy {
+                e.memory_gb = Some((38.82, 4.7));
+            }
+        }
+        c.one_model = true;
+        c.memory_budget_gb = Some(45.0);
+        c.available_memory = Some(Arc::new(move || Some(*free.lock().unwrap())));
+        // The production window; the wait for a level nothing stands in for is short in the test.
+        c.room_window = earendel_engine::policy::ROOM_WINDOW;
+        c.waiting_window = Duration::from_millis(400);
+        c.engine_settle = Duration::from_millis(50);
+    });
+    let (_, body) = request(w.port, "POST", "/api/generate", Some(json!({"model": "qwen3.6:35b-coding", "keep_alive": -1})));
+    assert_eq!(serde_json::from_slice::<Value>(&body).unwrap()["done_reason"], "deferred");
+    let (_, body) = request(w.port, "POST", "/api/generate", Some(json!({"model": "qwen3.5:9b", "keep_alive": -1})));
+    assert_eq!(serde_json::from_slice::<Value>(&body).unwrap()["done_reason"], "deferred");
+    for model in ["qwen3.6:35b-coding", "qwen3.5:9b"] {
+        let (status, _) = request(w.port, "POST", "/api/generate", Some(json!({"model": model, "prompt": "Capitale della Francia?", "stream": false, "keep_alive": -1})));
+        assert_eq!(status, 503, "{model}: refused while the Mac is short");
+    }
+    w
+}
+
+fn heavy_loads(w: &World) -> usize {
+    w.seen.lock().unwrap().iter().filter(|(_, p, b)| p == "/models/load" && b["model"] == "qwen3.6-35b-coding").count()
+}
+
+#[test]
+fn a_deferred_heavy_loads_by_itself_once_memory_frees() {
+    // engine.log on his Mac: «it needs 41.2 GB free and 7.6 are left».
+    let free = Arc::new(Mutex::new(7.6));
+    let w = deferred_heavy_world(free.clone());
+    std::thread::sleep(Duration::from_millis(600));
+    assert_eq!(heavy_loads(&w), 0, "nothing loads while the Mac is short");
+    // The other engine unloads: the Mac has room.
+    *free.lock().unwrap() = 52.0;
+    let started = std::time::Instant::now();
+    while heavy_loads(&w) == 0 && started.elapsed() < Duration::from_secs(10) {
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert_eq!(heavy_loads(&w), 1, "Heavy loads by itself once the room holds a few readings");
+    assert!(started.elapsed() < Duration::from_secs(5), "not after the whole window: {:?}", started.elapsed());
+}
+
+/// The counter-case: room free for a moment (an app restarting) is not a reason to load 41 GB.
+#[test]
+fn a_deferred_heavy_does_not_load_on_memory_free_for_a_moment() {
+    let free = Arc::new(Mutex::new(7.6));
+    let w = deferred_heavy_world(free.clone());
+    std::thread::sleep(Duration::from_millis(600));
+    *free.lock().unwrap() = 52.0;
+    std::thread::sleep(Duration::from_millis(150));
+    *free.lock().unwrap() = 7.6;
+    std::thread::sleep(Duration::from_millis(1500));
+    assert_eq!(heavy_loads(&w), 0, "room free for less than the wait does not count");
 }
 
 /// The documents model is unloaded after an idle time, whatever keep_alive the chat sent; a follow-up
@@ -2631,7 +2901,8 @@ fn the_engine_describes_this_mac_for_the_models_page() {
     assert_eq!(status, 200);
     let v: Value = serde_json::from_slice(&body).unwrap();
     assert!((v["memory_gb"].as_f64().unwrap() - 68.72).abs() < 0.01, "{v}");
-    assert!((v["budget_gb"].as_f64().unwrap() - 46.39).abs() < 0.01, "{v}");
+    // What macOS gives the GPU on the 64 GiB M2 Max (55.66 GB) less the router's 2 GiB (2026-12-11).
+    assert!((v["budget_gb"].as_f64().unwrap() - 53.52).abs() < 0.01, "{v}");
     assert_eq!(v["available_gb"], json!(30.0));
     let roles: Vec<&str> = v["roles"].as_array().unwrap().iter().map(|r| r["role"].as_str().unwrap()).collect();
     assert_eq!(roles, ["light", "medium", "heavy"]);
@@ -2792,13 +3063,39 @@ fn the_catalog_of_equivalent_models_has_badges_for_this_mac() {
     let offers = v["offers"].as_array().unwrap();
     assert_eq!(offers.len(), earendel_engine::offers::OFFERS.len());
     let heavy = offers.iter().find(|o| o["name"] == "Qwen3.6 35B-A3B").unwrap();
-    // The fake world's Heavy file is a few bytes, so the margin is the whole measure (40.3 GB): beside Light's
-    // 6.0 it fits the 46.4 GB budget of 64 GiB (since 2026-12-05; 45.0 before, where it did not).
+    // The fake world's Heavy file is a few bytes, so the margin is the whole measure (40.3 GB): beside Light with
+    // its picture projector and head (6.87) it fits the 53.5 GB budget of 64 GiB (2026-12-11; not the 46.4 of before).
     assert_eq!((heavy["role"].clone(), heavy["fits"].clone()), (json!("heavy"), json!(true)), "{heavy}");
     assert!(heavy["need_gb"].as_f64().unwrap() > 21.0 && heavy["badges"][0] == "Ci sta sul tuo Mac");
     assert!(heavy["source"].as_str().unwrap().starts_with("https://huggingface.co/ggml-org/Qwen3.6-35B-A3B-GGUF/blob/"));
     let medium = offers.iter().find(|o| o["name"] == "Qwen3.8 27B").unwrap();
     assert_eq!((medium["arc_level"].clone(), medium["in_use"].clone()), (Value::Null, json!(false)), "Arc Medium is not on this Mac: {medium}");
+}
+
+/// bug060 A1 (founder, 2026-12-09): Settings › Models said Qwen4 35B-A3B «Not downloaded» whenever it was not in
+/// memory, its three parts and MTP head on the SSD: a catalog model without an offer was never «on disk». Each
+/// choice says whether all its files are there, and on which disk.
+#[test]
+fn every_catalog_choice_says_whether_its_files_are_on_disk() {
+    let w = world_with(vec![], |cfg| {
+        cfg.memory_budget_gb = Some(earendel_engine::catalog::models_budget_gb(64 << 30));
+        let pinned = Catalog::pinned();
+        let qwen4 = pinned.entries.iter().find(|e| e.title() == "Qwen4 35B-A3B").unwrap();
+        for f in qwen4.hf_files() {
+            let path = f.path(&cfg.store.own);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            // Sparse: the size the catalog pins, no bytes written.
+            std::fs::File::create(&path).unwrap().set_len(f.size).unwrap();
+            std::fs::write(path.with_extension("gguf.sha256"), &f.sha256).unwrap();
+        }
+    });
+    let v: Value = serde_json::from_slice(&request(w.port, "GET", "/earendel/models/catalog", None).1).unwrap();
+    let choice = |title: &str| v["choices"].as_array().unwrap().iter().find(|c| c["title"] == title).cloned().unwrap();
+    let qwen4 = choice("Qwen4 35B-A3B");
+    assert_eq!((qwen4["on_disk"].clone(), qwen4["disk"].clone()), (json!(true), json!("mac")), "{qwen4}");
+    assert!(qwen4["path"].as_str().unwrap().ends_with("Qwen4-35B-A3B-Q8_0-00001-of-00003.gguf"), "{qwen4}");
+    let inkling = choice("Inkling 2 Mini");
+    assert_eq!(inkling["on_disk"], json!(false), "{inkling}");
 }
 
 /// final27 (2026-11-02): «Qwen3.8 27B · Il modello di Arc Medium» offered «Scarica · 19,6 GB» while
@@ -3186,6 +3483,54 @@ fn the_documents_model_goes_on_the_gpu_only_when_it_fits_without_unloading_anyth
     assert_eq!(unloads, 0, "nothing is unloaded for it");
 }
 
+/// 0.5.0 beside Qwen4 (engine.log 2026-12-05: «qwen3-embedding-4b loads for a request (3.8 GB on the
+/// CPU; 0.0 GB read, 58.4 by macOS)», a 199 KB document indexed in about 7 minutes): the budget held
+/// it, macOS had room, but the strict figure was 0.0 and the placement read that figure alone, while
+/// every load is judged by the room the memory rule takes (macOS's own figure counts while swap is
+/// steady). The placement takes that same rule: on the GPU, nothing unloaded. With no room by either
+/// figure, or while swap grows and the strict figure has none, it stays on the CPU.
+#[test]
+fn the_documents_model_is_placed_by_the_same_room_as_every_load() {
+    let placed = |strict: f64, macos: f64, growing: bool| -> (Vec<(String, bool)>, usize, u16) {
+        let calls: Arc<Mutex<Vec<(String, bool)>>> = Arc::new(Mutex::new(vec![]));
+        let record = calls.clone();
+        let swap = Arc::new(Mutex::new(5.0));
+        let read_swap = swap.clone();
+        let w = world_with(vec![], move |c| {
+            c.memory_budget_gb = Some(60.0);
+            c.available_memory = Some(Arc::new(move || Some(strict)));
+            c.macos_available = Some(Arc::new(move || Some(macos)));
+            c.swap = Some(Arc::new(move || Some((*read_swap.lock().unwrap(), 20.0))));
+            c.swap_window = Duration::from_millis(800);
+            // This story's swap grows after the load settled; the test world compresses that grace (like swap_window).
+            c.pressure_settle = Duration::ZERO;
+            c.on_placement = Some(Arc::new(move |id: &str, cpu: bool| record.lock().unwrap().push((id.to_string(), cpu))));
+        });
+        // Heavy loaded beside it, as in the live case, when macOS's figure holds Heavy.
+        if macos > 30.0 {
+            request(w.port, "POST", "/api/generate", Some(json!({"model": "qwen3.6:35b-coding", "keep_alive": -1})));
+        }
+        if growing {
+            std::thread::sleep(Duration::from_millis(300));
+            *swap.lock().unwrap() = 7.0;
+        }
+        let (status, _) = request(w.port, "POST", "/api/embed", Some(json!({"model": "qwen3-embedding:4b", "input": ["documento"]})));
+        let unloads = w.seen.lock().unwrap().iter().filter(|(_, p, _)| p == "/models/unload").count();
+        let got = calls.lock().unwrap().clone();
+        (got, unloads, status)
+    };
+    let (live, unloads, status) = placed(0.0, 50.0, false);
+    assert_eq!(status, 200);
+    assert_eq!(live, vec![("qwen3-embedding-4b".to_string(), false)], "budget and macOS's room hold it: on the GPU");
+    assert_eq!(unloads, 0, "nothing is unloaded for it");
+    let (none, unloads, _) = placed(0.0, 2.0, false);
+    assert!(none.is_empty(), "no room by either figure: on the CPU, {none:?}");
+    assert_eq!(unloads, 0);
+    let (grows, unloads, _) = placed(0.0, 50.0, true);
+    assert!(grows.is_empty(), "swap grows and the strict figure has no room: on the CPU, {grows:?}");
+    assert_eq!(unloads, 0);
+}
+
 /// The memory plan's world (docs/design/memory-plan.md): Light, Medium and Heavy (cap two slots) on
 /// disk, the 64 GiB budget (41.23 GB), and macOS reading `available` GB free.
 fn world_plan(available: f64) -> World {
@@ -3272,17 +3617,18 @@ fn a_chat_that_names_medium_unloads_the_idle_heavy_explicitly_and_medium_answers
     assert_eq!(routed, vec![json!("qwen3.8-27b")]);
 }
 
-/// When Medium cannot fit even once the idle Heavy left (here 28 GB free beside Light: Medium 26.6 and
-/// the load figure need 28.6), the answer comes from a resident and says so plainly; nothing is unloaded.
+/// When Medium cannot fit even once the idle models, Light last, left (here 16 GB free beside Light, 27.1 with
+/// Light gone: Medium 26.6 and the load figure need 28.6), the answer comes from a resident and says so plainly;
+/// nothing is unloaded.
 #[test]
 fn medium_that_cannot_fit_even_alone_is_answered_by_a_resident_that_says_so() {
-    let w = world_plan(28.0);
+    let w = world_plan(16.0);
     request(w.port, "POST", "/api/generate", Some(json!({"model": "qwen3.5:9b", "keep_alive": -1})));
     let (status, body) = request(w.port, "POST", "/api/chat", Some(json!({"model": "qwen3.8:27b", "stream": false, "messages": [{"role": "user", "content": "ciao"}]})));
     assert_eq!(status, 200, "{}", String::from_utf8_lossy(&body));
     let v: Value = serde_json::from_slice(&body).unwrap();
     let text = v["message"]["content"].as_str().unwrap();
-    assert!(text.starts_with("_Arc Medium aspetta che il Mac liberi memoria per Qwen3.8 27B") && text.contains("Chiudi un'app") && text.contains("rispondo con Arc Light"), "{text}");
+    assert!(text.starts_with("_Arc Medium non carica Qwen3.8 27B: mancano ") && text.contains("Chiudi un'app") && text.contains("Rispondo con Arc Light"), "{text}");
     let seen = w.seen.lock().unwrap();
     assert!(!seen.iter().any(|(_, p, _)| p == "/models/unload"), "nothing unloaded");
     assert!(!seen.iter().any(|(_, p, b)| p == "/models/load" && b["model"] == "qwen3.8-27b"));
@@ -3305,6 +3651,8 @@ fn medium_chosen_while_heavy_alone_is_resident_replaces_it_when_macos_has_room()
     let w = world_plan_with(available.clone(), move |c| {
         c.macos_available = Some(Arc::new(move || Some(*read_macos.lock().unwrap())));
         c.swap_window = Duration::from_millis(800);
+        // This story's swap grows after the load settled; the test world compresses that grace (like swap_window).
+        c.pressure_settle = Duration::ZERO;
         c.swap = Some(Arc::new(move || Some((*read_swap.lock().unwrap(), 16.4))));
     });
     let count = |path: &str, m: &str| w.seen.lock().unwrap().iter().filter(|(_, p, b)| p == path && b["model"] == m).count();
@@ -3314,11 +3662,11 @@ fn medium_chosen_while_heavy_alone_is_resident_replaces_it_when_macos_has_room()
     *available.lock().unwrap() = 6.0;
     *macos.lock().unwrap() = 44.6;
     let medium = json!({"model": "qwen3.8:27b", "stream": false, "messages": [{"role": "user", "content": "Qual è la capitale del Canada?"}]});
-    // Swap growing now: the explicit entry waits, and the note says why with the numbers used.
+    // Swap growing now: the explicit entry is not loaded, and the note says why with the GB missing.
     *swap.lock().unwrap() = 16.3;
     let (_, body) = request(w.port, "POST", "/api/chat", Some(medium.clone()));
     let v: Value = serde_json::from_slice(&body).unwrap();
-    assert!(v["message"]["content"].as_str().unwrap().starts_with("_Arc Medium non entra adesso in memoria"), "{v}");
+    assert!(v["message"]["content"].as_str().unwrap().starts_with("_Arc Medium non carica Qwen3.8 27B: lo swap sta crescendo"), "{v}");
     assert_eq!(count("/models/unload", "qwen3.6-35b-coding"), 0, "nothing unloads while swap grows");
     // Steady again once the window has passed: Medium replaces the idle Heavy, which unloads once.
     std::thread::sleep(Duration::from_millis(1200));
@@ -3332,10 +3680,10 @@ fn medium_chosen_while_heavy_alone_is_resident_replaces_it_when_macos_has_room()
     assert_eq!(routed, vec![json!("qwen3.8-27b")]);
 }
 
-/// The note gives the numbers that decided: with Light alone loaded the budget leaves 30.1 GB, but
-/// macOS has 17 free, 15.0 once the load figure is kept, so «ne restano 15,0», never more than it needs.
-/// (With 10 GB Light itself no longer loads: 11.09 + the load figure would go to swap.) Until 2026-11-29
-/// the 5 GB planning margin was kept at load time too («ne restano 12,0»): that was the bug.
+/// The note gives the numbers that decided: with Light alone loaded macOS has 17 free, and Light, the first to
+/// leave for the person's choice (founder, 2026-12-11), would free its 11.09: «ne restano 28,1», short of the
+/// 28,6 Medium needs, so Light stays and answers. (With 10 GB Light itself no longer loads: 11.09 + the load
+/// figure would go to swap.) Until 2026-11-29 the 5 GB planning margin was kept at load time too: that was the bug.
 #[test]
 fn the_note_for_medium_gives_the_numbers_that_refused_it() {
     let w = world_plan(17.0);
@@ -3344,9 +3692,9 @@ fn the_note_for_medium_gives_the_numbers_that_refused_it() {
     assert_eq!(status, 200, "{}", String::from_utf8_lossy(&body));
     let v: Value = serde_json::from_slice(&body).unwrap();
     let text = v["message"]["content"].as_str().unwrap();
-    // Since 2026-11-29 the wait sentence of every level the person uses, with the load figure in both
-    // numbers (26.56 + 2.0 needed, 15.0 + 2.0 left).
-    assert!(text.starts_with("_Arc Medium aspetta che il Mac liberi memoria per Qwen3.8 27B: servono 28,6 GB liberi e ne restano 17,0. Chiudi un'app o scegli un modello più leggero. Intanto rispondo con Arc Light._"), "{text}");
+    // Since 2026-11-29 the sentence of every level the person uses, with the load figure in both numbers (26.56 +
+    // 2.0 needed, 17.0 + 11.09 left once Light would leave); since 2026-12-11 a refusal with the GB missing.
+    assert!(text.starts_with("_Arc Medium non carica Qwen3.8 27B: mancano 0,5 GB (ne servono 28,6 liberi, ne restano 28,1). Chiudi un'app o scegli un modello più leggero. Rispondo con Arc Light._"), "{text}");
 }
 
 #[test]
@@ -3458,7 +3806,7 @@ fn heavy_waits_while_light_and_heavy_do_not_fit_in_the_memory_macos_has_and_load
     assert_eq!(status, 200);
     let v: Value = serde_json::from_slice(&body).unwrap();
     let text = v["message"]["content"].as_str().unwrap();
-    assert!(text.starts_with("_Arc Heavy aspetta che il Mac liberi memoria") && text.contains("rispondo con Arc Light"), "{text}");
+    assert!(text.starts_with("_Arc Heavy non carica ") && text.contains("mancano ") && text.contains("Rispondo con Arc Light"), "{text}");
     let routed: Vec<Value> = w.seen.lock().unwrap().iter().filter(|(_, p, _)| p == "/v1/chat/completions").map(|(_, _, b)| b["model"].clone()).collect();
     assert_eq!(routed, vec![json!("qwen3.5-9b")]);
     assert_eq!(loads("qwen3.6-35b-coding"), 0);
@@ -3484,6 +3832,8 @@ fn a_waiting_heavy_does_not_load_while_swap_is_growing_and_loads_once_it_holds()
     let w = world_plan_with(Arc::new(Mutex::new(28.0)), move |c| {
         c.swap = Some(Arc::new(move || Some((*read.lock().unwrap(), 20.0))));
         c.swap_window = Duration::from_millis(800);
+        // This story's swap grows after the load settled; the test world compresses that grace (like swap_window).
+        c.pressure_settle = Duration::ZERO;
         c.macos_available = Some(Arc::new(|| Some(45.0)));
     });
     let loads = |m: &str| w.seen.lock().unwrap().iter().filter(|(_, p, b)| p == "/models/load" && b["model"] == m).count();
@@ -3499,7 +3849,8 @@ fn a_waiting_heavy_does_not_load_while_swap_is_growing_and_loads_once_it_holds()
     let (_, body) = request(w.port, "POST", "/api/chat", Some(json!({"model": "qwen3.6:35b-coding", "stream": false, "messages": [{"role": "user", "content": "ciao"}]})));
     let v: Value = serde_json::from_slice(&body).unwrap();
     let text = v["message"]["content"].as_str().unwrap();
-    assert!(text.starts_with("_Arc Heavy aspetta") && text.contains("lo swap è cresciuto di 2,0 GB"), "{text}");
+    // Refused at once with the cause and the GB missing, no wait promised (coordinator, 2026-12-11).
+    assert!(text.starts_with("_Arc Heavy non carica") && text.contains("lo swap sta crescendo (+2,0 GB") && text.contains("mancano 2,4 GB") && !text.contains("aspetta"), "{text}");
     let deadline = std::time::Instant::now() + Duration::from_secs(5);
     while loads("qwen3.6-35b-coding") == 0 && std::time::Instant::now() < deadline {
         std::thread::sleep(Duration::from_millis(100));
@@ -3595,19 +3946,117 @@ fn light_never_loads_into_swap_beside_heavy_its_requests_go_to_heavy() {
     assert_eq!(last, Some(json!("qwen3.6-35b-coding")));
 }
 
-/// A preload of Medium that does not fit is refused with the reason; it never loads into swap
-/// (memory simulator, invariant 1: the preload path skipped the check).
+/// A preload of Medium that does not fit, even with Light gone, is refused with the reason; it never loads
+/// into swap (memory simulator, invariant 1: the preload path skipped the check).
 #[test]
 fn a_preload_of_medium_that_does_not_fit_is_refused_and_nothing_loads() {
-    let w = world_plan(20.0);
+    let w = world_plan(15.0);
     request(w.port, "POST", "/api/generate", Some(json!({"model": "qwen3.5:9b", "keep_alive": -1})));
     let (status, body) = request(w.port, "POST", "/api/generate", Some(json!({"model": "qwen3.8:27b", "keep_alive": "5m"})));
     assert_eq!(status, 503, "{}", String::from_utf8_lossy(&body));
-    // Medium's 26.56 and the load figure (2.0) against the 20 GB free: the wait sentence every level the
-    // person uses gets (2026-11-29), with the model's name and what to do.
+    // Medium's 26.56 and the load figure (2.0) against the 15 GB free and Light's 11.09: the refusal every level the
+    // person uses gets, with the model's name, the GB missing and what to do, no wait promised (2026-12-11).
     let text = String::from_utf8_lossy(&body).to_string();
-    assert!(text.contains("Arc Medium aspetta che il Mac liberi memoria per Qwen3.8 27B: servono 28,6 GB liberi e ne restano 20,0") && text.contains("Chiudi un'app"), "{text}");
-    assert!(!w.seen.lock().unwrap().iter().any(|(_, p, b)| p == "/models/load" && b["model"] == "qwen3.8-27b"));
+    assert!(text.contains("Arc Medium non carica Qwen3.8 27B: mancano 2,5 GB (ne servono 28,6 liberi, ne restano 26,1)") && text.contains("Chiudi un'app"), "{text}");
+    assert!(!text.contains("aspetto") && !text.contains("Riprova tra"), "never a wait: {text}");
+    let seen = w.seen.lock().unwrap();
+    assert!(!seen.iter().any(|(_, p, b)| p == "/models/load" && b["model"] == "qwen3.8-27b"));
+    assert!(!seen.iter().any(|(_, p, _)| p == "/models/unload"), "Light stays when Medium would not fit anyway");
+}
+
+/// Settings › Models (founder, 2026-12-11: «il sistema deve essere in grado di dire all'utente a quanto può lavorare
+/// massimo sul Mac su cui è»): each row says the most it gets on this Mac (`window`) and what it would get if chosen
+/// now (`window_now`), by the policy's own decision on a copy; nothing loads. 35.2 GB free beside Light (11.09 here):
+/// Qwen4 35B-A3B (with projector and head) needs 47.1 at 256K with the load headroom, 46.3 are there once Light left,
+/// so 192K (46.0); Inkling 2 Mini (42.6 at 256K) fits once Light left.
+#[test]
+fn the_models_page_says_the_most_on_this_mac_and_the_window_now() {
+    let w = world_plan_with(Arc::new(Mutex::new(35.2)), |c| {
+        c.memory_budget_gb = Some(earendel_engine::plan::budget_gb(64 * 1024 * 1024 * 1024, None));
+    });
+    request(w.port, "POST", "/api/generate", Some(json!({"model": "qwen3.5:9b", "keep_alive": -1})));
+    let before = w.seen.lock().unwrap().len();
+    let v: Value = serde_json::from_slice(&request(w.port, "GET", "/earendel/models/catalog", None).1).unwrap();
+    let row = |title: &str| v["choices"].as_array().unwrap().iter().find(|r| r["title"] == title).cloned().unwrap();
+    let q4 = row("Qwen4 35B-A3B");
+    assert_eq!((q4["window"].clone(), q4["window_now"].clone(), q4["now_known"].clone()), (json!(262_144), json!(196_608), json!(true)), "{q4}");
+    let ink = row("Inkling 2 Mini");
+    assert_eq!((ink["window"].clone(), ink["window_now"].clone()), (json!(262_144), json!(262_144)), "{ink}");
+    let seen = w.seen.lock().unwrap();
+    assert!(!seen[before..].iter().any(|(m, p, _)| m == "POST" && p.starts_with("/models/")), "nothing loads or leaves: {:?}", &seen[before..]);
+}
+
+/// rc.20 gate (2026-12-11): with Qwen4 35B-A3B loaded, Settings › Models said «adesso non entra» of Qwen3.6 35B-A3B MTP,
+/// a smaller Heavy choice. Both are named `qwen3.6:35b-coding`, so the trial took Qwen4's place in the view and marked it
+/// not loaded: the memory Qwen4 leaves when the other is chosen was never counted. 12 GB free beside Qwen4 (45.13):
+/// Qwen3.6 MTP needs 45.3 with the load figure, about 57 once Qwen4 left, so 256K now.
+#[test]
+fn the_models_page_counts_the_loaded_level_as_leaving_for_a_choice_of_the_same_level() {
+    let w = world_plan_loaded(Arc::new(Mutex::new(20.0)), vec!["qwen3.6-35b-coding"], |c| {
+        c.memory_budget_gb = Some(earendel_engine::plan::budget_gb(64 * 1024 * 1024 * 1024, None));
+    });
+    let v: Value = serde_json::from_slice(&request(w.port, "GET", "/earendel/models/catalog", None).1).unwrap();
+    let row = |title: &str| v["choices"].as_array().unwrap().iter().find(|r| r["title"] == title).cloned().unwrap();
+    let mtp = row("Qwen3.6 35B-A3B MTP");
+    assert_eq!((mtp["fits"].clone(), mtp["window_now"].clone()), (json!(true), json!(262_144)), "{mtp}");
+    let ink = row("Inkling 2 Mini");
+    assert_eq!(ink["window_now"], json!(262_144), "{ink}");
+}
+
+/// Founder, 2026-12-11: the level the person chooses loads, and Light is the first to leave its room to it.
+/// 20 GB free beside Light: Medium's 26.6 and the load figure need 28.6, which fit once Light (11.1) left.
+/// Light yields: its requests go to Medium until both fit.
+#[test]
+fn a_chosen_medium_that_fits_once_light_left_loads_and_light_yields() {
+    let w = world_plan(20.0);
+    request(w.port, "POST", "/api/generate", Some(json!({"model": "qwen3.5:9b", "keep_alive": -1})));
+    let (status, body) = request(w.port, "POST", "/api/chat", Some(json!({"model": "qwen3.8:27b", "stream": false, "messages": [{"role": "user", "content": "ciao"}]})));
+    assert_eq!(status, 200, "{}", String::from_utf8_lossy(&body));
+    let seen = w.seen.lock().unwrap().clone();
+    assert!(seen.iter().any(|(_, p, b)| p == "/models/unload" && b["model"] == "qwen3.5-9b"), "Light left");
+    let v: Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(v["model"], "qwen3.8:27b", "{v}");
+    assert!(!v["message"]["content"].as_str().unwrap_or("").contains("rispondo con"), "Medium answers itself: {v}");
+    assert_eq!(slots_reply(w.port)["light_yields"], json!(true));
+}
+
+/// Founder, 2026-12-11: «rimane in memoria sempre il modello scelto dall'utente». The level the person chats with
+/// stays loaded until they choose another (or quit), whatever keep its chat asks (the chat sends 30m); then the
+/// one before goes back to the keep it had.
+#[test]
+fn the_chosen_level_stays_until_the_person_chooses_another() {
+    let w = world_plan_loaded(Arc::new(Mutex::new(60.0)), vec!["qwen3.5-9b", "qwen3.8-27b", "qwen3.6-35b-coding"], |_| {});
+    let expires = |name: &str| {
+        let ps: Value = serde_json::from_slice(&request(w.port, "GET", "/api/ps", None).1).unwrap();
+        ps["models"].as_array().unwrap().iter().find(|m| m["name"] == name).map(|m| m["expires_at"].clone()).unwrap_or(Value::Null)
+    };
+    let forever = json!("2318-01-01T00:00:00.000000000Z");
+    let chat = |model: &str| json!({"model": model, "stream": false, "keep_alive": "30m", "messages": [{"role": "user", "content": "ciao"}]});
+    assert_eq!(request(w.port, "POST", "/api/chat", Some(chat("qwen3.8:27b"))).0, 200);
+    assert_eq!(expires("qwen3.8:27b"), forever, "the chosen Medium stays");
+    // A job's turn on another level is not the person's choice, with its engine job's id or without one (a plan
+    // job, a job's planning call, the bench's).
+    for id in [Some("job-1"), None] {
+        let mut job = chat("qwen3.5:9b");
+        job[earendel_job::ollama::JOB_MARK] = json!(true);
+        if let Some(id) = id {
+            job["earendel_job_id"] = json!(id);
+        }
+        assert_eq!(request(w.port, "POST", "/api/chat", Some(job)).0, 200);
+        assert_eq!(expires("qwen3.8:27b"), forever, "a job's turn changes nothing ({id:?})");
+    }
+    assert_eq!(request(w.port, "POST", "/api/chat", Some(chat("qwen3.6:35b-coding"))).0, 200);
+    assert_ne!(expires("qwen3.8:27b"), forever, "Heavy chosen: Medium has its 30 minutes again");
+    assert_eq!(expires("qwen3.6:35b-coding"), forever);
+    // The 0.6 web chat's turn carries the job mark too (`ChatTurn` sends it on every turn) and its own mark: it is
+    // the person's message, so it chooses (live, 2026-12-11: Inkling chosen from the chat kept its 30 minutes).
+    let mut web = chat("qwen3.8:27b");
+    web[earendel_job::ollama::JOB_MARK] = json!(true);
+    web["options"] = json!({earendel_job::ollama::PERSON_MARK: true});
+    assert_eq!(request(w.port, "POST", "/api/chat", Some(web)).0, 200);
+    assert_eq!(expires("qwen3.8:27b"), forever, "the web chat's choice stays");
+    // Heavy, chosen before, is a resident of this plan: the plan keeps it anyway.
+    assert_eq!(expires("qwen3.6:35b-coding"), forever, "the plan's resident stays");
 }
 
 /// The note said «servono 26,6 GB, ne restano 30,4» when swap growing was what refused Medium: it
@@ -3620,6 +4069,8 @@ fn when_swap_growth_refuses_medium_the_note_says_so() {
     let w = world_plan_with(Arc::new(Mutex::new(28.0)), move |c| {
         c.swap = Some(Arc::new(move || Some((*read.lock().unwrap(), 20.0))));
         c.swap_window = Duration::from_secs(30);
+        // This story's swap grows after the load settled; the test world compresses that grace (like swap_window).
+        c.pressure_settle = Duration::ZERO;
         c.macos_available = Some(Arc::new(|| Some(45.0)));
     });
     request(w.port, "POST", "/api/generate", Some(json!({"model": "qwen3.5:9b", "keep_alive": -1})));
@@ -3627,7 +4078,7 @@ fn when_swap_growth_refuses_medium_the_note_says_so() {
     let (_, body) = request(w.port, "POST", "/api/chat", Some(json!({"model": "qwen3.8:27b", "stream": false, "messages": [{"role": "user", "content": "ciao"}]})));
     let v: Value = serde_json::from_slice(&body).unwrap();
     let text = v["message"]["content"].as_str().unwrap();
-    assert!(text.starts_with("_Arc Medium non entra adesso in memoria: lo swap è cresciuto di 2,0 GB"), "{text}");
+    assert!(text.starts_with("_Arc Medium non carica Qwen3.8 27B: lo swap sta crescendo (+2,0 GB nell'ultimo minuto) e mancano 3,6 GB"), "{text}");
 }
 
 /// final27r: only Light loaded, the strict reading 3.8 GB, macOS 53 % free (36.4 GB), swap steady:
@@ -3641,6 +4092,8 @@ fn heavy_loads_on_macos_own_figure_while_swap_is_steady() {
         c.macos_available = Some(Arc::new(|| Some(36.4)));
         c.swap = Some(Arc::new(move || Some((*read.lock().unwrap(), 20.0))));
         c.swap_window = Duration::from_millis(800);
+        // This story's swap grows after the load settled; the test world compresses that grace (like swap_window).
+        c.pressure_settle = Duration::ZERO;
     });
     let loads = |m: &str| w.seen.lock().unwrap().iter().filter(|(_, p, b)| p == "/models/load" && b["model"] == m).count();
     request(w.port, "POST", "/api/generate", Some(json!({"model": "qwen3.5:9b", "keep_alive": -1})));
@@ -3809,7 +4262,7 @@ fn an_answer_from_a_stand_in_names_the_model_that_answered() {
     })));
     assert_eq!(status, 503, "a routing decision cannot be attributed to an available stand-in");
     let v: Value = serde_json::from_slice(&ask(json!({}))).unwrap();
-    assert!(v["message"]["content"].as_str().unwrap().contains("rispondo con Arc Heavy"), "{v}");
+    assert!(v["message"]["content"].as_str().unwrap().contains("Rispondo con Arc Heavy"), "{v}");
     assert_eq!(v["model"], "qwen3.6:35b-coding", "{v}");
     let v: Value = serde_json::from_slice(&ask(json!({"format": "json"}))).unwrap();
     assert_eq!(v["model"], "qwen3.6:35b-coding", "{v}");
@@ -3890,6 +4343,22 @@ fn with_one_model_choosing_light_unloads_heavy_then_loads_light_and_the_classifi
     let unload_at = order.iter().position(|l| l == "/models/unload qwen3.6-35b-coding").unwrap();
     let load_at = order.iter().rposition(|l| l == "/models/load qwen3.5-9b").expect("Light loaded by the switch itself");
     assert!(unload_at < load_at, "unload, then load: {order:?}");
+}
+
+/// bug060 A3 (founder, 2026-12-09): switching Qwen4 → Inkling in the composer failed its first load with «model
+/// limit reached, try again later»: llama-server answers an unload at once and keeps the model's server until it
+/// exits, and refuses a load meanwhile. The switch waits until the router no longer lists the level that left.
+#[test]
+fn a_level_switch_waits_for_the_level_that_left_before_loading() {
+    let w = world_one_loaded(Arc::new(Mutex::new(50.0)), Arc::new(Mutex::new(50.0)), vec!["slow-unload:qwen3.6-35b-coding"]);
+    request(w.port, "POST", "/api/generate", Some(json!({"model": "qwen3.6:35b-coding", "keep_alive": -1})));
+    let person = json!({"model": "qwen3.5:9b", "stream": false, "messages": [{"role": "user", "content": "ciao"}]});
+    let (status, body) = request(w.port, "POST", "/api/chat", Some(person));
+    assert_eq!(status, 200, "{}", String::from_utf8_lossy(&body));
+    let seen = w.seen.lock().unwrap();
+    let refused: Vec<&Value> = seen.iter().filter(|(m, p, _)| m == "REPLY" && p == "/models/load refused").map(|(_, _, b)| b).collect();
+    assert!(refused.is_empty(), "a load was sent while the level that left was still exiting: {refused:?}");
+    assert_eq!(seen.iter().filter(|(_, p, b)| p == "/models/load" && b["model"] == "qwen3.5-9b").count(), 1, "one load, the switch's");
 }
 
 /// Audit 2026-11-29 (#12): when the model a decision sends away does not leave (the router refused
@@ -4545,7 +5014,7 @@ fn heavy_with_room_for_its_window_loads_it() {
     assert_eq!(ps["models"][0]["context_length"], json!(262_144), "{ps}");
 }
 
-/// Short even for 128K (33.2 + 2.0): it waits, and the answer names the model, what it waits for and
+/// Short even for 128K (33.2 + 2.0): the load is refused, and the answer names the model, the GB missing and
 /// what the person can do; nothing loads into swap.
 #[test]
 fn heavy_short_of_memory_for_every_window_says_what_it_waits_for_and_what_to_do() {
@@ -4553,8 +5022,8 @@ fn heavy_short_of_memory_for_every_window_says_what_it_waits_for_and_what_to_do(
     let (status, body) = request(w.port, "POST", "/api/generate", Some(json!({"model": "qwen3.6:35b-coding", "prompt": "Capitale della Francia?", "stream": false, "keep_alive": -1})));
     let text = String::from_utf8_lossy(&body).to_string();
     assert_eq!(status, 503, "{text}");
-    assert!(text.contains("Arc Heavy aspetta che il Mac liberi memoria per Qwen3.6 35B-A3B coding"), "the model: {text}");
-    assert!(text.contains("finestra più piccola (128K)") && text.contains("35,2 GB liberi") && text.contains("ne restano 34,0"), "what it waits for: {text}");
+    assert!(text.contains("Arc Heavy non carica Qwen3.6 35B-A3B coding"), "the model: {text}");
+    assert!(text.contains("finestra più piccola (128K) mancano 1,3 GB") && text.contains("ne servono 35,2 liberi") && text.contains("ne restano 34,0"), "what is missing: {text}");
     assert!(text.contains("Chiudi un'app o scegli un modello più leggero"), "what the person can do: {text}");
     assert!(set.lock().unwrap().is_empty());
     assert!(!w.seen.lock().unwrap().iter().any(|(_, p, b)| p == "/models/load" && b["model"] == "qwen3.6-35b-coding"));
@@ -4729,6 +5198,7 @@ fn job_turn(wire: earendel_job::ollama::Wire) -> earendel_job::ollama::ChatTurn 
         stream_limit: 1 << 26,
         max_plan_bytes: 1 << 20,
         silence_s: None,
+        options: Default::default(),
         wire,
     }
 }
@@ -4852,4 +5322,419 @@ fn a_job_turn_reads_the_same_reply_on_both_wires_end_to_end() {
     assert_eq!(direct["tool_calls"][0]["function"]["arguments"], json!({"ok": true}));
     assert_eq!(direct["content"], "Hello");
     assert_eq!(dm["eval_count"], 4);
+}
+
+/// The external models folder of a world from [`world_hf_level_with`]: beside its internal one.
+fn external_of(cfg: &FacadeConfig) -> std::path::PathBuf {
+    cfg.store.own.parent().unwrap().join("M2/Earendel-models")
+}
+
+fn level_row(port: u16) -> Value {
+    let v: Value = serde_json::from_slice(&request(port, "GET", "/earendel/downloads", None).1).unwrap();
+    v["models"].as_array().unwrap().iter().find(|m| m["name"] == "qwen3.5:9b").cloned().unwrap()
+}
+
+/// 2026-12-09: a level kept on an external disk that is unplugged reads «disconnected» (not «queued» or
+/// «missing»), and a pull downloads nothing onto the internal disk: it says the disk is not connected.
+/// Plugged in again, it is there, on the external folder, with no restart.
+#[test]
+fn a_level_kept_on_an_unplugged_disk_is_disconnected_and_never_downloaded_inside() {
+    let bytes = b"level-bytes".to_vec();
+    let (hf, ranges) = fake_hugging_face(bytes.clone(), "whole");
+    let ext = Arc::new(Mutex::new(std::path::PathBuf::new()));
+    let e2 = ext.clone();
+    let (f, dir) = world_hf_level_with(hf, &bytes, move |cfg| {
+        let ext = external_of(cfg);
+        *e2.lock().unwrap() = ext.clone();
+        cfg.store.set_external(Some(ext), vec!["qwen3.5:9b".into()]);
+    });
+    let ext = ext.lock().unwrap().clone();
+    let row = level_row(f.port());
+    assert_eq!((row["state"].clone(), row["usable"].clone()), (json!("disconnected"), json!(false)), "{row}");
+    let (_, body) = request(f.port(), "POST", "/api/pull", Some(json!({"model": "qwen3.5:9b"})));
+    let last = lines(&body).last().cloned().unwrap();
+    assert!(last["error"].as_str().is_some_and(|e| e.contains("disk not connected")), "{last}");
+    assert!(ranges.lock().unwrap().is_empty());
+    assert!(!dir.join("own/offers").exists(), "nothing downloaded onto the internal disk");
+    // A chat to it says why it cannot answer, not «model not found» (live check 2026-12-09).
+    let (_, body) = request(f.port(), "POST", "/api/chat", Some(json!({"model": "qwen3.5:9b", "stream": false, "messages": [{"role": "user", "content": "hi"}]})));
+    let text = String::from_utf8_lossy(&body);
+    assert!((text.contains("disk not connected") || text.contains("disco non collegato")) && !text.contains("not found") && !text.contains("in coda"), "{text}");
+    // Plugged in: the folder is back with the file and its marker.
+    let file = earendel_engine::catalog::HfFile::new("org/level-GGUF", &"1".repeat(40), "level-Q8_0.gguf", bytes.len() as u64, &common::digest(&bytes));
+    let p = file.path(&ext);
+    std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+    std::fs::write(&p, &bytes).unwrap();
+    std::fs::write(p.with_extension("gguf.sha256"), &file.sha256).unwrap();
+    let row = level_row(f.port());
+    assert_eq!((row["state"].clone(), row["path"].clone(), row["location"].clone()), (json!("downloaded"), json!(p), json!("external")), "{row}");
+}
+
+/// 2026-12-09: the whole models folder (`models_dir`) on an external disk that is unplugged: the level
+/// reads «disconnected», a pull and a file offer download nothing, a chat says why; back with no restart.
+#[test]
+fn a_models_folder_on_an_unplugged_disk_is_disconnected_and_never_downloaded() {
+    let bytes = b"level-bytes".to_vec();
+    let (hf, ranges) = fake_hugging_face(bytes.clone(), "whole");
+    let (f, dir) = world_hf_level_with(hf, &bytes, |cfg| {
+        let root = cfg.store.own.parent().unwrap().to_path_buf();
+        cfg.cloud = Some(Arc::new(earendel_engine::cloud::Cloud::new(&root, Box::new(earendel_engine::cloud::keys::MemoryKeys::default()), "admin-0123456789abcdef".into())));
+        cfg.store.own = root.join("M2/Earendel-models");
+        cfg.store.own_chosen = true;
+    });
+    let admin = [("X-Earendel-Admin", "admin-0123456789abcdef")];
+    let chosen = dir.join("M2/Earendel-models");
+    let row = level_row(f.port());
+    assert_eq!((row["state"].clone(), row["usable"].clone()), (json!("disconnected"), json!(false)), "{row}");
+    let (_, body) = request(f.port(), "POST", "/api/pull", Some(json!({"model": "qwen3.5:9b"})));
+    let last = lines(&body).last().cloned().unwrap();
+    assert!(last["error"].as_str().is_some_and(|e| e.contains("disk not connected")), "{last}");
+    let (status, body) = request_with(f.port(), "POST", "/earendel/models/download", Some(json!({"file": "Inkling-2-Mini-Q8_0.gguf"})), &admin);
+    assert_eq!(status, 400, "{}", String::from_utf8_lossy(&body));
+    assert!(String::from_utf8_lossy(&body).contains("disk not connected"));
+    assert!(ranges.lock().unwrap().is_empty());
+    assert!(!dir.join("M2").exists(), "nothing made where the disk should be");
+    let (_, body) = request(f.port(), "POST", "/api/chat", Some(json!({"model": "qwen3.5:9b", "stream": false, "messages": [{"role": "user", "content": "hi"}]})));
+    let text = String::from_utf8_lossy(&body);
+    assert!((text.contains("disk not connected") || text.contains("disco non collegato")) && !text.contains("in coda"), "{text}");
+    // Plugged in: the folder is back with the file and its marker.
+    let file = earendel_engine::catalog::HfFile::new("org/level-GGUF", &"1".repeat(40), "level-Q8_0.gguf", bytes.len() as u64, &common::digest(&bytes));
+    let p = file.path(&chosen);
+    std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+    std::fs::write(&p, &bytes).unwrap();
+    std::fs::write(p.with_extension("gguf.sha256"), &file.sha256).unwrap();
+    let row = level_row(f.port());
+    assert_eq!((row["state"].clone(), row["path"].clone()), (json!("downloaded"), json!(p)), "{row}");
+}
+
+/// A level kept on the external folder, its disk plugged in, downloads there, checked against the
+/// catalog's size and SHA-256 as inside; the internal folder stays empty.
+#[test]
+fn a_level_kept_outside_downloads_into_the_external_folder() {
+    let bytes: Vec<u8> = (0..50_000u32).map(|i| (i % 251) as u8).collect();
+    let (hf, _) = fake_hugging_face(bytes.clone(), "whole");
+    let ext = Arc::new(Mutex::new(std::path::PathBuf::new()));
+    let e2 = ext.clone();
+    let (f, dir) = world_hf_level_with(hf, &bytes, move |cfg| {
+        let ext = external_of(cfg);
+        std::fs::create_dir_all(&ext).unwrap();
+        *e2.lock().unwrap() = ext.clone();
+        cfg.store.set_external(Some(ext), vec!["qwen3.5:9b".into()]);
+    });
+    let ext = ext.lock().unwrap().clone();
+    let (_, body) = request(f.port(), "POST", "/api/pull", Some(json!({"model": "qwen3.5:9b"})));
+    assert_eq!(lines(&body).last().unwrap()["status"], "success", "{}", String::from_utf8_lossy(&body));
+    let file = earendel_engine::catalog::HfFile::new("org/level-GGUF", &"1".repeat(40), "level-Q8_0.gguf", bytes.len() as u64, &common::digest(&bytes));
+    assert_eq!(std::fs::read(file.path(&ext)).unwrap(), bytes);
+    assert!(file.path(&ext).with_extension("gguf.sha256").exists());
+    assert!(!file.path(&dir.join("own")).exists(), "nothing inside");
+    assert_eq!(level_row(f.port())["location"], json!("external"));
+}
+
+/// Settings › Models › External models folder: Choose… saves the folder (admin only) and the catalog says
+/// where it is and whether its disk is there; «Download to external disk» on a level remembers the level as
+/// kept there; Remove forgets the folder.
+#[test]
+fn the_external_folder_is_chosen_and_removed_from_settings() {
+    let bytes = b"x".to_vec();
+    let settings = Arc::new(Mutex::new(std::path::PathBuf::new()));
+    let s2 = settings.clone();
+    let (f, dir) = world_hf_level_with("http://127.0.0.1:1".into(), &bytes, move |cfg| {
+        let root = cfg.store.own.parent().unwrap().to_path_buf();
+        *s2.lock().unwrap() = root.join("model-engine.json");
+        cfg.settings_file = Some(root.join("model-engine.json"));
+        cfg.cloud = Some(Arc::new(earendel_engine::cloud::Cloud::new(&root, Box::new(earendel_engine::cloud::keys::MemoryKeys::default()), "admin-0123456789abcdef".into())));
+    });
+    let settings = settings.lock().unwrap().clone();
+    let admin = [("X-Earendel-Admin", "admin-0123456789abcdef")];
+    let ext = dir.join("M2/Earendel-models");
+    std::fs::create_dir_all(&ext).unwrap();
+    assert_eq!(request_with(f.port(), "POST", "/earendel/models/external", Some(json!({"path": ext})), &[]).0, 403, "admin only");
+    let (status, reply) = request_with(f.port(), "POST", "/earendel/models/external", Some(json!({"path": "relative/dir"})), &admin);
+    assert_eq!(status, 400, "{}", String::from_utf8_lossy(&reply));
+    let (status, reply) = request_with(f.port(), "POST", "/earendel/models/external", Some(json!({"path": ext})), &admin);
+    assert_eq!(status, 200, "{}", String::from_utf8_lossy(&reply));
+    let saved: Value = serde_json::from_slice(&std::fs::read(&settings).unwrap()).unwrap();
+    assert_eq!(saved["external_models_dir"], json!(ext));
+    let catalog: Value = serde_json::from_slice(&request(f.port(), "GET", "/earendel/models/catalog", None).1).unwrap();
+    assert_eq!(catalog["external"], json!({"path": ext, "connected": true}));
+    let (status, reply) = request_with(f.port(), "POST", "/earendel/models/download", Some(json!({"model": "qwen3.5:9b", "external": true})), &admin);
+    assert_eq!(status, 200, "{}", String::from_utf8_lossy(&reply));
+    let saved: Value = serde_json::from_slice(&std::fs::read(&settings).unwrap()).unwrap();
+    assert_eq!(saved["external_models"], json!(["qwen3.5:9b"]));
+    let (status, _) = request_with(f.port(), "POST", "/earendel/models/external", Some(json!({"path": null})), &admin);
+    assert_eq!(status, 200);
+    let catalog: Value = serde_json::from_slice(&request(f.port(), "GET", "/earendel/models/catalog", None).1).unwrap();
+    assert_eq!(catalog["external"], json!({"path": null, "connected": false}));
+    let saved: Value = serde_json::from_slice(&std::fs::read(&settings).unwrap()).unwrap();
+    assert!(saved.get("external_models_dir").is_none(), "{saved}");
+}
+
+/// Option A (Giuseppe, 2026-12-09, bug 060), the rc.18 gate's path: in «one», a 41.4 GB level is loaded, swap
+/// is growing and macOS reads 0.0 GB beside it; the person asks for the other level, Inkling 2 Mini's catalog
+/// plan (39.05 GB at 256K, 33.28 at 128K, ubatch 64). Judged before the unload it fits only at 128K (41.4 freed
+/// against 39.05 + 5.0). Once the loaded level left, the window is chosen from a fresh reading: `after` GB free.
+/// The returned windows are the ones the engine set before the load.
+fn gate_switch(after: f64) -> (World, Vec<(String, Option<(u32, Option<u32>)>)>) {
+    let set: Arc<Mutex<Vec<(String, Option<(u32, Option<u32>)>)>>> = Arc::new(Mutex::new(vec![]));
+    let record = set.clone();
+    let w = world_with(vec!["qwen3.5-9b"], move |c| {
+        for e in &mut c.catalog.entries {
+            if e.role == Role::Heavy {
+                e.ctx = 262_144;
+                e.memory_gb = Some((39.05, 6.74));
+                e.ubatch = Some(64);
+                e.costs = vec![(262_144, 39.05, Some(64)), (131_072, 33.28, Some(64))];
+            }
+            if e.role == Role::Light {
+                e.memory_gb = Some((41.4, 0.0));
+            }
+        }
+        c.one_model = true;
+        c.memory_budget_gb = Some(46.4);
+        c.fresh_reading_wait = Duration::from_millis(300);
+        let router = c.router_port;
+        let light_loaded = move || {
+            let (_, body) = request(router, "GET", "/models", None);
+            serde_json::from_slice::<Value>(&body).ok().and_then(|v| v["data"].as_array().cloned()).unwrap_or_default().iter().any(|m| m["id"] == "qwen3.5-9b" && m["status"]["value"] == "loaded")
+        };
+        c.available_memory = Some(Arc::new(move || Some(if light_loaded() { 0.0 } else { after })));
+        let swap = Arc::new(Mutex::new(10.0));
+        c.swap = Some(Arc::new(move || {
+            let mut s = swap.lock().unwrap();
+            *s += 1.0;
+            Some((*s, 20.0))
+        }));
+        c.swap_window = Duration::from_secs(60);
+        c.on_window = Some(Arc::new(move |id: &str, w: Option<(u32, Option<u32>)>| record.lock().unwrap().push((id.to_string(), w))));
+    });
+    // A few reaper ticks: swap is seen growing before the request, as in the gate.
+    std::thread::sleep(Duration::from_millis(500));
+    let (status, body) = request(w.port, "POST", "/api/chat", Some(json!({"model": "qwen3.6:35b-coding", "stream": false, "messages": [{"role": "user", "content": "ciao"}]})));
+    assert_eq!(status, 200, "{}", String::from_utf8_lossy(&body));
+    let windows = set.lock().unwrap().clone();
+    (w, windows)
+}
+
+/// The fresh reading after the unload has room for 256K (39.05 + 5.0 ≤ 45.0): it loads at 256K, though the
+/// decision before the unload had chosen 128K.
+#[test]
+fn a_level_switch_chooses_its_window_again_once_the_other_level_left() {
+    let (w, windows) = gate_switch(45.0);
+    assert_eq!(windows, vec![("qwen3.6-35b-coding".to_string(), Some((131_072, Some(64)))), ("qwen3.6-35b-coding".to_string(), None)], "128K before the unload, then back to 256K");
+    let seen = w.seen.lock().unwrap();
+    let unload = seen.iter().position(|(_, p, b)| p == "/models/unload" && b["model"] == "qwen3.5-9b").expect("the other level left");
+    let load = seen.iter().position(|(_, p, b)| p == "/models/load" && b["model"] == "qwen3.6-35b-coding").expect("loaded");
+    assert!(unload < load);
+}
+
+/// Even the fresh reading has no room for 256K but has it for 128K (33.28 + 5.0 ≤ 40.0 < 44.05): 128K.
+#[test]
+fn a_fresh_reading_short_of_the_planned_window_keeps_the_smaller_one() {
+    let (_w, windows) = gate_switch(40.0);
+    assert_eq!(windows, vec![("qwen3.6-35b-coding".to_string(), Some((131_072, Some(64))))], "128K, set once");
+}
+
+/// rc.18 gate 2 (2026-12-10): swap steady, so the decision before the unload was already 256K; right after
+/// Qwen4's 41.4 GB left, macOS still read 24.1 GB, and the wait for a fresh reading stopped at that first one
+/// (an unchanged 256K looked like a decision made), logging «no measured window fits now, it loads at 256K».
+/// Here macOS shows the freed memory 0.6 s after the unload: the engine reads again until it does.
+#[test]
+fn the_fresh_reading_waits_for_macos_to_show_the_memory_the_other_level_left() {
+    let reads: Arc<Mutex<Vec<f64>>> = Arc::new(Mutex::new(vec![]));
+    let record = reads.clone();
+    let set: Arc<Mutex<Vec<(String, Option<(u32, Option<u32>)>)>>> = Arc::new(Mutex::new(vec![]));
+    let windows = set.clone();
+    let w = world_with(vec!["qwen3.5-9b"], move |c| {
+        for e in &mut c.catalog.entries {
+            if e.role == Role::Heavy {
+                e.ctx = 262_144;
+                e.memory_gb = Some((39.05, 6.74));
+                e.ubatch = Some(64);
+                e.costs = vec![(262_144, 39.05, Some(64)), (131_072, 33.28, Some(64))];
+            }
+            if e.role == Role::Light {
+                e.memory_gb = Some((41.4, 0.0));
+            }
+        }
+        c.one_model = true;
+        c.memory_budget_gb = Some(46.4);
+        c.fresh_reading_wait = Duration::from_secs(3);
+        let router = c.router_port;
+        let status_of = move |id: &str| {
+            let (_, body) = request(router, "GET", "/models", None);
+            serde_json::from_slice::<Value>(&body).ok().and_then(|v| v["data"].as_array().cloned()).unwrap_or_default().iter()
+                .find(|m| m["id"] == id).map(|m| m["status"]["value"].as_str().unwrap_or("").to_string()).unwrap_or_default()
+        };
+        let left_at: Arc<Mutex<Option<std::time::Instant>>> = Arc::new(Mutex::new(None));
+        c.available_memory = Some(Arc::new(move || {
+            if status_of("qwen3.5-9b") == "loaded" {
+                return Some(0.0);
+            }
+            let since = left_at.lock().unwrap().get_or_insert_with(std::time::Instant::now).elapsed();
+            let read = if since < Duration::from_millis(600) { 20.0 } else { 45.0 };
+            if status_of("qwen3.6-35b-coding") != "loaded" {
+                record.lock().unwrap().push(read);
+            }
+            Some(read)
+        }));
+        c.on_window = Some(Arc::new(move |id: &str, w: Option<(u32, Option<u32>)>| windows.lock().unwrap().push((id.to_string(), w))));
+    });
+    let (status, body) = request(w.port, "POST", "/api/chat", Some(json!({"model": "qwen3.6:35b-coding", "stream": false, "messages": [{"role": "user", "content": "ciao"}]})));
+    assert_eq!(status, 200, "{}", String::from_utf8_lossy(&body));
+    assert!(set.lock().unwrap().is_empty(), "256K throughout: {:?}", set.lock().unwrap());
+    let reads = reads.lock().unwrap().clone();
+    assert!(reads.contains(&45.0), "read again until macOS showed the room: {reads:?}");
+}
+
+/// The chat names the picture module a photo waits for, with its size, even offline (founder, 2026-12-11): each
+/// level's row carries its projector's size from the catalog; a level without one carries none.
+#[test]
+fn each_downloads_row_carries_its_picture_modules_size() {
+    let dir = scratch("facade-projector-bytes");
+    let ollama = FakeOllama::new(&dir.join("ollama"));
+    let light = ollama.model_v2("qwen3.5", "9b", b"L", Some(b"LP"), json!({}));
+    let module = earendel_engine::catalog::HfFile::new("org/heavy-GGUF", "rev", "mmproj-heavy.gguf", 614_194_208, &"cd".repeat(32));
+    let catalog = Catalog::new(vec![
+        Entry::new("qwen3.6:35b-coding", Role::Heavy, "qwen3.6", "35b-a3b-coding-mtp-q4_K_M", &"ab".repeat(32)).with_projector(module, 0.9),
+        Entry::new("qwen3.5:9b", Role::Light, "qwen3.5", "9b-q4_K_M", &light.manifest),
+    ]);
+    let (router, _seen, _) = fake_router(vec!["qwen3.5-9b"]);
+    let mut cfg = FacadeConfig::new(catalog, Store::new(dir.join("own"), Some(dir.join("ollama"))), router);
+    cfg.listen_port = 0;
+    cfg.registry = "http://127.0.0.1:1".into();
+    let facade = Facade::start(cfg).unwrap();
+    let (status, body) = request(facade.port(), "GET", "/earendel/downloads", None);
+    assert_eq!(status, 200);
+    let v: Value = serde_json::from_slice(&body).unwrap();
+    let m = |n: &str| v["models"].as_array().unwrap().iter().find(|x| x["name"] == n).cloned().unwrap();
+    assert_eq!(m("qwen3.6:35b-coding")["projector_bytes"], json!(614_194_208), "not downloaded yet, its size still known");
+    assert_eq!(m("qwen3.5:9b")["projector_bytes"], Value::Null, "no projector in its catalog entry");
+}
+
+/// rc.20 gate (coordinator's decision, 2026-12-11): a kept Heavy loaded at a smaller window only because swap was growing goes
+/// back to its planned window once swap has been steady for the guard's window and it is idle: the reaper unloads
+/// it, it loads again at 256K, and its next answer says so (Inkling 2 Mini's measure, 42 GB free: 256K needs
+/// 38.82 + 2.0 with swap steady, 38.82 + 5.0 while it grows).
+#[test]
+fn heavy_made_smaller_by_the_swap_guard_alone_goes_back_to_its_window_once_swap_is_steady() {
+    let set: Arc<Mutex<Vec<(String, Option<(u32, Option<u32>)>)>>> = Arc::new(Mutex::new(vec![]));
+    let record = set.clone();
+    let swap = Arc::new(Mutex::new(10.0));
+    let read_swap = swap.clone();
+    let w = world_with(vec![], move |c| {
+        for e in &mut c.catalog.entries {
+            if e.role == Role::Heavy {
+                e.ctx = 262_144;
+                e.memory_gb = Some((38.82, 4.7));
+                e.ubatch = Some(128);
+                e.costs = vec![(262_144, 38.82, Some(128)), (131_072, 33.2, Some(128))];
+            }
+        }
+        c.one_model = true;
+        c.memory_budget_gb = Some(45.0);
+        c.available_memory = Some(Arc::new(move || Some(42.0)));
+        c.swap_window = Duration::from_millis(800);
+        c.pressure_settle = Duration::from_millis(300);
+        c.swap = Some(Arc::new(move || Some((*read_swap.lock().unwrap(), 30.0))));
+        c.on_window = Some(Arc::new(move |id: &str, w: Option<(u32, Option<u32>)>| record.lock().unwrap().push((id.to_string(), w))));
+    });
+    // Swap grows from outside (another app) before Heavy loads: the guard's margin, so 128K.
+    std::thread::sleep(Duration::from_millis(300));
+    *swap.lock().unwrap() = 11.0;
+    let (status, _) = request(w.port, "POST", "/api/generate", Some(json!({"model": "qwen3.6:35b-coding", "keep_alive": -1})));
+    assert_eq!(status, 200);
+    assert_eq!(*set.lock().unwrap(), vec![("qwen3.6-35b-coding".to_string(), Some((131_072, Some(128))))]);
+    // Swap steady from here: within a few guard windows Heavy is unloaded and loads again at its planned window.
+    let until = std::time::Instant::now() + Duration::from_secs(10);
+    while set.lock().unwrap().len() < 2 && std::time::Instant::now() < until {
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    let windows = set.lock().unwrap().clone();
+    assert_eq!(windows.last().cloned(), Some(("qwen3.6-35b-coding".to_string(), None)), "{windows:?}");
+    let unloads = w.seen.lock().unwrap().iter().filter(|(_, p, b)| p == "/models/unload" && b["model"] == "qwen3.6-35b-coding").count();
+    assert_eq!(unloads, 1, "unloaded once, not in a loop");
+    let (status, body) = request(w.port, "POST", "/api/chat", Some(json!({"model": "qwen3.6:35b-coding", "stream": false, "messages": [{"role": "user", "content": "ciao"}]})));
+    assert_eq!(status, 200, "{}", String::from_utf8_lossy(&body));
+    let v: Value = serde_json::from_slice(&body).unwrap();
+    let text = v["message"]["content"].as_str().unwrap();
+    assert!(text.starts_with("_Arc Heavy lavora di nuovo con Qwen3.6 35B-A3B coding alla finestra di 256K: lo swap si è fermato._"), "{text}");
+    std::thread::sleep(Duration::from_millis(1500));
+    let unloads = w.seen.lock().unwrap().iter().filter(|(_, p, b)| p == "/models/unload" && b["model"] == "qwen3.6-35b-coding").count();
+    assert_eq!(unloads, 1, "at its planned window it stays");
+}
+
+/// Never in the middle of an answer: a chat turn that calls tools asks the model again after each tool, with
+/// nothing running on it in between. While requests keep starting on Heavy within the guard's window it is not
+/// idle, and it goes back to its window only once they stop.
+#[test]
+fn heavy_made_smaller_by_the_swap_guard_does_not_go_back_between_the_rounds_of_an_answer() {
+    let set: Arc<Mutex<Vec<(String, Option<(u32, Option<u32>)>)>>> = Arc::new(Mutex::new(vec![]));
+    let record = set.clone();
+    let swap = Arc::new(Mutex::new(10.0));
+    let read_swap = swap.clone();
+    let w = world_with(vec![], move |c| {
+        for e in &mut c.catalog.entries {
+            if e.role == Role::Heavy {
+                e.ctx = 262_144;
+                e.memory_gb = Some((38.82, 4.7));
+                e.ubatch = Some(128);
+                e.costs = vec![(262_144, 38.82, Some(128)), (131_072, 33.2, Some(128))];
+            }
+        }
+        c.one_model = true;
+        c.memory_budget_gb = Some(45.0);
+        c.available_memory = Some(Arc::new(move || Some(42.0)));
+        c.swap_window = Duration::from_millis(800);
+        c.pressure_settle = Duration::from_millis(300);
+        c.swap = Some(Arc::new(move || Some((*read_swap.lock().unwrap(), 30.0))));
+        c.on_window = Some(Arc::new(move |id: &str, w: Option<(u32, Option<u32>)>| record.lock().unwrap().push((id.to_string(), w))));
+    });
+    std::thread::sleep(Duration::from_millis(300));
+    *swap.lock().unwrap() = 11.0;
+    let (status, _) = request(w.port, "POST", "/api/generate", Some(json!({"model": "qwen3.6:35b-coding", "keep_alive": -1})));
+    assert_eq!(status, 200);
+    assert_eq!(set.lock().unwrap().len(), 1, "128K");
+    // The rounds of one answer: a request every 400 ms for 4 s, five guard windows.
+    let until = std::time::Instant::now() + Duration::from_secs(4);
+    while std::time::Instant::now() < until {
+        let (status, body) = request(w.port, "POST", "/api/chat", Some(json!({"model": "qwen3.6:35b-coding", "stream": false, "keep_alive": -1, "messages": [{"role": "user", "content": "round"}]})));
+        assert_eq!(status, 200, "{}", String::from_utf8_lossy(&body));
+        std::thread::sleep(Duration::from_millis(400));
+    }
+    let unloads = || w.seen.lock().unwrap().iter().filter(|(_, p, b)| p == "/models/unload" && b["model"] == "qwen3.6-35b-coding").count();
+    assert_eq!(unloads(), 0, "not between the rounds of an answer");
+    // The answer ended: once idle for the guard's window it goes back.
+    let until = std::time::Instant::now() + Duration::from_secs(10);
+    while set.lock().unwrap().len() < 2 && std::time::Instant::now() < until {
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    assert_eq!(set.lock().unwrap().last().cloned(), Some(("qwen3.6-35b-coding".to_string(), None)));
+    assert_eq!(unloads(), 1);
+}
+
+
+/// The swap guard's grace after the engine's own load is FacadeConfig::pressure_settle, the same as the memory
+/// pressure's (coordinator's decision, 2026-12-11): once it is over, swap growing from outside refuses Medium again;
+/// within it, the load's own swap does not.
+#[test]
+fn the_swap_guards_grace_after_an_own_load_is_the_pressure_settle() {
+    for (settle, refused) in [(Duration::from_millis(300), true), (Duration::from_secs(60), false)] {
+        let swap = Arc::new(Mutex::new(10.0));
+        let read = swap.clone();
+        let w = world_plan_with(Arc::new(Mutex::new(28.0)), move |c| {
+            c.swap = Some(Arc::new(move || Some((*read.lock().unwrap(), 20.0))));
+            c.swap_window = Duration::from_secs(30);
+            c.pressure_settle = settle;
+            c.macos_available = Some(Arc::new(|| Some(45.0)));
+        });
+        request(w.port, "POST", "/api/generate", Some(json!({"model": "qwen3.5:9b", "keep_alive": -1})));
+        // The reaper reads swap steady after the grace (or within it), then it grows by 2 GB.
+        std::thread::sleep(Duration::from_millis(1200));
+        *swap.lock().unwrap() = 12.0;
+        let (_, body) = request(w.port, "POST", "/api/chat", Some(json!({"model": "qwen3.8:27b", "stream": false, "messages": [{"role": "user", "content": "ciao"}]})));
+        let v: Value = serde_json::from_slice(&body).unwrap();
+        let text = v["message"]["content"].as_str().unwrap_or_default();
+        assert_eq!(text.contains("lo swap sta crescendo"), refused, "grace {settle:?}: {text}");
+    }
 }

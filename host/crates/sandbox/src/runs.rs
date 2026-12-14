@@ -223,6 +223,15 @@ fn valid_timeout(timeout: f64) -> bool {
 /// server or a timer it started and never closed). One that prints or computes is never stopped.
 pub const IDLE_STOP_S: f64 = 300.0;
 
+/// [`Workspace::protected_fence`]: what a protected command runs with.
+pub(crate) struct ProtectedFence {
+    /// The real paths of the programs it may start, swept after it.
+    pub(crate) programs: BTreeSet<String>,
+    pub(crate) policy: String,
+    pub(crate) env_set: Vec<(String, String)>,
+    pub(crate) cargo_config: Option<String>,
+}
+
 /// Present while the host makes the project's venv ([`Workspace::ensure_python`]).
 const VENV_MAKING: &str = ".earendel/venv-making";
 
@@ -903,6 +912,7 @@ except (SyntaxError, ValueError) as e:
             state.running = true;
             if self.live.is_some() {
                 state.background = Some((Vec::new(), None, false));
+                state.background_started = Some(std::time::SystemTime::now());
                 state.host_written = Some(HashSet::new());
                 return Some(Slot::Background);
             }
@@ -927,6 +937,7 @@ except (SyntaxError, ValueError) as e:
             Slot::Alone => state.running = false,
             Slot::Background => {
                 state.background = None;
+                state.background_started = None;
                 state.host_written = None;
                 state.running = state.beside.is_some();
             }
@@ -1163,6 +1174,7 @@ except (SyntaxError, ValueError) as e:
             }
             let mut request = Request::new(command, policy, &step_private, remaining);
             request.idle_limit = Some(self.idle_stop_s);
+            request.idle_lifted = self.idle_lifted.clone();
             // The open terminal's test runs end at their summary when something keeps them alive.
             request.summary_stop = open.then_some(SUMMARY_QUIET_S);
             request.registries = registries;
@@ -1561,68 +1573,10 @@ except (SyntaxError, ValueError) as e:
                 (Sweep::No, String::new())
             }
             Some(shell_bin) if terminal.tolerant() => {
-                // The host's own programs first, as links in host-owned .earendel/ (a run cannot add
-                // one), with pip and pytest bound to the same Python; then the Mac's own folders.
-                let mut programs = self.terminal_programs();
-                programs.extend(extra.iter().map(|(name, path)| (name.clone(), path.clone())));
-                {
-                    use std::os::unix::fs::DirBuilderExt;
-                    std::fs::DirBuilder::new().mode(0o700).create(shell_bin)?;
-                }
-                for (name, path) in &programs {
-                    std::os::unix::fs::symlink(path, shell_bin.join(name))?;
-                }
-                for (name, body) in crate::terminal::python_shims() {
-                    use std::os::unix::fs::PermissionsExt as _;
-                    let shim = shell_bin.join(name);
-                    std::fs::write(&shim, body)?;
-                    std::fs::set_permissions(&shim, std::fs::Permissions::from_mode(0o700))?;
-                }
-                let real: BTreeSet<String> = programs.values().map(|path| py_realpath(path)).collect();
-                // A toolchain's other programs (rustdoc, rustfmt, clippy) stand beside cargo.
-                let beside: Vec<String> = ["cargo", "rustc"]
-                    .iter()
-                    .filter_map(|name| programs.get(*name))
-                    .filter_map(|path| Path::new(&py_realpath(path)).parent().map(|dir| dir.to_string_lossy().into_owned()))
-                    .collect::<BTreeSet<_>>()
-                    .into_iter()
-                    .collect();
-                // The compiler and git by their real folders: the /usr/bin shims ask xcodebuild where
-                // they are, which the sandbox cannot answer (`cc` and `git` stopped with exit 72).
-                let mut beside = beside;
-                if let Some(clang) = self.tool_path("clang") {
-                    beside.extend(Path::new(&clang).parent().map(|dir| dir.to_string_lossy().into_owned()));
-                    if let Some((developer, _)) = clang.split_once("/Toolchains/") {
-                        beside.push(format!("{developer}/usr/bin"));
-                    }
-                }
-                let shims = shell_bin.to_string_lossy().into_owned();
-                let rest = beside.iter().cloned().chain([crate::terminal::SYSTEM_PATH.to_owned()]).collect::<Vec<_>>().join(":");
-                env_set.push(("PATH".into(), crate::terminal::path(&self.root_text, Some(&shims), &rest)));
-                // git's --global settings and identity last from one command to the next.
-                env_set.extend(crate::terminal::git_config(&self.root).map(|config| ("GIT_CONFIG_GLOBAL".to_owned(), config)));
-                let rustc = self.tool_path("rustc");
-                let linker = self.tool_path("clang").filter(|_| self.sdk.as_deref().is_some_and(|s| !s.is_empty()));
-                // Online, cargo's settings come from the environment (exec.rs, with the project's own
-                // CARGO_HOME): no file of the host's in a folder commands may write.
-                cargo_config = registries.is_none().then(|| {
-                    let vendor = crate::toolchains::offline_packages()
-                        .filter(|p| crate::toolchains::has_ecosystem(p, "cargo"))
-                        .map(|p| p.join("cargo/vendor").to_string_lossy().into_owned());
-                    crate::terminal::cargo_config(vendor.as_deref(), rustc.as_deref(), linker.as_deref())
-                });
-                let host = self.sandbox().host;
-                let listed: Vec<&String> = real.iter().collect();
-                let roots = crate::recipe::exec_roots(programs.values());
-                let policy = crate::terminal::protected_policy(
-                    &host,
-                    &crate::policy::PyPath::new(&step.to_string_lossy()).as_string(),
-                    &listed,
-                    &roots,
-                    &test_ports,
-                    registries,
-                )?;
-                (Sweep::Programs(real), policy)
+                let fence = self.protected_fence(shell_bin, &step, extra, &test_ports, registries)?;
+                env_set.extend(fence.env_set);
+                cargo_config = fence.cargo_config;
+                (Sweep::Programs(fence.programs), fence.policy)
             }
             Some(shell_bin) => {
                 let mut programs = self.shell_programs();
@@ -1720,6 +1674,7 @@ except (SyntaxError, ValueError) as e:
         request.open = open;
         request.leased_listen = !open;
         request.idle_limit = Some(self.idle_stop_s);
+        request.idle_lifted = self.idle_lifted.clone();
         request.summary_stop = open.then_some(SUMMARY_QUIET_S);
         let outcome = self.execute(request)?;
         let mut result = Report {
@@ -1754,6 +1709,81 @@ except (SyntaxError, ValueError) as e:
             artifacts: Some(self.artifacts()?),
             ..result
         })
+    }
+
+    /// What a command at the protected level runs with ([`crate::terminal`]): links to the host's
+    /// programs in `shell_bin` (made here), its PATH and git settings, cargo's settings when offline,
+    /// and its policy for a run whose private folder is `step`.
+    pub(crate) fn protected_fence(
+        &self,
+        shell_bin: &Path,
+        step: &Path,
+        extra: &BTreeMap<String, String>,
+        test_ports: &[i64],
+        registries: Option<u16>,
+    ) -> Result<ProtectedFence> {
+        // The host's own programs first, as links in host-owned .earendel/ (a run cannot add
+        // one), with pip and pytest bound to the same Python; then the Mac's own folders.
+        let mut programs = self.terminal_programs();
+        programs.extend(extra.iter().map(|(name, path)| (name.clone(), path.clone())));
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            std::fs::DirBuilder::new().mode(0o700).create(shell_bin)?;
+        }
+        for (name, path) in &programs {
+            std::os::unix::fs::symlink(path, shell_bin.join(name))?;
+        }
+        for (name, body) in crate::terminal::python_shims() {
+            use std::os::unix::fs::PermissionsExt as _;
+            let shim = shell_bin.join(name);
+            std::fs::write(&shim, body)?;
+            std::fs::set_permissions(&shim, std::fs::Permissions::from_mode(0o700))?;
+        }
+        let real: BTreeSet<String> = programs.values().map(|path| py_realpath(path)).collect();
+        // A toolchain's other programs (rustdoc, rustfmt, clippy) stand beside cargo.
+        let beside: Vec<String> = ["cargo", "rustc"]
+            .iter()
+            .filter_map(|name| programs.get(*name))
+            .filter_map(|path| Path::new(&py_realpath(path)).parent().map(|dir| dir.to_string_lossy().into_owned()))
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect();
+        // The compiler and git by their real folders: the /usr/bin shims ask xcodebuild where
+        // they are, which the sandbox cannot answer (`cc` and `git` stopped with exit 72).
+        let mut beside = beside;
+        if let Some(clang) = self.tool_path("clang") {
+            beside.extend(Path::new(&clang).parent().map(|dir| dir.to_string_lossy().into_owned()));
+            if let Some((developer, _)) = clang.split_once("/Toolchains/") {
+                beside.push(format!("{developer}/usr/bin"));
+            }
+        }
+        let shims = shell_bin.to_string_lossy().into_owned();
+        let rest = beside.iter().cloned().chain([crate::terminal::SYSTEM_PATH.to_owned()]).collect::<Vec<_>>().join(":");
+        let mut env_set = vec![("PATH".into(), crate::terminal::path(&self.root_text, Some(&shims), &rest))];
+        // git's --global settings and identity last from one command to the next.
+        env_set.extend(crate::terminal::git_config(&self.root).map(|config| ("GIT_CONFIG_GLOBAL".to_owned(), config)));
+        let rustc = self.tool_path("rustc");
+        let linker = self.tool_path("clang").filter(|_| self.sdk.as_deref().is_some_and(|s| !s.is_empty()));
+        // Online, cargo's settings come from the environment (exec.rs, with the project's own
+        // CARGO_HOME): no file of the host's in a folder commands may write.
+        let cargo_config = registries.is_none().then(|| {
+            let vendor = crate::toolchains::offline_packages()
+                .filter(|p| crate::toolchains::has_ecosystem(p, "cargo"))
+                .map(|p| p.join("cargo/vendor").to_string_lossy().into_owned());
+            crate::terminal::cargo_config(vendor.as_deref(), rustc.as_deref(), linker.as_deref())
+        });
+        let host = self.sandbox().host;
+        let listed: Vec<&String> = real.iter().collect();
+        let roots = crate::recipe::exec_roots(programs.values());
+        let policy = crate::terminal::protected_policy(
+            &host,
+            &crate::policy::PyPath::new(&step.to_string_lossy()).as_string(),
+            &listed,
+            &roots,
+            test_ports,
+            registries,
+        )?;
+        Ok(ProtectedFence { programs: real, policy, env_set, cargo_config })
     }
 
     /// `async run_shell(script, cancel_event, timeout, stdin)`: one command line through sh

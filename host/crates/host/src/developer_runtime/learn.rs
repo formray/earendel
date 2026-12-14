@@ -106,6 +106,23 @@ pub mod native {
     /// `_LEARNING`: the running drains (removed when they finish).
     static LEARNING: Mutex<Vec<Arc<Cancel>>> = Mutex::new(Vec::new());
 
+    /// Told each skill a drain learned (its record: `job`, `name`, `description`): the native chat
+    /// shows it in the job's conversation. Set once, by the chat when it opens.
+    type Learned = Box<dyn Fn(&Value) + Send + Sync>;
+    static ON_LEARNED: std::sync::OnceLock<Learned> = std::sync::OnceLock::new();
+
+    pub fn on_learned(tell: Learned) {
+        let _ = ON_LEARNED.set(tell);
+    }
+
+    /// The records of skills learned, passed to [`on_learned`]'s listener.
+    pub fn tell_learned(records: &[Value]) {
+        let Some(tell) = ON_LEARNED.get() else { return };
+        for record in records.iter().filter(|r| r["outcome"] == json!("learned")) {
+            tell(record);
+        }
+    }
+
     fn running() -> std::sync::MutexGuard<'static, Vec<Arc<Cancel>>> {
         LEARNING.lock().unwrap_or_else(|e| e.into_inner())
     }
@@ -264,6 +281,7 @@ pub mod native {
                 stream_limit: earendel_job::developer_tools::STREAM_LIMIT_BYTES,
                 max_plan_bytes: earendel_job::developer_jobs::MAX_PLAN_BYTES,
                 silence_s: None,
+                options: Default::default(),
                 wire: earendel_job::ollama::Wire::Ollama,
             };
             let cancel = self.cancel.clone();
@@ -309,6 +327,9 @@ pub mod native {
         let mine = cancel.clone();
         Some(std::thread::spawn(move || {
             let records = drain_now(setup, cancel);
+            if let Ok(learned) = &records {
+                tell_learned(learned);
+            }
             mine.done.store(true, Ordering::SeqCst);
             running().retain(|c| !Arc::ptr_eq(c, &mine));
             records
@@ -365,6 +386,25 @@ mod hook_tests {
         let drain = body(include_str!("../task_loop/runtime_env.rs"), "fn learning_drain", 1200);
         assert!(drain.contains("lease: Some(self.0.host.admission.clone())"), "{drain}");
         assert!(drain.contains("native::start_drain(setup)"));
+    }
+
+    #[test]
+    fn the_native_chat_keeps_a_job_for_its_skill_under_its_lesson_id_and_drafts_on_confirmation() {
+        // 2026-12-10: the native chat kept the skill under the journal's id and the lesson under the
+        // chat job's id, so the person's next message never queued a skill. One id now; and the
+        // message that confirms a job starts the drain (it waits for idle), not only the next job.
+        let runner = include_str!("../chat_v1/runner.rs");
+        assert!(runner.contains("learn_skill(&job.job_id, &result, &learning,"), "the skill's id");
+        assert!(runner.contains("record_lesson(&dir, &input.conversation.id, &job.job_id,"), "the lesson's id");
+        // The separate brief is off by default (0.5.0): a job with no brief learns too.
+        let learn = body(runner, "fn learn_skill(", 900);
+        assert!(!learn.contains("brief.is_null()"), "{learn}");
+        let spoke = body(runner, "fn person_spoke(", 900);
+        assert!(spoke.contains("if spoke.skills_queued > 0 {") && spoke.contains("start_skill_drain(scripts);"), "{spoke}");
+        // A drained skill is told to the chat (chat_v1 learned_line).
+        let start = body(include_str!("learn.rs"), "pub fn start_drain", 1400);
+        assert!(start.contains("tell_learned(learned);"), "{start}");
+        assert!(include_str!("../chat_v1.rs").contains("learned_line(svc.clone());"));
     }
 
     #[test]

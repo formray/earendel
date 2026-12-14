@@ -1,0 +1,15 @@
+== GET /preferences (new Mac)
+{"notifyWhenArcFinishes":true,"EarendelNotify.approval":false,"EarendelNotify.needsAnswer":false,"EarendelNotify.replyReady":true,"EarendelNotify.failed":true,"EarendelNotify.background":true,"keepMacAwakeWhileArcWorks":true,"EarendelShortcuts":{},"EarendelAutoArchiveDays":0,"EarendelWorkFolder":"","EarendelRepoRoots":[],"EarendelRepoExcludes":["node_modules",".build","build","target","Library",".Trash"],"EarendelVoiceDictation":true,"EarendelVoiceLanguage":"auto","EarendelVoiceMaxSeconds":0,"EarendelTerminalEnv":""}
+== PATCH bad (API_KEY in terminal env)
+{"error":{"code":"invalid","message":"EarendelTerminalEnv: API_KEY looks like a secret: keys are not kept here"}} 400
+== PATCH unknown key
+{"error":{"code":"invalid","message":"the body is not valid: unknown field `EarendelTheme`, expected one of `notifyWhenArcFinishes`, `EarendelNotify.approval`, `EarendelNotify.needsAnswer`, `EarendelNotify.replyReady`, `EarendelNotify.failed`, `EarendelNotify.background`, `keepMacAwakeWhileArcWorks`, `EarendelShortcuts`, `EarendelAutoArchiveDays`, `EarendelWorkFolder`, `EarendelRepoRoots`, `EarendelRepoExcludes`, `EarendelVoiceDictation`, `EarendelVoiceLanguage`, `EarendelVoiceMaxSeconds`, `EarendelTerminalEnv` at line 1 column 16"}} 400
+== PATCH good
+{"notifyWhenArcFinishes":true,"EarendelNotify.approval":false,"EarendelNotify.needsAnswer":false,"EarendelNotify.replyReady":true,"EarendelNotify.failed":true,"EarendelNotify.background":true,"keepMacAwakeWhileArcWorks":true,"EarendelShortcuts":{"newSession":"command+shift+45"},"EarendelAutoArchiveDays":14,"EarendelWorkFolder":"/private/tmp/claude-501/s/382723827575/scratchpad/e2e/prefs/run/work","EarendelRepoRoots":[],"EarendelRepoExcludes":["node_modules",".build","build","target","Library",".Trash"],"EarendelVoiceDictation":true,"EarendelVoiceLanguage":"auto","EarendelVoiceMaxSeconds":0,"EarendelTerminalEnv":"JAVA_HOME=/opt/java"} 200
+== POST /terminals (no cwd)
+201
+{"id":"650d5f7b120534b728fd20ff136ebe1e","shell":"/bin/zsh","cwd":"/private/tmp/claude-501/s/382723827575/scratchpad/e2e/prefs/run/work","cols":80,"rows":24,"created_at":1796391553288,"level":"open"}
+input 204
+== what the shell saw
+/opt/java /private/tmp/claude-501/s/382723827575/scratchpad/e2e/prefs/run/work
+stopped

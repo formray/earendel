@@ -755,7 +755,11 @@ impl NativeEnv {
             Some(Obj::Workspace(ws)) => ws.clone(),
             _ => return Err(RtErr::raise("TypeError", "the job needs the Rust workspace")),
         };
-        let contract = args.get(1).cloned().unwrap_or(Value::Null);
+        let mut contract = args.get(1).cloned().unwrap_or(Value::Null);
+        // A fenced level leaves the person's folders out of the request; the open one keeps them (rc.17 walk).
+        if earendel_job::jobs_host::Workspace::terminal(&workspace.rust) != "open" {
+            earendel_core::developer_intent::fence_person_folders(&mut contract);
+        }
         let model = args.get(2).cloned().unwrap_or(Value::Null);
         let jget = earendel_job::jobs_py::get;
         let (cfg, tools_cfg) = configs(&self.0.host.scripts);
@@ -775,11 +779,13 @@ impl NativeEnv {
             configure_job(&job, &settings);
         }
         if job.kind.tool_loop {
-            // view_image is offered only with the vision model installed (final2, 2026-11-25) and
-            // room for it beside the job's model (job n2, 2026-11-26: memory «one»).
+            // view_image is offered only when a model can read the picture (final2, 2026-11-25): the job's own
+            // with its projector (founder, 2026-12-11), or Arc Light's for a job on a cloud model.
             let ollama = crate::resident_model::Config::from_env().map(|c| c.ollama_url).unwrap_or_else(|_| earendel_address::url());
-            let vision = crate::capabilities::job_vision(crate::capabilities::ollama_tags(&ollama).as_deref());
-            job.attrs.lock().unwrap_or_else(|e| e.into_inner()).vision = vision;
+            let vision = crate::capabilities::job_vision(crate::capabilities::ollama_tags(&ollama).as_deref(), &model_name);
+            let mut attrs = job.attrs.lock().unwrap_or_else(|e| e.into_inner());
+            attrs.vision = vision.is_some();
+            attrs.vision_model = vision.filter(|m| *m != model_name);
         }
         // Impostazioni › Avanzate › Limiti di Arc (today's values when nothing was chosen).
         let arc = crate::arc_settings::ArcSettings::current();
@@ -1490,7 +1496,7 @@ impl Env for NativeEnv {
         use earendel_core::developer_skill_learning::{IDLE_POLL_S, IDLE_WAIT_S};
         let host = self.0.host.clone();
         // idle(): not ADMISSION.locked() and no loop.turn_busy(t) for t in loop.ACTIVE.values()
-        let idle = Box::new(move || host.admission.try_lock().is_ok() && !host.active_values().iter().any(|t| turn_busy(Some(t))));
+        let idle = Box::new(move || host.idle());
         let setup = native::Setup {
             scripts: self.0.host.scripts.clone(),
             port: self.0.port,
@@ -1708,13 +1714,21 @@ fn apply_limits(cfg: &mut earendel_job::developer_tools::ToolsConfig, arc: &crat
 }
 
 /// Settings of developer-settings.json that the native host applies to a new job: subagents for
-/// the tool loop, on unless the Capacità page turned them off; the toolset (`small` or `full`).
+/// the tool loop, on unless the Capacità page turned them off; the toolset (`small` or `full`); the
+/// host's steering families; the separate brief; `report_environment` and the turn clock, off unless
+/// turned on (their variables win when set).
 fn configure_job(job: &Job, settings: &std::path::Path) {
     if job.kind.tool_loop {
         let mut attrs = job.attrs.lock().unwrap_or_else(|e| e.into_inner());
         attrs.delegate = crate::developer_settings::delegate_at(settings);
-        if let Some(small) = crate::developer_settings::small_toolset_at(settings) {
-            attrs.small_toolset = small;
+        // The toolset, the steering families, report_environment and the turn clock (the chat's jobs
+        // read the same, chat_v1::runner).
+        crate::developer_settings::job_switches(settings).apply(&mut attrs);
+        // The separate brief: EARENDEL_BRIEF wins when set, else the file's switch.
+        if std::env::var_os("EARENDEL_BRIEF").is_none() {
+            if let Some(brief) = crate::developer_settings::brief_at(settings) {
+                attrs.brief_first = brief;
+            }
         }
     }
 }
@@ -1722,7 +1736,7 @@ fn configure_job(job: &Job, settings: &std::path::Path) {
 /// How many requests the engine serves at once for `model` (`GET /earendel/slots` on the model
 /// port), and whether the engine gave it fewer because the Mac's memory is taken; 1 when it does
 /// not say (Ollama, an older engine, no answer within a second).
-fn engine_slots(model: &str) -> (usize, bool) {
+pub(crate) fn engine_slots(model: &str) -> (usize, bool) {
     let base = crate::resident_model::Config::from_env().map(|c| c.ollama_url).unwrap_or_else(|_| earendel_address::url());
     let request = crate::resident_model::io::HttpRequest::get(format!("{base}/earendel/slots"), 1.0);
     let reply = crate::resident_model::io::urlopen(&crate::resident_model::io::Overrides::none(), &request).ok();
@@ -1732,7 +1746,7 @@ fn engine_slots(model: &str) -> (usize, bool) {
 /// The model's job default in the engine's table (`GET /earendel/reasoning`, earendel_core::thinking
 /// `job_default`); None when the engine does not say (Ollama, an older engine, no answer within
 /// five seconds) and never from the tests (the app's engine may be running on this Mac).
-fn engine_job_default(model: &str) -> Option<String> {
+pub(crate) fn engine_job_default(model: &str) -> Option<String> {
     if cfg!(test) {
         return None;
     }
@@ -1955,6 +1969,32 @@ mod delegate_tests {
         assert!(!plan.a().delegate, "the plan engine has no tool loop to delegate from");
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    /// Study 2026-12-08: «Segnalazione problemi d'ambiente» and «Mostra turno e tempo al modello» are
+    /// off for a new job unless the Capacità page wrote `true` (their variables, unset here, would win).
+    #[test]
+    fn the_environment_report_and_the_turn_clock_are_off_until_turned_on() {
+        use earendel_job::env_report as er;
+        if std::env::var(er::ENV_REPORT_SWITCH).is_ok() || std::env::var(er::TURN_CLOCK_SWITCH).is_ok() {
+            return; // a run that sets the variables decides for itself
+        }
+        let dir = std::env::temp_dir().join(format!("earendel-env-report-setting-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("developer-settings.json");
+        let _ = std::fs::remove_file(&file);
+        let none = job(true);
+        configure_job(&none, &file);
+        assert!(!none.a().env_report && !none.a().turn_clock, "no settings: off");
+        std::fs::write(&file, r#"{"env_report": true}"#).unwrap();
+        let report = job(true);
+        configure_job(&report, &file);
+        assert!(report.a().env_report && !report.a().turn_clock, "one switch, one setting");
+        std::fs::write(&file, r#"{"env_report": true, "turn_clock": true}"#).unwrap();
+        let both = job(true);
+        configure_job(&both, &file);
+        assert!(both.a().env_report && both.a().turn_clock);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
 
 #[cfg(test)]
@@ -2052,25 +2092,23 @@ mod live_tests {
 /// allowed for this chat and model. The job's Projects folder identifies the owner.
 fn today_and_person(job: &NativeJob) -> String {
     let root = earendel_job::jobs_host::Workspace::root(&job.workspace.rust).ok().flatten();
-    let file = root.and_then(|r| crate::personal_memory::path_for_workspace(&crate::personal_memory::dir(), std::path::Path::new(&r)));
     let (chat, memory_off, local) = job.job.with_state(|st| (st.tl.chat_id.clone(), st.tl.personal_memory_off, !st.model.as_str().is_some_and(|model| model.starts_with("cloud/"))));
-    let person = file.filter(|f| !memory_off && crate::personal_memory::chat_enabled(f, &chat)).map(|f| crate::personal_memory::job_line_at(&f, local)).unwrap_or_default();
-    // Impostazioni › Chat: the chosen time zone and personality (arc_settings.rs), the personality last.
-    let arc = crate::arc_settings::ArcSettings::current();
-    // What earlier jobs taught (lessons.rs) goes with the profile, before the personality.
-    let learned = learned_block(job);
-    let person = [person, learned].into_iter().filter(|l| !l.is_empty()).collect::<Vec<_>>().join("\n");
-    personality_last(&arc.today_line(), &person, arc.personality_line())
-}
-
-/// What the job's chat taught earlier jobs of its owner (lessons.rs): its `<learned>` block, or "".
-fn learned_block(job: &NativeJob) -> String {
-    let root = earendel_job::jobs_host::Workspace::root(&job.workspace.rust).ok().flatten();
-    let chat = job.job.with_state(|st| st.tl.chat_id.clone());
     let contract = job.job.inputs.as_value();
     let text = |field: Field| contract[field.name()].as_str().unwrap_or("");
-    let scripts = crate::task_loop::app::scripts_dir();
-    root.map(|r| crate::lessons::job_context(&scripts, std::path::Path::new(&r), &chat, text(Field::Request), text(Field::Runtime))).unwrap_or_default()
+    root.map(|r| job_context_line(std::path::Path::new(&r), &chat, memory_off, local, text(Field::Request), text(Field::Runtime)))
+        .unwrap_or_else(|| { let arc = crate::arc_settings::ArcSettings::current(); personality_last(&arc.today_line(), "", arc.personality_line()) })
+}
+
+/// A job's context line from its project folder (both chats' jobs: this runtime's and Earendel's own
+/// chat, chat_v1): today, the owner's Memoria profile when allowed for this chat and model, what earlier
+/// jobs taught (lessons.rs) with it, the personality last (Impostazioni › Chat, arc_settings.rs).
+pub(crate) fn job_context_line(root: &std::path::Path, chat: &str, memory_off: bool, local: bool, request: &str, runtime: &str) -> String {
+    let file = crate::personal_memory::path_for_workspace(&crate::personal_memory::dir(), root);
+    let person = file.filter(|f| !memory_off && crate::personal_memory::chat_enabled(f, chat)).map(|f| crate::personal_memory::job_line_at(&f, local)).unwrap_or_default();
+    let arc = crate::arc_settings::ArcSettings::current();
+    let learned = crate::lessons::job_context(&crate::task_loop::app::scripts_dir(), root, chat, request, runtime);
+    let person = [person, learned].into_iter().filter(|l| !l.is_empty()).collect::<Vec<_>>().join("\n");
+    personality_last(&arc.today_line(), &person, arc.personality_line())
 }
 
 /// The job's record for lessons.rs, once it ended (a native chat job only; never fails the job).
@@ -2098,7 +2136,7 @@ fn record_lesson_job(host: &Arc<Host>, job: &NativeJob, ran: &R<Value>) {
         ended_at: crate::lessons::now_s(),
     };
     let host2 = host.clone();
-    let idle = Box::new(move || host2.admission.try_lock().is_ok() && !host2.active_values().iter().any(|t| turn_busy(Some(t))));
+    let idle = Box::new(move || host2.idle());
     crate::lessons::record_finished(&host.scripts, std::path::Path::new(&root), finished, idle, Some(host.admission.clone()));
 }
 

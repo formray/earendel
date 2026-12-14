@@ -104,8 +104,11 @@ def macho(path):
         return f.read(4) in (b'\xcf\xfa\xed\xfe', b'\xfe\xed\xfa\xcf', b'\xca\xfe\xba\xbe')
 paths = [p for p in sorted(root.rglob('*')) if p.is_file() and not p.is_symlink() and macho(p)]
 def sign(path):
-    subprocess.run(['codesign', '--force', '--timestamp', '--options', 'runtime',
-                    '--sign', identity, str(path)], check=True, capture_output=True)
+    done = subprocess.run(['codesign', '--force', '--timestamp', '--options', 'runtime',
+                           '--sign', identity, str(path)], capture_output=True, text=True)
+    if done.returncode:  # codesign's own words in the build log (rc.6, 2026-12-07: only the exit status was kept)
+        print(f'codesign failed on {path}: {done.stderr.strip()}', file=sys.stderr, flush=True)
+        done.check_returncode()
 with ThreadPoolExecutor(8) as pool:
     list(pool.map(sign, paths))
 print(f'Signed {len(paths)} Mach-O files in the chat bundle')

@@ -28,6 +28,11 @@ fn capture_color(pair: &Value) -> JR<String> {
     Ok(format!("{} {percent}%", display_text(color)))
 }
 
+
+/// check_web of a loopback address at the open level that no server of the job's background command
+/// listens on (rc.4, job e7e91c21: the model could not see its page and ran `open`).
+pub const OPEN_WEB_PORT: &str = "check_web opens a http://127.0.0.1:PORT/ or http://localhost:PORT/ address only while your background command (run_command background=true) runs and a server it started listens on that port. Start the server that way, or give check_web the page's project-relative path.";
+
 impl Job {
     /// A job with a page to open: the request is a frontend, the acceptance contract expects a page,
     /// or the project had an HTML page of its own when the job started (revisione 2026-11-29: a Python
@@ -55,13 +60,16 @@ impl Job {
     /// a person would have seen (text, controls, console errors, missing files).
     pub async fn check_web(&self, h: &Host<'_>, steps: &Value, path: &Value) -> JR<Value> {
         if !self.web_job(h) {
+            // A project page, or the page a server the job started serves (the workspace decides
+            // whether that address is the job's own).
             let project_page = path.as_str().is_some_and(|p| {
                 let ext = std::path::Path::new(p).extension().and_then(|e| e.to_str()).unwrap_or("");
-                (ext.eq_ignore_ascii_case("htm") || ext.eq_ignore_ascii_case("html"))
-                    && crate::developer_checker::source_paths(h.workspace).iter().any(|listed| listed == p)
+                earendel_sandbox::web::loopback_port(p).is_some()
+                    || ((ext.eq_ignore_ascii_case("htm") || ext.eq_ignore_ascii_case("html"))
+                        && crate::developer_checker::source_paths(h.workspace).iter().any(|listed| listed == p))
             });
             if !project_page || !h.workspace.has("check_web") {
-                return Ok(Reason::NotAWebPage.with_detail("When no page was known when the job started, give the explicit project HTML path once written. Its default can also be used from the next request."));
+                return Ok(Reason::NotAWebPage.with_detail("When no page was known when the job started, give the explicit project HTML path once written, or http://127.0.0.1:PORT/ for the page your background command serves. Its default can also be used from the next request."));
             }
         }
         // A model may send the list as JSON text.
@@ -81,11 +89,14 @@ impl Job {
         let started = monotonic();
         let print = crate::static_delivery::print_requested(self.inputs.request().unwrap_or(""));
         let mut result = h.workspace.check_web(path.clone(), steps, h.cancel.as_value(), print).await?;
+        // The open terminal leases no port: its refusal names the job's own server, never a lease.
         if h.workspace.terminal() == "open" && result["reason"] == "not_a_leased_port" {
-            result["reason"] = json!("project_page_required");
-            result["detail"] = json!("Give check_web the project-relative HTML path. To test a running service, use run_command with curl at the address it prints.");
+            result["reason"] = json!("not_your_server");
+            result["detail"] = json!(OPEN_WEB_PORT);
         }
         self.spent("web", started);
+        let shot = result["screenshot"].as_str().filter(|p| p.starts_with(earendel_sandbox::web::WEB_CHECK_DIR)).map(str::to_string);
+        self.with_state(|st| st.tl.web_shot = shot);
         let report = WorkspaceReply::read(&result);
         self.history_push(Value::from_iter([
             ("phase", s("web")),

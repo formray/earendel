@@ -18,8 +18,8 @@ The embedded engine is the default. An installation can explicitly select its ow
 | Role | Catalog default | Stable API name |
 | --- | --- | --- |
 | Light | Gemma 4 E4B | `qwen3.5:9b` |
-| Medium | Qwen3.8 27B | `qwen3.8:27b` |
-| Heavy | Inkling 2 Mini | `qwen3.6:35b-coding` |
+| Medium | Inkling 2 Mini | `qwen3.8:27b` |
+| Heavy | Qwen4 35B-A3B | `qwen3.6:35b-coding` |
 
 The API name identifies the role and can survive a change of weights. The engine selects the highest-ranked working model that fits its memory budget. The automatic memory plan can keep a separate Light router alongside the working model. When only one fits, that model also handles routing. The catalog distinguishes a planning margin from the headroom used when actually loading the model. See the [catalog](../host/crates/engine/src/catalog.rs), [memory plan](../host/crates/engine/src/plan.rs) and [role overrides](../host/crates/engine/src/role_files.rs).
 
@@ -27,7 +27,7 @@ The API name identifies the role and can survive a change of weights. The engine
 
 A project request enters the [job crate](../host/crates/job/src/). The tool loop lets the model inspect and edit project files, run commands and delegate parts of a build. The [job implementation](../host/crates/job/src/developer_job.rs) chooses checks for the actual project, including Cargo build and test for a Rust package. By default, commands run with the Mac account’s shell environment, tools and network. In Open, package installation and checks use ordinary project commands such as `npm install` and `npm test`. Settings › Security also offers Protected and Ask. [Terminal levels](../host/crates/sandbox/src/terminal.rs)
 
-Two options are off by default. `EARENDEL_TOOLSET=small` (or `"toolset": "small"` in developer-settings.json) offers a smaller set of tools and keeps the rest on request. `EARENDEL_THINKING_BUDGET=<tokens>` (or `"thinking_budget": <tokens>`) caps the reasoning of every job and chat turn that thinks; llama-server's sampler closes the reasoning and the model answers in the same call. See [the thinking budget](../host/crates/engine/src/thinking_budget.rs).
+Several options are off by default. `EARENDEL_TOOLSET=small` (or `"toolset": "small"` in developer-settings.json) offers a smaller set of tools and keeps the rest on request. `EARENDEL_THINKING_BUDGET=<tokens>` (or `"thinking_budget": <tokens>`) caps the reasoning of every job and chat turn that thinks; llama-server's sampler closes the reasoning and the model answers in the same call. See [the thinking budget](../host/crates/engine/src/thinking_budget.rs). `EARENDEL_ENV_REPORT=1` (or `"env_report": true`, the Capabilities page's «Environment problem reports») offers `report_environment`, whose reports are listed among the delivery's facts; `EARENDEL_TURN_CLOCK=1` (or `"turn_clock": true`, «Show turn and time to the model») appends «turn N of 80 · elapsed Ss» to the newest tool result of every turn after the first. A variable that says on or off wins over the file. See [env_report.rs](../host/crates/job/src/env_report.rs).
 
 The job can run on a slow model without a job-wide wall-clock limit. Individual commands and verification cases can still have their own limits. A finished job reports its files, checks and errors. A person decides whether the result meets the request. See [what a delivery establishes](acceptance-checks.md).
 

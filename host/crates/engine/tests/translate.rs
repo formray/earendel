@@ -382,6 +382,39 @@ fn the_selected_classifier_reserves_the_models_minimum_reasoning_before_the_json
     assert_eq!(ordinary["max_tokens"], 64);
 }
 
+/// rc.13's router payload (3d5537312) carries `thinking_budget_tokens: 0` so Gemma 4 E4B stops reasoning under
+/// the schema on b12977. Inkling 2 Mini's sampler at budget 0 runs to the cap with no answer (measured on b12649,
+/// the comment in `common`), and in run12 (one model: Inkling routes) the classifier wrote 64 + 768 tokens and no
+/// JSON. Inkling's compact route gets the budget measured to give the JSON quickly (64); Gemma keeps the zero.
+#[test]
+fn the_compact_routes_zero_thinking_budget_reaches_gemma_but_not_inkling() {
+    use earendel_core::thinking::{Control, INKLING_LEVELS};
+    use earendel_engine::translate::chat_request_with;
+    let schema = json!({"type":"object","properties":{"route":{"type":"string"}},"required":["route"]});
+    let body = json!({"model":"medium","messages":[{"role":"user","content":"Scrivi soltanto MEDIUM-307."}],"stream":true,"think":false,
+        "format":schema,"options":{"temperature":0,"earendel_internal":true,"num_predict":64,"thinking_budget_tokens":0,"earendel_selected_router":true}});
+    let inkling = Control::Effort { off: "none", off_floor: 768, values: &INKLING_LEVELS };
+    let (sent, _) = chat_request_with(&body, &Map::new(), "medium", inkling).unwrap();
+    // Live, run13 (2026-12-09, b12977, the router's real prompt): with no budget Inkling reasoned 772 tokens (78 s)
+    // before the JSON; at 1 it ran to the cap; at 64 it answered in 88-111 tokens with the right route.
+    assert_eq!(sent["thinking_budget_tokens"], 64, "{sent}");
+    assert_eq!(sent["max_tokens"], 832);
+    assert_eq!(sent["continue_final_message"], "content");
+    let gemma = Control::Switch { default_on: false };
+    let (sent, _) = chat_request_with(&body, &Map::new(), "light", gemma).unwrap();
+    assert_eq!(sent["thinking_budget_tokens"], 0);
+    assert_eq!(sent["max_tokens"], 64);
+    // Qwen4 35B-A3B (Heavy, the 64 GB working model) and Qwen3.8: the router's cap of 64 holds, reasoning is off
+    // in the template and the sampler's zero stays (Qwen4 answered the same with or without it, rc.13).
+    for (name, levels) in [("qwen4", &earendel_core::thinking::QWEN4_LEVELS), ("qwen3.8", &earendel_core::thinking::QWEN38_LEVELS)] {
+        let (sent, _) = chat_request_with(&body, &Map::new(), "heavy", Control::SwitchEffort { values: levels }).unwrap();
+        assert_eq!(sent["max_tokens"], 64, "{name}: {sent}");
+        assert_eq!(sent["thinking_budget_tokens"], 0, "{name}: {sent}");
+        assert_eq!(sent["chat_template_kwargs"]["enable_thinking"], false, "{name}: {sent}");
+        assert!(sent.get("continue_final_message").is_none(), "{name}: {sent}");
+    }
+}
+
 #[test]
 fn effort_off_omits_only_the_synthetic_zero_sampler_budget() {
     use earendel_core::thinking::{Control, INKLING_LEVELS};

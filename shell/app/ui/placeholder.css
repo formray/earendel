@@ -1,0 +1,10 @@
+body.ph { padding: 0 28px 28px; overflow: auto; -webkit-user-select: text; user-select: text; }
+/* The integrated title bar (main.rs TITLE_BAR): 52 points, the traffic lights on its left. */
+header { position: sticky; top: 0; z-index: 1; display: flex; gap: 12px; align-items: center; height: 52px; margin: 0 -28px; padding: 0 28px 0 92px; background: var(--bg); border-bottom: 1px solid var(--line); -webkit-user-select: none; user-select: none; }
+.tag { color: var(--warn); font-size: 12px; border: 1px solid var(--warn); border-radius: 6px; padding: 2px 8px; }
+h2 { font-size: 15px; margin: 22px 0 8px; } h2 small { color: var(--muted); font-weight: 400; }
+dl { display: grid; grid-template-columns: max-content 1fr; gap: 4px 14px; margin: 0; } dt { color: var(--muted); }
+ol { margin: 0; padding-left: 22px; max-height: 220px; overflow: auto; } li { margin: 2px 0; } li small { color: var(--muted); }
+.row { display: flex; gap: 8px; flex-wrap: wrap; }
+.drop { margin-top: 12px; border: 1.5px dashed var(--line); border-radius: 10px; padding: 22px; text-align: center; color: var(--muted); }
+.drop.over { border-color: var(--accent); color: var(--fg); }

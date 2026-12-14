@@ -196,32 +196,39 @@ pub fn mcp(service: &Service, method: &str, body: &[u8], chat: Option<&str>) -> 
         "ping" => answer(json!({})),
         "tools/list" => answer(json!({"tools": service.chat_tools()})),
         "tools/call" => {
-            let mut full = params.get("name").and_then(Value::as_str).unwrap_or("").to_string();
-            let mut arguments = params.get("arguments").cloned().unwrap_or_else(|| json!({}));
-            if full == SEARCH_TOOL {
-                let what = arguments.get("cosa").and_then(Value::as_str).unwrap_or("");
-                let found = service.search_tools(what, arguments.get("servizio").and_then(Value::as_str).filter(|s| !s.trim().is_empty()));
-                return answer(json!({"content": [{"type": "text", "text": found.to_string()}]}));
-            }
-            if full == USE_TOOL {
-                full = arguments.get("nome").and_then(Value::as_str).unwrap_or("").to_string();
-                let given = arguments.get("argomenti").cloned().unwrap_or_else(|| json!({}));
-                // A local model sometimes sends the parameters as JSON text.
-                arguments = match given {
-                    Value::String(text) => serde_json::from_str::<Value>(&text).unwrap_or(Value::String(text)),
-                    Value::Null => json!({}),
-                    other => other,
-                };
-            }
-            let Some((connector, tool)) = full.split_once(SEPARATOR) else {
-                return answer(tool_error(&format!("Strumento sconosciuto: {full}")));
-            };
-            match service.call_from(chat, connector, tool, &arguments, Origin::Chat) {
-                Ok(result) => answer(result),
-                Err(r) => answer(tool_error(&r.detail)),
-            }
+            let name = params.get("name").and_then(Value::as_str).unwrap_or("");
+            answer(chat_call(service, name, params.get("arguments").cloned().unwrap_or_else(|| json!({})), chat))
         }
         other => Reply::json(200, json!({"jsonrpc": "2.0", "id": id, "error": {"code": -32601, "message": format!("method not found: {other}")}})),
+    }
+}
+
+/// One call of the chat's connector tools ([`SEARCH_TOOL`], [`USE_TOOL`] or a tool by its full name)
+/// from chat `chat`: the MCP result the model reads. Open WebUI's MCP client and the native chat's
+/// turn (`chat_v1::tool_menu`) call the same.
+pub fn chat_call(service: &Service, name: &str, mut arguments: Value, chat: Option<&str>) -> Value {
+    let mut full = name.to_string();
+    if full == SEARCH_TOOL {
+        let what = arguments.get("cosa").and_then(Value::as_str).unwrap_or("");
+        let found = service.search_tools(what, arguments.get("servizio").and_then(Value::as_str).filter(|s| !s.trim().is_empty()));
+        return json!({"content": [{"type": "text", "text": found.to_string()}]});
+    }
+    if full == USE_TOOL {
+        full = arguments.get("nome").and_then(Value::as_str).unwrap_or("").to_string();
+        let given = arguments.get("argomenti").cloned().unwrap_or_else(|| json!({}));
+        // A local model sometimes sends the parameters as JSON text.
+        arguments = match given {
+            Value::String(text) => serde_json::from_str::<Value>(&text).unwrap_or(Value::String(text)),
+            Value::Null => json!({}),
+            other => other,
+        };
+    }
+    let Some((connector, tool)) = full.split_once(SEPARATOR) else {
+        return tool_error(&format!("Strumento sconosciuto: {full}"));
+    };
+    match service.call_from(chat, connector, tool, &arguments, Origin::Chat) {
+        Ok(result) => result,
+        Err(r) => tool_error(&r.detail),
     }
 }
 

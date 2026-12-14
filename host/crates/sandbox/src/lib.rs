@@ -28,6 +28,7 @@ pub mod command_risk;
 pub mod exec;
 #[allow(unsafe_code)]
 pub mod ffi;
+pub mod fenced_shell;
 pub mod files;
 pub mod fsops;
 pub mod hash_cache;

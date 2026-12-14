@@ -4,6 +4,151 @@ One entry per session, the most recent at the top, at most ten lines: date, task
 measured result, next step. The log is in English from 2026-11-29; it keeps the ten most recent
 entries of the earlier Italian log, translated.
 
+## 2026-12-12 — 0.6.0-rc.20 delivered and merged; disk cleaned (coordinator)
+
+- rc.20 = 7b8151c2c (vision + dynamic memory + live-gate fixes), notarized and stapled, verified on the extracted ZIP
+  (spctl, stapler, codesign); check.sh 47 PASS, Rust 3868/3868. Merged into main as efe8a41fe (LEARNINGS conflict kept
+  both sides; code equal to the delivered build). Not published.
+- Gate cost six builds: the swap guard needed three fixes (engine's own swap tail 0-6 s after «ready»; grace = 60 s).
+- Not seen live: the widen sentence, a request sent during the widen reload, the calculator keeping engine lines.
+- Disk: Earendel session scratchpads deleted on Giuseppe's per-item OK; Mac free space 141 → 308 GB. External disk:
+  targets, test copies, old builds and scratch backups deleted on his OK; kept Earendel-models and the rc.20 build.
+- Next: Giuseppe tries rc.20; archive the three rc.20 sessions on his OK.
+
+## 2026-12-11 — memory and context adapt to the Mac (claude/rc20-dynamic-memory-227b23)
+
+- Ceiling from Metal (53.52 GB on 64 GiB). Costs count projector, MTP head and measured host part (Light 10.0 GB).
+- Chosen level stays loaded until the next choice (web chat marks the person's turn). Light leaves first; then the
+  window steps down to 64K. Below that the load is refused with the GB missing.
+- Live, 64 GB: Qwen4 alone at 256K (45.1 GB real); Inkling 40.27 real; switches 6-26 s. Each Qwen4 load still grew
+  swap by 1-3 GB with the founder's apps open, which conflicts with «mai swap» (founder decision open).
+- Routing with Qwen4 alone: 5/6 requests in the right place (question 6.1 s, job 3.7 s, photo 8.7 s, document
+  16.6 s, web 36.2 s). One web request had no tool: web search is off by default in the 0.6 chat.
+- Merged rc20-native-vision (e4debb124); check.sh green on 6149adb93. Next: the swap decision, the web default.
+
+## 2026-12-11 — rc.20 pictures: every chat model reads them with its own projector (claude/rc20-native-vision-667946)
+
+- Qwen3-VL is no longer downloaded or called; projectors pinned in the catalog and counted in plans; old files kept.
+- Chat: the photo goes straight to a model that has its projector, again each turn; otherwise Arc Light reads it and the
+  step names it; no module on the Mac: the chat names it with its size; Ollama engine: its own sentence.
+- Live (isolated copies): rc.20 Qwen4 5/5, Gemma 4 E4B 4/4, Inkling 2/2 right with no swap; rc.18 with Qwen3-VL 2/5
+  (Qwen4 could not come back after the swap). Upgrade downloaded the projectors by itself. Numbers in
+  docs/plans/rc20-native-vision.md.
+- Also live: upgrade progress rows, a job's view_image and a video's keyframes (one digit of a frame missed). Not live:
+  the Open WebUI filter (the test build bundles rc.19's), Italian UI strings. Seven memory tests left red for phase 2.
+
+## 2026-12-10 — Learned skills reach Arc on the person's confirmation (claude/skill-learning-on)
+- A confirmed job's validated draft is promoted in the drain (no bench run); the drain starts on the confirming message.
+- Fixed the native chat's id mismatch and the no-brief early return that kept every native job out of learning.
+- Capabilities «Impara dal mio uso» / «Learn from my use», on by default; off: no drafting, no reading. Bench forces it off.
+- Memory › What I learned lists the guides (name, line, date, job) with Archive/Undo; the chat shows one quiet line.
+- Walked live, IT and EN, in the browser pane against an isolated rc.18 copy's own host (its chat page; the app window was not driven) with a fake engine; one bug found and fixed (off-state hint). The route answers `tauri://localhost` (preflight, GET, POST) by curl.
+- Not tried with a real model: the writer's draft quality and the confirming message answered as chat.
+- Next: `/learn` source skills still wait for `promote()` with a bench run; `/dimentica` deletes files.
+## 2026-12-10 — use_app: Arc sees and uses window apps through Cua's cua-driver (claude/cua-windows-46d27b)
+- `use_app` (Capacità «Usare le app che costruisce», on by default, Open terminal only): launch the app built, read its
+  window, controls and menu bar, click, type, run a menu item, screenshot; any other window and the whole screen too
+  (founder 2026-12-10, «like Hermes»). Facts and the last pictures go on the card; launched apps end with the job.
+- cua-driver 0.73.7 (MIT) bundled: arm64, pinned SHA-256, re-signed, no network, telemetry off; Cua's notices shipped.
+- check_web: a `reload` step (real WebKit: stored choice kept, memory reset) and the page's picture on the card.
+- Measured: job 672, host 1114, sandbox 192 tests green; the real driver on a real window from the Rust code (ignored
+  test): launch, read, click → «Count: 1», type → «Arc», close. Not yet: one real job in the app (needs the gpu-lock and
+  Giuseppe's Allow clicks for the test copy).
+- Next: the live job; then the instruction change for the self-check loop (switch default undecided) and every run on
+  the card face.
+## 2026-12-10 — Git UI mounted in the sidebar, project menu and composer (claude/git-worktrees-a409ca, for rc.19)
+- ai/rc7 (rc.18, eb7442658) merged in (c02eca4ce): contract kept at 1.61.0 and regenerated. UI mounted (627b95e14): lanes under each project's chats, the project menu's git items, the composer's branch row, the «git not installed» line.
+- Fixed live (failing tests first): after «Review or undo» (and redo) the branch row kept counting the undone files, now read again on `job.undone`/`job.redone`; the branch row of an added repository offered the person's own checkout as a worktree (it opened an empty chat with no project), now left out.
+- check.sh green on 627b95e14 (Rust host 3781 tests); chat-ui 1329 vitest after the fix, tsc and eslint clean.
+- Walk with a fake engine (no model), scratch repos, served page in the browser pane (not the native window): EN chat project → lane → job → commit → merge → conflict stopped → remove dirty (hide) and clean; IT adopted repo → job → undo/redo → merge refused on their dirty tree, merged once clean; git missing in both places. 28 screenshots in the session scratchpad.
+- Tried on an added repository: «Switch to main», «Open an existing branch» with their main and their-feature: refused with a clear line, their refs unchanged. A reply in a chat whose lane was removed made a new project: now the job does not start and the chat says the worktree was removed (IT and EN, live). Not tried: the native folder picker, Finder, the lane «+» (same action as «New chat in this worktree», which was tried).
+- Next: the coordinator takes the hash into rc.19.
+
+## 2026-12-10 — Git repositories, branches and worktree lanes (claude/git-worktrees-a409ca)
+- Hermes' desktop git studied and ported (docs/design/git-worktrees.md); Giuseppe's answers built: «Merge into main», first commit with the project's files, added repositories in place on `earendel/<name>`, undo on the journal, offline.
+- Host `git.rs` (via `earendel_child::command`), chat routes `/git/…` (contract 1.61.0), lane-aware undo, in-place import; chat-ui store, coding row and dialogs (EN/IT, 40 vitest).
+- Tests: 22 git unit tests, the chat end-to-end test (lanes, merge, added repo in place with review/undo/redo, a lane of it), 25 `developer_sessions`, chat crate, guard test, all green.
+- Live walk on the release host run alone (isolated HOME and Projects, fake engine, scratch repos; HTTP, not the app window): project → first lane → chat in the lane with its job → review/undo/redo → commit → merge → base branch → keep, remove, force → added repo in place → its job reviewed and undone → merge into their main once clean → their branch refused → conflict shown.
+- Bugs found and fixed with failing tests first: a lane with only an untracked file was «merged» doing nothing; review/undo refused every job in an added project (since before this work); in a person's repo generated folders would have been committed (review, not live).
+- Not done: the coding row in the composer and lanes in the sidebar (wait for sidebar-projects in ai/rc7), so no UI screenshots.
+- Next: mount the UI once sidebar-projects is merged, then the walk in the app window in IT and EN.
+
+## 2026-12-09 — report_environment and the turn clock, two switches off by default (claude/env-report-rc15)
+- `report_environment` (Capacità «Segnalazione problemi d'ambiente», key `env_report`, env `EARENDEL_ENV_REPORT`): the model says in one call that the Mac's environment stops it; the report is listed in the delivery facts (at most 5 per job), the job goes on, the host does not judge it.
+- Turn clock (Capacità «Mostra turno e tempo al modello», key `turn_clock`, env `EARENDEL_TURN_CLOCK`): `[host] turn N of 80 · elapsed Ss` appended to the newest tool result, so the cached prefix is untouched; the notes at 10 and 3 turns left are unchanged.
+- Both default off; the env variable wins over `developer-settings.json`, so the bench never touches the real settings. Tests for both positions (job and host crates).
+- New fold-order test for every text swap (Open, Strict, the 28 skill swaps, the tool words): none was broken; two of my own assumptions were wrong (LEARNINGS).
+- Docs: architecture.md and AGENTS.md name today's Medium (Inkling 2 Mini) and Heavy (Qwen4 35B-A3B).
+- Not measured yet: the Qwen4 k=3 A/B (switches off vs on); the Capacità rows not tried in the running app.
+- Next: the A/B when the engine is free and the lock is taken; then decide the defaults from it.
+
+## 2026-12-09 — The host's steering inventoried and switchable (ai/rules-audit-switches-rc14)
+- Inventory of every host note, refusal, stop, reminder and case-born opening sentence in the developer job, with file:line, commit and case: docs/research/harness-rules-inventory.md.
+- Six families, each a Capacità switch «Regole del lavoro», default on: host notes, edit refusals, plan reminders, stop rules, case-born sentences, the one rework. Keys `rule_*` in developer-settings.json; `EARENDEL_RULES_OFF` (all / comma list) wins for the bench.
+- Safety guards (turn limit, deadline, degenerate stream, sandbox and path checks, run-only, reports of a dropped turn) stay unswitched.
+- `EARENDEL_BRIEF` and `EARENDEL_TOOLSET=small` are now switches too (default off).
+- Tests: one per family proving it turns off (tests/harness_rules_off.rs), opening removals at every level, the host's switch-to-file test.
+- Written on the 0.5.0-rc.1 line (`claude/rules-audit-switches-5e52e7`), then cherry-picked onto 0.6.0-rc.14 (53ffd057d).
+- On rc.14: `cargo test -p earendel-job -p earendel-host -p earendel-i18n` 1803 passed, 1 failed (a note's length limit when TMPDIR is a long path; passes with a shorter one), 14 ignored; bench quick test 15/15. No check.sh run.
+- Not measured: the all-on vs all-off quick bench (Qwen4 35B-A3B Q8, k=3). Next: that A/B.
+
+## 2026-12-06 — 0.6.0 session 6a: the finished job's report as 0.5's, for rc.5 (claude/gallant-joliot-3610f1)
+- Report: on top the host's sentence (1.54 `headline`, else the summary's lead) with «Apri», the short facts, the files and «Rivedi o annulla». Everything else is in one closed row «Cosa ha fatto Arc · N passi · durata». Detailed opens the row. Ended steps no longer show a waiting icon. Tested on Giuseppe's job e7e91c21 (scrubbed fixture).
+- Live on a three.js page job, IT and EN: the page opened by itself and the row folded (notes folder 6a-report-rc5-2026-12-06). Not repeated live with the 1.54 headline: another session was using the engine.
+- «Ha pensato N s» counts from the turn's start, as the pill does. Proved by a fake engine that waits 1.5 s (chat_think_time.rs), not re-measured live.
+- 1.52/1.53: each answer names its reasoning level beside the model, and the + menu has Tools (ids sent only when different from the defaults). Italian level names, diff options and Diagnostics wording fixed (6c).
+- Merged S2 up to 1.54 and S7's shell fix. chat-ui 1143 tests and tsc green.
+- Next: the rc.5 chain (coordinator). The 0.5 side by side and the 3.14 Normal-view decision are still open.
+
+## 2026-12-05 — 0.6.0 session 6a: 0.6.0-rc.1, one support folder and port (claude/gallant-joliot-3610f1)
+
+- VERSION 0.6.0-rc.1 (shell, chat-ui, Cargo). Merged S2's 799c9e36d (delivery notes as a list, the job's model in the status bar, Auto at the engine's working level) and S7's isolated-launch recipe.
+- One support folder and port: the shell passes `EARENDEL_SUPPORT_DIR` and a non-default port to the host and setup; mac-setup.sh names the home's folder only as the fallback (tests/test_one_support_folder.py); `shell/dev-checks/isolated-launch.sh` opens a copy on a test folder and port and diffs the real profile before, at quit and after.
+- Fixed: a skills lookup due 200 ms after the «$» menu closed fired after unmount (check.sh red in chat-ui); two Italian labels ended in a «#marker».
+- Next: build, notarize and isolated-launch rc.1; a delivered job card live.
+
+## 2026-12-05 — 0.6.0 session 6a: trunk integrated, one notarized 0.6 build tried live (claude/gallant-joliot-3610f1)
+
+- Merged into the UI trunk: main (0.5.0, 9cd887631), S2's 1.50.0, 6d's warm accents (8003613e8), S7's Tauri shell; 17 conflicts resolved (ChatTurn keeps both `options` and `wire`; a chat job opens its own journal, a bench job 0.5's).
+- Fixed: the composer's Reasoning hint says the level a chat holds since 0.5.0 (Inkling 2 and Qwen3.8 chat at Medium, Qwen4 at High); catalog texts as 0.5.0's; three Python reds the 0.6 changes had left; contract index regenerated.
+- Build at 9b9198f22: signed, notarized (Accepted), stapled, in `Earendel-builds/release-060-trunk-9b9198f22/`; opened only from an APFS copy with an isolated home. Labelled 0.5.0: VERSION not bumped.
+- Live: setup to «Arc ready · Heavy»; chat answers in English and Italian (Gemma 4 E4B, correct); a wordfreq CLI job on Qwen4 delivered in 1 min 38 s, 9 rounds, 2 checks passed, the tool counted a real file right and its 7 tests pass; 21 Settings sections all English, then all Italian; menus, panels and the window switch to Italian at once.
+- Found: the job's delivery text runs a lowercase note into «How to use it» (runner.rs `summary_of` joins with one newline, Markdown makes it one paragraph; S2's file, reported); the status bar says «Loading Light into memory…» during a job on Qwen4 and the delivered job is labelled Arc Light (the chat's model, not the job's).
+- Not tried: full-screen shell checks and the default accent (Giuseppe's); typing in the native window from the background (the tool lands one character; the same page was driven in a browser on the app's own host).
+
+## 2026-12-05 — 0.5.0-rc.1 published as a GitHub pre-release (claude/release-050-rc1-82467d)
+- VERSION 0.5.0-rc.1; CHANGELOG and public notes in docs/releases/0.5.0.md (speed against 0.4.0, known limits, voice download of about 2 GB).
+- Build from 22875f9b3 with `EARENDEL_VOICE_WEIGHTS=download` (the voice-inside ZIP was 2.92 GB, over GitHub's 2 GiB asset limit), notarized and stapled; check.sh green (44/44, Rust 3104, Python 948).
+- Public candidate from 76da26169 passed every check (gitleaks: only the 42 allowlisted findings). Public main 0fe65af49 is one commit with the audited tree on top of a2e13fcd4 (fast-forward, no force); tag v0.5.0-rc.1.
+- Pre-release https://github.com/formray/earendel/releases/tag/v0.5.0-rc.1; re-downloaded ZIP 868,714,303 bytes, SHA-256 d0e71d30…f94708bd, matches.
+- earendel.io is still on rc.7: the rc.1 site (links, model lineup, RAM plans; branch claude/site-050-rc1, 0a8db0bd1 and 383ab7623) is ready and checked locally but not deployed; the founder decides.
+- Next: the founder deploys or declines the site; 0.6.0.
+
+## 2026-12-04 — 0.6.0 session 6a: Earendel's own web chat (claude/gallant-joliot-3610f1)
+
+- `chat-ui/` (React 19, Vite, Tailwind 4, Radix) on contract `/earendel/chat/v1`: conversation, composer, job cards, approvals, sidebar with folders, search, tabs, status bar, View commands from the shell.
+- Parity rows tried live in WebKit on the served page of an isolated 1.14.1 host with a scripted engine (`chat-ui/dev/fake-engine.mjs`); state per row in `docs/0.5.0/web-chat-progress.md`.
+- Last part: list menu (group, order, filter, archived), width drag, Stop from a row, Appearance, «Open» / «Review or undo» (answer links and job card), a file's Open via the panel, a refused or missing model never shown as chosen. `npm run check`: 135 tests, lint and types green.
+- Found: WebKit can hold an SSE event until the next write (LEARNINGS); with S2's keepalive Stop from a row passes 8 of 8 in WebKit. The v1 runner gives a page job no `open_url` and no artifact (asked of S2). The host saves any model name.
+- Next: keycaps from 6b's shortcut map (N2.11) and ArcKeepAwake once 6b's and 6d's branches are in the base, the engine-window items (Kokoro voice, Continue with a real model, model download).
+
+## 2026-12-04 — 0.6.0 session 6b: Settings in the web interface (claude/060-ui-settings-e63112)
+- Ported every Settings section of the Swift app, the model library, cloud providers, connectors, connected apps,
+  Capabilities and the download chip into `chat-ui/src/settings/` (React 19.3, Radix, zustand), English and Italian.
+- Feature list with routes and status: `docs/0.6.0/settings-progress.md`, 58 rows: 33 used live on an isolated host
+  or fixtures, 9 built and waiting for the host to accept the chat session (gap A), 8 for the shell, 7 for host B routes.
+- 225 vitest tests plus one expected failure (D.1), typecheck and lint with zero warnings. Screenshots in
+  `docs/0.6.0/evidence/settings/`. No model ran; downloads, searches and inspects only against fixtures.
+- Next: the host accepts the chat session on the legacy routes (session 2), the shell members (session 7), 6a mounts
+  the download chip (D.3), 6d mounts Capabilities and Connectors.
+
+## 2026-12-04 — 0.5.0 session 2: Earendel's own chat backend (claude/050-chat-protocol-cb9432)
+
+- Inventory of Open WebUI's uses and contract 1.0.1 (`docs/0.5.0/`); crate `earendel-chat` (SQLite, API, two SSE streams, TS types via ts-rs), mounted in the host at `/earendel/chat/v1`.
+- Arc's turns and project jobs run through it with corrections, command cards, Stop and the delivery's facts; one-time Open WebUI import (copy of the real webui.db: 26 chats / 54 messages / 11 files, 0 differences, a second run adds nothing).
+- Live on the M2 (Inkling 2 Mini Q8_0): answer in 6 s, project delivered in 262 s with its correction and 7 cards answered, Stop ends a job in 0.4 s; one bug found live (new folder per request) and fixed with a test.
+- Plug-ins in Rust (`earendel-chat-tools`, contract 1.0.2): search_document, query_table, write_file (text, CSV, docx, xlsx, epub, plain PDF; same name replaces), context_budget's window/documents/reminders, see_image_filter; tests ported, turn tests read what the engine receives. Live on the M2 with Inkling 2 Mini Q8 (08:10): Word file, table query and photo each matched a known truth in 17-19 s; the first query named the file as its table and the model fixed it from the error.
+- Next: laid-out PDF and pptx writers (Open WebUI makes both today; here plain PDF, pptx refused); a live run of the tools; the UI session builds on the contract.
 ## 2026-12-05 — 0.5.0 delivered: build 35c3caec8, used by hand (coordinator, ai/050-integration)
 - Founder: stop the long automated rounds; use the app like a person. 13 requests clicked on the real screen, each answer checked against the file or by hand.
 - Fixed from that use: the table guard refused a difference of two verified totals (f36f87c2a); «scrivimi uno script … provalo» went to a one-off command (c9f784142, routing 276/282 vs 264/278); ensurepip bytecode written into the signed app; an Excel 0.032 became 32 (969acd94e); Earendel's own texts followed the request's language instead of the app's (35c3caec8, founder rule).
@@ -385,3 +530,28 @@ The notarized 1fc0f3d8f ZIP delivered a playable GPT memory game and a single Lu
 - Python: pygame opens its window on 3.12 and 3.15 (pygame-ce); numpy, pandas, matplotlib, flask, requests and pytest really used. npm: express+vitest+jest offline in 3 s.
 - Errors found and fixed: PIP_FIND_LINKS breaks on the space in «Application Support» (it needs a file:// URL), npm ci alone is not enough offline, rand 0.10 and eframe 0.37 have new APIs.
 - Skill `offline-packages` with the exact lines to write. Next: the sandbox (lavori-veloci) opens cargo with dependencies from the mirror, pip and npm; then a trial in the app.
+
+## 2026-12-11 — rc.19 built and notarized; 8-bit game request on rc.18 and rc.19
+
+- rc.19 d17eece9d: git worktrees, learned skills, use_app with macOS permissions, first-start screen with fixed rows and the welcome's word-by-word lines; check green, notarized (Earendel-builds/release-060-rc19-d17eece9d).
+- No-model walk: new worktree from the project menu works (lane in the sidebar); Memory › What I learned and the use_app permissions row present.
+- Same request (founder's own, cyberpunk 8-bit side-scroller) on Qwen4 35B-A3B Q8: rc.19 26 min 49 s, 29 rounds; rc.18 20 min 54 s, 11 rounds. Both delivered a playable game (3 characters, 3 levels, vehicles, enemy AI), tried by hand on level 1.
+- Open: rc.19 opened the game in the person's real Chrome and its use_app picture shows their tabs; `npm test` with a folder fails on Node 24.19 in both deliveries; rc.19 is slower on this request (more rounds).
+
+## 2026-12-11 — rc.20 built, notarized and walked live on isolated copies (Claude, claude/rc20-build-gate-19195b)
+
+- Delivery: the rebuild at 7b8151c2c, notarized and stapled, sha256 1ddb3130…; zip path and checks in docs/plans/rc20-gate.md. 943e72e08 (d9d70f63…) and d29f5cb11 are superseded. check.sh green on 7b8151c2c (Rust host 3868).
+- Three bugs found live and fixed with tests: model names cut in Settings › Models (8f4964568); «adesso non entra» for a Heavy model sharing the loaded model's router id (9ef85b84e); a new chat lost the web search «off» of its first message (943e72e08). All three retested live on 943e72e08: pass.
+- Live on 943e72e08 (not repeated on 7b8151c2c): CASES A1–A10 right with Qwen4 35B-A3B and with Inkling 2 Mini (20/20); five new requests in English and five in Italian right (10/10); web search default «off» survives a restart; first view_image 2 min after launch 2.5 s. Upgrade rc.18 → rc.20 and memory in real use: no swap-guard refusal.
+- Bug 5, the swap guard (coordinator's decision: a bug): Qwen4 reloaded at 64K after its projector arrived. 73c86a980 measured from «loaded» and failed live (96K: swap grew 0.53 GB in the 4 s after «loaded»); cf79b7d4d counts no growth for `pressure_settle` (60 s, coordinator's decision) after the engine's own change, and a model the guard alone made smaller goes back to its window when idle (live on 73c86a980: 96K → 256K 65 s later). Two upgrades on 7b8151c2c: 256K, but the precondition (≥ 0.5 GB growth after a completed load) did not occur, so the fix is proven by the replayed series only. Bug 6: a calculator answer dropped the engine's line in front of it (7b8151c2c). The return sentence was not seen live. Smoke on 7b8151c2c: a calculation (bare «1591»), an English question, a picture and the 800 px model tabs right. Also bug 4: «Sort» over the model tabs at 800 px (205521790).
+- Findings left open: A7 on Qwen4 thought 8 min 51 s (Inkling 100 s); a job's delivery does not show the answer to the question asked (the colour); no Settings switch for the web search default; projector download chip never seen (download faster than the chat start). Details: docs/plans/rc20-gate.md.
+
+## 2026-12-12 — Live game jobs on rc.20: an 8-bit game, then a three.js game in three rounds (Claude, coordinator)
+
+- Founder's request typed into the installed rc.20 chat (Qwen4 35B-A3B Q8, High): an original cyberpunk game made by Arc, then a social video.
+- 8-bit game: 21 tests passed, the real screen was almost black. Three.js game (round 2): checked with real key presses, walking, car, bike,
+  two missions, shop and save/reload work; NEON CHASE near unwinnable (1 in 12) and not retryable. Round 1 cut by the 80-step limit.
+- Round 3 (chase fix) stopped by hand at step 68 at the founder's request («non ce la stiamo facendo»); recordings, game folders and chats
+  removed (folders in the Trash). 7 Earendel defects recorded in docs/plans/rc20-live-game-job-2026-12-12.md; none fixed.
+- Next: a new session retries the game and video with the lessons there; the 80-step limit is the founder's call.
+

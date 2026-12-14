@@ -1,0 +1,19 @@
+== protocol 1.33.0
+== the person's defaults: {'system_prompt': 'Rispondi solo: PREDEFINITO. Utente {{USER_NAME}}, {{CURRENT_WEEKDAY}} {{CURRENT_DATE}} {{CURRENT_TIME}}, {{CURRENT_TIMEZONE}}, {{USER_LANGUAGE}}, email {{USER_EMAIL}}, età {{USER_AGE}}, gruppi [{{USER_GROUPS}}].', 'params': {'temperature': 0.3, 'top_k': 5, 'num_predict': 222}}
+== a new chat: {'system_prompt': None, 'params': {}}
+   answer (complete): PREDEFINITO
+   engine saw: chat after_date='\n\nRispondi solo: PREDEFINITO. Utente Ada Rossi, Friday 2026-12-04 17:26:40, Europe/Rome, en-US, email Unknown, età None, gruppi [].' options={"num_ctx": 32768, "num_predict": 222, "temperature": 0.3, "top_k": 5} answer='PREDEFINITO'
+== the chat's own Controls: {'system_prompt': 'Rispondi solo: DELLACHAT.', 'params': {'temperature': 0.9, 'num_predict': 111}}
+   answer (complete): DELLACHAT
+   engine saw: chat after_date='\n\nRispondi solo: DELLACHAT.' options={"num_ctx": 32768, "num_predict": 111, "temperature": 0.9, "top_k": 5} answer='DELLACHAT'
+== the chat's prompt blank, its parameters kept: {'system_prompt': None, 'params': {'temperature': 0.9, 'num_predict': 111}}
+   answer (complete): PREDEFINITO
+   engine saw: chat after_date='\n\nRispondi solo: PREDEFINITO. Utente Ada Rossi, Friday 2026-12-04 17:26:40, Europe/Rome, en-US, email Unknown, età None, gruppi [].' options={"num_ctx": 32768, "num_predict": 111, "temperature": 0.9, "top_k": 5} answer='PREDEFINITO'
+== refused on /settings: {"error":{"code":"invalid","message":"num_ctx is not a model parameter","field":"num_ctx"}}
+   and: {"error":{"code":"invalid","message":"top_k: invalid number","field":"top_k"}}
+== restart the host
+   kept: {'system_prompt': 'Rispondi solo: PREDEFINITO. Utente {{USER_NAME}}, {{CURRENT_WEEKDAY}} {{CURRENT_DATE}} {{CURRENT_TIME}}, {{CURRENT_TIMEZONE}}, {{USER_LANGUAGE}}, email {{USER_EMAIL}}, età {{USER_AGE}}, gruppi [{{USER_GROUPS}}].', 'params': {'temperature': 0.3, 'top_k': 5, 'num_predict': 222}}
+== the person's defaults cleared: {'system_prompt': None, 'params': {}}
+   answer (complete): Ok.
+   engine saw: chat after_date='' options={"num_ctx": 32768, "num_predict": 111, "temperature": 0.9} answer='Ok.'
+stopped

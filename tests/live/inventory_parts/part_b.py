@@ -731,7 +731,7 @@ def _flip_capability(ctx, title: str, key: str) -> tuple[str, str]:
 
 
 def b028(ctx):
-    return _flip_capability(ctx, "Imparare dai lavori riusciti", "skill_learning")
+    return _flip_capability(ctx, "Impara dal mio uso", "skill_learning")
 
 
 def b029(ctx):
@@ -3669,7 +3669,7 @@ CHECKS = [
     Row("B-025", "Capacità (barra laterale)", b025),
     Row("B-026", "Capacità › Torna alla conversazione", b026),
     Row("B-027", "Capacità › schede", b027),
-    Row("B-028", "Capacità › Imparare dai lavori riusciti", b028),
+    Row("B-028", "Capacità › Impara dal mio uso", b028),
     Row("B-029", "Capacità › Sotto-agenti", b029),
     Row("B-030", "Capacità › schede senza interruttore", b030),
     Row("B-031", "Capacità › Modelli installati", b031),

@@ -304,8 +304,8 @@ impl Root {
     }
 }
 
-/// The body of `_atomic` once the parent descriptor is open.
-pub(crate) fn atomic_in(
+/// The body of `_atomic` once the parent descriptor is open (also the chat editor's save).
+pub fn atomic_in(
     parent: BorrowedFd<'_>,
     name: &str,
     payload: &[u8],

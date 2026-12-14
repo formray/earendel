@@ -703,6 +703,38 @@ dependencies = [
 ]
 
 [[package]]
+name = "earendel-chat"
+version = "0.1.0"
+dependencies = [
+ "earendel-chat",
+ "earendel-documents",
+ "earendel-sandbox",
+ "libc",
+ "rusqlite",
+ "rustix 1.1.5",
+ "serde",
+ "serde_json",
+ "sha2",
+ "sqlite-vec",
+ "tokio",
+ "ts-rs",
+ "unicode-normalization",
+]
+
+[[package]]
+name = "earendel-chat-tools"
+version = "0.1.0"
+dependencies = [
+ "calamine",
+ "earendel-documents",
+ "earendel-i18n",
+ "pycompat",
+ "serde_json",
+ "sha2",
+ "zip 8.6.0",
+]
+
+[[package]]
 name = "earendel-child"
 version = "0.1.0"
 dependencies = [
@@ -778,6 +810,8 @@ name = "earendel-host"
 version = "0.1.0"
 dependencies = [
  "earendel-address",
+ "earendel-chat",
+ "earendel-chat-tools",
  "earendel-child",
  "earendel-core",
  "earendel-data",
@@ -789,8 +823,10 @@ dependencies = [
  "earendel-setup",
  "earendel-tables",
  "earendel-web",
+ "encoding_rs",
  "libc",
  "pycompat",
+ "ring",
  "rusqlite",
  "rustix 1.1.5",
  "security-framework",
@@ -811,7 +847,9 @@ version = "0.1.0"
 name = "earendel-job"
 version = "0.1.0"
 dependencies = [
+ "base64 0.22.1",
  "earendel-address",
+ "earendel-child",
  "earendel-core",
  "earendel-data",
  "earendel-documents",
@@ -904,10 +942,12 @@ dependencies = [
  "earendel-address",
  "earendel-core",
  "earendel-data",
+ "earendel-documents",
  "earendel-engine",
  "earendel-host",
  "earendel-i18n",
  "earendel-job",
+ "flate2",
  "libc",
  "num-bigint",
  "num-traits",
@@ -2381,6 +2421,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "sqlite-vec"
+version = "0.1.6"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "4ec77b84fb8dd5f0f8def127226db83b5d1152c5bf367f09af03998b76ba554a"
+dependencies = [
+ "cc",
+]
+
+[[package]]
 name = "stable_deref_trait"
 version = "1.2.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2502,6 +2551,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "termcolor"
+version = "1.4.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "06794f8f6c5c898b3275aebefa6b8a1cb24cd2c6c79397ab15774837a0bc5755"
+dependencies = [
+ "winapi-util",
+]
+
+[[package]]
 name = "thiserror"
 version = "2.0.21"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2571,6 +2629,29 @@ dependencies = [
  "proc-macro2",
  "quote",
  "syn 3.0.9",
+]
+
+[[package]]
+name = "ts-rs"
+version = "12.0.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "756050066659291d47a554a9f558125db17428b073c5ffce1daf5dcb0f7231d8"
+dependencies = [
+ "serde_json",
+ "thiserror",
+ "ts-rs-macros",
+]
+
+[[package]]
+name = "ts-rs-macros"
+version = "12.0.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "38d90eea51bc7988ef9e674bf80a85ba6804739e535e9cab48e4bb34a8b652aa"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "syn 2.0.119",
+ "termcolor",
 ]
 
 [[package]]

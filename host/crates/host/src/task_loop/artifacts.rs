@@ -1,6 +1,8 @@
-//! The app's Artifacts page: what Arc delivered across sessions, from the host's job receipts.
+//! The app's Artifacts page: what Arc delivered across sessions, from the host's job receipts and,
+//! for the local person, the new chat's delivered jobs (6d's G4: in 0.6.0 every job is a v1 job,
+//! kept in the chat's store with no receipt; [`chat_deliveries`]).
 //!
-//! Only a `verified_build` receipt makes a project's files artifacts; chat text never does
+//! Only a `verified_build` receipt, or a v1 job delivered, makes a project's files artifacts; chat text never does
 //! (Hermes reads them out of messages, `output/hermes-ui-tour/RAPPORTO-sorgenti.md` §7). Every
 //! file is reached from the account folder by `O_NOFOLLOW` descriptors, so a link anywhere in a
 //! project (written by model code) is never listed, read or copied.
@@ -8,8 +10,8 @@
 //! - `GET /earendel/artifacts` → `{"artifacts": [row]}`, row from [`list`] plus `chat_title`
 //! - `GET /earendel/artifacts/{id}/content` → the file's bytes, for the page's preview
 //! - `POST /earendel/artifacts/{id}/desktop` → a copy on the Desktop, never over another file
-//! - `POST /earendel/artifacts/{id}/live` → `{"url"}`: a web page's project served from a snapshot
-//!   on a private 127.0.0.1 port (`check_web`'s server), for the app's live preview with console;
+//! - `POST /earendel/artifacts/{id}/live` → `{"url"}`: a web page's project served file by file as the
+//!   page asks (node_modules included) on a private 127.0.0.1 port, for the app's live preview with console;
 //!   one at a time, replaced by the next, stopped by `POST /earendel/artifacts/live/stop` or after
 //!   [`LIVE_TTL`]
 //!
@@ -27,7 +29,7 @@ use super::view::{self, dumps, Headers};
 use super::{Fail, Res};
 use earendel_core::py::get;
 use rustix::fs::{AtFlags, FileType, Mode, OFlags};
-use serde_json::{json, Map, Value};
+use serde_json::{json, Value};
 use std::ffi::OsStr;
 use std::io::{Read, Write};
 use std::os::fd::{FromRawFd, IntoRawFd, OwnedFd};
@@ -48,8 +50,7 @@ const MAX_ROWS: usize = 2000;
 const TEXT_PREVIEW_BYTES: u64 = 1024 * 1024;
 const CONTENT_BYTES: u64 = 32 * 1024 * 1024;
 const COPY_BYTES: u64 = 1024 * 1024 * 1024;
-/// A live preview serves at most this much of its project, and stops after this long.
-const LIVE_BYTES: u64 = 64 * 1024 * 1024;
+/// A live preview stops after this long.
 pub const LIVE_TTL: std::time::Duration = std::time::Duration::from_secs(60 * 60);
 
 /// Folders that hold caches or host state, never something a person asked for.
@@ -69,10 +70,15 @@ pub fn is_route(route: &str) -> bool {
 // ---------------------------------------------------------------------------------------------
 // Receipts
 
-/// The newest delivered receipt of a project.
+/// The newest delivery of a project: a receipt's, or the new chat's delivered jobs'.
 #[derive(Debug, Clone)]
-struct Delivery {
-    slug: String,
+pub struct Delivery {
+    /// The project folder, opened from `/` without following links.
+    root: PathBuf,
+    /// What the ids are made from: a receipt's slug, a v1 job's folder.
+    key: String,
+    /// The project's name as the page shows it.
+    project: String,
     chat_id: Value,
     at: f64,
     verification: Value,
@@ -80,6 +86,29 @@ struct Delivery {
     /// What the delivery recorded: the ZIP's files and the output file the request names. None for
     /// a receipt written before it was recorded.
     delivered: Option<(Vec<String>, String)>,
+    /// Also the built program (`build/app`, a bundle in `build/`): a v1 job's record of what it
+    /// wrote never looks in `build/` (chat_v1 runner `skipped`).
+    built: bool,
+}
+
+/// Where a listing looks: the account's receipts and the new chat's deliveries (none for an Open
+/// WebUI login).
+#[derive(Debug, Clone, Copy)]
+pub struct Scope<'a> {
+    pub account: &'a Path,
+    pub chat: &'a [Delivery],
+}
+
+impl<'a> From<&'a Path> for Scope<'a> {
+    fn from(account: &'a Path) -> Self {
+        Scope { account, chat: &[] }
+    }
+}
+
+impl<'a> From<&'a PathBuf> for Scope<'a> {
+    fn from(account: &'a PathBuf) -> Self {
+        Scope { account, chat: &[] }
+    }
 }
 
 /// The receipt's record of the delivery (`{"files": [...], "output": "..."}`).
@@ -93,11 +122,16 @@ fn delivered_of(receipt: &Value) -> Option<(Vec<String>, String)> {
 /// and the named output where a run left it (the project folder or build/). Without: the sources
 /// and the built program only, since everything else under build/ is the model's own scratch
 /// (live test final6, job 10: its fixtures in build/test_files were listed).
-fn delivered(entry: &Entry, record: Option<&(Vec<String>, String)>) -> bool {
+fn delivered(entry: &Entry, record: Option<&(Vec<String>, String)>, built: bool) -> bool {
     let relative = entry.relative.as_str();
+    let program = relative == "build/app" || (entry.bundle && relative.starts_with("build/") && relative.matches('/').count() == 1);
+    if built && program {
+        return true;
+    }
     match record {
         Some((files, output)) => {
-            if files.iter().any(|f| f == relative) {
+            // A bundle is listed whole when the record names a file inside it.
+            if files.iter().any(|f| f == relative || (entry.bundle && f.starts_with(relative) && f[relative.len()..].starts_with('/'))) {
                 return true;
             }
             let name = output.rsplit('/').next().unwrap_or("");
@@ -125,7 +159,7 @@ fn verification(receipt: &Value) -> Value {
         return json!({"verified": true, "label": tr("Verificato"), "detail": detail});
     }
     if get(acceptance, "state").as_str() == Some("facts") {
-        return json!({"verified": false, "label": tr("Consegnato"), "detail": tr("Nessun giudizio dell’host: cosa è stato eseguito è nella chat.")});
+        return facts();
     }
     let detail = if get(acceptance, "state").as_str() == Some("observed_pass") {
         tr("la revisione del codice ha segnalato dei problemi").to_string()
@@ -135,7 +169,94 @@ fn verification(receipt: &Value) -> Value {
     json!({"verified": false, "label": tr("Con riserve"), "detail": detail})
 }
 
-fn deliveries(records: &Path) -> Vec<Delivery> {
+/// A delivery the host does not judge (founder decision 2026-11-25): what ran is in the chat.
+fn facts() -> Value {
+    json!({"verified": false, "label": tr("Consegnato"), "detail": tr("Nessun giudizio dell’host: cosa è stato eseguito è nella chat.")})
+}
+
+/// The new chat's delivered jobs as deliveries, one per project folder (its newest delivery), with
+/// every file its delivered jobs wrote and what `record` says each delivered (the delivered ZIP's
+/// names and a named output, as a receipt's `delivered`). Only a folder inside `projects` (as given
+/// or resolved), and the newest [`RECEIPTS_READ`] jobs.
+pub fn chat_deliveries(
+    jobs: &[earendel_chat::model::Job],
+    projects: &Path,
+    record: impl Fn(&earendel_chat::model::Job) -> (Vec<String>, String),
+) -> Vec<Delivery> {
+    use earendel_chat::model::{ChangeKind, JobStatus};
+    let resolved = projects.canonicalize().ok();
+    let inside = |dir: &Path| {
+        dir.is_absolute()
+            && dir.components().all(|c| matches!(c, Component::RootDir | Component::Normal(_)))
+            && [Some(projects), resolved.as_deref()].into_iter().flatten().any(|p| dir.starts_with(p) && dir != p)
+    };
+    let mut delivered: Vec<&earendel_chat::model::Job> = jobs.iter().filter(|j| j.status == JobStatus::Delivered).collect();
+    delivered.sort_by_key(|j| std::cmp::Reverse(j.finished_at.unwrap_or(j.started_at)));
+    let mut found: Vec<Delivery> = Vec::new();
+    for job in delivered.into_iter().take(RECEIPTS_READ) {
+        let dir = PathBuf::from(&job.project_dir);
+        if !inside(&dir) {
+            continue;
+        }
+        let (zipped, output) = record(job);
+        let mut written: Vec<String> = job.changes.iter().filter(|c| c.change != ChangeKind::Deleted).map(|c| c.path.clone()).collect();
+        written.extend(zipped);
+        if let Some(known) = found.iter_mut().find(|d| d.root == dir) {
+            merge_record(known, Some(&(written, output)));
+            continue;
+        }
+        found.push(Delivery {
+            key: dir.to_string_lossy().into_owned(),
+            root: dir,
+            project: job.project.clone(),
+            chat_id: json!(job.conversation_id),
+            at: job.finished_at.unwrap_or(job.started_at) as f64 / 1000.0,
+            verification: facts(),
+            desktop_saved: false,
+            delivered: Some((written, output)),
+            built: true,
+        });
+    }
+    for delivery in found.iter_mut() {
+        if let Some((files, _)) = delivery.delivered.as_mut() {
+            let mut seen = std::collections::HashSet::new();
+            files.retain(|f| seen.insert(f.clone()));
+        }
+    }
+    found
+}
+
+/// `more`'s files added to `known`'s record (its output kept, else `more`'s). A record of None
+/// stays None: the receipt's lenient rule already lists every source.
+fn merge_record(known: &mut Delivery, more: Option<&(Vec<String>, String)>) {
+    if let (Some((files, output)), Some((extra, other))) = (known.delivered.as_mut(), more) {
+        files.extend(extra.iter().filter(|f| !files.contains(f)).cloned().collect::<Vec<_>>());
+        if output.is_empty() {
+            output.clone_from(other);
+        }
+    }
+}
+
+/// What a v1 job delivered, from its delivery's files in the chat's store: a ZIP's member names,
+/// else the delivered file's name as the output.
+fn chat_record(store: &earendel_chat::store::Store, job: &earendel_chat::model::Job) -> (Vec<String>, String) {
+    let (mut names, mut output) = (Vec::new(), String::new());
+    for file in job.delivery.iter().flat_map(|d| d.files.iter()) {
+        if file.name.ends_with(".zip") || file.media_type == "application/zip" {
+            let Ok(found) = store.read(|c| earendel_chat::store::get_attachment(c, &file.attachment_id)) else { continue };
+            let Ok(handle) = std::fs::File::open(store.bytes_path(&found.sha256)) else { continue };
+            if let Some(bytes) = read_limited(handle, CONTENT_BYTES) {
+                names.extend(earendel_job::tool_loop::zip_names(&bytes));
+            }
+        } else if output.is_empty() {
+            output = file.name.clone();
+        }
+    }
+    (names, output)
+}
+
+fn deliveries(account: &Path) -> Vec<Delivery> {
+    let records = account.join(".earendel-jobs");
     let mut files: Vec<(f64, PathBuf)> = std::fs::read_dir(records)
         .into_iter()
         .flatten()
@@ -158,16 +279,19 @@ fn deliveries(records: &Path) -> Vec<Delivery> {
     for (at, path) in files.into_iter().take(RECEIPTS_READ) {
         let Some(receipt) = std::fs::read(&path).ok().and_then(|raw| view::loads_bytes(&raw).ok()) else { continue };
         let Some(slug) = get(&receipt, "workspace_slug").as_str().filter(|s| slug_ok(s)) else { continue };
-        if get(&receipt, "state").as_str() != Some("verified_build") || found.iter().any(|d| d.slug == slug) {
+        if get(&receipt, "state").as_str() != Some("verified_build") || found.iter().any(|d| d.key == slug) {
             continue;
         }
         found.push(Delivery {
-            slug: slug.to_string(),
+            root: account.join(slug),
+            key: slug.to_string(),
+            project: slug.to_string(),
             chat_id: get(&receipt, "chat_id").clone(),
             at,
             verification: verification(&receipt),
             desktop_saved: get(&receipt, "desktop_saved") == &json!(true),
             delivered: delivered_of(&receipt),
+            built: false,
         });
     }
     found
@@ -356,15 +480,40 @@ pub fn artifact_id(slug: &str, relative: &str) -> String {
     pycompat::text::sha256_hex(format!("{slug}/{relative}").as_bytes())[..32].to_string()
 }
 
-/// Every artifact of the account folder `account`, newest delivery first.
-pub fn list(account: &Path) -> Vec<Value> {
-    let Some(root) = dir_fd(account) else { return Vec::new() };
+/// The id [`list`] gives `relative` in a v1 job's project `dir`: a receipt's project (its account
+/// folder is `dir`'s parent) keeps its slug's ids, any other is keyed by its folder (6a's N7.5).
+pub fn chat_artifact_id(dir: &Path, relative: &str) -> String {
+    let receipt = dir.parent().map(deliveries).unwrap_or_default().into_iter().find(|d| d.root == dir);
+    artifact_id(&receipt.map(|d| d.key).unwrap_or_else(|| dir.to_string_lossy().into_owned()), relative)
+}
+
+/// Every artifact of the account folder and of the chat's deliveries, newest delivery first.
+pub fn list<'a>(scope: impl Into<Scope<'a>>) -> Vec<Value> {
+    let scope = scope.into();
+    let mut all = deliveries(scope.account);
+    for chat in scope.chat {
+        match all.iter_mut().find(|d| d.root == chat.root) {
+            // A receipt's project a v1 job continued: the newer delivery names the chat, the
+            // receipt's ids stay and both deliveries' files are listed.
+            Some(known) => {
+                if chat.at > known.at {
+                    known.chat_id = chat.chat_id.clone();
+                    known.at = chat.at;
+                    known.verification = chat.verification.clone();
+                }
+                known.built |= chat.built;
+                merge_record(known, chat.delivered.as_ref());
+            }
+            None => all.push(chat.clone()),
+        }
+    }
+    all.sort_by(|a, b| b.at.total_cmp(&a.at));
     let mut rows = Vec::new();
-    for delivery in deliveries(&account.join(".earendel-jobs")) {
-        let Some(project) = subdir(&root, &delivery.slug) else { continue };
+    for delivery in all {
+        let Some(project) = dir_fd(&delivery.root) else { continue };
         let (mut visits, mut entries) = (0, Vec::new());
         walk(&project, "", 0, &mut visits, &mut entries);
-        entries.retain(|entry| delivered(entry, delivery.delivered.as_ref()));
+        entries.retain(|entry| delivered(entry, delivery.delivered.as_ref(), delivery.built));
         entries.sort_by(|a, b| b.modified.total_cmp(&a.modified).then_with(|| a.relative.cmp(&b.relative)));
         for entry in entries {
             if rows.len() >= MAX_ROWS {
@@ -372,16 +521,16 @@ pub fn list(account: &Path) -> Vec<Value> {
             }
             let name = entry.relative.rsplit('/').next().unwrap_or(&entry.relative).to_string();
             rows.push(json!({
-                "id": artifact_id(&delivery.slug, &entry.relative),
+                "id": artifact_id(&delivery.key, &entry.relative),
                 "name": name,
                 "relative": entry.relative,
                 "kind": kind_of(&entry),
                 "preview": preview_of(&entry),
                 "size": entry.size,
                 "modified": entry.modified,
-                "path": account.join(&delivery.slug).join(&entry.relative).to_string_lossy(),
-                "project": delivery.slug,
-                "project_path": account.join(&delivery.slug).to_string_lossy(),
+                "path": delivery.root.join(&entry.relative).to_string_lossy(),
+                "project": delivery.project,
+                "project_path": delivery.root.to_string_lossy(),
                 "chat_id": delivery.chat_id,
                 "delivered_at": delivery.at,
                 "verification": delivery.verification,
@@ -392,16 +541,16 @@ pub fn list(account: &Path) -> Vec<Value> {
     rows
 }
 
-fn find(account: &Path, id: &str) -> Option<Value> {
-    list(account).into_iter().find(|row| row["id"] == json!(id))
+fn find(scope: Scope<'_>, id: &str) -> Option<Value> {
+    list(scope).into_iter().find(|row| row["id"] == json!(id))
 }
 
-/// The folder and file name of a listed artifact, opened again without following links.
-fn locate(account: &Path, row: &Value) -> Option<(OwnedFd, String)> {
-    let root = dir_fd(account)?;
+/// The folder and file name of a listed artifact, opened again from `/` without following links.
+fn locate(row: &Value) -> Option<(OwnedFd, String)> {
+    let root = dir_fd(Path::new(row["project_path"].as_str()?))?;
     let relative = row["relative"].as_str()?;
     let (folders, name) = relative.rsplit_once('/').unwrap_or(("", relative));
-    let folder = subdir(&subdir(&root, row["project"].as_str()?)?, folders)?;
+    let folder = subdir(&root, folders)?;
     Some((folder, name.to_string()))
 }
 
@@ -430,71 +579,131 @@ pub(crate) fn project_attachment(root: &Path, relative: &str, limit: u64) -> Opt
 }
 
 /// The bytes the preview shows, with their content type.
-pub fn content(account: &Path, id: &str) -> Result<(Vec<u8>, &'static str), &'static str> {
-    let row = find(account, id).ok_or("not_found")?;
+pub fn content<'a>(scope: impl Into<Scope<'a>>, id: &str) -> Result<(Vec<u8>, &'static str), &'static str> {
+    let row = find(scope.into(), id).ok_or("not_found")?;
     if row["preview"].is_null() {
         return Err("not_previewable");
     }
-    let (folder, name) = locate(account, &row).ok_or("not_found")?;
+    let (folder, name) = locate(&row).ok_or("not_found")?;
     let (file, _) = open_file(&folder, &name).ok_or("not_found")?;
     let bytes = delivery_bytes(file, row["relative"].as_str().ok_or("not_found")?, CONTENT_BYTES)?;
     Ok((bytes, content_type(&name)))
 }
 
-/// What a live preview serves: the page's path and every delivered file of its project, read now
-/// (a snapshot) without following links. An app bundle is not served; a script at the project's
-/// top (listed as a program) is, since a page loads its `app.js` from there.
-pub fn live_files(account: &Path, id: &str) -> Result<(String, std::collections::HashMap<String, Vec<u8>>), &'static str> {
-    let rows = list(account);
-    let page = rows.iter().find(|row| row["id"] == json!(id)).ok_or("not_found")?;
-    if page["kind"] != json!("web") {
+/// A live preview's page: its path in the project and the project's folder. The page must be a
+/// delivered web page; the server then reads the project's files as the page asks ([`live_read`]).
+pub fn live_page<'a>(scope: impl Into<Scope<'a>>, id: &str) -> Result<(String, PathBuf), &'static str> {
+    let page = find(scope.into(), id).ok_or("not_found")?;
+    let relative = page["relative"].as_str().ok_or("not_found")?.to_string();
+    let root = PathBuf::from(page["project_path"].as_str().ok_or("not_found")?);
+    // A page file, or the server's source that holds the page it serves (`project_server::served_page`).
+    if page["kind"] != json!("web") && super::project_server::served_page(&root).as_deref() != Some(relative.as_str()) {
         return Err("not_a_page");
     }
-    let mut files = std::collections::HashMap::new();
-    let mut total = 0u64;
-    for row in rows.iter().filter(|row| row["project"] == page["project"] && !row["relative"].as_str().unwrap_or("").ends_with(".app")) {
-        let Some((folder, name)) = locate(account, row) else { continue };
-        let Some((file, _)) = open_file(&folder, &name) else { continue };
-        let Some(relative) = row["relative"].as_str() else { continue };
-        let bytes = delivery_bytes(file, relative, CONTENT_BYTES.min(LIVE_BYTES - total))?;
-        total += bytes.len() as u64;
-        files.insert(relative.to_string(), bytes);
-    }
-    let relative = page["relative"].as_str().ok_or("not_found")?.to_string();
-    if !files.contains_key(&relative) {
-        return Err("not_found");
-    }
-    Ok((relative, files))
+    live_read(&root, &relative).ok_or("not_found")?;
+    Ok((relative, root))
 }
 
-/// The one live preview: its server and when it started.
-fn live_slot() -> &'static std::sync::Mutex<Option<(earendel_sandbox::web::Server, std::time::Instant)>> {
-    static SLOT: std::sync::OnceLock<std::sync::Mutex<Option<(earendel_sandbox::web::Server, std::time::Instant)>>> = std::sync::OnceLock::new();
-    SLOT.get_or_init(|| std::sync::Mutex::new(None))
+/// The host's own output areas in a project: never part of a page.
+const LIVE_HIDDEN: &[&str] = &["build/web-check/", "build/checker-in/", "build/checker-run/"];
+
+/// One file of a live preview's project, read when the page asks for it: opened from `/` without
+/// following a link at any level, a regular file with one link, at most [`CONTENT_BYTES`]. What the
+/// page imports from node_modules is served this way, file by file, never the folder in memory.
+/// An app bundle is not served; a page gets the same packaged bytes as its preview and download.
+fn live_read(root: &Path, relative: &str) -> Option<Vec<u8>> {
+    // The Mac's file system folds case: `BUILD/Web-Check/` and `Game.APP/` are the same folders.
+    let folded = relative.to_ascii_lowercase();
+    if folded.split('/').any(|part| part.is_empty() || part == "." || part == ".." || part.starts_with('.') || part.ends_with(".app"))
+        || LIVE_HIDDEN.iter().any(|area| folded.starts_with(area))
+    {
+        return None;
+    }
+    let (folders, name) = relative.rsplit_once('/').unwrap_or(("", relative));
+    let (file, info) = open_file(&subdir(&dir_fd(root)?, folders)?, name)?;
+    if info.st_size < 0 || info.st_size as u64 > CONTENT_BYTES {
+        return None;
+    }
+    delivery_bytes(file, relative, CONTENT_BYTES).ok()
 }
 
-/// Stops the live preview, if any; and one older than [`LIVE_TTL`] on any call.
-pub fn stop_live(expired_only: bool) {
-    let mut slot = live_slot().lock().unwrap_or_else(|e| e.into_inner());
-    let stale = slot.as_ref().is_some_and(|(_, started)| started.elapsed() >= LIVE_TTL);
-    if !expired_only || stale {
-        if let Some((server, _)) = slot.take() {
-            server.stop();
+/// What a live preview runs: the host's server of the project's files, or the project's own server
+/// started for a page that calls it ([`super::project_server`]).
+enum Live {
+    Files(earendel_sandbox::web::Server),
+    Project(super::project_server::ProjectServer),
+}
+
+impl Live {
+    fn stop(self) {
+        match self {
+            Live::Files(server) => server.stop(),
+            Live::Project(server) => server.stop(),
         }
     }
 }
 
-/// Serves a page's project and gives its address; the previous live preview stops first.
-pub fn start_live(account: &Path, id: &str) -> Result<String, &'static str> {
-    let (page, files) = live_files(account, id)?;
+/// The one live preview: what it runs and when it started.
+fn live_slot() -> &'static std::sync::Mutex<Option<(Live, std::time::Instant)>> {
+    static SLOT: std::sync::OnceLock<std::sync::Mutex<Option<(Live, std::time::Instant)>>> = std::sync::OnceLock::new();
+    SLOT.get_or_init(|| std::sync::Mutex::new(None))
+}
+
+/// Stops the live preview, if any; and one older than [`LIVE_TTL`] on any call. Also on the host's
+/// quit signals (`chat_server::on_host_signals`): a project's server never outlives the host.
+pub fn stop_live(expired_only: bool) {
+    let taken = {
+        let mut slot = live_slot().lock().unwrap_or_else(|e| e.into_inner());
+        let stale = slot.as_ref().is_some_and(|(_, started)| started.elapsed() >= LIVE_TTL);
+        if !expired_only || stale { slot.take() } else { None }
+    };
+    if let Some((live, _)) = taken {
+        live.stop();
+    }
+}
+
+/// Whether the live preview now runs the project's own server (its address has no secret segment).
+pub fn live_on_its_server() -> bool {
+    matches!(live_slot().lock().unwrap_or_else(|e| e.into_inner()).as_ref(), Some((Live::Project(_), _)))
+}
+
+/// Serves a page's project and gives its address; the previous live preview stops first. A page that
+/// calls its own server opens on that server, started for it at the open level ([`super::project_server`]).
+pub fn start_live<'a>(scope: impl Into<Scope<'a>>, id: &str) -> Result<String, &'static str> {
+    start_live_at(scope, id, super::project_server::terminal_open())
+}
+
+/// [`start_live`] at a level: `open` is the Mac's own terminal ([`super::project_server::terminal_open`]).
+pub fn start_live_at<'a>(scope: impl Into<Scope<'a>>, id: &str, open: bool) -> Result<String, &'static str> {
+    let (page, root) = live_page(scope, id)?;
     stop_live(false);
+    // A page held in its server's own source exists only on that server: it is started, and opens at /.
+    if !(page.ends_with(".html") || page.ends_with(".htm")) {
+        let (server, address) = open.then(|| super::project_server::start_served(&root)).flatten().ok_or("server_failed")?;
+        keep_live(Live::Project(server));
+        return Ok(address);
+    }
+    if let Some((server, address)) = open.then(|| super::project_server::start(&root, &page)).flatten() {
+        keep_live(Live::Project(server));
+        return Ok(address);
+    }
     // A secret first segment and a Host check (earendel_sandbox::web): another program on this Mac,
     // or a page that rebinds a name to 127.0.0.1, cannot read the project.
-    let server = earendel_sandbox::web::Server::start_private(files).map_err(|_| "server_failed")?;
+    let read: earendel_sandbox::web::Reader = std::sync::Arc::new(move |relative: &str| live_read(&root, relative));
+    let server = earendel_sandbox::web::Server::start_private(read).map_err(|_| "server_failed")?;
     let encoded: Vec<String> = page.split('/').map(|part| url::form_urlencoded::byte_serialize(part.as_bytes()).collect::<String>().replace('+', "%20")).collect();
     let address = format!("http://127.0.0.1:{}/{}/{}", server.port(), server.prefix(), encoded.join("/"));
-    *live_slot().lock().unwrap_or_else(|e| e.into_inner()) = Some((server, std::time::Instant::now()));
+    keep_live(Live::Files(server));
     Ok(address)
+}
+
+/// The new live preview in the slot, stopped by itself after [`LIVE_TTL`] if nothing replaced it.
+fn keep_live(live: Live) {
+    *live_slot().lock().unwrap_or_else(|e| e.into_inner()) = Some((live, std::time::Instant::now()));
+    let _ = std::thread::Builder::new().name("live-preview-ttl".into()).spawn(|| {
+        std::thread::sleep(LIVE_TTL);
+        stop_live(true);
+    });
 }
 
 /// `Demo.app`, `Demo 2.app`, … the first name free in `desktop`.
@@ -544,9 +753,9 @@ fn copy_tree(source: &OwnedFd, target: &OwnedFd, depth: usize, budget: &mut u64)
 }
 
 /// A copy of the artifact in `desktop` under a free name; returns where it is.
-pub fn copy_to_desktop(account: &Path, id: &str, desktop: &Path) -> Result<PathBuf, &'static str> {
-    let row = find(account, id).ok_or("not_found")?;
-    let (folder, name) = locate(account, &row).ok_or("not_found")?;
+pub fn copy_to_desktop<'a>(scope: impl Into<Scope<'a>>, id: &str, desktop: &Path) -> Result<PathBuf, &'static str> {
+    let row = find(scope.into(), id).ok_or("not_found")?;
+    let (folder, name) = locate(&row).ok_or("not_found")?;
     let target = dir_fd(desktop).ok_or("desktop_unavailable")?;
     let free = free_name(&target, &name).ok_or("name_unavailable")?;
     let info = rustix::fs::statat(&folder, name.as_str(), AtFlags::SYMLINK_NOFOLLOW).map_err(|_| "not_found")?;
@@ -598,6 +807,16 @@ fn download(body: &[u8], content_type: &str) -> Vec<u8> {
     out
 }
 
+/// The new chat's delivered jobs as deliveries (none when the chat is not running).
+fn chat_deliveries_now(projects: &Path) -> Vec<Delivery> {
+    let Some(chat) = crate::chat_v1::service() else { return Vec::new() };
+    let jobs = chat.store().read(|c| earendel_chat::store::jobs_where(c, None, false)).unwrap_or_else(|e| {
+        eprintln!("[earendel-host] artifacts: the chat's jobs: {e:?}");
+        Vec::new()
+    });
+    chat_deliveries(&jobs, projects, |job| chat_record(chat.store(), job))
+}
+
 pub async fn handle(host: &Arc<Host>, method: &str, route: &str, headers: &Headers, writer: &Writer) -> Res<()> {
     let desktop = PathBuf::from(std::env::var("HOME").unwrap_or_default()).join("Desktop");
     handle_in(host, &projects_dir(), &desktop, method, route, headers, writer).await
@@ -612,20 +831,28 @@ pub async fn handle_in(host: &Arc<Host>, projects: &Path, desktop: &Path, method
         fetch_site: header("sec-fetch-site"),
         authorization: header("authorization"),
     };
-    if let Some(reason) = crate::capabilities::refusal(&caller) {
-        return writer.write(&reply_json(403, &text(&json!({"reason": reason})))).await;
+    // The chat's session (identity.rs) passes its own origin check; otherwise no web page.
+    if !super::identity::chat_session(headers) {
+        if let Some(reason) = crate::capabilities::refusal(&caller) {
+            return writer.write(&reply_json(403, &text(&json!({"reason": reason})))).await;
+        }
     }
-    // The Bearer login alone: the chat's cookie never signs a request here.
+    // The Bearer login alone: Open WebUI's cookie never signs a request here.
     let auth: Headers = [("authorization".to_string(), json!(caller.authorization))].into_iter().collect();
-    let Some(account) = super::workspace::account(host, &auth, projects).await? else {
+    let Some(account) = super::workspace::account(host, headers, &auth, projects).await? else {
         return writer.write(&reply_json(403, &text(&json!({"reason": "authentication_required"})))).await;
+    };
+    // The local person's new chat: its delivered jobs (G4). An Open WebUI login has none.
+    let chat: Vec<Delivery> = if super::identity::chat_session(headers) && route != "/earendel/artifacts/live/stop" {
+        let projects = projects.to_path_buf();
+        blocking(move || chat_deliveries_now(&projects)).await?
+    } else {
+        Vec::new()
     };
     let answer = |code: i64, value: Value| reply_json(code, &text(&value));
     if method == "GET" && route == ARTIFACTS {
-        let chats = super::workspace::chats(host, &auth).await?;
-        let titles: Map<String, Value> =
-            chats.iter().filter_map(|c| Some((get(c, "id").as_str()?.to_string(), get(c, "title").clone()))).collect();
-        let mut rows = blocking(move || list(&account)).await?;
+        let titles = super::workspace::chat_titles(host, headers, &auth).await?;
+        let mut rows = blocking(move || list(Scope { account: &account, chat: &chat })).await?;
         for row in rows.iter_mut() {
             let title = row["chat_id"].as_str().and_then(|id| titles.get(id)).cloned().unwrap_or(Value::Null);
             row["chat_title"] = title;
@@ -644,22 +871,22 @@ pub async fn handle_in(host: &Arc<Host>, projects: &Path, desktop: &Path, method
     }
     let id = id.to_string();
     if method == "GET" && action == "content" {
-        return writer.write(&match blocking(move || content(&account, &id)).await? {
+        return writer.write(&match blocking(move || content(Scope { account: &account, chat: &chat }, &id)).await? {
             Ok((bytes, kind)) => download(&bytes, kind),
             Err(reason) => answer(if reason == "not_found" { 404 } else { 415 }, json!({"reason": reason})),
         })
         .await;
     }
     if method == "POST" && action == "live" {
-        return writer.write(&match blocking(move || start_live(&account, &id)).await? {
-            Ok(url) => answer(200, json!({"url": url})),
+        return writer.write(&match blocking(move || start_live(Scope { account: &account, chat: &chat }, &id)).await? {
+            Ok(url) => answer(200, json!({"url": url, "server": live_on_its_server()})),
             Err(reason) => answer(if reason == "not_found" { 404 } else { 409 }, json!({"reason": reason})),
         })
         .await;
     }
     if method == "POST" && action == "desktop" {
         let desktop = desktop.to_path_buf();
-        return writer.write(&match blocking(move || copy_to_desktop(&account, &id, &desktop)).await? {
+        return writer.write(&match blocking(move || copy_to_desktop(Scope { account: &account, chat: &chat }, &id, &desktop)).await? {
             Ok(path) => {
                 let name = path.file_name().map(OsStr::as_bytes).map(String::from_utf8_lossy).unwrap_or_default().to_string();
                 answer(200, json!({"saved": true, "name": name, "path": path.to_string_lossy()}))
