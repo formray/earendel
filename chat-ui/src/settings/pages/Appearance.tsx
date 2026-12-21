@@ -1,11 +1,14 @@
-import { Check } from "lucide-react";
+import { PaletteOrb } from "@/ui/ThemeOrb";
+import { useState } from "react";
+import { Check, Pipette } from "lucide-react";
+import { RadioGroup } from "radix-ui";
 import { useT, msg } from "@/i18n/i18n";
 import { useStore } from "@/state/store";
 import { cx, Segmented, Select, Switch } from "@/kit";
 import { Group, Page, Row } from "../controls";
 import { applyLayout, currentLayout, LAYOUTS, type Layout } from "../layout";
-import { ACCENTS, CODE_FONTS, hex, resolveAccent, THEMES, UI_FONTS, type Accent, type Theme } from "../look";
-import { PREFS, setPref, usePref, usePrefs } from "../prefs";
+import { ACCENTS, CODE_FONTS, contrast, hex, isHexColor, resolveAccent, THEMES, UI_FONTS, type Accent, type Theme } from "../look";
+import { PREFS, setCustomAccent, setPref, usePref, usePrefs } from "../prefs";
 import { useDark } from "../useLook";
 import { saveSettings } from "../v1";
 import type { PageProps } from "./types";
@@ -29,8 +32,8 @@ export function Appearance({ sub, title, summary }: PageProps) {
 function ThemeAndColor() {
   const t = useT();
   const appearance = useStore((s) => s.settings?.appearance ?? "system");
-  const theme = usePref("EarendelTheme") as Theme;
-  const accent = usePref("EarendelAccent") as Accent;
+  const theme = usePref("EarendelTheme");
+  const high = usePref("EarendelHighContrast");
   const dark = useDark();
   return (
     <Group>
@@ -42,62 +45,136 @@ function ThemeAndColor() {
           onChange={(v) => void saveSettings({ appearance: v })}
         />
       </Row>
+      <Row item="highContrast">
+        <Switch label={t("High contrast")} checked={high} onChange={(v) => setPref("EarendelHighContrast", v)} />
+      </Row>
+      <Row item="accent" below={<AccentChoices theme={theme} dark={dark} />} />
       <Row
         item="palette"
         below={
-          <div role="radiogroup" aria-label={t("Theme")} className="grid grid-cols-3 gap-2">
-            {(Object.keys(THEMES) as Theme[]).map((id) => {
+          <RadioGroup.Root
+            aria-label={t("Theme")}
+            value={theme}
+            onValueChange={(id) => setPref("EarendelTheme", id as Theme)}
+            className="@container grid grid-cols-12 gap-2"
+          >
+            {(Object.keys(THEMES) as Theme[]).map((id, i, all) => {
               const c = THEMES[id][dark ? "dark" : "light"];
               const chosen = id === theme;
               return (
-                <button
+                <RadioGroup.Item
                   key={id}
-                  type="button"
-                  role="radio"
-                  aria-checked={chosen}
+                  value={id}
+                  data-palette={id}
                   title={`${t(THEMES[id].about)} ${THEMES[id].licence}`}
-                  onClick={() => setPref("EarendelTheme", id)}
-                  className={cx("overflow-hidden rounded-lg border text-left focus-visible:outline-2 focus-visible:outline-accent", chosen ? "border-accent ring-1 ring-accent" : "border-edge")}
+                  className={cx(
+                    "col-span-12 overflow-hidden rounded-lg border text-left transition-colors hover:border-accent focus-visible:outline-2 focus-visible:outline-accent",
+                    i !== 0 && "@3xs:col-span-6",
+                    i >= all.length - 4 ? "@md:col-span-3" : "@md:col-span-4",
+                    chosen ? "border-accent ring-1 ring-accent" : "border-edge",
+                  )}
                 >
-                  <div className="flex h-12" style={{ background: hex(c.page) }}>
+                  <div data-palette-preview="" className="flex h-12" style={{ background: hex(c.page) }}>
                     <div className="w-1/4" style={{ background: hex(c.side) }} />
+                    {(id === "helix" || id === "caldera") && <PaletteOrb palette={id} />}
                     <div className="flex flex-1 flex-col justify-center gap-1 px-2">
                       <div className="h-1.5 w-3/4 rounded" style={{ background: hex(c.text), opacity: 0.8 }} />
                       <div className="h-1.5 w-1/2 rounded" style={{ background: hex(c.accent) }} />
                     </div>
                   </div>
                   <div className="flex items-center justify-between px-2 py-1 text-[12px]">
-                    {t(THEMES[id].name)}
-                    {chosen && <Check size={13} className="text-accent" />}
+                    <span className="truncate">{t(THEMES[id].name)}</span>
+                    {chosen && <Check size={13} className="shrink-0 text-accent" />}
                   </div>
-                </button>
+                </RadioGroup.Item>
               );
             })}
-          </div>
+          </RadioGroup.Root>
         }
       />
-      <Row item="accent">
-        <div role="radiogroup" aria-label={t("Accent color")} className="flex gap-2">
-          {(Object.keys(ACCENTS) as Accent[]).map((id) => {
-            const shown = resolveAccent(theme, id, dark).accent;
-            const kept = id !== "earendel" && shown !== (dark ? ACCENTS[id].dark : ACCENTS[id].light);
-            return (
-              <button
-                key={id}
-                type="button"
-                role="radio"
-                aria-checked={id === accent}
-                aria-label={t(ACCENTS[id].name)}
-                title={kept ? t("{name}: not readable on this theme, the theme’s own accent stays.", { name: t(ACCENTS[id].name) }) : t(ACCENTS[id].name)}
-                onClick={() => setPref("EarendelAccent", id)}
-                className={cx("h-6 w-6 rounded-full border-2 focus-visible:outline-2 focus-visible:outline-accent", id === accent ? "border-ink" : "border-transparent")}
-                style={{ background: hex(dark ? ACCENTS[id].dark : ACCENTS[id].light) }}
-              />
-            );
-          })}
-        </div>
-      </Row>
     </Group>
+  );
+}
+
+function AccentChoices({ theme, dark }: { theme: Theme; dark: boolean }) {
+  const t = useT();
+  const accent = usePref("EarendelAccent");
+  const color = usePref("EarendelCustomAccent");
+  const [draft, setDraft] = useState<string | null>(null);
+  const normalize = (value: string) => value.startsWith("#") ? value : "#" + value;
+  const invalid = draft !== null && !isHexColor(normalize(draft));
+
+  return (
+    <div className="flex flex-wrap items-center justify-between gap-x-4 gap-y-3">
+      <RadioGroup.Root
+        aria-label={t("Accent color")}
+        value={accent}
+        onValueChange={(id) => setPref("EarendelAccent", id as Accent)}
+        className="flex flex-wrap items-center gap-2.5"
+      >
+        {PREFS.EarendelAccent.choices.map((id) => {
+          const chosen = id === accent;
+          const custom = id === "custom";
+          const raw = custom ? parseInt(color.slice(1), 16) : ACCENTS[id][dark ? "dark" : "light"];
+          const shown = resolveAccent(theme, id, dark, color).accent;
+          const name = custom ? t("Custom") : t(ACCENTS[id].name);
+          const kept = !custom && id !== "earendel" && shown !== raw;
+          const swatch = id === "earendel" ? shown : raw;
+          return (
+            <RadioGroup.Item
+              key={id}
+              value={id}
+              aria-label={name}
+              title={kept ? t("{name}: not readable on this theme, the theme’s own accent stays.", { name }) : name}
+              className="group flex items-center gap-2 rounded-full text-[12.5px] focus-visible:outline-2 focus-visible:outline-accent"
+            >
+              <span
+                className={cx(
+                  "grid size-6 place-items-center rounded-full border border-edge transition-shadow group-hover:ring-1 group-hover:ring-ink",
+                  chosen && "ring-2 ring-ink ring-offset-2 ring-offset-raised",
+                )}
+                style={{ background: hex(swatch), color: contrast(swatch, 0) >= 4.5 ? "#000" : "#fff" }}
+              >
+                {chosen && <Check size={14} strokeWidth={2.5} />}
+              </span>
+              {custom && name}
+            </RadioGroup.Item>
+          );
+        })}
+      </RadioGroup.Root>
+      <div className={cx("flex items-center rounded-lg border bg-bg focus-within:ring-1 focus-within:ring-accent", invalid ? "border-bad" : "border-edge")}>
+        <label className="relative grid size-8 cursor-pointer place-items-center rounded-l-lg border-r border-edge text-muted hover:bg-panel hover:text-ink focus-within:text-accent" title={t("Choose a custom accent")}>
+          <Pipette size={15} />
+          <input
+            type="color"
+            aria-label={t("Choose a custom accent")}
+            className="absolute inset-0 size-full cursor-pointer opacity-0"
+            value={color}
+            onChange={(e) => {
+              setDraft(null);
+              setCustomAccent(e.currentTarget.value);
+            }}
+          />
+        </label>
+        <input
+          aria-label={t("Hex color")}
+          aria-invalid={invalid}
+          title={t("Enter six hexadecimal digits.")}
+          className="h-8 w-[5.5rem] rounded-r-lg bg-transparent px-2 font-mono text-[13px] uppercase aria-invalid:text-bad"
+          value={draft ?? color}
+          spellCheck={false}
+          onFocus={(e) => e.currentTarget.select()}
+          onChange={(e) => {
+            setDraft(e.currentTarget.value);
+            setCustomAccent(normalize(e.currentTarget.value));
+          }}
+          onBlur={() => setDraft(null)}
+          onKeyDown={(e) => {
+            if (e.key === "Enter") e.currentTarget.blur();
+          }}
+        />
+      </div>
+    </div>
   );
 }
 

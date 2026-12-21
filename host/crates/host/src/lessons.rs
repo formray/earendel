@@ -210,8 +210,10 @@ const POLITE: [&str; 5] = ["non c'è problema", "non c'è di che", "non male", "
 /// Lower-case tokens, apostrophes kept inside a word («doesn't», «c'è»).
 fn tokens(text: &str) -> Vec<String> {
     let text = text.to_lowercase().replace(['’', '`'], "'");
-    text.split(|c: char| !(c.is_alphanumeric() || c == '\''))
-        .map(|w| w.trim_matches('\''))
+    // A code identifier such as error_count is one token, even in a file
+    // name. Underscores around a word can still be Markdown emphasis.
+    text.split(|c: char| !(c.is_alphanumeric() || matches!(c, '\'' | '_')))
+        .map(|w| w.trim_matches(['\'', '_']))
         .filter(|w| !w.is_empty())
         .map(str::to_string)
         .collect()
@@ -224,9 +226,39 @@ fn has(tokens: &[String], marker: &str) -> bool {
         return tokens.windows(parts.len()).any(|w| w.iter().zip(&parts).all(|(a, b)| a == b));
     }
     match marker.strip_suffix('*') {
-        Some(start) => tokens.iter().any(|t| t.starts_with(start)),
+        Some(start) => tokens.iter().any(|t| !t.contains('_') && t.starts_with(start)),
         None => tokens.iter().any(|t| t == marker),
     }
+}
+
+/// A compliment can be followed by a report of a persisting defect. Keep
+/// markers in the same sentence so a later request cannot supply the evidence.
+/// A wish ("I still want ...") or praise ("still works") is not a defect.
+fn unresolved_contrast(text: &str) -> bool {
+    text.split(['.', '!', '?', ';', '\n']).any(|sentence| {
+        let words = tokens(sentence);
+        let contrast = |word: &String| matches!(word.as_str(), "but" | "however" | "ma" | "però" | "tuttavia");
+        let mut clauses = words.split(contrast);
+        let opening = clauses.next().unwrap_or_default();
+        let follow_up = ITERATION.iter().any(|m| has(opening, m));
+        clauses.any(|clause| {
+            for (j, token) in clause.iter().enumerate() {
+                let next = clause.get(j + 1).map(String::as_str).unwrap_or("");
+                match (token.as_str(), next) {
+                    ("add" | "aggiungi" | "can" | "could" | "would" | "want" | "vorrei" | "puoi" | "potresti" | "sarebbe" | "while", _) => break,
+                    ("you", "removed" | "dropped") | ("hai", "rimosso" | "tolto" | "eliminato") => return true,
+                    ("continues", "to") | ("continua" | "continuano", "a" | "ad") if j > 0 || !follow_up => return true,
+                    ("still", "want" | "need" | "hope" | "work" | "works" | "correct" | "good" | "better") => break,
+                    ("ancora", "meglio" | "più" | "bene") => break,
+                    ("still" | "ancora", _) if j > 0 && !next.is_empty() => {
+                        return !POSITIVE.iter().any(|p| has(&clause[..j], p));
+                    }
+                    _ => {}
+                }
+            }
+            false
+        })
+    })
 }
 
 /// What a message after a delivery says about it, by its words alone (no model call).
@@ -236,7 +268,7 @@ pub fn classify(text: &str) -> Signal {
     // A long message is more often a new request than a reaction: only its explicit markers count.
     let short = t.len() <= 30;
     let negated = short && any(&NEGATIONS) && !any(&POLITE);
-    if any(&NEGATIVE) || negated {
+    if any(&NEGATIVE) || negated || unresolved_contrast(text) {
         return Signal::Correction;
     }
     let short_ok = t.len() <= 3 && t.iter().any(|x| ["ok", "okay", "si", "sì", "yes", "top"].contains(&x.as_str()));

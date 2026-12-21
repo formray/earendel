@@ -13,6 +13,29 @@ PACKAGING = ROOT / 'packaging'
 
 
 class VoiceNativeTests(unittest.TestCase):
+    def test_shell_resource_reuse_updates_speech_with_the_host(self):
+        script = (ROOT / 'shell/build-app.sh').read_text()
+        start = script.index('if [ -n "${EARENDEL_HOST_BIN_DIR:-}" ]')
+        stage = script[start:script.index('\nfi\n', start)+4]
+        with tempfile.TemporaryDirectory() as directory:
+            app = Path(directory) / 'Test App.app'
+            host = Path(directory) / 'new host'
+            host.mkdir()
+            tts = app / 'Contents/Resources/voice/bin/earendel-tts'
+            tts.parent.mkdir(parents=True)
+            tts.write_text('old')
+            for name in ('host', 'migrate', 'engine', 'setup', 'documents'):
+                (host / ('earendel-' + name)).write_text('new')
+            command = 'set -eu\nAPP="$1"; EARENDEL_HOST_BIN_DIR="$2"; IDENTITY=test\ncodesign(){ echo "${!#}"; }\n' + stage
+            def signed():
+                return subprocess.check_output(['bash', '-c', command, 'stage', str(app), str(host)], text=True).splitlines()
+            self.assertNotIn(str(tts), signed())
+            self.assertEqual(tts.read_text(), 'old')
+            (host / 'earendel-tts').write_text('new')
+            self.assertIn(str(tts), signed())
+            self.assertEqual(tts.read_text(), 'new')
+            self.assertTrue(tts.stat().st_mode & 0o111)
+
     def test_microphone_policy_checks_pass(self):
         swiftc = shutil.which('swiftc')
         if not swiftc:

@@ -448,7 +448,17 @@ pub fn inspection_requested(text: &str) -> bool {
         r"\b(?:progett\w*|project|codice|code|file|righ[ae]|line|lines|funzion\w*|function\w*|class[ei]?|class|modul\w*|module|",
         r"metod\w*|method\w*|variabil\w*|variable\w*|script|sorgent\w*|source)\b"
     ), I);
-    looks.is_search(&intent) && code.is_search(&without_new_things(&intent))
+    // A purpose clause can describe what a program's users will be able to
+    // find. Only the instruction itself can request a source inspection.
+    if !looks.is_search(&intent) || !code.is_search(&without_new_things(&intent)) {
+        return false;
+    }
+    let instruction = pyre!(concat!(
+        r"\b(?:cos[iì]|affinché)\s+(?:\w+\s+){0,5}?",
+        r"(?:poss(?:o|iamo|ono|ano|a)|può)\s+(?:trovare|cercare|mostrare|elencare)\b|",
+        r"\bso(?:\s+that)?\s+(?:\w+\s+){1,5}?(?:can|could)\s+(?:find|show|list|locate)\b"
+    ), I).sub(" ", &intent, 0);
+    looks.is_search(&instruction)
 }
 
 /// The message the person wrote last: a follow-up's own text; never answers to a project's questions.
@@ -524,52 +534,240 @@ fn unsupported() -> &'static Re {
                   r"(?:\b(?:golang|java|kotlin|swift|ruby|php)\b|\bc(?:\+\+|#))\s+(?:program\w*|app\w*|script|tool|cli|library|server|game|project)\b"), I)
 }
 
+/// Retain a quoted filename while keeping examples, code and quoted
+/// instructions out of delivery selection.
+fn named_delivery_intent(request: &str) -> String {
+    let filename = pyre!(r#"(['"`])((?:[\w-]+(?:[./][\w-]+)*)?\.[\w-]+)\1"#).sub(r"\2", request, 0);
+    normalize_developer_intent(&py::s(&filename))
+}
+
+/// An archive's contents are a separate question from its position in
+/// the sentence. Classify the first concrete object, ignoring punctuation,
+/// articles, version numbers and modifiers. A tool used *to make* a report
+/// is not a request for its source.
+fn archive_has_sources(text: &str) -> bool {
+    let item = pyre!(concat!(
+        r"(?:[\w-]+(?:[./][\w-]+)*)?\.(?P<ext>[a-z][\w-]*)\b|",
+        r"\b(?P<data>csv|xlsx?|pdf|json|documents?|documenti|dati|data|results?|risultati|reports?|",
+        r"images?|immagini|photos?|foto|output|produced|generated|exported|prodott[ie]|generat[ie]|esportat[ie])\b|",
+        r"\b(?:sources?|sorgent[ei]|code|codice|script|program(?:ma)?|app|cli|tool|utility|strumento|",
+        r"command[- ]line|riga di comando|stdin|stdout|cargo|crate|workspace|modules?|moduli|python3?|node|javascript|typescript|ruby|lua|rust|bash|shell)\b"
+    ), I);
+    let Some(found) = item.search(text) else { return false };
+    if let Some(ext) = found.name("ext") {
+        return source_runtime(&ext.to_ascii_lowercase()).is_some();
+    }
+    found.name("data").is_none()
+}
+
+/// The archive can be the requested container in its own right. Identify
+/// its role first, separately from how the person describes the software.
+/// In particular the contents need not immediately follow the word "ZIP".
+fn source_zip_container(request: &str) -> bool {
+    let zip = pyre!(r"(?<![\w.])\.?zip\b", I);
+    if !zip.is_search(request) {
+        return false;
+    }
+    let previous = pyre!(r"\b(?:existing|current|previous|already|again|resend|esistente|attuale|precedente|già|di nuovo|rimanda\w*)\b", I);
+    let definite = pyre!(r"\b(?:the|this|that|my|our|il|lo|questo|quello|mio|nostro) (?:(?:file|archivio|downloadable) )*$", I);
+    // The article may identify the requested packaging, while the contents
+    // introduce a new program. Require an actual handoff and a new object.
+    // Existing downloads and references to definite contents remain retrievals.
+    let handoff = pyre!(concat!(
+        r"^(?:(?:please|per favore|puoi|potresti|can you|could you)\s+)*",
+        r"(?:attach|send(?: me)?|give me|deliver|provide|return|(?:allega|manda|invia|consegna|restituisci)(?:mi)?|dammi|fammi avere)\s+",
+        r"(?:the|il|lo)\s+(?:(?:file|archivio|downloadable)\s+)*$"
+    ), I);
+    let new_contents = pyre!(concat!(
+        r"^\s+(?:(?:file|archive|scaricabile|da scaricare)\s+)*",
+        r"(?:of|containing|with|for|di|con|contenente|per)\s+(?:a|an|one|un|una|uno)\s+"
+    ), I);
+    let input = pyre!(concat!(
+        r"\b(?:read|open|parse|extract|unpack|use|process|from|attached|given|input|",
+        r"leggi|apri|estrai|usa|elabora|dal|dallo|allegat[oa]|dat[oa]|ingresso)\b"
+    ), I);
+    let accessory = pyre!(r"^\s+(?:file\s+)?(?:reader|viewer|writer|extractor|parser|support|format|input|output)\b", I);
+    let format = pyre!(concat!(
+        r"^(?:(?:delivery|download|consegna)(?: format)?\s*[:=]?\s*)?",
+        r"(?:(?:a|an|the|un|uno|lo|il|single|downloadable|file|archivio)\s+)*$"
+    ), I);
+    let standalone = pyre!(r"^(?: (?:file|archive|scaricabile|da scaricare))?(?:$|[.,;?!—:])", I);
+    let source_as = pyre!(concat!(
+        r"(?:\.(?P<ext>[a-z][\w-]*)|\b(?:script|program(?:ma)?|sources?|sorgent[ei]|project|progetto))",
+        r"\s+(?:as|in|come|in formato)\s+(?:(?:a|an|un|uno|file|archivio|downloadable) )*$"
+    ), I);
+    zip.finditer(request).into_iter().any(|m| {
+        let before = &request[..m.start()];
+        let after = &request[m.end()..];
+        let clause = before.rsplit_once([';', '!', '?', ',', '—']).map_or(before, |(_, tail)| tail);
+        let clause = clause.rsplit_once(". ").map_or(clause, |(_, tail)| tail).trim_start();
+        let subject = after.split(". ").next().unwrap_or("").split([';', '!', '?']).next().unwrap_or("");
+        if previous.is_search(clause) || previous.is_search(subject)
+            || (definite.is_search(clause) && !asks_changes(clause)
+                && !(handoff.is_match(clause) && new_contents.is_match(subject) && archive_has_sources(subject)))
+            || pyre!(r"\b(?:non|no|not|without|senza|don['’]t)\b", I).is_search(clause)
+            || input.is_search(clause) || accessory.is_search(after) {
+            return false;
+        }
+        if archive_has_sources(before) {
+            // Software requested first: only a delivery format, not a feature
+            // of the program or a file it will process.
+            return (format.is_fullmatch(clause) && standalone.is_match(after))
+                || source_as.search(clause).is_some_and(|target| {
+                    !pyre!(r"\b(?:that|which|must|should|to|che|per)\b", I).is_search(&clause[..target.start()])
+                        && target.name("ext").is_none_or(|ext| source_runtime(&ext.to_ascii_lowercase()).is_some())
+                });
+        }
+        // A filename attached to the container describes that ZIP, not
+        // its first member. Skip exactly one such name before examining
+        // the contents, keeping nested archives and data requests intact.
+        let label = pyre!(concat!(
+            r"^\s+(?:(?:file|archive|scaricabile|da scaricare|to download)\s+)*",
+            r"(?:named|called|chiamat[oa]|denominat[oa]|di nome|con nome)\s+",
+            r"[\w-]+(?:\.[\w-]+)*\.zip(?=\s|[,.;:!?]|$)"
+        ), I);
+        let contents = label.match_(after).map_or(after, |m| &after[m.end()..]);
+        // A runnable index inside the requested ZIP is source material.
+        // Keep the entry next to the container so a later example cannot qualify it.
+        archive_has_sources(contents) || (pyre!(
+            r#"^\s+(?:(?:completo|scaricabile|file|archive)\s+)*(?:con|contenente|with|containing)\s+[`"“']?index\.html\b"#, I
+        ).is_search(contents) && opens_browser_entry(subject))
+    })
+}
+
+/// A delivery instruction can be a separate sentence, independent of how the
+/// person described the build. Bind ZIP to the handoff, not to an archive that
+/// the program reads or produces. The caller has already removed quoted data.
+fn source_zip_handoff(request: &str) -> bool {
+    if !pyre!(r"\bzip(?:pa\w*)?\b", I).is_search(request) {
+        return false;
+    }
+    const SOURCE: &str = concat!(
+        r"(?:(?:the|all|whole|entire|complete|il|lo|i|tutti|tutto|intero)\s+)*",
+        r"(?:project|sources?|source (?:code|files)|code|script|program|app|progetto(?: completo)?|sorgenti|codice(?: sorgente)?|programma)"
+    );
+    const ZIP: &str = concat!(
+        r"(?:(?:a|an|one|the|un|uno|lo|il|unico|single|downloadable|file|archivio|allegato|attachment)\s+)*",
+        r"(?:(?:[\w-]+)?\.)?zip(?: (?:file|archive|attachment|allegato))?(?: scaricabile| da scaricare| to download)?"
+    );
+    const END: &str = r"(?=$|\s*[.;,!?:]|\s+(?:and|e|please|per favore|after|once)\b)";
+    let delivery = pyre!(&format!(concat!(
+        r"(?:^|[.;,!?:]\s*|\b(?P<join>and|e|then|poi)\s+)",
+        r"(?:(?:please|per favore|finally|alla fine|al termine|poi|anche|also|can you|could you|puoi|potresti)\s+)*",
+        r"(?:(?:zip(?: up)?|zippa)\s+(?:{source}|it|everything|tutto){end}|",
+        r"(?P<verb>deliver|send(?: me)?|give me|(?:send|give) it to me|attach|provide|return|include|finish with|put|package|bundle|pack|",
+        r"(?:consegna|invia|allega|restituisci|manda|passa|lascia|metti|includi)(?:mi|lo|melo|mela)?|dammi|dammelo|fammi avere|me l[oa] (?:passi|mandi|dai|alleghi|invii))\s+",
+        r"(?:(?:also|anche|solo|just)\s+)?(?:(?P<item>{source}|it|everything|tutto)\s+)?",
+        r"(?:(?:as|in|into|come|in formato|dentro)\s+)?{zip}",
+        r"(?: (?:of|with|containing|including|di|del|dei|con|contenente|che contenga) (?P<contents>{source})\b|",
+        r"(?P<other> (?:including|with|containing|con|contenente|inclus[ioae])\b)|{end}))"
+    ), source = SOURCE, zip = ZIP, end = END), I);
+    delivery.finditer(request).into_iter().any(|m| {
+        // A standalone "send me the ZIP" may be asking for a previous download.
+        let before = &request[..m.start()];
+        if before.is_empty() {
+            return false;
+        }
+        let named = m.name("item").is_some_and(|item|
+            !matches!(item.to_ascii_lowercase().as_str(), "it" | "everything" | "tutto"));
+        if named || m.name("contents").is_some() {
+            return true;
+        }
+        // "Read a directory and return a ZIP" describes the interface.
+        if m.name("join").is_some()
+            && matches!(m.name("verb").unwrap_or("").to_ascii_lowercase().as_str(),
+                "" | "put" | "send" | "return" | "include" | "attach" | "restituisci")
+            && pyre!(r"\b(?:that|which|must|should|to|che|per)\b[^.;!?]*$", I).is_search(before) {
+            return false;
+        }
+        if m.name("other").is_some() {
+            return archive_has_sources(&request[m.end()..]);
+        }
+        // With an implicit object, require evidence of a software build.
+        pyre!(r"\b(?:project|progetto|program(?:ma)?|script|cli|tool|utility|app|cargo|crate|workspace|sorgenti|sources?)\b", I)
+            .is_search(before)
+    })
+}
+
 /// The object of an explicit construction request is a source project. Its sample input,
 /// report format and README are requirements of that project, not separate chat deliverables.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum ProjectDelivery { Sources, Zip }
 
+/// An instruction to start a page is stronger evidence than a filename in sample data.
+pub fn opens_browser_entry(request: &str) -> bool {
+    pyre!(concat!(
+        r#"\b(?:open(?:ing)?|launch(?:ing)?|double[- ]click(?:ing)?|aprire|apri|aprendo|doppio clic (?:su|sul))\s+(?:(?:the|il)\s+)?(?:file\s+)?[`"“']?index\.html\b|"#,
+        r#"\bindex\.html[`"”']?\s+(?:da aprire|to open)(?:\s+(?:offline|localmente|locally|nel browser|in (?:my |the |a )?browser)\b|(?=\s*[.,;!?]|$))"#
+    ), I).is_search(request)
+}
+
 fn source_project_delivery(request: &str) -> Option<ProjectDelivery> {
-    let intent = normalize_developer_intent(&py::s(after_follow(request)));
-    let request = implementation_clause(&intent);
-    if request.ends_with('?') && !pyre!(r"^(?:puoi|potresti|can you|could you)\b", I).is_match(request) {
-        return None;
+    if source_zip_container(request) {
+        return Some(ProjectDelivery::Zip);
     }
-    let object = pyre!(concat!(
+    let creation = pyre!(concat!(
         r"^(?:(?:please|per favore|puoi|potresti|can you|could you)\s+)*",
-        r"(?:build|create|make|write|implement|develop|scaffold|generate|prepare|crea(?:mi)?|scrivi(?:mi)?|prepara(?:mi)?|realizza(?:mi)?|costruisci(?:mi)?|implementa|sviluppa)\s+",
+        r"(?:build|create|make|write|implement|develop|scaffold|generate|prepare|crea(?:mi|re)?|scrivi(?:mi)?|prepara(?:mi|re)?|",
+        r"mi (?:fai|crei|prepari)|realizza(?:mi)?|costruisci(?:mi)?|implementa|sviluppa)\s+(?:me\s+)?",
         r"(?:(?:e|and)\s+(?:consegna(?:mi)?|invia(?:mi)?|deliver|send|return)\s+)?",
-        r"(?:(?:a|an|the|un|uno|una|lo|il)\s+)?",
-        r"(?:(?P<archive>zip(?:\s+archive)?|archivio\s+zip)\s+(?:di|del|of|containing)\s+(?:(?:un|uno|a|an|the)\s+)?)?",
-        r"(?:(?:nuovo|piccolo|semplice|new|small|simple|tiny|complete|multi[- ]?file)\s+)*",
-        r"(?:(?!existing\b|current\b|this\b|that\b|my\b|nostro\b|mio\b|tuo\b)[\w.+#-]+\s+)?",
-        r"(?P<noun>project|progetto|workspace|crate|package|pacchetto|program|programma|app|cli|tool|utility)\b",
-        r"(?!\s+(?:esistente|attuale|proposal|plan|brief|description|report|documentation)\b)"
+        r"(?:(?:a|an|the|un|uno|una|lo|il)\s+)?"
     ), I).match_(request)?;
+    let subject = &request[creation.end()..];
+    let object = pyre!(concat!(
+        r"^(?:(?:just|only|solo|soltanto) )?(?:(?:un|uno|una|a|an|the) )?",
+        r"(?:(?:nuovo|piccolo|semplice|new|small|simple|tiny|complete|multi[- ]?file)\s+)*",
+        r"(?:(?!existing\b|current\b|this\b|that\b|my\b|nostro\b|mio\b|tuo\b)[\w.+#-]+(?: \d+(?:\.\d+)*)?\s+)?",
+        r"(?P<noun>project|progetto|workspace|crate|package|pacchetto|program|programma|script|app|cli|tool|strumento|utility)\b",
+        r"(?!\s+(?:esistente|attuale|proposal|plan|brief|description|report|documentation)\b)"
+    ), I).match_(subject)?;
     let multiple_sources = pyre!(r"\b(?:multi[- ]?file|modules|moduli|crates|source files|sorgenti)\b", I).is_search(request);
-    let zip_output = pyre!(concat!(
-        r"(?:^|[.;,!?:]\s*|\b(?:and|e|poi|then)\s+)(?:please\s+)?",
-        r"(?:return|deliver|send|attach|provide|consegna(?:mi)?|invia(?:mi)?|allega(?:mi)?|restituisci(?:mi)?)\s+",
-        r"(?:(?:it|everything|all sources|the (?:project|sources|source code)|il progetto|i sorgenti|tutto)\s+)?",
-        r"(?:(?:as|in|come|in formato)\s+)?(?:(?:a|an|one|the|un|uno|lo|il)\s+)?",
-        r"(?:zip\b|archivio zip\b|[\w-]+\.zip\b)"
-    ), I).is_search(request);
-    let archive = object.name("archive").is_some() || zip_output;
+    // The format must modify the program itself, not a verb describing what it saves.
+    let format = pyre!(concat!(
+        r"^ (?:(?:in )?(?:python3?|node(?:\.js)?|javascript|rust|cargo|bash|shell)(?: [0-9]+(?:\.[0-9]+)*)? )?",
+        r"(?:(?:da scaricare|scaricabile|to download) )?",
+        r"(?:in(?: formato)?|as|come) (?:(?:a|un|uno|file|archivio) )*\.?zip\b"
+    ), I);
+    let archive = format.is_match(&subject[object.end()..]) || source_zip_handoff(request);
     let project_noun = matches!(object.name("noun")?.to_ascii_lowercase().as_str(),
                                 "project" | "progetto" | "workspace" | "crate" | "package" | "pacchetto");
     if !project_noun && !multiple_sources && !archive { return None; }
     // A project can be non-technical. Only route it directly with positive software evidence.
     let software = pyre!(r"\b(?:cargo|crate|cli|unittest|unit tests?|test suite|source code|codice sorgente|readme)\b", I);
     let first_clause = request.split(['.', ';', ':', '\n']).next().unwrap_or("");
-    if !(multiple_sources || software.is_search(request) || names_runtime(first_clause)) { return None; }
+    if !(multiple_sources || software.is_search(request) || names_runtime(first_clause)
+        || (archive && opens_browser_entry(request))) { return None; }
     Some(if archive { ProjectDelivery::Zip } else { ProjectDelivery::Sources })
 }
 
-pub fn source_project_request(request: &str) -> bool { source_project_delivery(request).is_some() }
+fn construction_request(intent: &str) -> Option<&str> {
+    let request = implementation_clause(intent);
+    let polite = pyre!(r"(?:^|[.!?]\s+)(?:puoi|potresti|can you|could you|mi (?:fai|crei|prepari)|me lo)\b", I);
+    (!request.ends_with('?') || polite.is_search(request)).then_some(request)
+}
+
+pub fn source_project_request(request: &str) -> bool {
+    let current = after_follow(request);
+    let intent = if current.to_ascii_lowercase().contains("zip") {
+        named_delivery_intent(current)
+    } else {
+        normalize_developer_intent(&py::s(current))
+    };
+    construction_request(&intent).and_then(source_project_delivery).is_some()
+}
 
 /// An explicitly requested source-project ZIP. A mention of an archive the program reads
 /// or generates, and a request to reattach a saved ZIP, do not establish this contract.
-pub fn project_archive_request(request: &str) -> bool { source_project_delivery(request) == Some(ProjectDelivery::Zip) }
+pub fn project_archive_request(request: &str) -> bool {
+    let current = after_follow(request);
+    if !current.to_ascii_lowercase().contains("zip") {
+        return false;
+    }
+    let intent = named_delivery_intent(current);
+    construction_request(&intent).is_some_and(|request| {
+        source_zip_handoff(request) || source_project_delivery(request) == Some(ProjectDelivery::Zip)
+    })
+}
 
 /// An explicit request to create one script or source file. Match the object being created:
 /// reading one input file, or asking for a document file, says nothing about the project scope.
@@ -805,6 +1003,21 @@ fn mentions_native_window(intent: &str) -> bool {
 /// A web page, web app, site or browser named and no native window: what is made is seen in a browser.
 fn names_web_ui(intent: &str) -> bool {
     pyre!(r"\b(?:html|web|webapp|webpage|website|sito|browser|page|pages|pagina|pagine)\b", I).is_search(intent) && !mentions_native_window(intent)
+}
+
+/// A browser application as the object of a creation request, independent of the runtime
+/// and single-file recipe. Accept a named project and its target platform in the opening
+/// phrase. A service for a web app or a script reading browser data needs no page.
+pub fn requests_web_app(request: &str) -> bool {
+    pyre!(&format!(concat!(
+        r"^\s*(?:(?:please|can you|could you|per favore|puoi)\s+)*(?:{action}|develop|design|implement|sviluppa(?:mi)?|costruisci(?:mi)?)\s+",
+        r"(?:(?!(?:for|from|of|to|per|di|da|cli|api|backend|script|server|service|servizio|without|senza|not|non)\b)",
+        r"[\w+-]+(?:\.[\w+-]+)*,?\s+){{0,8}}",
+        r"(?:(?:un['’])?(?:web[ -]?(?:app|application|page|game)|(?:app|applicazione|pagina|gioco)\s+web|browser[ -](?:game|app|application|page|project))|",
+        r"(?:(?:in|for)\s+(?:(?:the|a|an|my|your|any)\s+)?|(?:nel|per il|in un)\s+)browser",
+        r"(?![- ](?:histor(?:y|ies)|bookmarks?|profiles?|caches?|storage|cookies?|logs?|extensions?|settings|tabs?|windows?)\b))\b",
+        r"(?!\s+(?:api|backend|cli|server|service|servizio)\b)"
+    ), action = CLI_ACTION), I).is_search(request)
 }
 
 fn requests_window_ui(intent: &str) -> bool {
@@ -1116,10 +1329,10 @@ pub fn named_static_output(request: &str) -> Option<String> {
     // Match immediately before a path. A bare "named" or the fact that a request
     // mentions an extension does not determine whether it names an input or an output.
     // Creation, handover and download use the same description of the output file.
-    // The handover/download clauses still require one file; the noun and name stay
-    // adjacent so a filename mentioned as input or as an example does not qualify.
-    const DESCRIPTION: &str = concat!(
-        r"(?:(?:single|self[- ]contained|stand[- ]?alone|downloadable|offline|unic[oa]|singol[oa]|sol[oa]|autonom[oa]|autosufficiente)\s+)*",
+    // An explicit singular handover can put the filename directly after the
+    // modifiers. Leave creation and download clauses as strict as before.
+    const MODIFIERS: &str = r"(?:(?:single|self[- ]contained|stand[- ]?alone|downloadable|offline|unic[oa]|singol[oa]|sol[oa]|autonom[oa]|autosufficiente)\s+)*";
+    const FILE_NOUN: &str = concat!(
         r"(?:(?:html|json|csv|text|txt|md|markdown)\s+)?(?:file|page|pagina)",
         r"(?:\s+(?:html|json|csv|txt|md|markdown|autonom[oa]|autosufficiente|scaricabile|offline))*\s+",
         r"(?:(?:named|called|chiamat[oa]|denominat[oa])\s+)?"
@@ -1131,13 +1344,13 @@ pub fn named_static_output(request: &str) -> Option<String> {
     let clause = pyre!(&format!(concat!(
         r"(?:^|[.!?;]\s+)(?:(?:please|per favore)\s+)?",
         r"(?:create|make|build|write|prepare|generate|crea(?:mi)?|realizza(?:mi)?|scrivi(?:mi)?|prepara(?:mi)?|genera(?:mi)?)\s+",
-        r"(?:(?:(?:a|an|one|un|una)\s+)?{file})?$",
+        r"(?:(?:(?:a|an|one|un|una)\s+)?{modifiers}{file})?$",
         r"|(?:^|[.!?;]\s+|(?P<coordinated>\b(?:and|e)\s+))(?:(?:please|per favore)\s+)?",
         r"(?:deliver|return|give me|send me|consegna(?:mi)?|dammi|inviami)\s+",
-        r"(?:(?P<object>it|(?:the|la|il|lo)\s+[^\W\d_]+(?:\s+[^\W\d_]+)?)\s+(?:as|come)\s+)?{single}\s+{file}$",
-        r"|\b(?:download(?:able)?\s+as|scaric(?:are|abile)\s+come)\s+{single}\s+{file}$",
+        r"(?:(?P<object>it|(?:the|la|il|lo)\s+[^\W\d_]+(?:\s+[^\W\d_]+)?)\s+(?:as|come)\s+)?{single}\s+{modifiers}(?:{file})?$",
+        r"|\b(?:download(?:able)?\s+as|scaric(?:are|abile)\s+come)\s+{single}\s+{modifiers}{file}$",
         r"|(?:^|[.!?;]\s+)(?:save\s+(?:it\s+)?as|salva(?:lo|la)?\s+come)\s+$"
-    ), file = DESCRIPTION, single = SINGLE), I);
+    ), modifiers = MODIFIERS, file = FILE_NOUN, single = SINGLE), I);
     let create = pyre!(r"(?:^|[.!?;]\s+)(?:(?:please|per favore)\s+)?(?:create|make|build|write|prepare|generate|crea(?:mi)?|realizza(?:mi)?|scrivi(?:mi)?|prepara(?:mi)?|genera(?:mi)?)\b", I);
     let input = pyre!(concat!(
         r"\b(?:from|using|read|load|open|import|on|da|dal|leggi|carica|importa)\s+(?:(?:the|il|a|un|single|input|source|file|named|called|chiamato)\s+)*$|",
@@ -1201,8 +1414,7 @@ fn named_source_declaration(request: &str) -> Option<(String, Option<&'static st
     if !current.contains('.') {
         return None;
     }
-    let filename = pyre!(r#"(['"`])([\w-]+(?:[./][\w-]+)*\.[\w-]+)\1"#).sub(r"\2", current, 0);
-    let text = normalize_developer_intent(&py::s(&filename));
+    let text = named_delivery_intent(current);
     // The last turn can explicitly name the sole attachment in a mixed project.
     // The attachment's format does not by itself choose the implementation language.
     let exclusive = pyre!(concat!(
@@ -2030,6 +2242,69 @@ mod tests {
     }
 
     #[test]
+    fn project_download_format_can_precede_a_browser_entry() {
+        for ask in [
+            "Crea un progetto da scaricare in ZIP. Voglio usarlo offline aprendo index.html sul Mac.",
+            "Build a project as a ZIP. I want to open index.html directly.",
+            "Prepara un progetto scaricabile in formato ZIP. Doppio clic su index.html per avviare.",
+        ] {
+            assert!(project_archive_request(ask), "{ask}");
+        }
+        for ask in [
+            "Crea un progetto per leggere lo ZIP di input. Apri index.html per vedere i dati.",
+            "Build a project to extract a ZIP. Open index.html to see the results.",
+            "Crea un progetto da scaricare in ZIP con solo foto e un documento PDF.",
+            "Create a project without a ZIP. Open index.html directly.",
+        ] {
+            assert!(!project_archive_request(ask), "{ask}");
+        }
+    }
+
+    #[test]
+    fn offline_browser_instructions_can_follow_the_entry_filename() {
+        for ask in [
+            "Vorrei uno ZIP completo con index.html da aprire offline.",
+            "Make a ZIP containing index.html to open in my browser.",
+        ] {
+            assert!(opens_browser_entry(ask), "{ask}");
+            assert!(project_archive_request(ask), "{ask}");
+        }
+        for ask in [
+            "Read an input ZIP with index.html to open in my browser.",
+            "Confronta index.html da aprire offline con il mio ZIP precedente.",
+            "Vorrei uno ZIP di foto con un elenco. index.html da aprire offline è un esempio.",
+        ] {
+            assert!(!project_archive_request(ask), "{ask}");
+        }
+        assert!(!opens_browser_entry("Parse index.html to open a database."));
+    }
+
+    #[test]
+    fn a_definite_archive_can_contain_new_software() {
+        for ask in [
+            "Mandami lo ZIP di uno script Rust per filtrare stringhe.",
+            "Allega il file ZIP con una nuova utility Python per disegnare una spirale.",
+            "Please attach the ZIP containing a tiny command-line tool in Node.",
+            "Send me the archive ZIP of a new CLI in Rust.",
+        ] {
+            assert!(project_archive_request(ask), "{ask}");
+        }
+        for ask in [
+            "Mandami di nuovo lo ZIP di uno script Python.",
+            "Riallega lo ZIP di un programma Rust che hai già creato.",
+            "Send me the ZIP of my existing Python program.",
+            "Allega lo ZIP con il programma precedente.",
+            "Apri lo ZIP di uno script Rust e spiegamelo.",
+            "Leggi il file ZIP con una utility Python.",
+            "Allega lo ZIP di un report PDF fatto in Python.",
+            "Do not attach the ZIP with a new Python script.",
+            "What is inside the ZIP of a Python project?",
+        ] {
+            assert!(!project_archive_request(ask), "{ask}");
+        }
+    }
+
+    #[test]
     fn follow_up_labels_are_english_in_the_english_app_and_read_in_both() {
         earendel_i18n::FORCED.with(|f| f.set(Some(true)));
         let (follow, clarified) = (follow_label(), clarified_label());
@@ -2635,6 +2910,27 @@ mod tests {
     }
 
     #[test]
+    fn a_users_future_search_is_not_a_request_to_inspect_source() {
+        for request in [
+            "Ripristina il progetto locale così i clienti possono trovare le prenotazioni.",
+            "Restore the catalog module so the team can find shipments.",
+        ] {
+            assert!(!inspection_requested(request), "{request}");
+            assert_eq!(contract(request)["run_only"], json!(false), "{request}");
+        }
+        for request in [
+            "Mostra il file così posso trovare il calcolo.",
+            "Puoi trovare il codice che legge i preventivi?",
+            "Find the module so that support can show the customer.",
+            "So can you find the module for me?",
+            "Il progetto funziona così posso trovare i clienti, mostrami il file.",
+            "Non modificare nulla. Mostra il file così i colleghi possono trovare la riga.",
+        ] {
+            assert_eq!(contract(request)["run_only"], json!(true), "{request}");
+        }
+    }
+
+    #[test]
     fn building_a_new_html_file_is_creation_while_building_an_existing_project_is_run_only() {
         for request in [
             "Build a single HTML file for a weekly calendar.",
@@ -2864,6 +3160,31 @@ mod tests {
         ] {
             let c = routed_contract(request, &json!({"runtime":"python"}));
             assert_eq!(c["static_format"], format, "{c}");
+        }
+    }
+
+    #[test]
+    fn singular_handoffs_can_name_the_artifact_without_a_file_noun() {
+        for (request, path, format) in [
+            ("Build a star atlas. Deliver one self-contained atlas.html with keyboard navigation.", "atlas.html", "html"),
+            ("Prepare the exhibit. Return it as a single `assets/show.HTM`.", "assets/show.HTM", "html"),
+            ("Realizza un calendario. Consegnami un unico calendario.html.", "calendario.html", "html"),
+            ("Prepare the measurements. Give me one readings.csv.", "readings.csv", "csv"),
+        ] {
+            assert_eq!(named_static_output(request).as_deref(), Some(path), "{request}");
+            assert_eq!(static_file_format(request), Some(format), "{request}");
+        }
+        for request in [
+            "Read one self-contained manual.html and list the links.",
+            "Create an exporter that can deliver one offline guide.html.",
+            "Create a summary. Example: Deliver one standalone example.html.",
+            "Create a map. Deliver one map.html and a separate README.",
+            "Prepare the exhibit. Return one input data.html.",
+            "Build a script. Deliver one self-contained report.html.",
+            "Crea un menu. Consegnami un unico menu.html e un altro menu.csv.",
+            "Make a chart. Deliver one ../outside.html.",
+        ] {
+            assert_eq!(named_static_output(request), None, "{request}");
         }
     }
 

@@ -180,9 +180,9 @@ pub fn shared() -> &'static Store {
     SHARED.get_or_init(|| Store::new(crate::arc_settings::path()))
 }
 
-/// At the host's start: jobs ask through [`shared`].
+/// Native jobs use a conversation card. Other clients still use [`shared`].
 pub fn install() {
-    earendel_job::person_questions::install(shared());
+    earendel_job::person_questions::install(&crate::chat_v1::gate::GATE);
 }
 
 #[cfg(test)]

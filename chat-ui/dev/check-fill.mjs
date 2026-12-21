@@ -9,6 +9,8 @@
 // page to another origin serving the same chat (a Vite preview).
 import { execFileSync } from "node:child_process";
 import { createRequire } from "node:module";
+import { checkThemeMotion } from "./check-theme-motion.mjs";
+
 const [cmd, ...args] = process.argv.slice(2);
 if (!cmd) throw new Error("usage: node dev/check-fill.mjs <command that prints a chat URL> [args…]");
 const require = createRequire(process.env.PLAYWRIGHT_CORE ? `${process.env.PLAYWRIGHT_CORE}/` : import.meta.url);
@@ -23,6 +25,7 @@ for (const engine of ["webkit", "chromium"]) {
   await page.waitForSelector("#root *");
   // A fresh profile (dev/check-layout.sh) opens the introduction over the chat: skip it, as a person may.
   await page.getByRole("button", { name: "Skip" }).click({ timeout: 2000 }).catch(() => {});
+  await checkThemeMotion(page, engine);
   for (const [width, height] of [[1024, 768], [800, 600]]) {
     await page.setViewportSize({ width, height });
     for (const scale of ["1", "1.1", "1.25"]) {

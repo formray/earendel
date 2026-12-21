@@ -992,6 +992,65 @@ fn run_heavy_short(loaded_seq: Vec<Vec<&str>>, light_reason: &str) -> (Fake, PyR
 const HEAVY_WAITS: &str = "Arc Heavy is waiting for the Mac to free memory (it needs 45.2 GB including the margin, macOS has 44.7 free). I am not loading it so the Mac does not swap: it loads by itself as soon as there is room.";
 
 #[test]
+fn setup_probe_refusal_uses_the_actual_actor_and_checks_the_resident() {
+    let shortage = "Arc Heavy non carica Qwen4 35B-A3B: mancano 6,1 GB (ne servono 43,9 liberi, ne restano 37,8).";
+    for (working, actor, reason, expected) in [
+        (HEAVY, "heavy", shortage, true),
+        (MEDIUM, "medium", "Arc Medium does not load a model: it is 2 GB short.", true),
+        (HEAVY, "light", HEAVY_WAITS, false),
+        (MEDIUM, "heavy", HEAVY_WAITS, false),
+    ] {
+        let mut fake = Fake::new(&closed_url());
+        fake.embedded = true;
+        fake.working_level = Some(working);
+        fake.pull_override = Some(Box::new(|_| Ok(())));
+        *fake.installed.borrow_mut() = vec![Ok(models(&[(LIGHT, "gguf"), (working, "gguf")]))].into();
+        let refused = || {
+            let body = serde_json::json!({"error":reason,"memory_refusal":{"actor":actor}}).to_string().into_bytes();
+            PyExc::http_error("http://127.0.0.1:11434/api/generate", 503, "Service Unavailable", body)
+        };
+        *fake.touch_errors.borrow_mut() = vec![Some(refused()), Some(refused())].into();
+        fake.loaded = Some(vec![Val::Str(LIGHT.into())]);
+        let result = fake.prepare();
+        assert_eq!(result.is_ok(), expected, "{actor}: {result:?}");
+        assert_eq!(*fake.sleeps.borrow(), 0, "an already resident actor needs no delay");
+        if expected {
+            assert_eq!(&*fake.touch_calls.borrow(), &[working, LIGHT, LIGHT]);
+            assert_eq!(fake.reports.borrow().last().unwrap().0, "ready");
+        } else {
+            assert_eq!(&*fake.touch_calls.borrow(), &[working, LIGHT]);
+        }
+    }
+}
+
+#[test]
+fn setup_probe_refusal_recognizes_legacy_shortage_but_not_a_broken_model() {
+    let shortage = "Arc Heavy non carica Qwen4 35B-A3B: mancano 6,1 GB (ne servono 43,9 liberi, ne restano 37,8).";
+    let (fake, result) = run_heavy_short(vec![vec![], vec![LIGHT]], shortage);
+    result.unwrap();
+    assert_eq!(*fake.sleeps.borrow(), 1);
+    for reason in ["Arc Heavy invalid model file: memory mapping failed", "Arc Light does not load Gemma: it is 1 GB short."] {
+        let (fake, result) = run_heavy_short(vec![vec![LIGHT]], reason);
+        assert!(result.is_err(), "{reason}");
+        assert_eq!(*fake.sleeps.borrow(), 0);
+    }
+}
+
+#[test]
+fn setup_probe_refusal_does_not_hide_a_broken_resident() {
+    let mut fake = Fake::new(&closed_url());
+    fake.embedded = true;
+    fake.pull_override = Some(Box::new(|_| Ok(())));
+    *fake.installed.borrow_mut() = vec![Ok(models(&[(LIGHT, "gguf"), (HEAVY, "gguf")]))].into();
+    *fake.touch_errors.borrow_mut() = [HEAVY_WAITS, HEAVY_WAITS, "invalid model file"]
+        .into_iter().map(|message| Some(PyExc::new("RuntimeError", message))).collect();
+    fake.loaded = Some(vec![Val::Str(LIGHT.into())]);
+    let error = fake.prepare().unwrap_err();
+    assert!(error.message.contains("invalid model file"), "{}", error.message);
+    assert_eq!(*fake.sleeps.borrow(), 0);
+}
+
+#[test]
 fn test_embedded_engine_starts_on_medium_when_heavy_does_not_fit_now() {
     let (fake, result) = run_heavy_short(vec![vec![], vec![], vec![MEDIUM], vec![MEDIUM]], HEAVY_WAITS);
     result.unwrap();

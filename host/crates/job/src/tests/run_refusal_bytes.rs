@@ -184,6 +184,103 @@ fn variant_inputs_and_original_output_can_be_corrected() {
 }
 
 #[test]
+fn stdlib_only_stops_python_installs_before_the_shell_even_in_open_jobs() {
+    let ws = MemWs::with(&[]);
+    let cancel = Flag::default();
+    let h = host(&ws, &cancel, None, None, None);
+    *ws.shell.lock().unwrap() = Some(json!({"ok":true,"exit_code":0,"stdout":"ok"}));
+    for (role, request) in [
+        ("development", "In Python usa solo la libreria standard. Scrivi ed esegui i test."),
+        ("development", "Usa solo la libreria standard senza dipendenze esterne e includi test."),
+        ("backend", "Use only the standard library without installing packages."),
+        ("backend", "Standard library only. Tests may not use third-party dependencies."),
+        ("development", "Usa solo la libreria standard e includi test."),
+        ("backend", "Build a Python service using only the standard library, including the tests."),
+        ("development", "Python 3, stdlib-only. Include tests."),
+        ("backend", "Scrivi il backend Python con la sola libreria standard."),
+    ] {
+        let mut inputs = contract("python");
+        inputs["request"] = s(request);
+        inputs["role"] = s(role);
+        let job = initialized(&h, inputs, ClassAttrs::default());
+        for (tool, args) in [
+            ("run_command", json!({"command":"source .venv/bin/activate && pip install tomli"})),
+            ("run_command", json!({"command":"python3 -m pip install wheel","background":true})),
+            ("run_command", json!({"command":"cd src&&.venv/bin/pip3 install click","on":"previous"})),
+            ("try_input_variants", json!({"command":"pip install colorama","input":"data.csv"})),
+        ] {
+            let result = reply(&job, &h, tool, args);
+            assert_eq!(result["reason"], "python_stdlib_only", "{request} {tool}: {result}");
+        }
+        let helper = block(job.call_tool_for_helper(&h, "run_command", &json!({"command":"pip install wheel"}), 2)).unwrap().0.unwrap();
+        assert_eq!(helper["reason"], "python_stdlib_only");
+    }
+    assert!(ws.shells.lock().unwrap().is_empty() && ws.opened.lock().unwrap().is_empty());
+}
+
+#[test]
+fn stdlib_only_honors_the_original_on_resume_and_the_offline_package_tool() {
+    let ws = MemWs::with(&[]);
+    *ws.shell.lock().unwrap() = Some(json!({"ok":true,"exit_code":0,"stdout":"ok"}));
+    let cancel = Flag::default();
+    let h = host(&ws, &cancel, None, None, None);
+    let original = "Build a Python file converter. Standard library only.";
+    let mut inputs = crate::job_runner::contract_for(&json!({"language":"python"}), original).unwrap();
+    inputs["continues"] = json!(true);
+    inputs["resume_context"] = json!({"tracked":1,"last_plan":"install an extra package"});
+    let job = initialized(&h, inputs, ClassAttrs::default());
+    for level in ["open", "ask", "strict", "protected"] {
+        *ws.level.lock().unwrap() = level.into();
+        let result = reply(&job, &h, "run_command", json!({"command":"pip install rich"}));
+        assert_eq!(result["reason"], "python_stdlib_only", "{level}: {result}");
+        if level != "open" {
+            let offline = reply(&job, &h, "install_package", json!({"name":"rich","ecosystem":"pip"}));
+            assert_eq!(offline["reason"], "python_stdlib_only", "{level}: {offline}");
+        }
+    }
+}
+
+#[test]
+fn stdlib_only_leaves_explicit_test_exceptions_negations_and_other_commands_alone() {
+    let ws = MemWs::with(&[]);
+    let cancel = Flag::default();
+    let h = host(&ws, &cancel, None, None, None);
+    *ws.shell.lock().unwrap() = Some(json!({"ok":true,"exit_code":0,"stdout":"ok"}));
+    for request in [
+        "Use Python and install dependencies as needed.",
+        "Non usare solo la libreria standard. Installa le dipendenze.",
+        "Do not limit this to the standard library only.",
+        "Use not only the standard library but also a testing framework.",
+        "Python stdlib only except for test dependencies.",
+        "Usa solo la libreria standard. Per i test puoi installare librerie esterne.",
+        "Usa solo la libreria standard, per i test è ammesso un pacchetto esterno.",
+        "Usa solo la libreria standard, per i test è consentita una libreria esterna.",
+        "Usa solo la libreria standard se possibile.",
+        "Don't restrict this to only the standard library.",
+        "Use only the standard library if possible.",
+        "Standard library only for production. You may use packages for tests.",
+    ] {
+        let mut inputs = contract("python");
+        inputs["request"] = s(request);
+        let job = initialized(&h, inputs, ClassAttrs::default());
+        let result = reply(&job, &h, "run_command", json!({"command":"pip install rich"}));
+        assert_eq!(result["ok"], true, "{request}: {result}");
+    }
+    let mut inputs = contract("python");
+    inputs["request"] = s("Only use Python's standard library.");
+    let job = initialized(&h, inputs, ClassAttrs::default());
+    for command in ["python3 -m unittest", "python3 -m pip list", "pip install --help", "echo 'example: pip install a'", "pwd # pip install b"] {
+        let result = reply(&job, &h, "run_command", json!({"command":command}));
+        assert_eq!(result["ok"], true, "{command}: {result}");
+    }
+    assert_eq!(reply(&job, &h, "run_command", json!({"command":"pip install rich"}))["reason"], "python_stdlib_only");
+    let mut other = contract("node");
+    other["request"] = s("Use only the standard library for the JavaScript part.");
+    let other = initialized(&h, other, ClassAttrs::default());
+    assert_eq!(reply(&other, &h, "run_command", json!({"command":"pip install rich"}))["ok"], true);
+}
+
+#[test]
 fn pip_install_guard_reflects_the_terminal_level() {
     let ws = MemWs::with(&[]);
     *ws.shell.lock().unwrap() = Some(json!({"ok":true,"exit_code":0,"stdout":""}));

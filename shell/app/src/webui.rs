@@ -87,7 +87,7 @@ fn build(app: &AppHandle, shell: &Shared, token: Option<&str>, english: bool) ->
         })
         .on_download(|_, event| {
             if let DownloadEvent::Requested { destination, .. } = event {
-                crate::download_to(destination);
+                return crate::download_to(destination);
             }
             true
         })

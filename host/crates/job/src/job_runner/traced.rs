@@ -175,6 +175,9 @@ impl Workspace for Traced<'_> {
     fn package_app(&self) -> JR<()> {
         self.rec("package_app", Value::Null, unit(self.inner.package_app())).map(|_| ())
     }
+    fn package_swift_app(&self, files: Vec<(String, String)>) -> Fut<'_, JR<Value>> {
+        self.inner.package_swift_app(files)
+    }
     fn export_declared_archive(&self, name: &str, digest: &str) -> JR<(Value, bool)> {
         self.inner.export_declared_archive(name, digest)
     }

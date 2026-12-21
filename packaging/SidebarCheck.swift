@@ -41,6 +41,12 @@ enum SidebarCheck {
     }
 
     static func main() {
+        let caller = "qwen3.8:27b"
+        let resident = [["role": "Medium", "model": caller]]
+        let details = statusDetails(["resident": resident, "downloads": ["models": [["name": caller, "title": "Inkling 2 Mini"]]]])
+        expect(details.contains("Medium (Inkling 2 Mini)") && !details.contains(caller), "resident title")
+        expect(!statusDetails(["resident": resident]).contains(caller), "missing title must not reveal a slot id")
+
         _ = NSApplication.shared
         let suite = "earendel-sidebar-check-\(getpid())"
         let defaults = UserDefaults(suiteName: suite)!

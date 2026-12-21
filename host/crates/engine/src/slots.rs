@@ -75,6 +75,10 @@ pub fn marks(router_id: &str, request: &Value) -> Vec<String> {
 /// [`marks`], with the template variables in the first mark when `variables` is true (see
 /// [`prefix_key_with`]).
 pub fn marks_with(router_id: &str, request: &Value, variables: bool) -> Vec<String> {
+    marks_through(router_id, request, variables, usize::MAX)
+}
+
+pub(crate) fn marks_through(router_id: &str, request: &Value, variables: bool, messages: usize) -> Vec<String> {
     let mut h = Sha256::new();
     for part in [json!(router_id), request["tools"].clone()] {
         h.update(part.to_string().as_bytes());
@@ -84,7 +88,7 @@ pub fn marks_with(router_id: &str, request: &Value, variables: bool) -> Vec<Stri
         h.update(request["chat_template_kwargs"].to_string().as_bytes());
     }
     let mut out = vec![hex(h.clone())];
-    for m in request["messages"].as_array().into_iter().flatten() {
+    for m in request["messages"].as_array().into_iter().flatten().take(messages) {
         h.update(m.to_string().as_bytes());
         h.update([0]);
         out.push(hex(h.clone()));
@@ -363,6 +367,9 @@ pub struct Lease {
 }
 
 struct Unsaved {
+    /// A compact classifier primer is the only speculative prefix worth
+    /// persisting at the first free maintenance tick.
+    save_when_free: bool,
     /// The file's key: the chat's, or `anchor-<mark>` for a stable start.
     key: String,
     at: std::time::Instant,
@@ -375,7 +382,7 @@ struct Unsaved {
 
 impl Unsaved {
     fn of(key: &str, tokens: i64, shape: &Shape) -> Unsaved {
-        Unsaved { key: key.into(), at: std::time::Instant::now(), tokens, marks: shape.marks.clone(), topic: shape.topic.clone(),
+        Unsaved { save_when_free: false, key: key.into(), at: std::time::Instant::now(), tokens, marks: shape.marks.clone(), topic: shape.topic.clone(),
             tools: shape.tools.clone(), vars: shape.vars.clone() }
     }
 }
@@ -416,6 +423,13 @@ struct Wait<'a> {
     turn: Turn,
 }
 
+#[derive(Clone, Copy, Default)]
+struct Snapshot {
+    tokens: i64,
+    /// Successful restores for this key, excluding fallback matches on another chat.
+    returns: u8,
+}
+
 #[derive(Default)]
 struct State {
     /// What each model's slots hold now, as far as this process knows.
@@ -423,8 +437,9 @@ struct State {
     slots: HashMap<String, usize>,
     /// Slots holding a long chat (or an anchor) not saved since its last answer.
     unsaved: HashMap<String, HashMap<usize, Unsaved>>,
-    /// Tokens in each chat's file on disk, by file name.
-    on_disk: HashMap<String, i64>,
+    on_disk: HashMap<String, Snapshot>,
+    /// Reserve before I/O, at most one extra write per idle interval across all slots.
+    early_refresh: Option<std::time::Instant>,
     /// Bytes this process has written to the folder.
     written: u64,
     held: HashMap<String, HashMap<usize, Held>>,
@@ -497,13 +512,24 @@ impl SlotCache {
     fn save_unsaved(&self, router_port: u16, router_id: &str, slot: usize, switching: bool) -> Option<String> {
         let Unsaved { key, tokens, marks, topic, tools, vars, .. } = self.state().unsaved.get_mut(router_id)?.remove(&slot)?;
         let name = Self::file_name(router_id, &key);
-        let on_disk = if self.dir.join(&name).is_file() { self.state().on_disk.get(&name).copied() } else { None };
-        // On a rapid return the previous snapshot already supplies the prefix. Refresh it at
-        // most once per idle interval on switches. Restoring touches the .bin, never the .marks.
-        let recent = switching && on_disk.is_some() && std::fs::metadata(self.dir.join(marks_name(&name)))
-            .and_then(|m| m.modified()).ok().and_then(|t| t.elapsed().ok()).is_some_and(|age| age < self.idle);
-        if recent || !worth_saving(tokens, on_disk) {
-            return None;
+        let path = self.dir.join(&name);
+        let known = path.is_file().then(|| self.state().on_disk.get(&name).copied()).flatten();
+        let on_disk = known.map(|s| s.tokens);
+        // Restoring touches the bin file but leaves the age of the marks intact.
+        let age = switching.then(|| std::fs::metadata(self.dir.join(marks_name(&name))).ok()?.modified().ok()?.elapsed().ok()).flatten();
+        if !worth_saving(tokens, on_disk) || age.is_some_and(|a| a < self.idle) {
+            // A compacted job can keep the same key but lose most of its prefix. Restoring the
+            // pre-compaction file then forces another prefill after every tool that takes the slot.
+            // Compare only this file, and only on a substantial drop: n_saved includes the reply,
+            // while tokens counts the prompt alone. Ordinary edits to a short tail must stay cheap.
+            let shrank = on_disk.is_some_and(|saved| saved - tokens >= RESAVE_TOKENS);
+            if shrank {
+                if self.same_prefix(&name, &marks) != Some(false) {
+                    return None;
+                }
+            } else if !known.is_some_and(|snapshot| self.reserve_refresh(&name, snapshot, tokens, &marks, age)) {
+                return None;
+            }
         }
         let outcome = slot_action(router_port, router_id, slot, "save", &name);
         let total = {
@@ -512,7 +538,7 @@ impl SlotCache {
                 let reply: Value = serde_json::from_str(text).unwrap_or(Value::Null);
                 st.written += reply["n_written"].as_u64().unwrap_or(0);
                 let saved = reply["n_saved"].as_i64().unwrap_or(if tokens == UNKNOWN_TOKENS { 0 } else { tokens });
-                st.on_disk.insert(name.clone(), saved);
+                st.on_disk.insert(name.clone(), Snapshot { tokens: saved, returns: 0 });
                 // Beside the file, its start: hashes only, for the longest-start lookup after a restart.
                 // and the slot count: llama-server keeps one KV stream per slot and refuses a file of
                 // another count («n_stream mismatch»).
@@ -534,15 +560,17 @@ impl SlotCache {
         slots.into_iter().filter_map(|s| self.save_unsaved(router_port, router_id, s, false)).collect()
     }
 
-    /// Chats idle for longer than the cache's idle time are saved, while their slot is free.
+    /// Save a fresh classifier anchor before the next switch, when possible.
+    /// Chats and other long prompts retain their usual idle interval.
     pub fn save_idle(&self, router_port: u16) -> Vec<String> {
+        let ready = |u: &Unsaved| u.save_when_free || u.at.elapsed() >= self.idle;
         let due: Vec<(String, usize)> = self.state().unsaved.iter()
-            .flat_map(|(id, slots)| slots.iter().filter(|(_, u)| u.at.elapsed() >= self.idle).map(move |(slot, _)| (id.clone(), *slot)))
+            .flat_map(|(id, slots)| slots.iter().filter(|(_, u)| ready(u)).map(move |(slot, _)| (id.clone(), *slot)))
             .collect();
         due.into_iter().filter_map(|(id, slot)| {
             {
                 let mut st = self.state();
-                let still_due = st.unsaved.get(&id).and_then(|slots| slots.get(&slot)).is_some_and(|u| u.at.elapsed() >= self.idle);
+                let still_due = st.unsaved.get(&id).and_then(|slots| slots.get(&slot)).is_some_and(ready);
                 if !still_due || st.active.get(&id).is_some_and(|m| m.contains_key(&slot)) || st.queue.get(&id).is_some_and(|q| !q.is_empty()) {
                     return None;
                 }
@@ -807,7 +835,9 @@ impl SlotCache {
                     let mut st = self.state();
                     st.holds.entry(router_id.into()).or_default().insert(chosen.slot, key.into());
                     if let Some(n) = restored {
-                        st.on_disk.insert(name.clone(), n);
+                        let record = st.on_disk.entry(name.clone()).or_default();
+                        record.returns = if record.tokens == n { record.returns.saturating_add(1) } else { 1 };
+                        record.tokens = n;
                     }
                     drop(st);
                     let start = self.saved(router_id).into_iter().find(|f| f.name == name).map(|f| f.held).unwrap_or_default();
@@ -884,8 +914,12 @@ impl SlotCache {
         // A deliberately primed classifier has only about 110 tokens. Keep its anchor
         // through a job taking the only slot, including when a turn reused it first.
         let classifier = lease.shape.classifier && prompt_tokens > 0;
-        let anchor = prompt_tokens < self.min_tokens && (classifier && lease.warm
-            || (classifier || prompt_tokens >= ANCHOR_TOKENS) && self.needs_anchor(router_id, &lease.shape));
+        // An unused short chat prewarm is speculative. Keep it in memory only:
+        // a different first question should not wait for a disk write. Once
+        // used, the actual chat below can supply its normal persistent anchor.
+        let anchor = prompt_tokens < self.min_tokens
+            && (classifier || !lease.warm && prompt_tokens >= ANCHOR_TOKENS)
+            && self.needs_anchor(router_id, &lease.shape);
         let mut st = self.state();
         if !self.finished(&mut st, router_id, slot) {
             return line;
@@ -900,7 +934,9 @@ impl SlotCache {
         } else if anchor {
             // Short, but its stable start is on no file yet: kept as that start's anchor.
             let key = format!("anchor-{}", lease.shape.marks[lease.shape.stable]);
-            unsaved.insert(slot, Unsaved::of(&key, prompt_tokens, &lease.shape));
+            let mut entry = Unsaved::of(&key, prompt_tokens, &lease.shape);
+            entry.save_when_free = classifier && lease.warm;
+            unsaved.insert(slot, entry);
         } else {
             unsaved.remove(&slot);
         }
@@ -976,6 +1012,42 @@ impl SlotCache {
         if let Some(m) = st.unsaved.get_mut(router_id) {
             m.retain(|s, _| busy.contains(s));
         }
+    }
+
+    /// Unknown metadata must never be treated as evidence of growth or compaction.
+    fn same_prefix(&self, name: &str, marks: &[String]) -> Option<bool> {
+        if marks.is_empty() {
+            return None;
+        }
+        let bytes = std::fs::read(self.dir.join(marks_name(name))).ok()?;
+        let saved: Value = serde_json::from_slice(&bytes).ok()?;
+        let old = saved["marks"].as_array()?;
+        (!old.is_empty() && old.iter().all(Value::is_string)).then(||
+            old.len() <= marks.len() && old.iter().zip(marks).all(|(a, b)| a.as_str() == Some(b.as_str())))
+    }
+
+    /// After repeated returns (for example after image tools), reading a growing tail can
+    /// take much longer than saving it. A switch may refresh a known, unchanged prefix once
+    /// halfway through the usual interval. Estimate bytes from the real file with room for
+    /// a reply. This is an admission estimate, not a hard bound on llama-server's output.
+    fn reserve_refresh(&self, name: &str, saved: Snapshot, tokens: i64, marks: &[String], age: Option<Duration>) -> bool {
+        if saved.returns < 2 || saved.tokens <= 0 || tokens == UNKNOWN_TOKENS
+            || !age.is_some_and(|a| a >= self.idle / 2 && a < self.idle)
+            || !worth_saving(tokens, Some(saved.tokens)) || self.same_prefix(name, marks) != Some(true)
+        {
+            return false;
+        }
+        let Ok(file) = self.dir.join(name).metadata() else { return false };
+        let estimate = (file.len() as u128 * (tokens as u128 + RESAVE_TOKENS as u128)).div_ceil(saved.tokens as u128);
+        if estimate == 0 || estimate > self.max_bytes.min(2_000_000_000) as u128 {
+            return false;
+        }
+        let mut st = self.state();
+        if st.early_refresh.is_some_and(|at| at.elapsed() < self.idle) {
+            return false;
+        }
+        st.early_refresh = Some(std::time::Instant::now());
+        true
     }
 
     /// The saved files of `router_id` with their start (the marks file beside each).

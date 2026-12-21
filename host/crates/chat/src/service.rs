@@ -522,7 +522,15 @@ struct Active {
     stop: watch::Sender<bool>,
     stopping: bool,
     /// Set while the turn's project job runs: a send becomes a correction (§6.1).
-    corrections: Option<(String, mpsc::UnboundedSender<String>)>,
+    corrections: Option<JobInbox>,
+}
+
+struct JobInbox {
+    job_id: String,
+    sender: mpsc::UnboundedSender<String>,
+    /// Index zero is the job card. The next ids are exactly the corrections sent, in order.
+    anchors: Vec<String>,
+    parent: String,
 }
 
 pub struct Inner {
@@ -555,7 +563,32 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+mod restart;
+
 pub const RESTARTED: &str = "Earendel restarted while this answer was being written.";
+
+// These are also the visible requests for a one-time automatic continuation.
+// Both strings remain valid after switching the app language.
+const RESUME_JOB: &str = "Riprendi il lavoro interrotto sul progetto";
+const RESUME_JOB_EN: &str = "Resume the interrupted project job";
+
+/// Keep admission and the native runner in agreement about explicit project actions.
+pub fn resume_requested(text: &str) -> bool {
+    matches!(text.trim(), RESUME_JOB | RESUME_JOB_EN)
+}
+
+pub fn paired_assignment(chat: &str, client_message_id: &str) -> bool {
+    chat.starts_with("agent_") && client_message_id.starts_with("pair_")
+}
+
+/// An explicit project-check send carries its source job and a fresh nonce.
+/// The request still goes through a normal project job. Never execute the stored text here.
+pub fn check_source(client_message_id: &str) -> Option<&str> {
+    let (source, nonce) = client_message_id.strip_prefix("check_")?.split_once('_')?;
+    (source.len() == 32 && nonce.len() == 24 && source.bytes().chain(nonce.bytes()).all(|b| b.is_ascii_hexdigit()))
+        .then_some(source)
+}
+
 const TITLE_CHARS: usize = 80;
 pub const STEPS_KEPT: usize = 60;
 pub const DIFF_CHARS: usize = 8000;
@@ -741,6 +774,9 @@ impl ChatService {
                 }
             }
             for mut job in store::jobs_where(&tx.tx, None, true)? {
+                if job.status != JobStatus::Running || !store::approvals_where(&tx.tx, Some(&job.conversation_id), true)?.is_empty() {
+                    restart::remove(&tx.tx, &job.id)?;
+                }
                 job.status = JobStatus::Failed;
                 job.error = Some(RESTARTED.into());
                 job.finished_at = Some(now);
@@ -991,6 +1027,10 @@ impl ChatService {
             // reading. A field the patch gives wins over another field's side effect.
             let (mut touch, mut read) = (false, false);
             if let Some(t) = cmd.title {
+                // Even re-entering the visible title is an explicit choice.
+                if let Some(current) = &conv.current_message_id {
+                    take_title_permission(&tx.tx, current)?;
+                }
                 conv.title = t;
             }
             if let Some(f) = cmd.folder_id.clone() {
@@ -1136,6 +1176,10 @@ impl ChatService {
 
     /// `POST /conversations/{id}/messages`. Returns (status, body).
     pub fn send(&self, conversation_id: &str, cmd: SendMessage, raw: &[u8]) -> R<(u16, Value)> {
+        self.send_inner(conversation_id, cmd, raw, None)
+    }
+
+    fn send_inner(&self, conversation_id: &str, cmd: SendMessage, raw: &[u8], restart: Option<&str>) -> R<(u16, Value)> {
         self.check_model(cmd.model.as_deref())?;
         self.check_tools(cmd.tools.as_ref())?;
         let skills = skill_ids(&cmd.skills)?;
@@ -1150,6 +1194,14 @@ impl ChatService {
         if let Some(v) = self.replay(self.store_of(conversation_id), &key, raw)? {
             return Ok((200, v));
         }
+        // A second window can start work after the card or queue read its snapshot.
+        // Never feed an explicit action to a running job as a correction.
+        let assignment = paired_assignment(conversation_id, &cmd.client_message_id);
+        let resume = !assignment && resume_requested(&cmd.text);
+        let check = check_source(&cmd.client_message_id).map(str::to_owned);
+        if (assignment || resume || check.is_some()) && turns.contains_key(conversation_id) {
+            return Err(StoreError::new("busy", "A turn is already running in this chat."));
+        }
         let options = TurnOptions {
             model: cmd.model.clone(),
             reasoning: cmd.reasoning.clone(),
@@ -1160,19 +1212,20 @@ impl ChatService {
         };
         // A send while the turn's project job runs is a correction for the job (§6.1).
         let correction = turns
-            .get(conversation_id)
+            .get_mut(conversation_id)
             .filter(|a| !a.stopping)
-            .and_then(|a| a.corrections.clone().map(|c| (a.message_id.clone(), c)));
-        if let Some((running, (job_id, sender))) = correction {
+            .and_then(|a| a.corrections.as_mut());
+        if let Some(inbox) = correction {
             let store = self.store_of(conversation_id);
-            let value = store.write(|tx| {
+            let (value, anchor) = store.write(|tx| {
                 let mut conv = store::get_conversation(&tx.tx, conversation_id)?;
                 let attachments =
                     self.claim_attachments(&tx.tx, conversation_id, &cmd.attachments)?;
                 let now = store::now_ms();
                 let user = user_message(
                     conversation_id,
-                    Some(running.clone()),
+                    // Consecutive follow-ups stay on one visible branch.
+                    Some(inbox.parent.clone()),
                     &cmd.text,
                     attachments,
                     &cmd.client_message_id,
@@ -1182,7 +1235,7 @@ impl ChatService {
                 );
                 store::insert_message(&tx.tx, &user)?;
                 self.link_attachments(&tx.tx, &user)?;
-                let assistant = store.message_now(&tx.tx, &running)?;
+                let assistant = store.message_now(&tx.tx, &inbox.anchors[0])?;
                 conv.current_message_id = Some(user.id.clone());
                 conv.updated_at = now;
                 store::save_conversation(&tx.tx, &conv)?;
@@ -1193,19 +1246,25 @@ impl ChatService {
                 tx.emit(
                     Some(conversation_id),
                     EventBody::JobCorrectionReceived(JobCorrection {
-                        job_id: job_id.clone(),
+                        job_id: inbox.job_id.clone(),
                         message_id: user.id.clone(),
                     }),
                 );
                 tx.emit(Some(conversation_id), EventBody::ConversationUpdated(conv));
+                let anchor = user.id.clone();
                 let value = serde_json::to_value(SendResult {
                     user: Some(user),
                     assistant,
                 })?;
                 store::remember(&tx.tx, &key, raw, &value)?;
-                Ok(value)
+                Ok((value, anchor))
             })?;
-            let _ = sender.send(cmd.text.clone());
+            inbox.parent = anchor.clone();
+            // The actor ignores empty text, including an attachment-only follow-up.
+            if !cmd.text.trim().is_empty() {
+                inbox.anchors.push(anchor);
+            }
+            let _ = inbox.sender.send(cmd.text.clone());
             return Ok((202, value));
         }
         let text = cmd.text.clone();
@@ -1220,6 +1279,40 @@ impl ChatService {
             raw,
             options,
             move |svc, tx, conv, now| {
+                if let Some(job) = restart {
+                    svc.consume_restart(&tx.tx, job, conv, parent.as_ref(), cmd.model.as_deref())?;
+                }
+                // Check the saved destination in the same transaction that inserts the turn.
+                if let Some(source) = check {
+                    let origin = store::get_job(&tx.tx, &source)?;
+                    let matches = conv.project.as_deref().is_some_and(|id| {
+                        if id.contains("/.worktrees/") {
+                            origin.project_dir.ends_with(&format!("/{id}"))
+                        } else {
+                            store::project_id_of_dir(&origin.project_dir).as_deref() == Some(id)
+                                && !origin.project_dir.contains("/.worktrees/")
+                        }
+                    });
+                    if !matches || conv.archived || conv.temporary || parent != conv.current_message_id {
+                        return Err(StoreError::new("busy", "Review the project check again in the current chat."));
+                    }
+                }
+                if assignment && (parent.is_some() || conv.archived || conv.current_message_id.is_some()
+                    || tx.tx.query_row(
+                        "SELECT EXISTS(SELECT 1 FROM messages WHERE conversation_id=?1)",
+                        [conversation_id], |r| r.get::<_, bool>(0),
+                    )?)
+                {
+                    return Err(StoreError::new("busy", "This assignment needs an empty chat."));
+                }
+                if resume && (parent.is_none() || parent != conv.current_message_id
+                    || tx.tx.query_row(
+                        "SELECT EXISTS(SELECT 1 FROM messages WHERE conversation_id=?1 AND parent_id=?2)",
+                        rusqlite::params![conversation_id, parent], |r| r.get::<_, bool>(0),
+                    )?)
+                {
+                    return Err(StoreError::new("busy", "The interrupted answer is no longer the current leaf."));
+                }
                 let parent = match parent {
                     Some(p) => {
                         let m = store::get_message(&tx.tx, &p)?;
@@ -1810,12 +1903,18 @@ impl ChatService {
                 skills: vec![],
             };
             store::insert_message(&tx.tx, &assistant)?;
-            store::set_message_extra(&tx.tx, &assistant.id, &serde_json::to_value(&options)?)?;
+            let mut extra = serde_json::to_value(&options)?;
             if let Some(u) = &user {
                 if conv.title.trim().is_empty() {
                     conv.title = title_from(&u.text());
+                    if u.parent_id.is_none() && conv.current_message_id.is_none() {
+                        // Only the opening answer owns the provisional title. An edit or
+                        // fork can copy this metadata but has a different assistant id.
+                        extra["auto_title_for"] = json!(assistant.id);
+                    }
                 }
             }
+            store::set_message_extra(&tx.tx, &assistant.id, &extra)?;
             conv.current_message_id = Some(assistant.id.clone());
             conv.updated_at = now;
             store::save_conversation(&tx.tx, &conv)?;
@@ -2033,6 +2132,7 @@ impl ChatService {
             }
             for mut job in store::jobs_where(&tx.tx, Some(conversation_id), true)? {
                 if job.message_id == message_id {
+                    restart::remove(&tx.tx, &job.id)?;
                     job.status = if stopped {
                         JobStatus::Stopped
                     } else {
@@ -2130,6 +2230,7 @@ impl ChatService {
                 stopping.message_ids.push(id.clone());
                 for mut job in store::jobs_where(&tx.tx, Some(conversation_id), true)? {
                     if &job.message_id == id && job.status == JobStatus::Running {
+                        restart::remove(&tx.tx, &job.id)?;
                         job.status = JobStatus::Stopping;
                         store::save_job(&tx.tx, &job)?;
                         stopping.job_ids.push(job.id.clone());
@@ -2204,6 +2305,13 @@ impl ChatService {
                     answer.text = cmd.text.clone().filter(|_| a.kind == ApprovalKind::Memory);
                 }
                 ApprovalKind::Question => {
+                    // Browser sign-in happens in the browser. Reject free text before it
+                    // could be persisted or broadcast in an approval.resolved event.
+                    if a.reason.as_deref() == Some("browser_sign_in")
+                        && (!matches!(cmd.choice, Some(Some(0 | 1))) || cmd.text.is_some())
+                    {
+                        return Err(StoreError::invalid("choose one of the two browser options"));
+                    }
                     if let Some(Some(i)) = cmd.choice {
                         let n = a.options.as_ref().map_or(0, |o| o.len()) as i64;
                         if i < 0 || i >= n {
@@ -2490,6 +2598,8 @@ impl ChatService {
                 setup_sky,
                 theme,
                 accent,
+                custom_accent,
+                high_contrast,
                 interface_font,
                 interface_scale,
                 chat_text_size,
@@ -2557,6 +2667,8 @@ impl ChatService {
                 setup_sky,
                 theme,
                 accent,
+                custom_accent,
+                high_contrast,
                 interface_font,
                 interface_scale,
                 chat_text_size,
@@ -2984,7 +3096,17 @@ fn cites_no_temporary(conversation_id: &str, references: &[Reference]) -> R<()> 
     Ok(())
 }
 
-/// The first line of the first question, as the conversation's title until the person renames it.
+fn take_title_permission(tx: &rusqlite::Transaction<'_>, id: &str) -> R<bool> {
+    let Some(mut extra) = store::message_extra(tx, id)? else { return Ok(false) };
+    if extra["auto_title_for"].as_str() != Some(id) {
+        return Ok(false);
+    }
+    extra.as_object_mut().unwrap().remove("auto_title_for");
+    store::set_message_extra(tx, id, &extra)?;
+    Ok(true)
+}
+
+/// A provisional title until the opening answer identifies a subject or the person renames the chat.
 pub fn title_from(text: &str) -> String {
     let line = text
         .lines()
@@ -3063,6 +3185,30 @@ impl TurnSink {
     pub fn last_job(&self) -> R<Option<Job>> {
         let jobs = (*self.svc.store_of(&self.conversation_id)).read(|c| store::jobs_where(c, Some(&self.conversation_id), false))?;
         Ok(jobs.into_iter().next_back())
+    }
+
+    /// Update the sidebar as soon as the first turn has a subject. Consume the
+    /// permission and publish the title in the same transaction, without touching
+    /// chronological order, unread state, the question, or the project path.
+    pub fn suggest_title(&self, subject: &str) -> R<bool> {
+        let title = one_line(subject, TITLE_CHARS);
+        if title.is_empty() || self.stopped() {
+            return Ok(false);
+        }
+        let store = self.svc.store_of(&self.conversation_id);
+        store.write(|tx| {
+            let mut conv = store::get_conversation(&tx.tx, &self.conversation_id)?;
+            if conv.current_message_id.as_deref() != Some(self.message_id.as_str())
+                || self.stopped() || !take_title_permission(&tx.tx, &self.message_id)?
+                || title == conv.title
+            {
+                return Ok(false);
+            }
+            conv.title = title;
+            store::save_conversation(&tx.tx, &conv)?;
+            tx.emit(Some(&self.conversation_id), EventBody::ConversationUpdated(conv));
+            Ok(true)
+        })
     }
 
     /// The project a job made becomes the conversation's own, announced as any change of it: a chat's
@@ -3326,10 +3472,22 @@ impl TurnSink {
         })
     }
 
+    /// Conversation stream only. The tool and attachment parts still begin at dispatch.
+    pub fn preparing_file(&self, preparing_file: bool) -> R<()> {
+        self.change(|m| {
+            Ok((false, vec![EventBody::TurnActivity(TurnActivity { message_id: m.id.clone(), preparing_file })]))
+        })
+    }
+
     pub fn set_model(&self, model: &str) -> R<()> {
         self.change(|m| {
+            if m.model.as_deref() == Some(model) {
+                return Ok((false, vec![]));
+            }
+            // Auto is resolved after turn.started. The live card needs the
+            // actual model to offer local recovery while the job is running.
             m.model = Some(model.to_string());
-            Ok((true, vec![]))
+            Ok((true, vec![EventBody::MessageUpdated(m.clone())]))
         })
     }
 
@@ -3465,6 +3623,7 @@ impl TurnSink {
             started_at: now,
             finished_at: None,
             progress: None,
+            updates: vec![],
             steps: vec![],
             changes: vec![],
             delivery: None,
@@ -3487,7 +3646,12 @@ impl TurnSink {
         let (tx, rx) = mpsc::unbounded_channel();
         if let Some(active) = lock(&self.svc.0.turns).get_mut(&self.conversation_id) {
             if active.message_id == self.message_id && !active.stopping {
-                active.corrections = Some((job.id.clone(), tx));
+                active.corrections = Some(JobInbox {
+                    job_id: job.id.clone(),
+                    sender: tx,
+                    anchors: vec![self.message_id.clone()],
+                    parent: self.message_id.clone(),
+                });
             }
         }
         let sink = JobSink {
@@ -3524,6 +3688,7 @@ impl JobSink {
         store.write(|tx| {
             let mut job = store::get_job(&tx.tx, &self.job_id)?;
             if let Some(event) = f(&mut job) {
+                if job.status != JobStatus::Running { restart::remove(&tx.tx, &job.id)?; }
                 store::save_job(&tx.tx, &job)?;
                 tx.emit(Some(&self.conversation_id), event);
             }
@@ -3531,12 +3696,15 @@ impl JobSink {
         })
     }
 
-    /// At most once a second, and only when it changed (§5.1).
+    /// Once a second for counters. A file transition cannot wait for the next
+    /// token because most of the file may arrive as a single completed call.
     pub fn progress(&self, progress: JobProgress) -> R<()> {
         {
             let mut last = lock(&self.last_progress);
             if let Some((at, previous)) = last.as_ref() {
-                if *previous == progress || at.elapsed() < Duration::from_secs(1) {
+                let preparing = |p: &JobProgress| matches!(p.phase.as_str(), "preparing_file" | "preparing_edit");
+                let boundary = previous.phase != progress.phase && (preparing(previous) || preparing(&progress));
+                if *previous == progress || (!boundary && at.elapsed() < Duration::from_secs(1)) {
                     return Ok(());
                 }
             }
@@ -3549,6 +3717,23 @@ impl JobSink {
                 job_id: id,
                 progress,
             }))
+        })
+    }
+
+    /// Only the chat owns the ids. A later question can arrive during generation, so
+    /// anchor the reply to the last correction actually included in the model's turn.
+    pub fn update(&self, text: &str, received: usize) -> R<()> {
+        let turns = lock(&self.svc.0.turns);
+        let after = turns.get(&self.conversation_id)
+            .filter(|a| !a.stopping)
+            .and_then(|a| a.corrections.as_ref())
+            .filter(|inbox| inbox.job_id == self.job_id)
+            .and_then(|inbox| inbox.anchors.get(received))
+            .ok_or_else(|| StoreError::invalid("No active project message for this update"))?;
+        let update = JobUpdate { at: store::now_ms(), after_message_id: after.clone(), text: text.into() };
+        self.change(|job| {
+            job.updates.push(update.clone());
+            Some(EventBody::JobUpdate(JobUpdateEvent { job_id: self.job_id.clone(), update }))
         })
     }
 
@@ -3655,7 +3840,7 @@ impl JobSink {
             if active
                 .corrections
                 .as_ref()
-                .is_some_and(|(j, _)| *j == self.job_id)
+                .is_some_and(|inbox| inbox.job_id == self.job_id)
             {
                 active.corrections = None;
             }
@@ -3820,6 +4005,11 @@ fn check_preferences(p: &PatchPreferences) -> R<()> {
             return refuse("EarendelShortcuts maps a command id to \"\" or a key like \"command+45\"");
         }
     }
+    if p.custom_accent.as_deref().is_some_and(|s| {
+        s.len() != 7 || !s.starts_with('#') || !s.as_bytes()[1..].iter().all(u8::is_ascii_hexdigit)
+    }) {
+        return refuse("EarendelCustomAccent must be an sRGB color in #RRGGBB format");
+    }
     // The look and the window (1.24.0): each a choice of today's app, or a bounded text or list.
     let choices: [(&str, &Option<String>, &[&str]); 19] = [
         ("EarendelLanguage", &p.language, &["system", "it", "en"]),
@@ -3829,9 +4019,9 @@ fn check_preferences(p: &PatchPreferences) -> R<()> {
         (
             "EarendelTheme",
             &p.theme,
-            &["earendel", "notte", "carta", "ardesia", "catppuccin", "solarized", "everforest", "nord", "rosepine", "tokyonight", "one"],
+            &["earendel", "notte", "carta", "ardesia", "catppuccin", "solarized", "everforest", "nord", "rosepine", "tokyonight", "one", "helix", "caldera"],
         ),
-        ("EarendelAccent", &p.accent, &["earendel", "indigo", "sage", "plum", "graphite", "orange", "coral", "raspberry", "gold"]),
+        ("EarendelAccent", &p.accent, &["earendel", "indigo", "sage", "plum", "graphite", "orange", "coral", "raspberry", "gold", "custom"]),
         ("EarendelInterfaceFont", &p.interface_font, &["system", "rounded", "serif", "avenir", "charter"]),
         ("EarendelLineSpacing", &p.line_spacing, &["tight", "normal", "airy"]),
         ("EarendelCodeFont", &p.code_font, &["sfMono", "menlo", "monaco", "courier"]),

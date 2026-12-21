@@ -176,11 +176,46 @@ pub mod native {
         }
     }
 
+    // The core must not guess test counts or trust an exit code alone. Reuse
+    // the job's runner-specific summaries and override any existing flag.
+    fn checked_history(mut history: Value) -> Value {
+        if let Some(rows) = history.as_array_mut() {
+            for row in rows {
+                if row["phase"] == "check" && row["profile"].as_str().is_some_and(|p| p.ends_with("_test")) {
+                    let passed = row["ok"] == true && row["exit_code"] == 0
+                        && earendel_job::developer_jobs::guard_test_result(&row["profile"], row)["ok"] == true;
+                    row["tests_passed"] = Value::Bool(passed);
+                }
+            }
+        }
+        history
+    }
+
+    #[test]
+    fn digest_requires_positive_test_counts_even_when_the_process_exits_zero() {
+        for (summary, passed) in [
+            ("", false),
+            ("test result: ok. 0 passed; 0 failed", false),
+            ("test result: FAILED. 1 passed; 1 failed", false),
+            ("test result: ok. 1 passed; 0 failed", true),
+        ] {
+            let history = checked_history(json!([
+                {"step":1,"phase":"check","origin":"actor","profile":"rust_test","path":"lib.rs","ok":false,"exit_code":1},
+                {"step":2,"phase":"tool","tool":"apply_edit","path":"lib.rs","ok":true},
+                {"step":3,"phase":"check","origin":"finish","profile":"rust_test","path":"lib.rs","ok":true,
+                 "exit_code":0,"tests_passed":true,"stdout":summary}
+            ]));
+            let digest = dsl::digest(&Py::from_value(&history).unwrap(), &Py::None, &Py::s("rust")).unwrap();
+            assert_eq!(digest.contains("same target:"), passed, "{summary}: {digest}");
+            assert!(!digest.contains("test result:"));
+        }
+    }
+
     /// `developer_skill_learning.after_job(job_id, result, history, request, runtime, model, brief=brief)`.
     pub fn after_job(scripts: &Path, args: &[Value], brief: &Value) -> Result<Value, String> {
         let arg = |i: usize| args.get(i).cloned().unwrap_or(Value::Null);
         let py = |v: Value| Py::from_value(&v).map_err(|e| e.msg);
-        dsl::after_job(&ctx(scripts), &arg(0), &py(learnable(&arg(1)))?, &py(arg(2))?, &py(arg(3))?, &py(arg(4))?, &arg(5), &py(brief.clone())?)
+        dsl::after_job(&ctx(scripts), &arg(0), &py(learnable(&arg(1)))?, &py(checked_history(arg(2)))?, &py(arg(3))?, &py(arg(4))?, &arg(5), &py(brief.clone())?)
             .map_err(|e| e.msg)
     }
 

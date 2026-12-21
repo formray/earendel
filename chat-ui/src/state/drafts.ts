@@ -1,3 +1,9 @@
+/** Saved conversations have protocol ids. Blank chats use a separate key per project, including
+ * worktree lanes. The unassigned draft keeps its existing empty key across upgrades. */
+export function draftKey(id: string | null, project: string | null): string | null {
+  return id ?? (project ? `@draft:${project}` : null);
+}
+
 /** Unsent text per conversation, kept in this browser only (inventory 2.15). "" = the new chat. */
 const KEY = "earendel.drafts";
 

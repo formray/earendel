@@ -201,3 +201,28 @@ fn a_long_read_reports_its_progress() {
     reading.clear("heavy");
     assert_eq!(reading.value(), json!({}));
 }
+
+#[test]
+fn the_startup_primer_yields_to_another_reasoning_template_even_with_the_same_tools() {
+    let chat = |thinking: bool| json!({
+        "messages":[{"role":"system","content":"Shared"},{"role":"user","content":"A question"}],
+        "tools":[{"type":"function","function":{"name":"calendar"}}],
+        "chat_template_kwargs":{"enable_thinking":thinking}
+    });
+    let prefix = |r: &Value| prewarm::prefix("model", r);
+    let start = prefix(&chat(true));
+    let same = prefix(&chat(true));
+    let other = prefix(&chat(false));
+    assert_eq!(prewarm::yield_for(Some(("model", &start)), "model", &same), Yield::Wait);
+    assert_eq!(prewarm::yield_for(Some(("model", &start)), "model", &other), Yield::Cancel);
+}
+
+#[test]
+fn an_idle_primer_cannot_replace_the_persons_document_prewarm() {
+    let warming = prewarm::Warming::default();
+    let ticket = warming.begin("model", vec!["document".to_owned()]);
+    assert!(warming.begin_if_free("model", vec!["primer".to_owned()]).is_none());
+    assert!(!warming.cancelled(ticket));
+    warming.end(ticket);
+    assert!(warming.begin_if_free("model", vec!["primer".to_owned()]).is_some());
+}

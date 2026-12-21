@@ -86,6 +86,8 @@ fn static_job_names_a_writable_delivery_path_before_generating_the_file() {
     assert!(delivery.contains("write_file") && delivery.contains("guide.html") && delivery.contains("build/in/"), "{delivery}");
 }
 
+include!("interactive_html.rs");
+
 #[test]
 fn html_recovery_delivers_the_missing_named_document_after_thinking_budget() {
     let request = "Create a single self-contained HTML page named clock.html for a chess clock.";
@@ -179,6 +181,7 @@ fn html_recovery_starts_new_pages_directly_and_restores_tools_for_checks() {
     // Live 2026-11-29 (J1): told `earendel:three/…`, the model delivered a page that was black outside
     // Earendel. It is told the relative path of the project's own copy instead.
     let seen = actor.seen.lock().unwrap()[0].to_string();
+    assert!(seen.contains("vendor/three-r187/three.min.js") && seen.contains("vendor/three-r187/three.webgpu.min.js"), "{seen}");
     assert!(seen.contains("vendor/three-r128/three.min.js") && !seen.contains("earendel:three"), "{seen}");
     assert!(actor.options.lock().unwrap()[1].get("thinking_budget_tokens").is_none());
     assert_eq!(ws.read_file(&json!("clock.html")).unwrap(), json!(page));
@@ -685,6 +688,40 @@ fn a_rewrite_the_rule_refuses_is_refused_before_its_content() {
     assert!(!job.refuse_rewrite_early(&h, "apply_edit", "app.js") && !job.refuse_rewrite_early(&h, "write_file", "new.js"));
 }
 
+#[test]
+fn live_file_preparation_ends_before_dispatch_and_never_exposes_arguments() {
+    let ws = MemWs::with(&[]);
+    let cancel = Flag::default();
+    let mut h = host(&ws, &cancel, None, None, None);
+    let progress = Replaced { value: Value::Null, seen: Mutex::default() };
+    h.progress_observer = Some(&progress);
+    let job = tool_job(contract("python"));
+    block(job.init(&h, Value::Null)).unwrap();
+    job.init_tool_loop(4);
+    job.progress_event(&h, Some("first_action"), true, vec![("round", json!(1))]);
+    let phase = || job.progress_snapshot(None)["phase"].clone();
+    assert!(!job.refuse_rewrite_early(&h, "write_file", "private.py"));
+    assert_eq!(phase(), "first_action", "a helper is not the actor");
+    job.with_state(|st| st.tl.own_turn = Some(1));
+    assert!(!job.refuse_rewrite_early(&h, "write_file", "private.py"));
+    // On the Ollama wire there may be no more text frames until the entire file arrives.
+    assert_eq!(progress.seen.lock().unwrap().last().unwrap()[0]["phase"], "preparing_file");
+    job.stream_progress(&h, &json!({"outputbytes": 456, "thinkingbytes": 18}));
+    let p = job.progress_snapshot(None);
+    assert_eq!(p["phase"], "preparing_file");
+    assert_eq!((p["round"].as_i64(), p["output_bytes"].as_i64()), (Some(1), Some(456)));
+    assert!(!p.to_string().contains("private"));
+    assert!(!job.refuse_rewrite_early(&h, "update_plan", ""));
+    assert_eq!(phase(), "first_action", "a different call in the same response");
+    for edit in ["apply_edit", "notebook_edit"] {
+        assert!(!job.refuse_rewrite_early(&h, edit, ""));
+        assert_eq!(phase(), "preparing_edit", "file path not yet known");
+        job.end_named_call();
+        assert_eq!(phase(), "first_action");
+    }
+    assert!(ws.files.lock().unwrap().is_empty(), "nothing was executed");
+}
+
 /// The engine can name the intended Python file before the writer has been called.
 #[test]
 fn a_call_the_engine_named_is_preparing_arguments_until_dispatch() {
@@ -731,6 +768,46 @@ fn check_web_tells_the_model_what_each_step_did() {
     assert_eq!(result["page_before"], json!("—"), "{result}");
     assert_eq!(result["after_each_step"][0]["page_after"], json!("100 °C = 212.00 °F"), "{result}");
     assert_eq!(result["after_each_step"][0]["text"], json!("100"), "{result}");
+}
+
+#[test]
+fn check_web_reports_blob_downloads_even_when_the_page_then_throws() {
+    let ws = MemWs::with(&[("index.html", "<button>Export</button>")]);
+    let downloads = json!([{"name":"lab.csv","state":"received","bytes":18,"sha256":"abc"}]);
+    *ws.web.lock().unwrap() = Some(json!({"ok":false, "reason":"page_errors", "downloads":downloads,
+        "console":[{"kind":"exception","text":"receipt failed"}], "steps":[{"step":1,"action":"click","ok":true}]}));
+    let cancel = Flag::default();
+    let h = host(&ws, &cancel, None, None, None);
+    let job = tool_job(contract_for("Build a JavaScript web page."));
+    block(job.init(&h, Value::Null)).unwrap();
+    job.init_tool_loop(4);
+    let result = block(job.check_web(&h, &json!([{"action":"click","target":"Export"}]), &json!("index.html"))).unwrap();
+    assert_eq!(result["downloads"], downloads, "{result}");
+    assert_eq!(result["reason"], "page_errors");
+    assert_eq!(result["console"][0]["text"], "receipt failed");
+}
+
+#[test]
+fn check_web_reports_actual_waits_and_transient_matches() {
+    let ws = MemWs::with(&[("index.html", "<p>Pending</p>")]);
+    let cancel = Flag::default();
+    let h = host(&ws, &cancel, None, None, None);
+    let job = tool_job(contract_for("Build a JavaScript web page."));
+    block(job.init(&h, Value::Null)).unwrap();
+    job.init_tool_loop(4);
+    let call = |steps: Value| block(job.check_web(&h, &steps, &json!("index.html"))).unwrap();
+    *ws.web.lock().unwrap() = Some(json!({"ok":true, "steps":[
+        {"step":1,"action":"wait","ok":true,"waited_ms":5001,"page_text":"Pending"}]}));
+    let result = call(json!([{"action":"wait","seconds":5},{"action":"wait","seconds":5}]));
+    assert_eq!(result["after_each_step"][0]["waited_ms"], 5001);
+    assert!(result["wait_note"].as_str().unwrap().contains("wait_for"));
+    *ws.web.lock().unwrap() = Some(json!({"ok":true, "steps":[
+        {"step":1,"action":"wait_for","ok":true,"waited_ms":652,"matched":"Saved 4 records","page_text":"Ready"}]}));
+    let result = call(json!([{"action":"wait_for","text":"Saved 4 records","seconds":8}]));
+    assert_eq!(result["after_each_step"][0]["matched"], "Saved 4 records");
+    assert!(result.get("wait_note").is_none());
+    assert!(crate::developer_tools::web_tool()["function"]["parameters"]["properties"]["steps"]["items"]["properties"]["action"]["enum"]
+        .as_array().unwrap().contains(&json!("wait_for")));
 }
 
 /// collaudo-app, build 20: view_image waited 50 s for a vision model that could not load in «one». Once
@@ -865,6 +942,25 @@ fn a_refused_rewrite_is_not_refused_for_ever() {
     let fourth = call("write_file", json!({"path": "game.js", "content": long.replace("= 9;", "= 99;")}), 8);
     assert_eq!(fourth["ok"], json!(true), "after three refusals the rewrite is taken: {fourth}");
     job.with_state(|st| assert!(st.history.iter().any(|r| r["phase"] == json!("rewrite_after_refusals") && r["path"] == json!("game.js")), "the history says why"));
+}
+
+#[test]
+fn cli_boundary_advice_follows_the_self_check_switch() {
+    let ws = MemWs::with(&[]);
+    let cancel = Flag::default();
+    let h = host(&ws, &cancel, None, None, None);
+    for (shell, check) in [(true, true), (true, false), (false, true)] {
+        let job = tool_job(contract("python"));
+        block(job.init(&h, Value::Null)).unwrap();
+        {
+            let mut attrs = job.attrs.lock().unwrap();
+            attrs.shell = shell;
+            attrs.self_check = check;
+        }
+        job.init_tool_loop(4);
+        let opening = job.opening(&h).unwrap()[1]["content"].as_str().unwrap().to_string();
+        assert_eq!(opening.contains("out-of-domain"), shell && check);
+    }
 }
 
 /// Revisione 2026-11-29: a command-line job read "The host runs it on real input again at finish"
@@ -1325,4 +1421,32 @@ fn an_open_technology_project_preserves_the_sources_of_an_existing_project() {
     let checks = job.mandatory_checks(&h).unwrap();
     let profiles: Vec<_> = checks.iter().map(|c| c["profile"].as_str().unwrap()).collect();
     assert_eq!(profiles, ["node_check"]);
+}
+
+#[test]
+fn final_newline_is_observable_without_changing_written_bytes() {
+    let root = std::env::temp_dir().join(format!("earendel-newlines-{}", crate::journal::new_job_id()));
+    std::fs::create_dir(&root).unwrap();
+    let config = earendel_sandbox::HostConfig { python: "python3".into(), support_dir: None };
+    let ws = crate::job_runner::RustWs::open(&root, &config, None, earendel_sandbox::exec::Event::new()).unwrap();
+    let cancel = Flag::default();
+    let h = host(&ws, &cancel, None, None, None);
+    let job = tool_job(contract("python"));
+    block(job.init(&h, Value::Null)).unwrap();
+    job.init_tool_loop(20);
+    for (i, (source, ending)) in [("α\nβ", "none"), ("α\nβ\n", "LF"), ("α\r\nβ\r\n", "CRLF"), ("α\rβ\r", "CR")].iter().enumerate() {
+        let path = format!("sample{i}.txt");
+        let args = json!({"path":path,"content":source});
+        let write = block(job.call_tool(&h, "write_file", &args, 1)).unwrap().0.unwrap();
+        assert_eq!(write["ok"], true, "{write}");
+        assert_eq!(write["final_newline"], *ending, "{write}");
+        let read = block(job.call_tool(&h, "read_file", &json!({"path":path}), 2)).unwrap().0.unwrap();
+        assert_eq!(read["final_newline"], *ending, "{read}");
+        assert_eq!(std::fs::read(root.join(&path)).unwrap(), source.as_bytes());
+    }
+    let edit = json!({"path":"sample0.txt", "old":"β", "new":"γ\n"});
+    let after = block(job.call_tool(&h, "apply_edit", &edit, 3)).unwrap().0.unwrap();
+    assert_eq!(after["final_newline"], "LF", "{after}");
+    assert_eq!(std::fs::read(root.join("sample0.txt")).unwrap(), "α\nγ\n".as_bytes());
+    std::fs::remove_dir_all(root).unwrap();
 }

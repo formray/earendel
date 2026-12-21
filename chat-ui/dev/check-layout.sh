@@ -12,12 +12,18 @@ ROOT="$PWD"
 # refuses a project folder under a symlink (/var → /private/var): the real path.
 mkdir -p "${TMPDIR:-/tmp}/earendel-check-layout"
 WORK="$(cd "${TMPDIR:-/tmp}/earendel-check-layout" && pwd -P)"
+# Opt-in integration drill. Its Git history and jobs require a clean profile on each run.
+if [ "${1:-}" = "--interruption" ]; then
+  WORK="$(mktemp -d "$WORK/interrupt.XXXXXXXX")"
+  export PLAYWRIGHT_BROWSERS_PATH="${PLAYWRIGHT_BROWSERS_PATH:-$HOME/Library/Caches/ms-playwright}"
+fi
 PIDS=()
 cleanup() { for p in "${PIDS[@]}"; do kill "$p" 2>/dev/null || true; done; wait 2>/dev/null; true; }
 trap cleanup EXIT
 free_port() { python3 -c 'import socket; s = socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1])'; }
 
 (cd chat-ui && npx vite build --logLevel error --outDir "$WORK/dist" --emptyOutDir)
+node chat-ui/dev/check-setup.mjs "$WORK/dist"
 (cd host && cargo build --quiet --bin earendel-host)
 BIN="$ROOT/host/target/debug/earendel-host"
 [ -n "${CARGO_TARGET_DIR:-}" ] && BIN="$CARGO_TARGET_DIR/debug/earendel-host"
@@ -61,4 +67,8 @@ else
   printf '#!/bin/bash\necho http://127.0.0.1:%s/\n' "$VITE_PORT" > "$WORK/open.sh"
 fi
 
-node chat-ui/dev/check-fill.mjs bash "$WORK/open.sh"
+if [ "${1:-}" = "--interruption" ]; then
+  node chat-ui/dev/check-interruption.mjs "$WORK" "$HOST"
+else
+  node chat-ui/dev/check-fill.mjs bash "$WORK/open.sh"
+fi

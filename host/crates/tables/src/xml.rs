@@ -329,7 +329,7 @@ fn write(path: &Path, work: &Path, plans: &[Plan]) -> Result<Vec<Source>, Failur
         let width = header.len();
         out.push(Source {
             table: plans[i].table.clone(),
-            sheet: None,
+            sheet: None, outline: None,
             element: Some(plans[i].path.rsplit('/').next().unwrap_or("").to_string()),
             path: files[i].clone(),
             delim: ',',

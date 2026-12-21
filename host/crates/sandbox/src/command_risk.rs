@@ -18,6 +18,10 @@
 
 use crate::workspace::{COMMAND_TOOLS, NODE_SCRIPTS, SHELL_TOOLS};
 
+mod project_scope;
+pub use project_scope::outside_project;
+pub(crate) use project_scope::outside_project_at;
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Risk {
     Safe,
@@ -54,7 +58,7 @@ pub fn classify_shell(script: &str) -> Risk {
     let Some(inner) = substitutions(script) else {
         return Risk::Risky(earendel_i18n::tr("il comando non si legge per intero (virgolette o parentesi aperte, o un testo << dentro)").into());
     };
-    let parts = split_script(script);
+    let parts = split_script(script, false);
     let mut risks: Vec<Risk> = parts.iter().map(|(words, truncates)| if *truncates { Risk::Risky(earendel_i18n::tr("scrive in un file con > o >>").into()) } else { simple(words) }).collect();
     risks.extend(inner.iter().map(|s| classify_shell(s)).filter(|r| !matches!(r, Risk::Blocked(_))));
     if risks.is_empty() {
@@ -280,7 +284,9 @@ fn is_assignment(word: &str) -> bool {
 
 /// The simple commands of `script` as their words (quotes removed), each with whether it truncates
 /// a file with `>` (not `>>`, not `>&`, not `> /dev/null`).
-fn split_script(script: &str) -> Vec<(Vec<String>, bool)> {
+/// The project preflight also needs redirect operands. Keep the existing
+/// approval classifier's treatment of redirections and comments separate.
+fn split_script(script: &str, paths: bool) -> Vec<(Vec<String>, bool)> {
     let mut parts = Vec::new();
     let mut words: Vec<String> = Vec::new();
     let mut word = String::new();
@@ -304,6 +310,20 @@ fn split_script(script: &str) -> Vec<(Vec<String>, bool)> {
     while i < chars.len() {
         let c = chars[i];
         match c {
+            '#' if paths && word.is_empty() => {
+                while i < chars.len() && chars[i] != '\n' {
+                    i += 1;
+                }
+                continue;
+            }
+            '<' | '>' if paths => {
+                if word.chars().all(|c| c.is_ascii_digit()) {
+                    word.clear();
+                }
+                end_word(&mut word, &mut words, &mut redirect_target, &mut truncates);
+                words.push(c.to_string());
+            }
+            '\\' if paths && chars.get(i + 1) == Some(&'\n') => i += 1,
             '\'' => {
                 i += 1;
                 while i < chars.len() && chars[i] != '\'' {
@@ -391,6 +411,11 @@ fn split_script(script: &str) -> Vec<(Vec<String>, bool)> {
                 }
                 if !words.is_empty() || truncates {
                     parts.push((std::mem::take(&mut words), truncates));
+                }
+                // A pipeline, fallback or subshell need not inherit a prior
+                // successful cd. Start the next path check at the root.
+                if paths && matches!(c, '|' | '(' | ')') {
+                    parts.push((Vec::new(), false));
                 }
                 truncates = false;
             }

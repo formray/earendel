@@ -239,6 +239,12 @@ pub const CHANGE_WORDS: usize = 40;
 pub const COMMAND_TOOLS: [&str; 6] = ["python3", "python", "node", "rustc", "ffmpeg", "ffprobe"];
 pub const SHELL_ARGV: [&str; 2] = ["/bin/sh", "-c"];
 
+pub const PROJECT_PATH_NOTE: &str = "The command was not started. Checks already run in the project folder. Use relative paths from there, list_files to locate sources and \"$TMPDIR\" for scratch files. Do not search home folders or leave the project to check a result.";
+
+pub(crate) fn project_path_refusal() -> Value {
+    json!({"ok":false, "reason":earendel_sandbox::WorkspaceError::CommandPathOutsideProject.code(), "detail":PROJECT_PATH_NOTE})
+}
+
 pub const TOOL_INSTRUCTION: &str = include_str!("jobs_texts/tools_tool_instruction.txt");
 /// The sentence of [`TOOL_INSTRUCTION`] that states the protected terminal's wall, and what an
 /// open terminal's job reads in its place (Settings › Security › Arc's terminal).
@@ -246,7 +252,7 @@ pub const TERMINAL_WALL: &str = "Outside the project the terminal is closed: no 
 /// The open terminal (founder decisions 2026-11-29 and 2026-11-30: the job's terminal is the Mac's
 /// own, and installing a package is what a developer types): what its job reads in place of the
 /// whole terminal passage of [`TOOL_INSTRUCTION`] ([`TERMINAL_PASSAGE`]).
-pub const TERMINAL_OPEN: &str = "- Paths are relative to the project folder. run_command is the Mac's own terminal, the person's: their shell, PATH, programs and network, in the project folder. Install what the project needs with the ordinary commands (npm install NAME; pip install NAME in a venv you make, python3 -m venv .venv; cargo add NAME) and run its own tests (npm test, pytest or python3 -m unittest, cargo test); run_check runs them the same way. What a command changes outside the project folder the person cannot undo from the app. Try a program that acts on the person's own folders or files outside the project on a small sample folder you make inside the project, never on the real ones, and say in finish's not_run what you did not run.\n";
+pub const TERMINAL_OPEN: &str = "- In the project folder, run_command is the Mac's own terminal, the person's shell, PATH, programs and network. Install dependencies with npm install NAME, pip install NAME in a venv you make (python3 -m venv .venv), or cargo add NAME. run_check runs project tests (npm test, pytest or python3 -m unittest, cargo test). Use fresh \"$TMPDIR\" for each command. Never clear a shared directory. The app cannot undo changes outside the project. Try a program that acts on the person's own folders or files outside the project on a small sample folder you make inside the project, never on the real ones, and say in finish's not_run what you did not run.\n";
 /// The passage of [`TOOL_INSTRUCTION`] about the fenced terminal: its wall, its one Python and where
 /// its libraries come from. Only the fenced levels read it.
 pub const TERMINAL_PASSAGE: &str = "- Paths are relative to the project workspace. run_check builds and tests the project.\n  run_command is a normal terminal in the project folder: a POSIX shell (pipes, redirects,\n  globs) with the Mac's usual programs (python3, pip, pytest, node, npm, npx, cargo, git, the\n  Unix tools) and your built program. Commands may create and change files anywhere in the project.\n  Outside the project the terminal is closed: no network except pip, npm and cargo downloading from their official registries (pypi.org, registry.npmjs.org, crates.io, nodejs.org) through Earendel's proxy, and the loopback ports in $EARENDEL_TEST_PORTS; nothing is read or written outside the project folder (temporary files go in $TMPDIR, not /tmp).\n  python3, pip and pytest are one Python, the project's own (build/venv).\n  Libraries: pip install NAME for Python, npm install NAME for Node, a line under [dependencies] in Cargo.toml for Rust. They download from the official registries; when the Mac has no network they come from the offline mirror (the read_skill tool with name offline-packages lists it; it is a tool, not a command).\n  Programs and tests may call the installed programs as child processes.\n";
@@ -415,7 +421,7 @@ pub fn open_tools() -> &'static Value {
                 }
                 if tool["function"]["name"] == "run_command" {
                     let properties = &mut tool["function"]["parameters"]["properties"];
-                    properties["command"]["description"] = json!("Command line, e.g. cargo run -- --count 3 or python3 main.py data.csv | head.");
+                    properties["command"]["description"] = json!("Start in the project folder. Check results with relative paths, e.g. python3 main.py data.csv | head. Do not search home folders.");
                     properties["background"]["description"] = json!("true: start the command and return its id immediately. Read its output and any server address with command_status. One at a time.");
                     properties["on"]["description"] = json!("previous: run a script on the files as they were before your last change (optional).");
                 }
@@ -483,6 +489,7 @@ pub fn skill_for(name: &str, content: &str, level: &str) -> String {
     OPEN_SKILL_PASSAGES.iter().filter(|(skill, _, _)| *skill == name).fold(content.to_string(), |text, (_, fenced, open)| text.replace(fenced, open))
 }
 
+pub const USER_MESSAGE: &str = "send_message_to_user";
 pub const VIEW_IMAGE: &str = "view_image";
 pub const COMMAND_STATUS: &str = "command_status";
 /// How long run_command waits for a command before it moves the command to the background and
@@ -522,7 +529,7 @@ pub fn command_status_tool() -> Value {
 /// The largest image view_image sends to the model.
 pub const VIEW_IMAGE_BYTES: usize = 10 * 1024 * 1024;
 /// The question of view_image's look; `{question}` is the model's own, or a general one.
-pub const VIEW_IMAGE_PROMPT: &str = "Describe what this image shows and copy the text it contains (saw). Then say whether it shows this (matches): {question}";
+pub const VIEW_IMAGE_PROMPT: &str = "In saw, answer the question with concrete visual details in one or two short sentences. Mention relevant defects. Text is read separately. Say whether the image shows this (matches): {question}";
 pub const VIEW_IMAGE_DEFAULT_QUESTION: &str = "a readable picture with visible content";
 
 /// `view_image` (docs/design/tool-parity.md G3): a look at an image the job can read, by the job's own
@@ -600,8 +607,8 @@ pub fn web_tool() -> Value {
     json!({"type": "function", "function": {"name": "check_web",
         "description": "For a delivered HTML page: the host serves the project's files and opens the page in a real browser (no network), does your steps as a person would, and returns the text the page shows, its controls, console errors and missing files, and `drawing`: what each canvas really shows (how much is one flat colour, where the paint lies, drawing that falls outside the canvas or the window). A screenshot goes to build/web-check/. Use it to check that the page works, changes when it should and draws what you meant.",
         "parameters": {"type": "object", "properties": {
-            "steps": {"type": "array", "description": "In order, at most 10, e.g. [{\"action\": \"click\", \"target\": \"GIOCA\"}, {\"action\": \"press\", \"text\": \"Space\"}, {\"action\": \"wait\", \"seconds\": 3}]. click (target: a visible name; none: the page's drawing), type (target: the field's label, text), press (text: a key, Space, Enter, ArrowLeft…), hold (text: a key, seconds), drag (text: dx,dy), wait (seconds, up to 5), reload (the page again, as a person would: what it stored stays). Each step returns the page text after it and which numbers changed.",
-                      "items": {"type": "object", "properties": {"action": {"type": "string", "enum": ["click", "type", "press", "hold", "drag", "wait", "reload"]}, "target": {"type": "string"}, "text": {"type": "string"}, "seconds": {"type": "number"}}, "required": ["action"]}},
+            "steps": {"type": "array", "description": "In order, at most 10, e.g. [{\"action\": \"click\", \"target\": \"GIOCA\"}, {\"action\": \"press\", \"text\": \"Space\"}, {\"action\": \"wait\", \"seconds\": 3}]. click (target: a visible name; none: the page's drawing), type (target: the field's label, text), press (text: a key, Space, Enter, ArrowLeft…), hold (text: a key, seconds), drag (text: dx,dy), wait (consecutive waits share 5 s), wait_for (text: visible words, seconds: timeout, default 5, up to 50 s total for waits and holds, returns on match), reload (the page again, as a person would: what it stored stays). Each step returns the page text after it and which numbers changed.",
+                      "items": {"type": "object", "properties": {"action": {"type": "string", "enum": ["click", "type", "press", "hold", "drag", "wait", "wait_for", "reload"]}, "target": {"type": "string"}, "text": {"type": "string"}, "seconds": {"type": "number"}}, "required": ["action"]}},
             "path": {"type": "string", "description": "Project-relative HTML path (optional for the only HTML page or index.html), or http://127.0.0.1:PORT/... for the page your background command serves on one of its ports."}}, "required": []}}})
 }
 
@@ -677,6 +684,9 @@ pub fn argument_values(tool: &str, argument: &str) -> Option<&'static ArgumentVa
 }
 
 pub fn tool_contract(name: &str) -> Option<(&'static [&'static str], &'static [&'static str])> {
+    if name == USER_MESSAGE {
+        return Some((&["message"], &[]));
+    }
     if name == crate::connector_tool::NAME || name == crate::connector_tool::WRITE_NAME {
         return Some(crate::connector_tool::ARGUMENTS);
     }
@@ -1363,7 +1373,24 @@ pub fn asks_help(command: &str) -> bool {
 /// why is TOTALE…» among the delivery's facts): a `#` that starts a word outside quotes ends its line.
 /// From a here-document on, the lines are the file's, kept as they are. Empty lines are dropped.
 pub fn without_comments(command: &str) -> String {
+    shell_text(command).0
+}
+
+/// Best-effort advice only. Do not rewrite the command or change shell exit semantics.
+/// The existing comment scanner skips quoted text, escapes and here-document bodies.
+pub(crate) fn pipeline_may_hide_status(command: &str) -> bool {
+    if !command.contains('|') {
+        return false;
+    }
+    let (text, piped) = shell_text(command);
+    piped && !text.trim_start().strip_prefix("set -o pipefail").is_some_and(|rest| {
+        rest.starts_with([';', '\n']) || rest.trim_start().starts_with("&&")
+    })
+}
+
+fn shell_text(command: &str) -> (String, bool) {
     let mut kept: Vec<String> = Vec::new();
+    let mut piped = false;
     let mut lines = command.lines();
     while let Some(line) = lines.next() {
         let (mut quote, mut escaped, mut previous) = (None::<char>, false, ' ');
@@ -1382,6 +1409,8 @@ pub fn without_comments(command: &str) -> String {
             } else if c == '#' && previous.is_whitespace() {
                 end = i;
                 break;
+            } else if c == '|' && !matches!(previous, '|' | '>') && !line[i + 1..].starts_with('|') {
+                piped = true;
             }
             previous = c;
         }
@@ -1393,7 +1422,7 @@ pub fn without_comments(command: &str) -> String {
             kept.extend(lines.by_ref().map(str::to_string));
         }
     }
-    kept.join("\n")
+    (kept.join("\n"), piped)
 }
 
 /// The words of a run that name a file: a relative path with an extension or a folder, never an

@@ -31,6 +31,37 @@ pub fn repo_ok(repo: &str) -> bool {
     parts.len() == 2 && parts.iter().all(|p| !p.is_empty() && p.len() <= 96 && p.chars().all(|c| c.is_ascii_alphanumeric() || "._-".contains(c)) && !p.starts_with('.'))
 }
 
+/// An explicit refresh, independent of the person's search words and Mac. Only return
+/// counts and short identifiers, never templates from the Hub.
+pub fn popular(base: &str) -> Result<Value, String> {
+    let v = get(&format!("{base}/api/models?filter=gguf&sort=downloads&direction=-1&limit=100&expand%5B%5D=gguf&expand%5B%5D=downloads&expand%5B%5D=pipeline_tag"))?;
+    Ok(json!({"repos": popular_rows(&v)}))
+}
+
+fn popular_rows(v: &Value) -> Vec<Value> {
+    v.as_array().into_iter().flatten().take(100).filter_map(|m| {
+        let repo = m["id"].as_str()?;
+        let parameters = m["gguf"]["total"].as_u64()?;
+        let downloads = m["downloads"].as_u64()?;
+        let kind = m["pipeline_tag"].as_str()?;
+        if !repo_ok(repo) || parameters == 0 || !matches!(kind, "text-generation" | "image-text-to-text")
+            || m["gguf"]["chat_template"].as_str()?.trim().is_empty() {
+            return None;
+        }
+        let mut row = json!({"repo": repo, "parameters": parameters, "downloads": downloads, "kind": kind});
+        // A mixed repository's metadata can describe the projector or a separate head.
+        // Omit that hint without rejecting the repository, and never infer local compatibility.
+        if let Some(arch) = m["gguf"]["architecture"].as_str().filter(|s| {
+            s.len() <= 64 && s.starts_with(|c: char| c.is_ascii_alphanumeric())
+                && s.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+                && !s.eq_ignore_ascii_case("clip") && !s.to_ascii_lowercase().ends_with("-assistant")
+        }) {
+            row["architecture"] = json!(arch);
+        }
+        Some(row)
+    }).collect()
+}
+
 /// `GET /earendel/models/search?q=`: GGUF repositories for the words, most downloaded first.
 pub fn search(base: &str, q: &str) -> Result<Value, String> {
     if !query_ok(q) {
@@ -62,7 +93,28 @@ pub fn files(base: &str, repo: &str) -> Result<Value, String> {
     let info = get(&format!("{base}/api/models/{repo}"))?;
     let revision = info["sha"].as_str().filter(|s| s.len() == 40 && s.chars().all(|c| c.is_ascii_hexdigit())).ok_or(earendel_i18n::tr("Hugging Face non ha detto il commit"))?.to_string();
     let tree = get(&format!("{base}/api/models/{repo}/tree/{revision}?recursive=1"))?;
-    Ok(files_of_tree(repo, &revision, &tree))
+    let mut result = files_of_tree(repo, &revision, &tree);
+    // Only show a single declared upstream ID, never the card body or remote HTML.
+    let base = &info["cardData"]["base_model"];
+    if let Some(id) = base.as_str().or_else(|| base.as_array().filter(|a| a.len() == 1)?.first()?.as_str()).filter(|s| repo_ok(s)) {
+        result["base_model"] = json!(id);
+    }
+    if let Some(license) = info["cardData"]["license"].as_str().filter(|s| s.len() <= 64 &&
+        s.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))) {
+        result["license"] = json!(license);
+    }
+    Ok(result)
+}
+
+// A leading marker or a dedicated directory indicates a separate draft. Keep complete
+// models with an integrated head such as Qwen3.6-35B-A3B-MTP-Q8_0. Local inspection
+// checks the actual GGUF structure independently of this filename heuristic.
+fn looks_like_draft(lower_path: &str) -> bool {
+    let mut parts = lower_path.rsplit('/');
+    let file = parts.next().unwrap_or_default();
+    matches!(file.split(['-', '_', '.']).next(), Some("mtp" | "draft"))
+        || parts.any(|dir| matches!(dir, "mtp" | "draft"))
+        || file.split(['-', '_', '.']).any(|s| matches!(s, "dflash" | "dflash2"))
 }
 
 pub fn files_of_tree(repo: &str, revision: &str, tree: &Value) -> Value {
@@ -70,11 +122,16 @@ pub fn files_of_tree(repo: &str, revision: &str, tree: &Value) -> Value {
     let mut projectors = Vec::new();
     for f in tree.as_array().into_iter().flatten() {
         let (Some(path), Some(size), Some(sha)) = (f["path"].as_str(), f["lfs"]["size"].as_u64().or_else(|| f["size"].as_u64()), f["lfs"]["oid"].as_str()) else { continue };
-        if !path.ends_with(".gguf") || path.contains("..") || sha.len() != 64 {
+        if !path.ends_with(".gguf") || path.contains("..") || path.starts_with('/')
+            || size == 0 || sha.len() != 64 || !sha.bytes().all(|b| b.is_ascii_hexdigit()) {
+            continue;
+        }
+        let lower = path.to_ascii_lowercase();
+        if looks_like_draft(&lower) {
             continue;
         }
         let row = json!({"file": path, "size_bytes": size, "sha256": sha});
-        if path.to_ascii_lowercase().contains("mmproj") { projectors.push(row) } else { models.push(row) }
+        if lower.contains("mmproj") { projectors.push(row) } else { models.push(row) }
     }
     json!({"repo": repo, "revision": revision, "files": models, "projectors": projectors, "tried_by_earendel": false})
 }
@@ -108,6 +165,46 @@ mod tests {
     }
 
     #[test]
+    fn ranking_requires_chat_metadata_and_never_forwards_templates() {
+        let row = json!({"id":"org/name","pipeline_tag":"image-text-to-text","downloads":12,
+                         "gguf":{"total":12345,"totalFileSize":999,"chat_template":"template"}});
+        assert_eq!(popular_rows(&json!([row])), vec![json!({"repo":"org/name","downloads":12,"parameters":12345,"kind":"image-text-to-text"})]);
+        for (key, bad) in [("id", json!("../bad")), ("downloads", json!(-1)), ("pipeline_tag", json!("text-to-speech")),
+                           ("gguf", json!({"total":12345})), ("gguf", json!({"chat_template":"template"}))] {
+            let mut other = row.clone();
+            other[key] = bad;
+            assert!(popular_rows(&json!([other])).is_empty());
+        }
+    }
+
+    #[test]
+    fn ranking_only_exposes_short_architecture_identifiers_and_keeps_mixed_repos() {
+        let mut row = json!({"id":"org/name","pipeline_tag":"text-generation","downloads":12,
+                             "gguf":{"total":12345,"architecture":"qwen35moe","chat_template":"template"}});
+        let rows = popular_rows(&json!([row]));
+        assert_eq!(rows, vec![json!({"repo":"org/name","downloads":12,"parameters":12345,
+                                     "kind":"text-generation","architecture":"qwen35moe"})]);
+        for bad in ["", "-bad", "a\nb", "a/b", "<b>", "clip", "gemma4-assistant", &"a".repeat(65)] {
+            row["gguf"]["architecture"] = json!(bad);
+            let rows = popular_rows(&json!([row]));
+            assert_eq!(rows.len(), 1);
+            assert!(rows[0].get("architecture").is_none());
+        }
+    }
+
+    #[test]
+    fn separate_heads_are_not_models_but_integrated_mtp_is() {
+        let tree: Vec<_> = ["mtp-gemma.gguf", "MTP_qwen.gguf", "draft/model.gguf", "other/Draft-model.gguf",
+                            "model-DFlash2-Q8_0.gguf", "dflash-Demo-Q4.gguf",
+                            "Qwen3.6-35B-A3B-MTP-Q8_0.gguf", "drafting.gguf", "mmproj-Qwen-MTP.gguf"]
+            .into_iter().map(|path| json!({"path":path,"lfs":{"oid":"a".repeat(64),"size":5000}})).collect();
+        let v = files_of_tree("org/m", &"d".repeat(40), &json!(tree));
+        let files: Vec<_> = v["files"].as_array().unwrap().iter().map(|m| m["file"].as_str().unwrap()).collect();
+        assert_eq!(files, ["Qwen3.6-35B-A3B-MTP-Q8_0.gguf", "drafting.gguf"]);
+        assert_eq!(v["projectors"][0]["file"], "mmproj-Qwen-MTP.gguf");
+    }
+
+    #[test]
     fn search_rows_carry_the_licence_and_say_whether_it_fits_ours() {
         let rows = rows_of_search(&json!([{"id": "org/m-GGUF", "downloads": 10, "tags": ["gguf", "license:apache-2.0"]},
                                           {"id": "org/other-GGUF", "tags": ["license:llama3"]}, {"id": "bad name"}]));
@@ -121,7 +218,9 @@ mod tests {
         let tree = json!([{"path": "m-Q4_K_M.gguf", "size": 1, "lfs": {"oid": "a".repeat(64), "size": 5_000}},
                           {"path": "mmproj-m-f16.gguf", "lfs": {"oid": "b".repeat(64), "size": 700}},
                           {"path": "README.md", "size": 10}, {"path": "../evil.gguf", "lfs": {"oid": "c".repeat(64), "size": 1}},
-                          {"path": "nosha.gguf", "size": 9}]);
+                          {"path": "nosha.gguf", "size": 9}, {"path": "/absolute.gguf", "size": 9, "lfs": {"oid": "c".repeat(64)}},
+                          {"path": "bad.gguf", "size": 9, "lfs": {"oid": "g".repeat(64)}},
+                          {"path": "empty.gguf", "size": 0, "lfs": {"oid": "c".repeat(64)}}]);
         let v = files_of_tree("org/m", &"d".repeat(40), &tree);
         assert_eq!(v["files"], json!([{"file": "m-Q4_K_M.gguf", "size_bytes": 5000, "sha256": "a".repeat(64)}]));
         assert_eq!(v["projectors"][0]["file"], "mmproj-m-f16.gguf");

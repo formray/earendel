@@ -17,9 +17,9 @@ export function Thinking({ text, ms, live, open: first, summary }: { text: strin
   const [open, setOpen] = useState(first);
   return (
     <div className="my-1 text-[12.5px]">
-      <button type="button" onClick={() => setOpen(!open)} className="flex max-w-full min-w-0 items-center gap-1.5 rounded px-1 py-0.5 text-left text-muted hover:bg-panel">
-        <Brain size={13} className={cx("shrink-0 text-faint", live && "arc-pulse text-accent")} />
-        <span className="shrink-0">{live ? t("Thinking") : ms != null ? thoughtFor(ms, lang, t) : t("Thought")}</span>
+      <button type="button" aria-expanded={open} onClick={() => setOpen(!open)} className="flex max-w-full min-w-0 items-center gap-1.5 rounded px-1 py-0.5 text-left text-muted hover:bg-panel">
+        <Brain size={13} className="shrink-0 text-faint" />
+        <span className="shrink-0">{live ? t("Reasoning") : ms != null ? thoughtFor(ms, lang, t) : t("Thought")}</span>
         {summary && <span className="min-w-0 truncate text-faint">{summary}</span>}
         <ChevronRight size={13} className={cx("shrink-0 transition-transform", open && "rotate-90")} />
       </button>

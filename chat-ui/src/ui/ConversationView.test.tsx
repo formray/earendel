@@ -1,4 +1,4 @@
-import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { Tooltip } from "radix-ui";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { ChatApi } from "@/api/client";
@@ -58,6 +58,28 @@ describe("switching chats never blinks the window's frame", () => {
 describe("a chat in the project its job made", () => {
   afterEach(cleanup);
 
+  it("keeps a long chat title and the project badge on one line with both full names on hover", () => {
+    const title = "A long chat title that leaves the project only part of the window";
+    const name = "Test a New project with a long name that needs an ellipsis";
+    const made = { ...trip, title, project: "chat/sample-123abc" };
+    useHostProjects.setState({ names: { [made.project]: name } });
+    useStore.setState({
+      api: { patchConversation: vi.fn(() => Promise.resolve(made)) } as unknown as ChatApi,
+      models: { models: [{ id: "light", name: "light", available: true, reasoning: [], vision: false, cloud: false }], default: "light" },
+      app: { ...emptyApp(), conversations: { c2: made } },
+      activeId: "c2", conv: null, convError: undefined,
+    });
+    render(<ConversationView id="c2" />, { wrapper: Tooltip.Provider });
+    const heading = screen.getByRole("heading", { name: title });
+    const header = within(heading.closest("header")!);
+    const badge = header.getByTitle(name);
+    expect(heading.title).toBe(title);
+    expect(heading.classList.contains("truncate")).toBe(true);
+    expect(within(badge).getByText(name).classList.contains("truncate")).toBe(true);
+    expect(badge.querySelector("svg")?.classList.contains("shrink-0")).toBe(true);
+    useHostProjects.setState({ names: {} });
+  });
+
   it("names that project in the header and in the composer's chip, as the sidebar files it", () => {
     // The host stores the project the job made on the chat (option A, 2026-12-10).
     const made = { ...trip, project: "chat/trip-ab12cd" };
@@ -86,9 +108,9 @@ describe("a chat in the project its job made", () => {
 describe("the drop overlay goes with the drag", () => {
   afterEach(cleanup);
   const files = { dataTransfer: { types: ["Files"], files: [] } };
-  const show = () => {
+  const show = (api = {}) => {
     useStore.setState({
-      api: { patchConversation: vi.fn(() => Promise.resolve(trip)) } as unknown as ChatApi,
+      api: { patchConversation: vi.fn(() => Promise.resolve(trip)), ...api } as unknown as ChatApi,
       models: { models: [{ id: "light", name: "light", available: true, reasoning: [], vision: false, cloud: false }], default: "light" },
       app: { ...emptyApp(), conversations: { c2: trip } },
       activeId: "c2",
@@ -103,6 +125,25 @@ describe("the drop overlay goes with the drag", () => {
     return { title: screen.getByRole("heading", { name: "Trip to Lisbon" }), box: screen.getByPlaceholderText("Reply to Arc") };
   };
   const overlay = () => screen.queryByText("Drop files to attach them");
+
+  it("sends a native menu selection and a drop together, with each upload ID exactly once", async () => {
+    const upload = vi.fn((f: File) => Promise.resolve({ id: "id-" + f.name, name: f.name, size: f.size }));
+    const send = vi.fn(() => Promise.resolve({}));
+    const { box } = show({ upload, send, activity: () => Promise.resolve(), host: () => ({ request: () => Promise.resolve() }) });
+    const input = document.querySelector<HTMLInputElement>('input[type="file"]')!;
+    const picked = new File(["picked"], "a.txt");
+    const dropped = new File(["dropped"], "b.txt");
+    vi.spyOn(input, "click").mockImplementation(() => { fireEvent.change(input, { target: { files: [picked] } }); });
+    act(() => void window.dispatchEvent(new CustomEvent("earendel:pick-files")));
+    expect(screen.queryByRole("menu")).toBeNull();
+    fireEvent.drop(box, { dataTransfer: { types: ["Files"], files: [dropped] } });
+    fireEvent.change(box, { target: { value: "Compare" } });
+    const submit = screen.getByRole("button", { name: "Send" }) as HTMLButtonElement;
+    await waitFor(() => expect(submit.disabled).toBe(false));
+    expect(upload.mock.calls).toEqual([[picked, "a.txt", "c2"], [dropped, "b.txt", "c2"]]);
+    fireEvent.click(submit);
+    await waitFor(() => expect(send).toHaveBeenCalledWith("c2", expect.objectContaining({ text: "Compare", attachments: ["id-a.txt", "id-b.txt"] })));
+  });
 
   it("stays while the drag moves from child to child, goes when it leaves the chat from a child", () => {
     const { title, box } = show();

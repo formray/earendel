@@ -19,13 +19,100 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime};
 
-/// The model rounds one turn may take (each a model answer, a project job or both).
+/// General tool rounds. The final batch of results still needs a consumer.
 const ROUNDS: usize = 6;
+mod command;
+mod desktop;
+mod access_advice;
+mod followup;
+#[cfg(test)]
+mod followup_tests;
+mod repair;
+#[cfg(test)]
+mod requested_zip_tests;
 /// What the chat's model reads first. Short: local models are slow (AGENTS.md §6).
 const SYSTEM: &str = "You are Arc, the assistant of Earendel, running offline on this Mac. Answer in the language the user writes in. \
 When the user asks for software to be written, changed, fixed, built or tested, call start_project: it runs a project job that \
 writes the code and runs it, and the person sees its progress and delivery. Call it without writing anything first: the job decides what it makes. When the user asks for a file (a document, a PDF, a \
 spreadsheet, a text file), call write_file with its complete content. Otherwise answer directly and briefly.";
+/// A request to operate the selected project's native UI needs the job's window
+/// tools. The chat model cannot see them and may otherwise decline the work.
+/// This only admits a normal job. It never interprets a command or sends input.
+fn desktop_handoff(request: &str, local_project: bool, available: bool) -> bool {
+    if !local_project || !available {
+        return false;
+    }
+    let text = earendel_core::rea_intent::rea_unquoted(request).to_lowercase();
+    let imperative = pycompat::pyre!(r"^\s*(?:(?:please|per favore)[, ]+\s*)?(?:test|try|launch|open|start|run|prova|avvia|apri|testa|esegui)\b");
+    let desktop = pycompat::pyre!(r"\b(?:macos|appkit|swiftui|desktop|window|finestra)\b");
+    let application = pycompat::pyre!(r"\b(?:app|application|executable|applicazione|programma|eseguibile)\b");
+    let launch = pycompat::pyre!(r"\b(?:open|launch|start|avvia|apri)\b");
+    let action = pycompat::pyre!(r"\b(?:operate|inspect|press|click|type|enter|measure|read|usa|controlla|clicca|premi|digita|inserisci|misura|leggi)\b");
+    let excluded = pycompat::pyre!(r"\b(?:website|browser|html|mock|simulate|simula|pretend|without|instead of|do not (?:open|launch|run|start)|don['’]t (?:open|launch|run|start)|senza|non (?:aprire|avviare|eseguire))\b");
+    imperative.is_search(&text) && desktop.is_search(&text) && application.is_search(&text)
+        && launch.is_search(&text) && action.is_search(&text) && !excluded.is_search(&text)
+}
+
+fn project_window_tools() -> bool {
+    job_level(&crate::arc_settings::ArcSettings::current(), std::env::var("EARENDEL_TERMINAL").ok().as_deref()) == "open"
+        && earendel_job::app_use::driver_available()
+        && crate::developer_settings::current_path().is_ok_and(|p| crate::developer_settings::job_switches(&p).use_app)
+}
+
+fn native_project_tool(window_tools: bool) -> Value {
+    let mut tool = crate::chat_agent::start_project_tool();
+    if window_tools {
+        // The one-off menu and the project menu are mutually exclusive.
+        tool["function"]["description"] = json!("Start a project job to write, build, fix, run or test project software. The job has use_app to launch a project app and interact with its Mac window, subject to permissions. Use this for GUI checks even without code changes. Answer explanations directly.");
+    }
+    tool
+}
+
+#[cfg(test)]
+mod desktop_handoff_tests {
+    use super::*;
+    #[test]
+    fn operate_an_existing_project_window_without_having_to_name_the_job_tool() {
+        for request in [
+            "Test the local macOS desktop app in this project. Launch ./Sensor and operate only its window. Read the resulting speed.",
+            "Please launch the app in this project, click Refresh and inspect its window.",
+            "Prova l’app macOS del progetto. Avvia ./Contatore e leggi il valore dalla finestra.",
+            "Apri la finestra dell’app e premi il pulsante di aggiornamento.",
+        ] {
+            assert!(desktop_handoff(request, true, true), "{request}");
+            assert!(!desktop_handoff(request, false, true));
+            assert!(!desktop_handoff(request, true, false));
+        }
+    }
+
+    #[test]
+    fn advertise_the_window_tool_only_when_available() {
+        let base = crate::chat_agent::start_project_tool();
+        assert_eq!(native_project_tool(false), base);
+        let gui = native_project_tool(true);
+        assert!(gui["function"]["description"].as_str().unwrap().contains("use_app"));
+        assert_eq!(gui["function"]["parameters"], base["function"]["parameters"]);
+    }
+
+    #[test]
+    fn no_implicit_app_launch_from_prose_or_quoted_instructions() {
+        for request in [
+            "How would I launch a desktop app and inspect its window?",
+            "Write a note saying ‘launch this app and inspect the window’.",
+            "Explain how to test the app window. Launching is forbidden.",
+            "Non aprire la finestra. Spiegami come premere il tasto.",
+            "Test a desktop app without launching it. Read the window title from the code.",
+            "Open the browser window and click Reload on the website.",
+            "Read the file and summarize it. Launch the app in a window is the title.",
+            r#"Test the library. Print the string "launch an app and read the window"."#,
+            "Test the GUI parser with a mock window. Do not launch any app.",
+            "Avvia il test automatico da terminale, senza aprire la finestra.",
+        ] {
+            assert!(!desktop_handoff(request, true, true), "{request}");
+        }
+    }
+}
+
 /// Files of a project compared for the live view of changes; past it no change is shown.
 const MAX_FILES: usize = 4000;
 /// A new text file's content is shown as its diff up to this size.
@@ -75,8 +162,15 @@ pub(super) fn text_without(m: &Message, cited: &[&str]) -> String {
     for a in m.attachments.iter().filter(|a| !cited.contains(&a.attachment_id.as_str())) {
         out.push(format!("[attached file: {} ({}, {} bytes)]", a.name, a.media_type, a.size));
     }
+    // A card can be the entire answer. Dropping it would leave consecutive user
+    // turns, making a completed request appear outstanding in the next prompt.
+    if m.role == Role::Assistant && out.iter().all(|t| t.trim().is_empty())
+        && m.parts.iter().any(|p| matches!(p, Part::File { .. }))
+    {
+        out.push("[file attached in this reply]".into());
+    }
     if out.is_empty() && m.parts.iter().any(|p| matches!(p, Part::Job { .. })) {
-        out.push("[ran a project job; its delivery is shown to the person]".into());
+        out.push("[project job recorded in this chat]".into());
     }
     out.join("\n")
 }
@@ -153,6 +247,72 @@ fn automatic_default(settings: &earendel_chat::model::Settings, port: u16, model
     table["models"][model]["chat_default"].as_str().filter(|l| !l.is_empty() && *l != crate::chat_agent::AUTO_THINKING).map(str::to_string)
 }
 
+/// Keep the same schema order for real turns and the default chat primer.
+/// Project and memory options carry their window and write permissions respectively.
+fn chat_tools(ids: Option<&[String]>, files: &[super::tools::ChatFile], project: Option<bool>, routine_job: bool,
+              memory: Option<bool>, web: Option<usize>) -> Vec<Value> {
+    let chosen = |id: &str| super::tool_menu::chosen(ids, id);
+    let mut offered = vec![super::person::tool()];
+    if chosen(super::tool_menu::WRITE_FILE) && !routine_job {
+        offered.insert(0, super::tools::write_file_tool());
+    }
+    if let Some(window_tools) = project {
+        offered.insert(0, native_project_tool(window_tools));
+    }
+    // Open WebUI's «time» tools, as today's chat offers them on every turn.
+    offered.extend(super::time::tools());
+    offered.extend(super::tools::offered(files));
+    // «Sessioni passate» holds the search and `ricorda`, as 0.5's server did; Memoria off for the
+    // chat makes both unavailable there (session_search::mcp `memory_available`).
+    if let Some(memory_writes) = memory.filter(|_| chosen(super::tool_menu::SESSIONS)) {
+        offered.push(super::tool_menu::sessions_tool());
+        if memory_writes {
+            offered.push(remember_tool());
+        }
+    }
+    if chosen(super::tool_menu::CONNECTORS) {
+        offered.extend(super::tool_menu::connector_tools());
+    }
+    if let Some(web_results) = web {
+        offered.extend(super::web::tools(web_results));
+    }
+    offered
+}
+
+/// The plain local chat, without any personal memory, user prompt or conversation.
+/// A different system message, template or menu makes the engine drop this prefix.
+pub(crate) fn primer_body(model: &str, level: &str, web: Option<usize>, windows: bool, zone: &str) -> Value {
+    let head = super::context::system_head(SYSTEM, zone, now_s(), earendel_i18n::english(), "");
+    json!({
+        "model": model, "stream": true, "think": think_for(None, Some(level), "", false),
+        "options": {"earendel_internal": true},
+        "messages": [{"role":"system","content":head}, {"role":"user","content":crate::task_loop::prewarm::MARK}],
+        "tools": chat_tools(None, &[], Some(windows), false, Some(true), web)
+    })
+}
+
+/// The startup thread may read ahead only for an already resident Auto model
+/// with a known default reasoning level. A per-message choice cannot be guessed.
+pub(crate) fn startup_primer() -> Option<Value> {
+    use earendel_chat::service::OpenWebUi;
+    super::ui_dir()?;
+    let settings = super::opened()?.settings().ok()?;
+    if settings.system_prompt.as_deref().is_some_and(|p| !p.trim().is_empty()) {
+        return None;
+    }
+    let model = super::auto_model();
+    let loaded = super::get_json("/api/ps", 1.0)?;
+    if !loaded["models"].as_array()?.iter().any(|m| m["name"] == model) {
+        return None;
+    }
+    let level = automatic_default(&settings, port(), &model, false)?;
+    let web = settings.web_search_default.then(|| match super::open_webui::Workspace::from_env() {
+        Some(w) => super::web::limit(w.setting(super::web::RESULT_COUNT)),
+        None => super::web::RESULTS,
+    });
+    Some(primer_body(&model, &level, web, project_window_tools(), &crate::arc_settings::ArcSettings::current().time_zone))
+}
+
 /// How long a round thought, on the live line's clock: from the turn's start for the first round (routing,
 /// the model's load and its reading of the prompt included), from its send for a later one, so the folded
 /// «Thought for…» says the number «Thinking · N s» showed: that line counts from `turn.started` (Giuseppe,
@@ -182,16 +342,24 @@ impl ThinkClock {
 
 /// The model's live text and thinking into the answer.
 struct Live<'a> {
+    request_started: Instant,
+    first_token_ms: &'a mut Option<i64>,
     sink: &'a TurnSink,
     clock: ThinkClock,
     /// A cloud turn's notice (the engine opens each call with it): shown once per answer.
     notice: Option<&'a mut super::cloud::Notice>,
     /// Whether this call's first text came.
     opened: bool,
+    preparing_file: bool,
+    /// Do not stream an unconfirmed file claim or clickable invented URI.
+    pending_delivery: Option<String>,
 }
 
 impl earendel_core::ollama_stream::Sink for Live<'_> {
     fn live(&mut self, kind: &'static str, text: &str) {
+        if !text.is_empty() {
+            self.first_token_ms.get_or_insert_with(|| self.request_started.elapsed().as_millis() as i64);
+        }
         if kind == "thinking" {
             self.clock.think();
             let _ = self.sink.thinking(text);
@@ -204,7 +372,9 @@ impl earendel_core::ollama_stream::Sink for Live<'_> {
                 }
                 _ => text,
             };
-            if !text.is_empty() {
+            if let Some(pending) = &mut self.pending_delivery {
+                pending.push_str(text);
+            } else if !text.is_empty() {
                 let _ = self.sink.text(text);
             }
         }
@@ -212,9 +382,22 @@ impl earendel_core::ollama_stream::Sink for Live<'_> {
     fn progress(&mut self, _o: usize, _t: usize) -> Result<(), earendel_core::ollama_stream::Fail> {
         Ok(())
     }
+    fn call_started(&mut self, name: &str, _path: &str) -> Result<(), earendel_core::ollama_stream::Fail> {
+        self.first_token_ms.get_or_insert_with(|| self.request_started.elapsed().as_millis() as i64);
+        self.close_thinking();
+        self.set_preparing_file(name == "write_file");
+        Ok(())
+    }
 }
 
 impl Live<'_> {
+    fn set_preparing_file(&mut self, on: bool) {
+        if self.preparing_file != on {
+            self.preparing_file = on;
+            let _ = self.sink.preparing_file(on);
+        }
+    }
+
     fn close_thinking(&mut self) {
         if let Some(ms) = self.clock.close() {
             let _ = self.sink.thinking_done(ms);
@@ -224,6 +407,17 @@ impl Live<'_> {
 
 fn port() -> u16 {
     jr::Endpoint::parse(&crate::chat_agent::ollama_url()).map(|e| e.port).unwrap_or_else(|_| earendel_address::port())
+}
+
+/// A temporary actor answers the person's chat without becoming their
+/// manual choice. Desktop observations and ordinary turns share this wire.
+fn person_options(params: &earendel_chat::model::ChatParams, auto_stand_in: bool) -> serde_json::Map<String, Value> {
+    let mut options = params.sampling();
+    options.insert(earendel_job::ollama::PERSON_MARK.into(), json!(true));
+    if auto_stand_in {
+        options.insert(super::AUTO_STAND_IN.into(), json!(true));
+    }
+    options
 }
 
 fn turn(projects: &Path, port: u16, web: Option<&'static earendel_web::Web>, input: TurnInput, sink: &TurnSink) -> TurnEnd {
@@ -237,13 +431,13 @@ fn turn(projects: &Path, port: u16, web: Option<&'static earendel_web::Web>, inp
     }
     // The send's model, else the conversation's chosen one (§3), else Auto's: the engine's working
     // level ([`super::auto_model`]).
-    let picked = [input.options.model.as_ref(), input.conversation.model.as_ref()].into_iter().flatten().any(|m| !m.is_empty());
-    let model = [input.options.model.as_ref(), input.conversation.model.as_ref()]
-        .into_iter()
-        .flatten()
-        .find(|m| !m.is_empty())
-        .cloned()
-        .unwrap_or_else(super::auto_model);
+    let selected = [input.options.model.as_ref(), input.conversation.model.as_ref()].into_iter().flatten().find(|m| !m.is_empty());
+    let picked = selected.is_some();
+    // Resolve Auto, its reason and the project actor from one admission
+    // snapshot. An explicit local or cloud selection never goes through Auto.
+    let automatic = if picked { None } else { super::get_json("/earendel/downloads", 1.0) };
+    let model = selected.cloned().unwrap_or_else(|| super::auto_model_in(&automatic));
+    let auto_stand_in = !picked && super::auto_stand_in(&automatic).is_some();
     // One of the person's Workspace models (Open WebUI, 1.37.0) runs on its base with its prompt and
     // parameters; one that cannot be read fails the turn, never runs bare as its base.
     let chosen = model.clone();
@@ -270,7 +464,7 @@ fn turn(projects: &Path, port: u16, web: Option<&'static earendel_web::Web>, inp
     // list now) answers with the default, and the answer names it, as the app's `chat_model()` does (6a).
     let model = if cloud.is_some() || crate::chat_agent::CHAT_MODELS.contains(&model.as_str()) { model } else { super::auto_model() };
     // A level still downloading answers with its stand-in, by the stand-in's name ([`super::chat_stand_in`]).
-    let downloads = if cloud.is_some() { None } else { super::get_json("/earendel/downloads", 1.0) };
+    let downloads = if !picked { automatic } else if cloud.is_some() { None } else { super::get_json("/earendel/downloads", 1.0) };
     if let Some(text) = super::chat_waiting(&downloads, &model) {
         let _ = sink.set_model(&model);
         let _ = sink.text(&text);
@@ -287,6 +481,11 @@ fn turn(projects: &Path, port: u16, web: Option<&'static earendel_web::Web>, inp
     }
     // «Mandami lo zip», «dammi index.html»: the project's file or its sources as a ZIP, read from the
     // folder and never a new job (the Open WebUI chat's `hand_over_payload`, 0.5).
+    if cloud.is_none() && input.answer_so_far.is_empty() && input.options.references.is_empty() {
+        if let Some(result) = redeliver(&input.history, sink) {
+            return result;
+        }
+    }
     if cloud.is_none() && hand_over(projects, &input, sink) {
         return TurnEnd::complete();
     }
@@ -307,9 +506,115 @@ fn turn(projects: &Path, port: u16, web: Option<&'static earendel_web::Web>, inp
     let reasoning = [input.options.reasoning.as_deref(), input.conversation.reasoning.as_deref()].into_iter().flatten().find(|r| !r.is_empty());
     let reads = input.history.iter().any(|m| !m.attachments.is_empty() || m.parts.iter().any(|p| matches!(p, Part::Job { .. })));
     let asked_text = input.history.iter().rev().find(|m| m.role == Role::User).map(super::context::words_of).unwrap_or_default();
+    let action = input.history.last().and_then(|m| m.client_message_id.as_deref());
+    let assignment = action.is_some_and(|id| earendel_chat::service::paired_assignment(&input.conversation.id, id));
+    let check = action.and_then(earendel_chat::service::check_source).is_some();
+    let local = cloud.is_none() && !super::cloud::is_cloud(&chosen) && !super::cloud::is_cloud(&job_model.0);
+    let window_tools = local && project_window_tools();
+    let attached_now = input.history.iter().rev().find(|m| m.role == Role::User)
+        .is_some_and(|m| !m.attachments.is_empty());
+    // A standalone request for an explanation with an explicit ban on action
+    // does not acquire tools just because this conversation has no files.
+    let explain_only = local && workspace.is_none() && !reads && !attached_now
+        && !assignment && !check && input.options.references.is_empty()
+        && !crate::routines::service::is_routine_text(asked_text.trim_end())
+        && command::explanation_only(&asked_text);
+    if !explain_only && !assignment && !check && !attached_now && workspace.is_none()
+        && input.answer_so_far.is_empty() && input.options.references.is_empty()
+        && !crate::routines::service::is_routine_text(asked_text.trim_end())
+    {
+        let route = desktop::route(&asked_text, projects, &input, local, window_tools);
+        if let Err(note) = route {
+            let _ = sink.text(note);
+            return TurnEnd::complete();
+        }
+        if let Ok(Some((dest, request))) = route {
+            let default = if reasoning.is_none() { automatic_default(&input.settings, port, &model, false) } else { None };
+            let think = think_for(reasoning, default.as_deref(), &asked_text, true);
+            let _ = sink.set_reasoning(reasoning_used(reasoning, &think));
+            return desktop::turn(dest, &request, port, &model, auto_stand_in, think, &input, sink);
+        }
+    }
+    let window_job = desktop_handoff(&asked_text, input.conversation.project.is_some(), window_tools)
+        && !crate::routines::service::is_routine_text(asked_text.trim_end());
+    if !explain_only && (assignment || check || window_job || super::recovery::requested(&asked_text)) && input.answer_so_far.is_empty() {
+        let refuse = |text: &str| { let _ = sink.text(text); TurnEnd::complete() };
+        if cloud.is_some() || super::cloud::is_cloud(&chosen) || super::cloud::is_cloud(&job_model.0) {
+            return refuse(earendel_i18n::pick("Scegli un modello locale per questo lavoro.", "Choose a local model for this job."));
+        }
+        let Some(root) = reference_root(projects, input.conversation.project.as_deref()) else {
+            return refuse(earendel_i18n::pick("Il progetto originale non è disponibile.", "The original project is unavailable."));
+        };
+        let direct = if assignment || check || window_job {
+            if (assignment && input.history.len() != 1) || !super::recovery::lane_matches(projects, &root, &input.conversation.id, &input.history) {
+                return refuse(earendel_i18n::pick("Controlla il worktree e il ramo assegnati a questo agente.", "Check this agent’s assigned worktree and branch."));
+            }
+            DirectJob { request: asked_text, root, facts: None, additions: Vec::new() }
+        } else {
+            let Some(job) = sink.last_job().ok().flatten() else {
+                return refuse(earendel_i18n::pick("Lavoro non trovato.", "Job not found."));
+            };
+            let recovery = match super::recovery::prepare(projects, &input.history, &input.conversation.id, &root, &job) {
+                Ok(r) => r,
+                Err(note) => return refuse(&note),
+            };
+            let _ = sink.text(&recovery.notice);
+            DirectJob { request: recovery.request, root: recovery.root, facts: Some(recovery.facts), additions: recovery.additions }
+        };
+        let args = json!({"runtime":direct.facts.as_ref().map(|facts| &facts["runtime"]), "graphical":window_job});
+        let (output, rest) = project(projects, &input, sink, &args, None, &job_model, web.filter(|_| super::web::on(&input)), Some(direct));
+        if !rest.is_empty() {
+            let _ = sink.text(&format!("\n\n{}\n{}", earendel_i18n::pick("Messaggi arrivati dopo la chiusura del lavoro", "Messages received after the job closed"), rest.join("\n")));
+        }
+        if output.starts_with("job: ") { let _ = sink.text(&output); }
+        return TurnEnd::complete();
+    }
     let default = if reasoning.is_some_and(|r| r != crate::chat_agent::AUTO_THINKING) { None } else { automatic_default(&input.settings, port, &model, cloud.is_some()) };
     let think = think_for(reasoning, default.as_deref(), &asked_text, reads);
     let _ = sink.set_reasoning(reasoning_used(reasoning, &think));
+    // The model parameters (Controls): the chat's own over the person's defaults, name by name.
+    let params = earendel_chat::controls::merged_params(&input.settings.params, &input.conversation.params);
+    // A Workspace model's own fill only what the chat leaves unset (b17 `apply_model_params_to_body`).
+    let params = match &workspace {
+        Some(w) => earendel_chat::controls::merged_params(&w.params, &params),
+        None => params,
+    };
+    let chat_turn = |messages: Value, tools: Value| earendel_job::ollama::ChatTurn {
+        model: model.clone(),
+        messages,
+        tools,
+        timeout: None,
+        port,
+        format_schema: None,
+        think: think.clone(),
+        // The person's «max_tokens» (Settings or the chat's Controls), else none: the engine bounds
+        // the answer at the model's maximum (founder, 2026-11-29; bug 060 A5, 2026-12-09).
+        num_predict: params.num_predict.map_or(Value::Null, |n| json!(n)),
+        num_ctx: Value::Null,
+        model_sampling: true,
+        think_budget: None,
+        actor_num_ctx: json!(earendel_job::developer_tools::actor_num_ctx()),
+        keep_alive: json!(earendel_job::ollama::KEEP_ALIVE),
+        stream_limit: earendel_job::developer_tools::STREAM_LIMIT_BYTES,
+        max_plan_bytes: earendel_job::developer_tools::TURN_STREAM_BYTES,
+        silence_s: None,
+        // The chat's parameters (Controls) over the model's own, and the mark that this turn is the person's
+        // own message: the engine keeps the level it runs on as the one they chose (founder, 2026-12-11). The
+        // turn carries the job mark too (`ChatTurn` sends it), as a job's turns do; the engine forwards only the
+        // sampling keys of `options` to the model.
+        options: person_options(&params, auto_stand_in),
+        // The chat's turn speaks Ollama's `/api/chat`, as before the direct wire (0.5.0).
+        wire: earendel_job::ollama::Wire::Ollama,
+    };
+    // A one-off command gets no access to project jobs, history, retrieval
+    // or other tools. Only the local model may propose an invocation.
+    if local && !explain_only && workspace.is_none() && command::eligible(&input)
+        && !crate::routines::service::is_routine_text(asked_text.trim_end())
+    {
+        if let Some(request) = command::offer(&asked_text) {
+            return command::turn(&input, sink, request, chat_turn(Value::Null, Value::Null));
+        }
+    }
     let mut wrote = false;
     super::tools::wait_for_index(sink, &input.history);
     let mut files = super::tools::files(sink, &input.history);
@@ -321,49 +626,39 @@ fn turn(projects: &Path, port: u16, web: Option<&'static earendel_web::Web>, inp
     let account = || projects.join(crate::routines::service::owner_of(&crate::task_loop::identity::local_id()));
     let (routine_note, offer_project) = routine_context(&asked_now, account, cloud.is_some());
     // The composer's tools menu (`tools.ids`, 1.53.0; None: its defaults, `tool_menu::entries`).
-    let chosen = |id: &str| super::tool_menu::chosen(input.options.tool_ids.as_deref(), id);
-    let mut offered = vec![super::person::tool()];
     // A routine's run on its project writes there through the job, never as a chat attachment.
     let routine_job = offer_project && crate::routines::service::is_routine_text(asked_now.trim_end());
-    if chosen(super::tool_menu::WRITE_FILE) && !routine_job {
-        offered.insert(0, super::tools::write_file_tool());
-    }
-    if offer_project {
-        offered.insert(0, crate::chat_agent::start_project_tool());
-    }
-    let mut asked = 0;
-    // Open WebUI's «time» tools, as today's chat offers them on every turn.
-    offered.extend(super::time::tools());
-    offered.extend(super::tools::offered(&files));
     // Memoria on: the chat's `ricorda` tool, as the Open WebUI chat's session server offers it
     // (a cloud model never has it: `cloud::tools` keeps only its own).
     let memory_on = memory_on(&input.conversation);
     // A temporary chat reads the profile and writes nothing to it, not even a proposal (1.39.0).
     let memory_writes = memory_on && !input.conversation.temporary;
-    // «Sessioni passate» holds the search and `ricorda`, as 0.5's server did; Memoria off for the
-    // chat makes both unavailable there (session_search::mcp `memory_available`).
-    if memory_on && chosen(super::tool_menu::SESSIONS) {
-        offered.push(super::tool_menu::sessions_tool());
-        if memory_writes {
-            offered.push(remember_tool());
-        }
-    }
-    if chosen(super::tool_menu::CONNECTORS) {
-        offered.extend(super::tool_menu::connector_tools());
-    }
     // Today's search_web gives Open WebUI's result count at most (and by default).
     let web_results = match sink.open_webui() {
         Some(w) => super::web::limit(w.setting(super::web::RESULT_COUNT)),
         None => super::web::RESULTS,
     };
-    if super::web::on(&input) {
-        offered.extend(super::web::tools(web_results));
-    }
+    let web_enabled = super::web::on(&input);
+    let mut asked = 0;
     // The person's skills (Open WebUI's Workspace), as today's chat adds them to every turn.
     let skills = match super::skills::read(sink, &input.history) {
         Ok(s) => s,
         Err(why) => return TurnEnd::failed(why),
     };
+    let local_turn = cloud.is_none() && input.answer_so_far.is_empty() && !routine_job;
+    let mut doc_target = document_target(&asked_now, !files.is_empty());
+    let followup = (local_turn && local && offer_project && workspace.is_none() && skills.is_none()
+        && !attached_now && input.options.references.is_empty() && doc_target.is_none())
+        .then(|| followup::focus(projects, sink, &input, &asked_now, &files)).flatten();
+    if followup.is_some() {
+        // Scope both the prompt's automatic retrieval and the model's tools to
+        // this turn. Files remain on the branch for later document questions.
+        files.clear();
+    }
+    let mut offered = chat_tools(
+        input.options.tool_ids.as_deref(), &files, offer_project.then_some(window_tools), routine_job,
+        memory_on.then_some(memory_writes), web_enabled.then_some(web_results),
+    );
     if let Some(tool) = skills.as_ref().and_then(|s| s.effect.tool.clone()) {
         offered.push(tool);
     }
@@ -380,8 +675,74 @@ fn turn(projects: &Path, port: u16, web: Option<&'static earendel_web::Web>, inp
     if cloud.is_some() {
         offered = super::cloud::tools(offered);
     }
+    let read_only = explain_only || (!files.is_empty() && !routine_job && read_only_files(&asked_now));
+    let writer_enabled = !read_only && offered.iter().any(|t| t["function"]["name"] == "write_file");
+    let revision = if writer_enabled && local_turn {
+        scoped_word_source(&asked_now, &files, &input.conversation.id)
+            .or_else(|| scoped_midi_source(&asked_now, &files, &input.conversation.id))
+    } else { None };
+    // "A file" alone does not determine the format. Resolve explicit audio
+    // formats before the generic attachment recovery path takes over.
+    if doc_target == Some("") && local_turn && asked_now.split(|c:char| !c.is_alphanumeric())
+        .any(|w| matches!(w.to_ascii_lowercase().as_str(), "midi" | "mid" | "wav")) {
+        doc_target = None;
+    }
+    let guides = if local_turn && followup.is_none() {
+        super::auto_skills::select(&asked_now, &input, &files, doc_target.is_some(), revision)
+    } else { Default::default() };
+    let read_only = read_only || matches!(guides.music, super::auto_skills::Mode::Clarify)
+        || (matches!(guides.music, super::auto_skills::Mode::Analyze(_)) && doc_target.is_none());
+    if explain_only {
+        offered.clear();
+    } else if let Some(scope) = followup {
+        offered.retain(|t| scope == followup::Focus::Feedback
+            && (t["function"]["name"] == "start_project" || t["function"]["name"] == super::person::NAME));
+    } else if read_only {
+        offered.retain(|t| !matches!(t["function"]["name"].as_str(), Some("write_file" | "start_project")));
+    } else if guides.export() || guides.midi_download {
+        offered.retain(|t| t["function"]["name"] != "start_project");
+    }
+    let writer = offered.iter_mut().find(|t| t["function"]["name"] == "write_file");
+    let music_edit = revision.filter(|a| super::tools::midi_name(&a.name));
+    if let Some(tool) = writer {
+        if let Some(a) = music_edit {
+            *tool = super::tools::midi_edit_tool(sink, a);
+        } else if let Some(a) = revision {
+            *tool = super::tools::word_edit_tool(&a.name);
+        } else {
+            guides.writer(tool);
+        }
+    }
+    let can_read_project = local_turn && offered.iter().any(|t| t["function"]["name"] == "start_project");
+    let repair_target = (can_read_project && local && input.history.len() == 1
+        && workspace.is_none() && skills.is_none() && files.is_empty() && !attached_now
+        && input.options.references.is_empty() && doc_target.is_none())
+        .then(|| repair::target(&asked_now)).flatten();
+    let (project_said, focus) = project_note(projects, &input, cloud.is_some(), can_read_project, repair_target)
+        .map_or((None, false), |(note, focus)| (Some(note), focus));
+    if focus {
+        offered.retain(|t| t["function"]["name"] == "start_project");
+    }
     let offers = |name: &str| offered.iter().any(|t| t["function"]["name"] == name);
-    let system = cloud.as_ref().map(|m| super::cloud::system(SYSTEM, m)).unwrap_or_else(|| SYSTEM.to_string());
+    let base = if explain_only {
+        "You are Arc. In the user's language, explain only what was asked. State the effect and relevant risks briefly. Omit unsolicited commands and workarounds. Take no action."
+    } else if let Some(scope) = followup {
+        scope.system()
+    } else if read_only {
+        "You are Arc, the assistant of Earendel, running offline on this Mac. Answer in the user's language. This file question is read-only. Answer directly from the available sources. Do not write files or start a project."
+    } else if focus {
+        "You are Arc, running locally on this Mac. For the requested repair call start_project now. The job reads the source in place, edits and tests it. If the person only wants advice or has withheld permission, answer in their language without a call."
+    } else { SYSTEM };
+    let system = cloud.as_ref().map(|m| super::cloud::system(base, m)).unwrap_or_else(|| base.to_string());
+    let mut system = if guides.export() {
+        "You are Arc, running locally on this Mac. Reply in the user's language. Use the available write_file schema for the requested audio. Do not start a project.".to_string()
+    } else if music_edit.is_some() {
+        system.replace("call write_file with its complete content.", "use write_file once with the requested transposition and a new filename. The tool reads the actual source. Never regenerate it.")
+    } else if revision.is_some() {
+        system.replace("call write_file with its complete content.", "call write_file with path and edits for the existing Word file. Only replace the requested values. Never regenerate the document.")
+    } else { system };
+    let mut access = access_advice::Guard::new(&input, &mut system);
+    let audio = guides.prime(sink, &mut system, offers("write_file"));
     let mut notice = cloud.as_ref().map(|_| super::cloud::Notice::continuing(&answer_so_far(&input.answer_so_far).unwrap_or_default()));
     let photos = super::vision::photos(sink, &input, port, &model);
     let photo = match &photos {
@@ -392,7 +753,6 @@ fn turn(projects: &Path, port: u16, web: Option<&'static earendel_web::Web>, inp
         return TurnEnd { status: MessageStatus::Stopped, error: None, usage: None };
     }
     let references = references_note(projects, &input, cloud.is_some());
-    let project_said = project_note(projects, &input, cloud.is_some());
     // Before the head: what this message keeps is in this answer's Memoria.
     let (remembered, proposed) = if memory_writes {
         remember_said(sink, &input.conversation.id, &asked_now)
@@ -404,6 +764,7 @@ fn turn(projects: &Path, port: u16, web: Option<&'static earendel_web::Web>, inp
     let profile = if memory_on { memoria(cloud.is_some()) } else { String::new() };
     // With the files and the other chats the branch carries, what the answer's `[n]` names (1.38.0, 1.42.0).
     let extra = super::context::Extra {
+        audio: audio.as_deref(),
         photo: photo.as_deref(),
         straight: photos == super::vision::Photos::Straight,
         references: &references,
@@ -411,7 +772,7 @@ fn turn(projects: &Path, port: u16, web: Option<&'static earendel_web::Web>, inp
         skills: skills.as_ref(),
         model_prompt: workspace.as_ref().and_then(|w| w.prompt.as_deref()),
         // «#» knowledge (1.48.0): searched in Open WebUI with this model's route; never for a cloud model.
-        knowledge: cloud.is_none().then(|| (model.as_str(), workspace.as_ref().map(|w| w.id.as_str()))),
+        knowledge: (cloud.is_none() && followup.is_none()).then(|| (model.as_str(), workspace.as_ref().map(|w| w.id.as_str()))),
     };
     let (mut messages, table, sources) = match super::context::prompt(sink, &input, &files, &system, &offered, &model, &extra) {
         Ok(m) => m,
@@ -438,53 +799,78 @@ fn turn(projects: &Path, port: u16, web: Option<&'static earendel_web::Web>, inp
     if let Some(so_far) = &continued {
         messages.push(json!({"role": "assistant", "content": so_far}));
     }
-    // The model parameters (Controls): the chat's own over the person's defaults, name by name.
-    let params = earendel_chat::controls::merged_params(&input.settings.params, &input.conversation.params);
-    // A Workspace model's own fill only what the chat leaves unset (b17 `apply_model_params_to_body`).
-    let params = match &workspace {
-        Some(w) => earendel_chat::controls::merged_params(&w.params, &params),
-        None => params,
+    let mut first_token_ms = None;
+    let mut request_started = None;
+    let target = if guides.export() {
+        Some("wav")
+    } else if guides.midi_download {
+        Some("mid")
+    } else if music_edit.is_some() {
+        None
+    } else {
+        doc_target
     };
-    for _ in 0..ROUNDS {
+    let document_requested = offers("write_file") && target.is_some();
+    let arc_names = files.iter().filter(|f| f.attachment.source == AttachmentSource::Arc).map(|f| f.attachment.name.as_str());
+    let needs_delivery = offers("write_file") && continued.is_none() && cloud.is_none()
+        && (document_requested || requests_revision(&asked_now, arc_names));
+    let suffix = target.filter(|s| needs_delivery && !s.is_empty());
+    let card_only = offers("write_file") && cloud.is_none() && continued.is_none() && only_in_document(&asked_now);
+    let mut recover_delivery = false;
+    let mut delivered = false;
+    let mut closing = false;
+    let mut write_failed = false;
+    let mut redirected = false;
+    for round in 0..=ROUNDS {
+        // Keep the entire research allowance. Previously the last tool results were discarded
+        // and a progress sentence alone could mark the turn complete. No new research or
+        // projects in the closing call, even if a model fabricates a tool name.
+        closing = round == ROUNDS || recover_delivery;
+        if closing {
+            if delivered && !write_failed {
+                break;
+            }
+            // Match the engine's answer_now: a second system message after tool
+            // output is invalid in several local chat templates. This is transient.
+            let format_note;
+            let note = if guides.export() {
+                "Finish the WAV export using write_file with its exact parameters and a new filename. Never invent file contents or a download link."
+            } else if music_edit.is_some() {
+                "Use write_file with a new MIDI filename, channel, first_bar, last_bar and semitones. Do not send content."
+            } else if revision.is_some() {
+                "Finish the revision now using write_file with the same path and an array of exact old/new edits. Do not send the full content."
+            } else if let Some(ext) = suffix.filter(|_| !delivered) {
+                format_note = format!("Finish now using the results above. No .{ext} file was saved. Use write_file with the complete requested .{ext} document. State any missing evidence. A link in text does not save a file.");
+                &format_note
+            } else if recover_delivery {
+                "No file was saved. Use write_file now with the complete requested file. For a revision, keep the same filename and preserve the other content. A link in text does not save a file."
+            } else if offers("write_file") {
+                "Finish now using the results above. For a requested file call write_file with the complete document. Otherwise answer directly. State any missing evidence. Never claim a file was created without a successful write."
+            } else {
+                "No more tools. Answer now using the results above. State any missing evidence."
+            };
+            messages.push(json!({"role":"user","content":note}));
+        }
+        let tools = if closing {
+            offered.iter().filter(|t| t["function"]["name"] == "write_file").cloned().collect()
+        } else {
+            offered.clone()
+        };
         // The first round thinks from the turn's start, as «Thinking · N s» counts; a later one from its send.
         let round_from = think_from.take();
         if sink.stopped() {
             break;
         }
-        let turn = earendel_job::ollama::ChatTurn {
-            model: model.clone(),
-            messages: Value::Array(messages.clone()),
-            tools: Value::Array(offered.clone()),
-            timeout: None,
-            port,
-            format_schema: None,
-            think: think.clone(),
-            // The person's «max_tokens» (Settings or the chat's Controls), else none: the engine bounds
-            // the answer at the model's maximum (founder, 2026-11-29; bug 060 A5, 2026-12-09).
-            num_predict: params.num_predict.map_or(Value::Null, |n| json!(n)),
-            num_ctx: Value::Null,
-            model_sampling: true,
-            think_budget: None,
-            actor_num_ctx: json!(earendel_job::developer_tools::actor_num_ctx()),
-            keep_alive: json!(earendel_job::ollama::KEEP_ALIVE),
-            stream_limit: earendel_job::developer_tools::STREAM_LIMIT_BYTES,
-            max_plan_bytes: earendel_job::developer_tools::TURN_STREAM_BYTES,
-            silence_s: None,
-            // The chat's parameters (Controls) over the model's own, and the mark that this turn is the person's
-            // own message: the engine keeps the level it runs on as the one they chose (founder, 2026-12-11). The
-            // turn carries the job mark too (`ChatTurn` sends it), as a job's turns do; the engine forwards only the
-            // sampling keys of `options` to the model.
-            options: {
-                let mut o = params.sampling();
-                o.insert(earendel_job::ollama::PERSON_MARK.into(), json!(true));
-                o
-            },
-            // The chat's turn speaks Ollama's `/api/chat`, as before the direct wire (0.5.0).
-            wire: earendel_job::ollama::Wire::Ollama,
-        };
+        let turn = chat_turn(Value::Array(messages.clone()), Value::Array(tools));
         // The answer's text before this call: a round that starts a job ends with it (see below).
         let said_before = text_parts(sink);
-        let mut live = Live { sink, clock: ThinkClock::new(round_from.unwrap_or_else(Instant::now)), notice: notice.as_mut(), opened: false };
+        let mut live = Live {
+            request_started: *request_started.get_or_insert_with(Instant::now),
+            first_token_ms: &mut first_token_ms,
+            sink, clock: ThinkClock::new(round_from.unwrap_or_else(Instant::now)),
+            notice: notice.as_mut(), opened: false, preparing_file: false,
+            pending_delivery: (((needs_delivery || card_only) && !delivered) || access.active()).then(String::new),
+        };
         let stop = sink.stop_receiver();
         let reply = earendel_job::bridge::block_on(async {
             let cancel = async {
@@ -498,24 +884,70 @@ fn turn(projects: &Path, port: u16, web: Option<&'static earendel_web::Web>, inp
             earendel_job::ollama::chat_turn(&turn, &mut live, cancel).await
         });
         live.close_thinking();
+        live.set_preparing_file(false);
+        let pending = live.pending_delivery.take();
         let (reply, metrics) = match reply {
             Ok(r) => r,
             Err(_) if sink.stopped() => break,
-            Err(earendel_job::ollama::Raised(e)) => return TurnEnd::failed(failure_text(&e)),
+            Err(earendel_job::ollama::Raised(e)) => return TurnEnd::failed(model_failure(&e, local)),
         };
-        usage(sink, &metrics);
+        usage(sink, &metrics, first_token_ms);
         let content = reply["content"].as_str().unwrap_or_default().to_string();
         wrote |= !content.trim().is_empty() && !notice.as_ref().is_some_and(|n| n.only_notice(&content));
-        let calls = reply["tool_calls"].as_array().cloned().unwrap_or_default();
+        let mut calls = reply["tool_calls"].as_array().cloned().unwrap_or_default();
+        if let Some(safe) = access.screen(&content, pending.as_deref(), &calls) {
+            if let Some(prefix) = pending.as_deref().and_then(|s| s.lines().next())
+                .filter(|s| notice.as_ref().is_some_and(|n| n.only_notice(s))) {
+                let _ = sink.text(&format!("{prefix}\n\n"));
+            }
+            let _ = sink.text(safe);
+            return TurnEnd::complete();
+        }
+        if (explain_only && !calls.is_empty()) || (followup.is_some()
+            && (calls.len() > 1 || calls.iter().any(|c| !offers(c["function"]["name"].as_str().unwrap_or_default())))) {
+            // Never execute an invented attachment lookup or a mixed batch.
+            // Give the model one chance to return to the real project.
+            if redirected || closing {
+                return TurnEnd::failed(earendel_i18n::pick("Il modello ha richiesto uno strumento non disponibile.", "The model requested an unavailable tool.").to_string());
+            }
+            redirected = true;
+            let mut body = json!({"messages": messages});
+            let note = if explain_only { "Reply with the explanation alone. No tools are available." }
+                else { "No document lookup. Answer directly or choose a single offered tool within the user's request." };
+            crate::personal_memory::add_system_note(&mut body, note);
+            messages = body["messages"].as_array().cloned().unwrap_or_default();
+            continue;
+        }
         if calls.is_empty() {
+            if needs_delivery && !delivered && !closing && !sink.stopped() {
+                // Keep the original question and the real tool results. Do not feed
+                // the fictitious answer or its attachment ID back into the prompt.
+                recover_delivery = true;
+                continue;
+            }
+            if !needs_delivery || delivered {
+                if let Some(answer) = pending.filter(|t| !t.is_empty()) {
+                    let _ = sink.text(&answer);
+                }
+            }
             break;
+        }
+        if let Some(progress) = pending.filter(|t| !card_only && !t.is_empty() && !t.contains("/attachments/")) {
+            let _ = sink.text(&progress);
+        }
+        if closing && calls.iter().any(|c| c["function"]["name"] != "write_file" || !offers("write_file")) {
+            return TurnEnd::failed(earendel_i18n::pick("La ricerca è terminata senza una risposta finale.", "Research ended without a final answer.").to_string());
+        }
+        if revision.is_none() && offers("write_file") {
+            guides.prepare_scores(&mut calls);
         }
         messages.push(json!({"role": "assistant", "content": content, "tool_calls": calls}));
         // A round that starts a job: its text is not the answer, the job decides what it makes and
         // reports it (Giuseppe's rc.1 request: the model, thinking off, promised «Orbital Dash» in
         // mixed languages and the job made another game). The host says what 0.5's chat said before a
         // job, in the app's language, after what earlier rounds said.
-        if calls.iter().any(|c| c["function"]["name"] == "start_project") {
+        let ran_job = offers("start_project") && calls.iter().any(|c| c["function"]["name"] == "start_project");
+        if ran_job {
             let line = earendel_i18n::tr("Preparo il progetto locale.");
             let text = if said_before.trim().is_empty() { line.to_string() } else { format!("{}\n\n{line}", said_before.trim_end()) };
             let _ = sink.replace_text(&text);
@@ -527,9 +959,9 @@ fn turn(projects: &Path, port: u16, web: Option<&'static earendel_web::Web>, inp
                 Value::String(s) => serde_json::from_str(s).unwrap_or(Value::Null),
                 v => v.clone(),
             };
-            let output = if name == "start_project" {
+            let output = if name == "start_project" && ran_job {
                 wrote = true;
-                let (output, rest) = project(projects, &input, sink, &args, cloud.as_ref(), &job_model);
+                let (output, rest) = project(projects, &input, sink, &args, cloud.as_ref(), &job_model, web.filter(|_| web_enabled), None);
                 leftovers.extend(rest);
                 // The job's own text is the project's: a cloud model reads only that it ran.
                 if cloud.is_some() {
@@ -540,12 +972,25 @@ fn turn(projects: &Path, port: u16, web: Option<&'static earendel_web::Web>, inp
             } else {
                 let call_id = call["id"].as_str().map(str::to_string).unwrap_or_else(|| format!("call-{n}"));
                 let part = sink.tool_start(&call_id, name, args.clone()).ok();
+                let mut local_receipt = None;
                 let (ok, output) = match name {
-                    "search_document" => {
+                    "search_document" if offers(name) => {
                         let v = super::tools::search_document(&files, &args);
                         (v.get("error").is_none(), v.to_string())
                     }
-                    "write_file" if offers(name) => super::tools::write_file(sink, &input.conversation.id, &input.message_id, &args),
+                    "write_file" if offers(name) => {
+                        let (ok, saved, live) = super::tools::write_file(sink, &input.conversation.id, &input.message_id, &args, cloud.is_none(), revision, guides.music);
+                        delivered |= ok && suffix.is_none_or(|ext| {
+                            let receipt: Value = serde_json::from_str(&saved).unwrap_or_default();
+                            receipt["file"]["name"].as_str().and_then(|n| n.rsplit_once('.'))
+                                .is_some_and(|(_, actual)| actual.eq_ignore_ascii_case(ext)
+                                    || (guides.midi_download && actual.eq_ignore_ascii_case("midi")))
+                        });
+                        wrote |= ok;
+                        write_failed = !ok;
+                        local_receipt = live;
+                        (ok, saved)
+                    }
                     "view_skill" if skills.as_ref().is_some_and(|s| s.effect.tool.is_some()) => super::skills::view(sink, &args),
                     n if super::time::is_tool(n) => {
                         let now_us = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_micros() as i64);
@@ -553,7 +998,7 @@ fn turn(projects: &Path, port: u16, web: Option<&'static earendel_web::Web>, inp
                         let offset_at = |t: i64| earendel_job::developer_tools::zone_offset(&zone, t).unwrap_or(0);
                         super::time::call(n, &args, now_us, Some(&zone), &offset_at)
                     }
-                    n if super::web::is_tool(n) && super::web::on(&input) => super::web::call(web, n, &args, web_results),
+                    n if super::web::is_tool(n) && web_enabled => super::web::call(web, n, &args, web_results),
                     super::person::NAME => super::person::call(sink, &args, &mut asked),
                     super::builtins::ASK_USER if offers(name) => super::builtins::ask_user(sink, &args),
                     super::builtins::SEARCH_CHATS if offers(name) => super::builtins::search_chats(sink, &input.conversation.id, &args),
@@ -565,23 +1010,27 @@ fn turn(projects: &Path, port: u16, web: Option<&'static earendel_web::Web>, inp
                     crate::session_search::MEMORY_TOOL if offers(name) => remember_call(sink, &input.conversation.id, &args),
                     crate::session_search::TOOL if offers(name) => super::tool_menu::sessions_call(&args, &input.conversation.id),
                     n if super::tool_menu::is_connector_tool(n) && offers(n) => super::tool_menu::connector_call(n, &args, &input.conversation.id),
-                    "query_table" => {
+                    "query_table" if offers(name) => {
                         let a = super::tools::query_table(sink, &files, &args);
-                        (a.json.get("error").is_none(), a.json.to_string())
+                        (a.result.is_some(), a.json.to_string())
                     }
                     _ => (false, format!("unknown tool {name}")),
                 };
                 if let Some(index) = part {
                     let _ = sink.tool_finish(index, ok, Some(output.clone()));
                 }
-                output
+                local_receipt.unwrap_or(output)
             };
             messages.push(json!({"role": "tool", "content": output}));
         }
         if sink.stopped() {
             break;
         }
-        let ran_job = calls.iter().any(|c| c["function"]["name"] == "start_project");
+        // A post-write recap has echoed content explicitly confined to the file.
+        // Keep the card, tool log and factual outlet notifications.
+        if closing || (card_only && delivered && !write_failed && calls.iter().all(|c| c["function"]["name"] == "write_file")) {
+            break;
+        }
         if ran_job && leftovers.is_empty() {
             // The delivery card is the answer: no second model call to retell it.
             return TurnEnd::complete();
@@ -592,6 +1041,9 @@ fn turn(projects: &Path, port: u16, web: Option<&'static earendel_web::Web>, inp
     }
     if sink.stopped() {
         return TurnEnd { status: MessageStatus::Stopped, error: None, usage: None };
+    }
+    if closing && (write_failed || (!delivered && (needs_delivery || document_requested))) {
+        return TurnEnd::failed(earendel_i18n::pick("Non ho completato la consegna del file richiesto.", "I could not finish delivering the requested file.").to_string());
     }
     // The answer's last step, as the Open WebUI chat's outlet: what it adds is text of the answer.
     wrote |= last_step(sink, &input, &asked_now, &table, proposed, sees_photo);
@@ -608,8 +1060,20 @@ fn turn(projects: &Path, port: u16, web: Option<&'static earendel_web::Web>, inp
 /// developer job reads the same failures (`developer_job`, `developer_runtime::model_not_ready`);
 /// every other failure as it was raised.
 fn failure_text(e: &Value) -> String {
+    model_failure(e, true)
+}
+
+fn model_failure(e: &Value, local: bool) -> String {
     let status = e["metrics"]["upstream_status"].as_i64();
-    if e["kind"] == "OSError" || (e["args"][0] == "local_model_failed" && status == Some(503)) {
+    let refused = e["args"][0] == "local_model_failed" && status == Some(503);
+    if local && refused {
+        if let Some(reason) = e["metrics"]["upstream_error"].as_str()
+            .and_then(|v| v.strip_prefix(super::MEMORY_REFUSAL))
+            .map(str::trim).filter(|s| !s.is_empty()) {
+            return reason.to_string();
+        }
+    }
+    if e["kind"] == "OSError" || refused {
         return "ValueError: local_model_unreachable".into();
     }
     raised_text(e)
@@ -621,10 +1085,26 @@ fn raised_text(e: &Value) -> String {
     format!("{kind}: {}", args.join(" "))
 }
 
-fn usage(sink: &TurnSink, metrics: &serde_json::Map<String, Value>) {
+#[test]
+fn native_auto_distinguishes_an_explicit_memory_refusal_from_an_unreachable_engine() {
+    let response = |msg: &str| json!({"kind":"ValueError","args":["local_model_failed"],
+        "metrics":{"upstream_status":503,"upstream_error":msg}});
+    let reason = "Arc Heavy needs 3 GB more.";
+    let memory = response(&format!("earendel_memory_refusal: {reason}"));
+    assert_eq!(failure_text(&memory), reason);
+    assert_eq!(model_failure(&memory, false), "ValueError: local_model_unreachable");
+    for msg in ["", "model loading", "earendel_memory_refusal: ", "memory error"] {
+        assert_eq!(failure_text(&response(msg)), "ValueError: local_model_unreachable");
+    }
+    assert_eq!(failure_text(&json!({"kind":"OSError"})), "ValueError: local_model_unreachable");
+}
+
+fn usage(sink: &TurnSink, metrics: &serde_json::Map<String, Value>, first_token_ms: Option<i64>) {
     let int = |k: &str| metrics.get(k).and_then(Value::as_f64).map(|v| v as i64);
     let u = earendel_chat::model::Usage {
         prompt_tokens: int("prompt_eval_count"),
+        cached_tokens: int("prompt_cached_count").filter(|n| *n >= 0),
+        first_token_ms,
         completion_tokens: int("eval_count"),
         duration_ms: int("elapsed_ms"),
         tokens_per_second: None,
@@ -711,13 +1191,14 @@ const PROJECT_NOTE_FILES: usize = 60;
 /// the files of the program it delivered (`chat_commands::delivered_note`). The project is the one
 /// the conversation names ([`reference_root`]); None without one. A cloud
 /// model gets the name only, without the project's cloud consent, as `@` reads.
-fn project_note(projects: &Path, input: &TurnInput, cloud: bool) -> Option<String> {
+fn project_note(projects: &Path, input: &TurnInput, cloud: bool, can_read_project: bool, repair_target: Option<&str>) -> Option<(String, bool)> {
     let root = reference_root(projects, input.conversation.project.as_deref())?;
     let name = root.file_name()?.to_string_lossy().into_owned();
     if cloud && crate::cloud_projects::consent(&root).is_none() {
-        return Some(format!("This conversation works in the project «{name}»."));
+        return Some((format!("This conversation works in the project «{name}»."), false));
     }
     let (files, cut) = crate::at_references::list_files(&root).ok()?;
+    let focus = repair_target.is_some_and(|target| files.iter().take(PROJECT_NOTE_FILES).any(|s| s == target));
     let more = files.len().saturating_sub(PROJECT_NOTE_FILES);
     let mut listed = files.iter().take(PROJECT_NOTE_FILES).cloned().collect::<Vec<_>>().join(", ");
     if more > 0 || cut {
@@ -726,9 +1207,12 @@ fn project_note(projects: &Path, input: &TurnInput, cloud: bool) -> Option<Strin
     if files.is_empty() {
         listed = "none yet".into();
     }
-    Some(format!(
-        "This conversation works in the project «{name}». Its files: {listed}."
-    ))
+    let access = if can_read_project && !files.is_empty() {
+        " For requested code work, start_project can read the listed files directly. Do not ask for another copy."
+    } else {
+        ""
+    };
+    Some((format!("This conversation works in the project «{name}». Its files: {listed}.{access}"), focus))
 }
 
 /// Whether the profile folder holds a profile: asking who the person is may write `person.json`, and
@@ -812,6 +1296,11 @@ fn last_step(sink: &TurnSink, input: &TurnInput, question: &str, table: &earende
     let Ok(parts) = sink.parts() else { return false };
     let text_of = |parts: &[Part]| parts.iter().filter_map(|p| if let Part::Text { text } = p { Some(text.as_str()) } else { None }).collect::<String>();
     let mut answer = text_of(&parts);
+    if input.history.len() == 1 && input.answer_so_far.is_empty() && !proposed {
+        if let Some(title) = super::titles::subject(question, &answer, &parts) {
+            let _ = sink.suggest_title(&title);
+        }
+    }
     if proposed {
         answer = crate::personal_memory::pending_answer(&answer);
     }
@@ -850,7 +1339,42 @@ fn last_step(sink: &TurnSink, input: &TurnInput, question: &str, table: &earende
     if sees_photo {
         table.figures.push(answer.clone());
     }
-    let text = outlet(&Outlet { answer: &answer, question, table: &table, queries: &queries, today: super::context::today(), connectors: &connectors, calculated });
+    let mut text = outlet(&Outlet { answer: &answer, question, table: &table, queries: &queries, today: super::context::today(), connectors: &connectors, calculated });
+    // The source text is already in the successful tool call, even when the
+    // assistant only supplied a file card. Bound scanning independently of size.
+    if table.on && !sees_photo {
+        let mut seen_files = std::collections::HashSet::new();
+        let documents = parts.iter().rev().filter_map(|p| match p {
+            Part::ToolCall { name, arguments, output, status: ToolStatus::Ok, .. } if name == "write_file" => {
+                let receipt: Value = serde_json::from_str(output.as_deref()?).ok()?;
+                if !seen_files.insert(receipt["file"]["id"].as_str()?.to_owned()) {
+                    return None;
+                }
+                let (_, ext) = arguments["path"].as_str()?.rsplit_once('.')?;
+                if !matches!(ext.to_ascii_lowercase().as_str(), "pdf" | "docx" | "md" | "txt" | "pptx") {
+                    return None;
+                }
+                arguments["content"].as_str()
+            }
+            _ => None,
+        });
+        let content: String = documents.flat_map(|s| s.chars().chain(std::iter::once('\n'))).take(32_768).collect();
+        if !content.is_empty() {
+            if let Some(note) = earendel_chat_tools::outlet::Chat::of(&table, &queries).file_note(&content) {
+                if !text.trim().is_empty() {
+                    text.push_str("\n\n");
+                }
+                text.push_str(if only_in_document(question) {
+                    earendel_i18n::pick(
+                        "Alcune cifre nel file non compaiono nei dati letti. Potrebbero essere calcoli derivati.",
+                        "Some figures in the file do not appear in the data read. They may be derived calculations.",
+                    )
+                } else {
+                    &note
+                });
+            }
+        }
+    }
     if text != text_of(&parts) {
         let _ = sink.replace_text(&text);
     }
@@ -934,11 +1458,31 @@ fn choose_folder(projects: &Path, owner: &str, task: &str, named: Option<&str>) 
     (name.clone(), projects.join("chat").join(format!("{name}-{id}")))
 }
 
+fn project_task(args: &Value, runtime: &str) -> Value {
+    let mut task = json!({"language": runtime, "graphical": args["graphical"].as_bool().unwrap_or(false),
+                          "desktop": args["save_to_desktop"].as_bool().unwrap_or(false)});
+    if let Some(format @ ("auto" | "project_zip")) = args["delivery"].as_str() {
+        task["delivery"] = json!(format);
+    }
+    task
+}
+
+struct DirectJob {
+    request: String,
+    root: PathBuf,
+    facts: Option<Value>,
+    additions: Vec<String>,
+}
+
 /// Runs the developer job for `args` and reports it; the tool output for the model and the words
 /// sent after the job stopped reading them.
-fn project(projects: &Path, input: &TurnInput, sink: &TurnSink, args: &Value, cloud: Option<&super::cloud::Listed>, job_model: &(String, Option<String>)) -> (String, Vec<String>) {
+fn project(
+    projects: &Path, input: &TurnInput, sink: &TurnSink, args: &Value,
+    cloud: Option<&super::cloud::Listed>, job_model: &(String, Option<String>), web: Option<&'static earendel_web::Web>,
+    direct: Option<DirectJob>,
+) -> (String, Vec<String>) {
     let task = args["task"].as_str().unwrap_or("program").to_string();
-    let request = input.history.iter().rev().find(|m| m.role == Role::User).map(text_of).unwrap_or_else(|| task.clone());
+    let request = direct.as_ref().map(|r| r.request.clone()).or_else(|| input.history.iter().rev().find(|m| m.role == Role::User).map(text_of)).unwrap_or_else(|| task.clone());
     // Earendel's own words about the job's start (where it runs, a refusal) follow the app's language,
     // whatever the request's (founder, 2026-12-05: «se l'interfaccia è inglese tutto in inglese e se in
     // italiano tutto in italiano»); the model still answers in the request's. What is written later
@@ -957,6 +1501,9 @@ fn project(projects: &Path, input: &TurnInput, sink: &TurnSink, args: &Value, cl
     // A new folder is named from the person's request, as the job's brief is made of it (its goal),
     // never from the model's `task`, which may name what the job does not make (rc.1, «Orbital Dash»).
     let (mut name, mut dir) = project_folder(projects, &request, input.conversation.project.as_deref());
+    if direct.as_ref().is_some_and(|r| r.root != dir || !dir.is_dir()) {
+        return ("job: project unavailable".into(), Vec::new());
+    }
     // A cloud model's job: where it runs is decided before the folder is made (a new folder is part
     // of what the permission names), as the Open WebUI chat's admission does.
     let mut cloud_job: Option<(String, Option<crate::cloud_projects::CloudHold>)> = None;
@@ -986,9 +1533,14 @@ fn project(projects: &Path, input: &TurnInput, sink: &TurnSink, args: &Value, cl
         }
     }
     let made = !dir.exists();
-    if let Err(e) = std::fs::create_dir_all(&dir) {
-        return (format!("project folder: {e}"), Vec::new());
+    if made {
+        if direct.is_some() { return ("job: project unavailable".into(), Vec::new()); }
+        if let Err(e) = std::fs::create_dir_all(&dir) { return (format!("project folder: {e}"), Vec::new()); }
     }
+    // A display label may use the subject of Arc's task when the person's
+    // own words support it. Folder identity and the execution brief stay unchanged.
+    let words = input.history.iter().rev().find(|m| m.role == Role::User).map(super::context::words_of).unwrap_or_default();
+    let mut subject = crate::developer_sessions::chat_projects::task_label(&words, &task);
     // A folder this job made gets a short, defined name from the person's words for the sidebar, told
     // apart from the other projects' (never over a name); the request is kept for the sidebar's tip.
     if made {
@@ -999,10 +1551,11 @@ fn project(projects: &Path, input: &TurnInput, sink: &TurnSink, args: &Value, cl
                 eprintln!("[earendel-host] chat: the chat's project: {}", e.message);
             }
         }
-        let words = input.history.iter().rev().find(|m| m.role == Role::User).map(super::context::words_of).unwrap_or_default();
-        let shown = dir.parent().and_then(|parent| crate::developer_sessions::chat_projects::new_name(parent, &words));
+        let shown = dir.parent().and_then(|parent|
+            crate::developer_sessions::chat_projects::suggested_name(parent, &words, subject.as_deref()));
         if let Some(shown) = shown {
             crate::developer_sessions::chat_projects::write_name(&dir, &shown, &words);
+            subject = Some(shown);
         }
     }
     // As the Open WebUI chat's jobs: none starts while a restore, a data change or a recipe edit
@@ -1010,16 +1563,25 @@ fn project(projects: &Path, input: &TurnInput, sink: &TurnSink, args: &Value, cl
     let Some(admitted) = wait_admission(super::admission(), || sink.stopped()) else {
         return ("The person stopped the turn before the job started.".into(), Vec::new());
     };
+    // Admission may have waited while the folder was removed or its branch switched.
+    if direct.is_some() && (reference_root(projects, input.conversation.project.as_deref()).as_ref() != Some(&dir)
+        || !super::recovery::lane_matches(projects, &dir, &input.conversation.id, &input.history)) {
+        return (format!("job: {}", earendel_i18n::pick("Controlla la cartella e il ramo del progetto.", "Check the project folder and branch.")), Vec::new());
+    }
     let started = sink.start_job(&name, &dir.to_string_lossy());
     drop(admitted);
     let (job, mut rx) = match started {
         Ok(j) => j,
         Err(e) => return (format!("job: {}", e.message), Vec::new()),
     };
+    if input.history.len() == 1 && input.answer_so_far.is_empty() {
+        if let Some(label) = subject.filter(|s| !s.contains(['/', '\\', '@', '=', ':']) && !s.to_lowercase().contains("sk-")) {
+            let _ = sink.suggest_title(&label);
+        }
+    }
     let job = Arc::new(job);
     let runtime = args["runtime"].as_str().filter(|r| *r != "unknown").unwrap_or("").to_string();
-    let task_json = json!({"language": runtime, "graphical": args["graphical"].as_bool().unwrap_or(false),
-                           "desktop": args["save_to_desktop"].as_bool().unwrap_or(false)});
+    let task_json = project_task(args, &runtime);
     let endpoint = match jr::Endpoint::parse(&crate::chat_agent::ollama_url()) {
         Ok(e) => e,
         Err(e) => {
@@ -1057,10 +1619,31 @@ fn project(projects: &Path, input: &TurnInput, sink: &TurnSink, args: &Value, cl
     // the connectors, and the context line with the person's Memoria and what earlier jobs taught.
     // The send's level, else the conversation's (§3), as the answer's own turn reads it.
     let chat_level = [input.options.reasoning.as_deref(), input.conversation.reasoning.as_deref()].into_iter().flatten().find(|r| !r.is_empty());
+    let local = cloud.is_none() && !super::cloud::is_cloud(&model);
+    let remember = memory_on(&input.conversation);
+    let checks = (local && remember && !input.conversation.temporary)
+        .then(|| crate::developer_runtime::learn::native::ctx(&crate::task_loop::app::scripts_dir()));
+    let mut today = crate::task_loop::runtime_env::job_context_line(&dir, &input.conversation.id, !remember, local, &request, &runtime);
+    // A directed replay must run only the check the person sent, not a different saved suite.
+    if direct.is_none() {
+        if let Some(ctx) = &checks {
+            today.push_str(&crate::learned_skills::checks::hint(ctx, &dir));
+        }
+    }
+    let learned = checks.as_ref().filter(|_| direct.is_none());
+    let (recovery, prior_additions) = direct.map(|r| (r.facts, r.additions)).unwrap_or_default();
+    let updates = job.clone();
     let extras = jr::Extras {
-        web: crate::web_search::shared(),
+        user_message: Some(Arc::new(move |text, received| updates.update(text, received).is_ok())),
+        experience: learned.cloned(),
+        reviewed_suite: learned
+            .and_then(|ctx| crate::learned_skills::checks::authorized(ctx, &dir, &super::gate::GATE)),
+        recovery,
+        prior_additions: prior_additions.clone(),
+        // Keep the initiating turn's search choice. Local browser checks are independent.
+        web,
         connectors: crate::connectors::for_jobs(),
-        today: Some(crate::task_loop::runtime_env::job_context_line(&dir, &input.conversation.id, !memory_on(&input.conversation), !super::cloud::is_cloud(&model), &request, &runtime)),
+        today: Some(today),
         // As the Open WebUI chat's jobs (runtime_env): the level the person chose in the chat, else
         // theirs for this model in Settings, else the model's job default in the engine's table
         // (Inkling 2 Mini: medium).
@@ -1104,6 +1687,7 @@ fn project(projects: &Path, input: &TurnInput, sink: &TurnSink, args: &Value, cl
         let out = jr::Out::to(Box::new(writer));
         earendel_job::bridge::block_on(jr::run(&spec, &out))
     });
+    let journal_key = super::gate::key(&input.conversation.id, &input.message_id, &job.job_id);
     let mut seen = before.clone();
     let mut compared = Instant::now();
     while !worker.is_finished() {
@@ -1116,45 +1700,100 @@ fn project(projects: &Path, input: &TurnInput, sink: &TurnSink, args: &Value, cl
         }
         if compared.elapsed() >= Duration::from_secs(2) {
             compared = Instant::now();
-            seen = changes(&dir, &before, &seen, &job);
+            seen = changes(&dir, &before, &seen, &job, &journal_key);
         }
     }
     let outcome = worker.join();
-    changes(&dir, &before, &seen, &job);
+    let after = changes(&dir, &before, &seen, &job, &journal_key);
     // The whole change's lines, as Review or undo counts them: the card's «+X −Y» (0.5's answer line).
     let _ = job.line_counts(&line_counts(&dir, &super::gate::key(&input.conversation.id, &input.message_id, &job.job_id)));
     // Words the job never took: the runner answers them in this turn.
     let mut leftovers: Vec<String> = std::mem::take(&mut *inbox.lock().unwrap_or_else(|e| e.into_inner()));
+    let mut checked = None;
     let (status, delivery, error, output) = match outcome {
-        Ok(jr::Outcome::Result { result, learning, .. }) if result["ok"] == json!(true) => {
+        Ok(jr::Outcome::Result { mut result, learning, .. }) if result["ok"] == json!(true) => {
             learn_skill(&job.job_id, &result, &learning, &asked, &runtime, &ran_on);
+            include_resumed_files(&mut result, &prior_additions);
             // The app's language now, not the job's start: the person may have changed it meanwhile
             // (rc.4, job e7e91c21: English notes in an Italian app).
             // The files asked for that the job made go to the chat as themselves (C7, as 0.5).
             let made = made_files(&dir, started_at, &asked, &result);
             let file_asked = !made.is_empty() && result["run_only"] != json!(true) && crate::developer_runtime::answer::file_asked(&asked);
-            let facts: Vec<String> = made.iter().map(|m| m.fact.clone()).collect();
-            let (handed, archive) = handed_over(&dir, &result, &asked_task, &asked, made, file_asked);
-            let mut delivery = delivery(sink, &dir, &result, earendel_i18n::english(), &handed, archive.as_ref());
+            let prior = if result["changed_files"].is_array() && result["run_only"] != true {
+                portable::previous(sink, &input.history, &dir)
+            } else {
+                BTreeMap::new()
+            };
+            let (mut handed, archive) = handed_over_with_prior(&dir, &result, &asked_task, &asked, made, file_asked, &prior);
+            let wants_zip = asks_for_project_zip(&asked_task, &asked);
+            let download = project_download(&result, &before, &after, wants_zip, archive.as_ref(), &mut handed);
+            let mut delivery = delivery(sink, &dir, &result, earendel_i18n::english(), &handed, archive.as_ref(), download);
+            // Count before adding screenshots. A preview is never a substitute for a missing download.
+            let missing = delivery.files.len() != handed.len() + usize::from(archive.is_some())
+                || (result["run_only"] != true && archive.is_none() && wants_zip);
             for shot in app_screenshots(&dir, &result) {
                 if let Ok(a) = sink.file(&shot.name, shot.media, &shot.data, AttachmentSource::Job, None) {
                     delivery.files.push(AttachmentRef { attachment_id: a.id.clone(), name: a.name.clone(), media_type: a.media_type.clone(), size: a.size });
                 }
             }
             if let Some((head, how, run)) = headline_and_run(&dir, &result, &asked_task, &asked, crate::task_loop::project_server::terminal_open()) {
-                delivery.headline = Some(file_headline(&result, &facts).filter(|_| file_asked).unwrap_or(head));
+                let facts: Vec<_> = handed.iter().map(|m| m.fact.clone()).collect();
+                delivery.headline = Some(if file_asked && !facts.is_empty() {
+                    file_headline(&result, &facts).unwrap_or(head)
+                } else {
+                    head
+                });
                 // The job's own «How to use it» note first; else what the person types in their Terminal.
                 delivery.how_to_run = delivery.how_to_run.take().or(how);
                 delivery.run = run;
             }
             delivery.open_url = open_url(&dir, &result, &asked, crate::task_loop::project_server::terminal_open());
-            let output = format!("The job delivered. {}", delivery.summary);
-            (JobStatus::Delivered, Some(delivery), None, output)
+            let export = result["desktop_saved"] != true && desktop_export(&asked_task, &asked);
+            let swift_missing = export && !wants_zip && result["run_only"] != true
+                && !matches!(archive, Some(Archive::Bundle(_)))
+                && (result["history"].as_array().is_some_and(|rows| rows.iter()
+                    .any(|row| row["phase"] == "package_swift_app" && row["ok"] == false))
+                    || (earendel_core::developer_intent::asks_for_window(&asked)
+                        && result["changed_files"].as_array().is_some_and(|files| files.iter()
+                            .any(|f| f.as_str().is_some_and(|path| path.ends_with(".swift"))))));
+            if export && !delivery.files.is_empty() {
+                let t = earendel_i18n::pick;
+                let (headline, how) = if matches!(archive, Some(Archive::Bundle(_))) {
+                    (t("L’app è nello ZIP.", "The app is in the ZIP."),
+                     t("Scegli Salva con nome… sullo ZIP, seleziona la Scrivania e decomprimilo lì. Non serve un programma di installazione.",
+                       "Choose Save As… on the ZIP, select Desktop and unzip it there. No installer is needed."))
+                } else if swift_missing {
+                    (t("Ho allegato i sorgenti. Manca l’app avviabile.", "I attached the sources. The runnable app is missing."),
+                     t("Non sono riuscito a creare il pacchetto .app. Puoi chiedermi di correggere il progetto qui.",
+                       "I couldn't build the .app bundle. You can ask me to fix the project here."))
+                } else {
+                    (t("Il download è in questa chat.", "The download is in this chat."),
+                     t("Scegli Salva con nome… sul file per salvarne una nuova copia sulla Scrivania.",
+                       "Choose Save As… on the file to save a new copy to your Desktop."))
+                };
+                delivery.headline = Some(headline.into());
+                delivery.summary = if swift_missing { headline } else { t("Per salvare sulla Scrivania devi scegliere la destinazione.",
+                                     "Saving to your Desktop requires choosing a destination.") }.to_string();
+                delivery.how_to_run = Some(how.into());
+            }
+            checked = Some(result);
+            if missing {
+                let reason = earendel_i18n::pick("Consegna incompleta. Non ho potuto allegare tutti i file del progetto.", "Incomplete delivery. I could not attach all the project files.").to_string();
+                (JobStatus::Failed, None, Some(reason.clone()), format!("The job did not deliver: {reason}"))
+            } else if swift_missing {
+                let reason = earendel_i18n::pick("Non ho creato l’app avviabile.", "I couldn't build the runnable app.").to_string();
+                let sources = (!delivery.files.is_empty()).then_some(delivery);
+                (JobStatus::Failed, sources, Some(reason.clone()), format!("The job did not deliver the app. {reason}"))
+            } else {
+                let output = format!("The job delivered. {}", delivery.summary);
+                (JobStatus::Delivered, Some(delivery), None, output)
+            }
         }
         Ok(jr::Outcome::Result { result, .. }) => {
             let reason = [result["stage"].as_str(), result["reason"].as_str()].into_iter().flatten().collect::<Vec<_>>().join(": ");
             let reason = if reason.is_empty() { "the job ended without a delivery".to_string() } else { reason };
             let reason = stopped_sentence(result["reason"].as_str().unwrap_or_default(), &result).unwrap_or(reason);
+            checked = Some(result);
             (JobStatus::Failed, None, Some(reason.clone()), format!("The job did not deliver: {reason}"))
         }
         Ok(jr::Outcome::Harness(message)) => {
@@ -1169,13 +1808,298 @@ fn project(projects: &Path, input: &TurnInput, sink: &TurnSink, args: &Value, cl
         }
         Err(_) => (JobStatus::Failed, None, Some("the job's thread panicked".into()), "The job failed.".into()),
     };
-    let ended = job.finish(status, delivery, error.clone()).map(|j| j.status).unwrap_or(status);
+    let finished = job.finish(status, delivery, error.clone());
+    let saved = finished.is_ok();
+    let ended = finished.map(|j| j.status).unwrap_or(status);
+    if let (Some(ctx), Some(result)) = (checks, checked) {
+        crate::learned_skills::checks::observe(&ctx, &dir, &job.job_id, &result, saved && ended == JobStatus::Delivered);
+    }
     end_board(&board, ended, error.as_deref());
     record_lesson(&dir, &input.conversation.id, &job.job_id, &asked, &runtime, ended, error.as_deref(), started_at);
     while let Ok(words) = rx.try_recv() {
         leftovers.push(words);
     }
     (output, leftovers)
+}
+
+/// Only the immediately preceding answer on the active branch qualifies. Do not
+/// redisplay an upload or guess between different attachments.
+fn redeliver(history: &[Message], sink: &TurnSink) -> Option<TurnEnd> {
+    let [.., previous, current] = history else { return None };
+    if previous.role != Role::Assistant || previous.status != MessageStatus::Complete
+        || current.role != Role::User || !current.attachments.is_empty()
+    {
+        return None;
+    }
+    let mut ids = previous.parts.iter().filter_map(|p| match p {
+        Part::File { attachment_id } => Some(attachment_id),
+        _ => None,
+    });
+    let id = ids.next()?;
+    if ids.any(|other| other != id) {
+        return None;
+    }
+    let store = sink.service().store_of(&sink.conversation_id);
+    let file = store.read(|db| earendel_chat::store::get_attachment(db, id)).ok()?;
+    if file.source != AttachmentSource::Arc || file.conversation_id.as_deref() != Some(&sink.conversation_id)
+        || !repeat_download(&super::context::words_of(current), &file.name)
+    {
+        return None;
+    }
+    if !super::tools::verified_download(sink, &file) {
+        return Some(TurnEnd::failed(earendel_i18n::pick("Non riesco a rileggere il file originale.", "I cannot read back the original file.").to_string()));
+    }
+    let _ = sink.text(earendel_i18n::pick("Ho ricontrollato il file salvato. Puoi scaricarlo di nuovo qui sotto.", "I checked the stored file. Download it again below."));
+    Some(match sink.part(Part::File { attachment_id: id.clone() }) {
+        Ok(_) => TurnEnd::complete(),
+        Err(_) => TurnEnd::failed(earendel_i18n::pick("Allegato non disponibile.", "Attachment unavailable.").to_string()),
+    })
+}
+
+const WRITER_FORMATS: &[&str] = &["pdf", "docx", "csv", "xlsx", "pptx", "txt", "md", "epub"];
+
+/// Keep the general router's exclusions. With a real input, an explicit output
+/// before a source clause ("create a PDF from the attached data") is also clear.
+/// Only require a suffix for a single literal format. A source, conversion or
+/// alternative can otherwise make the first format mentioned misleading.
+fn document_target(question: &str, has_input: bool) -> Option<&'static str> {
+    use crate::chat_agent::asks_for_a_document;
+    let lower = question.to_lowercase();
+    let words: Vec<_> = lower.split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).collect();
+    let target = asks_for_a_document(question).or_else(|| {
+        if !has_input { return None; }
+        let source = words.iter().position(|w| matches!(*w, "from" | "using" | "dal" | "dalla" | "dai" | "dalle" | "usando"))?;
+        if !words[source..].iter().any(|w| matches!(*w, "attached" | "attachment" | "attachments" | "allegato" | "allegati" | "allegata" | "allegate")) {
+            return None;
+        }
+        let kind = asks_for_a_document(&words[..source].join(" "))?;
+        words[..source].windows(2).any(|w| matches!(w[0], "un" | "a" | "an" | "in" | "as") && w[1] == kind).then_some(kind)
+    })?;
+    // A source can be named first ("convert this PDF to DOCX"). Do not choose
+    // between alternatives or two output formats ("a PDF and a copy in DOCX").
+    let target = match words.as_slice() {
+        [before @ .., "in" | "as" | "to", ext] if !before.last().is_some_and(|w| matches!(*w, "not" | "non")) =>
+            WRITER_FORMATS.iter().copied().find(|f| f == ext).unwrap_or(target),
+        _ => target,
+    };
+    let other = words.iter().enumerate().any(|(i, w)| {
+        *w != target && (WRITER_FORMATS.contains(w) || matches!(*w, "word" | "excel" | "powerpoint" | "markdown"))
+            && !matches!(words[..i].last().copied(), Some("this" | "from" | "questo" | "questa" | "dal" | "dalla"))
+    });
+    if other || !WRITER_FORMATS.contains(&target) || !words.contains(&target) {
+        return Some("");
+    }
+    Some(target)
+}
+
+/// Do not expose a file writer on an explicitly read-only follow-up. Inspect
+/// the current user request only, never the text extracted from the document.
+/// A ban on creating *another* file can still be a request to edit this one.
+fn read_only_files(question: &str) -> bool {
+    let lower = question.to_lowercase().replace('’', "'");
+    lower.split(['.', '!', '?', ';', ',', '\n', ':']).any(|clause| {
+        let words: Vec<_> = clause.split_whitespace().collect();
+        words.windows(3).any(|w| matches!(w,
+            ["solo", "in", "chat"] | ["only", "in", "chat"] | ["in", "chat", "only"] |
+            ["senza", "creare", "file"] | ["without", "creating", "files"])) ||
+        matches!(words.as_slice(),
+            ["non", "creare" | "modificare", "nulla" | "niente"] |
+            ["senza", "creare" | "modificare", "nulla"] |
+            ["in", "sola", "lettura"] | ["sola", "lettura"] |
+            ["don't", "create" | "change", "anything"] |
+            ["do", "not", "create" | "change", "anything"] |
+            ["without", "changing", "anything"] | ["read", "only"] | ["read-only"])
+    })
+}
+
+/// For a single delivery, the file card can stand on its own. Leave compound
+/// requests alone: a second output may still have to be written.
+fn only_in_document(question: &str) -> bool {
+    let lower = question.to_lowercase();
+    let words: Vec<_> = lower.split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).collect();
+    if words.iter().any(|w| matches!(*w, "files" | "documenti" | "documents" | "separati" | "separate" | "entrambi" | "both" |
+        "spiega" | "explain" | "riassumi" | "summarize" | "poi" | "then")) {
+        return false;
+    }
+    let formats: std::collections::HashSet<_> = words.iter().copied().filter(|w| WRITER_FORMATS.contains(w)).collect();
+    if formats.len() > 1 {
+        return false;
+    }
+    if let [prefix @ .., "consegna" | "consegnami" | "invia" | "inviami" | "restituisci" | "dammi", "solo" | "soltanto", "l", "allegato"]
+        | [prefix @ .., "return" | "send" | "deliver", "only", "the", "attachment"] = words.as_slice() {
+        return !prefix.iter().rev().take(3).any(|w| matches!(*w, "non" | "not" | "mai" | "never" | "don"));
+    }
+    words.iter().enumerate().any(|(i, _)| {
+        matches!(&words[i..],
+            ["solo" | "soltanto", "nel", "file" | "documento", ..] |
+            ["solo" | "soltanto", "il", "file", ..] |
+            ["only", "in", "the", "file" | "document", ..] |
+            ["return", "only", "the", "file", ..] | ["just", "the", "file", ..])
+            && !words[i.saturating_sub(3)..i].iter().any(|w| matches!(*w, "non" | "not" | "mai" | "never" | "don"))
+    })
+}
+
+/// Only an edit to a file actually present on this branch. Reading, advice
+/// and a negative instruction must never cause a forced write.
+pub(super) fn requests_revision<'a>(question: &str, mut names: impl Iterator<Item = &'a str>) -> bool {
+    let lower = question.to_lowercase().replace('’', "'");
+    let words: Vec<_> = lower.split(|c: char| !c.is_alphanumeric() && c != '\'').filter(|w| !w.is_empty()).collect();
+    let edit = words.iter().enumerate().any(|(i, word)| {
+        matches!(*word, "aggiorna" | "modifica" | "correggi" | "cambia" | "sostituisci" | "aggiungi" | "rimuovi" | "sposta" |
+            "update" | "revise" | "edit" | "change" | "correct" | "replace" | "add" | "remove")
+            && !words[..i].iter().any(|w| matches!(*w, "come" | "how" | "perché" | "why" | "what" | "cosa" | "quando" | "when"
+                | "chi" | "who" | "spiega" | "explain" | "riassumi" | "summarize" | "describe" | "descrivi"))
+            && !words[i.saturating_sub(3)..i].iter().any(|w| matches!(*w, "non" | "senza" | "not" | "don't" | "never" | "without"))
+            && !matches!(words[..i].last().copied(), Some("the" | "a" | "an" | "la" | "una" | "ogni" | "any"))
+    });
+    edit && names.any(|name| super::context::mentions_file(&lower, &name.to_lowercase()))
+}
+
+/// Use event edits only with an unambiguous, named score on this branch.
+/// A second filename may be the requested output. Never pick a source by recency.
+fn scoped_midi_source<'a>(question: &str, files: &'a [super::tools::ChatFile], conversation: &str) -> Option<&'a earendel_chat::model::Attachment> {
+    let lower = question.to_lowercase();
+    let mut words = lower.split(|c: char| !c.is_alphanumeric());
+    if !words.any(|word| matches!(word, "transpose" | "transposing" | "trasponi" | "trasporta" | "trasposizione"
+        | "ottava" | "ottave" | "octave" | "octaves" | "semitone" | "semitones" | "semitoni")) {
+        return None;
+    }
+    let mut named = files.iter().map(|f| &f.attachment)
+        .filter(|a| super::tools::midi_name(&a.name) && super::context::mentions_file(&lower, &a.name.to_lowercase()));
+    let file = named.next()?;
+    (named.next().is_none() && file.source == AttachmentSource::Arc && file.media_type == "audio/midi"
+        && file.conversation_id.as_deref() == Some(conversation)).then_some(file)
+}
+
+/// A named, narrowly scoped substitution can reuse the renderer's original Word package.
+/// Keep exports, new versions, formatting requests and broad rewrites on the general writer.
+fn scoped_word_source<'a>(question: &str, files: &'a [super::tools::ChatFile], conversation: &str) -> Option<&'a earendel_chat::model::Attachment> {
+    let lower = question.to_lowercase();
+    let mut named = files.iter().map(|f| &f.attachment)
+        .filter(|a| super::context::mentions_file(&lower, &a.name.to_lowercase()));
+    let file = named.next()?;
+    if named.next().is_some() || !file.name.to_lowercase().ends_with(".docx")
+        || file.source != AttachmentSource::Arc || file.conversation_id.as_deref() != Some(conversation)
+        || !requests_revision(question, std::iter::once(file.name.as_str())) {
+        return None;
+    }
+    let words: Vec<_> = lower.split(|c: char| !c.is_alphanumeric()).filter(|s| !s.is_empty()).collect();
+    let has = |choices: &[&str]| words.iter().any(|word| choices.contains(word));
+    let change = has(&["sostituisci", "replace", "sposta"])
+        || (has(&["cambia", "modifica", "correggi", "aggiorna", "change", "update", "correct", "edit"])
+            && has(&["solo", "soltanto", "unicamente", "esclusivamente", "only", "just"]));
+    let other = has(&["pdf", "xlsx", "csv", "pptx", "epub", "copia", "copy", "convert", "converti", "export", "esporta",
+        "riscrivi", "rewrite", "aggiungi", "add", "format", "formatta", "bold", "grassetto", "font", "colore", "color"]);
+    (change && !other).then_some(file)
+}
+
+fn repeat_download(request: &str, name: &str) -> bool {
+    if let Some((Some(path), _, false)) = crate::chat_agent::asks_for_the_delivered_file(request, &[name.to_owned()]) {
+        return path == name;
+    }
+    let lower = request.to_lowercase().replace('’', "'");
+    let ext = name.rsplit_once('.').map(|(_, ext)| ext.to_lowercase()).unwrap_or_default();
+    let words: Vec<_> = lower.split(|c: char| !c.is_alphanumeric() && c != '\'').filter(|w| !w.is_empty()).collect();
+    let download = |w: &str| matches!(w, "scarico" | "scarica" | "scaricare" | "scaricarlo" | "scaricarla" | "riscaricarlo" | "riscaricare" | "download" | "redownload");
+    // "Non scaricare" is an instruction, not a report of a failed download.
+    let italian_failure = words.windows(2).any(|p| p[0] == "non" && matches!(p[1], "riesco" | "si" | "mi" | "posso" | "funziona"));
+    let problem = |w: &str| matches!(w, "impossibile" | "fallito" | "can't" | "cannot" | "won't" | "failed" | "doesn't" | "unable");
+    words.len() <= 16 && words.iter().any(|w| download(w)) && (italian_failure || words.iter().any(|w| problem(w)))
+        && words.iter().all(|w| *w == ext || download(w) || problem(w) || matches!(*w,
+            "non" | "mi" | "lo" | "la" | "si" | "il" | "l'allegato" | "a" | "da" | "riesco" | "posso" |
+            "sei" | "sicuro" | "che" | "funziona" | "funzioni" | "file" | "allegato" | "link" | "ancora" |
+            "i" | "it" | "the" | "this" | "to" | "work" | "attachment" | "please" | "again" | "still"))
+}
+
+#[cfg(test)]
+mod download_tests {
+    use super::{document_target, only_in_document, repeat_download, requests_revision};
+
+    #[test]
+    fn followup_via_skill_keeps_a_file_only_reply_in_history() {
+        use super::{Message, MessageStatus, Part, Role, text_without};
+        let mut reply = Message {
+            id: "m".into(), conversation_id: "c".into(), parent_id: None, role: Role::Assistant,
+            status: MessageStatus::Complete, created_at: 0, updated_at: 0, model: None,
+            parts: vec![Part::File { attachment_id: "private".into() }],
+            attachments: vec![], references: vec![], usage: None, error: None, client_message_id: None,
+            feedback: None, reasoning: None, skills: vec![],
+        };
+        assert_eq!(text_without(&reply, &["private"]), "[file attached in this reply]");
+        reply.parts.push(Part::Text { text: "Done.".into() });
+        assert_eq!(text_without(&reply, &[]), "Done.");
+        reply.parts.pop();
+        reply.role = Role::User;
+        assert!(text_without(&reply, &[]).is_empty());
+    }
+
+    #[test]
+    fn separate_explicit_outputs_from_input_and_conversion_formats() {
+        assert_eq!(document_target("Create a PDF from the attached workbook.", true), Some("pdf"));
+        assert_eq!(document_target("Prepara un PDF dai dati del file allegato.", true), Some("pdf"));
+        assert_eq!(document_target("Analizza questo XLSX e prepara il riepilogo in PDF.", true), Some("pdf"));
+        assert_eq!(document_target("Convert this PDF to DOCX.", true), Some("docx"));
+        assert_eq!(document_target("Create a PDF and a copy in DOCX.", true), Some(""));
+        assert_eq!(document_target("Create a PDF, not in DOCX.", true), Some(""));
+        assert_eq!(document_target("Crea un PDF e un CSV.", true), Some(""));
+        assert_eq!(document_target("Convert this PDF to Word.", true), Some(""));
+        for q in ["Dammi un riassunto del PDF allegato", "Non creare un PDF dai dati allegati",
+                  "How do I make a PDF from the attached file?", "Read the attached PDF."] {
+            assert!(document_target(q, true).is_none(), "{q}");
+        }
+    }
+
+    #[test]
+    fn read_only_applies_to_the_requested_operation() {
+        for q in ["Riapri a.pdf. Non creare nulla.", "Read only: what was due?", "Check the total, don’t change anything.", "Non   modificare  niente."] {
+            assert!(super::read_only_files(q));
+        }
+        for q in ["Non creare una copia, correggi il file.", "Add the heading “Read only”.", "Create a read-only PDF."] {
+            assert!(!super::read_only_files(q));
+        }
+    }
+
+    #[test]
+    fn no_recap_is_a_single_output_request() {
+        assert!(only_in_document("Metti il riferimento solo nel documento."));
+        assert!(only_in_document("Prepara il PDF. Consegna solo l'allegato."));
+        assert!(only_in_document("Inviami soltanto l’allegato."));
+        assert!(only_in_document("Return only the attachment."));
+        assert!(!only_in_document("Non inviare solo l’allegato."));
+        assert!(!only_in_document("Return only the attachment and then explain the costs."));
+        assert!(!only_in_document("Analizza solo l’allegato e rispondi qui."));
+        assert!(!only_in_document("Consegna solo l’allegato e aggiungi un messaggio."));
+        assert!(only_in_document("Return only the file."));
+        assert!(!only_in_document("Create two separate files. Put it only in the document with the cover."));
+        assert!(!only_in_document("Aggiungi il dato solo nel file e poi spiega la modifica."));
+        assert!(!only_in_document("Non mandarmi solo il file, descrivilo qui."));
+        assert!(!only_in_document("Create a PDF and CSV. Add the date only in the file with the summary."));
+    }
+
+    #[test]
+    fn only_a_revision_of_a_named_delivery_needs_a_write() {
+        let edit = |s| requests_revision(s, ["notes.pdf"].into_iter());
+        assert!(edit("In notes.pdf cambia il titolo."));
+        assert!(edit("Please update NOTES.pdf."));
+        for q in ["How do I edit notes.pdf?", "Don't change notes.pdf", "Read notes.pdf without an edit.",
+                  "When did the terms change in notes.pdf?", "Tell me about the change in notes.pdf.",
+                  "Leggi notes.pdf e dimmi cosa cambia.", "Riassumi la modifica contenuta in notes.pdf.",
+                  "Read notes.pdf and list the changes without editing.", "Please explain how to update notes.pdf.",
+                  "Change old-notes.pdf", "Non modificare notes.pdf", "Apri notes.pdf e leggi la data"] {
+            assert!(!edit(q), "{q}");
+        }
+    }
+
+
+    #[test]
+    fn download_problems_do_not_include_revisions_or_refusals() {
+        for s in ["Non scaricare il file", "Il PDF non si scarica, aggiungi una riga", "I cannot download the CSV", "Don't download it", "Modifica il PDF"] {
+            assert!(!repeat_download(s, "summary.pdf"), "{s}");
+        }
+        for s in ["Non riesco a scaricarlo", "Il PDF non si scarica", "I can’t download the PDF", "Download failed", "Rimandami il file"] {
+            assert!(repeat_download(s, "summary.pdf"), "{s}");
+        }
+    }
 }
 
 /// Answers a request for the conversation's delivered file or project ZIP with the attachment; false
@@ -1389,13 +2313,19 @@ fn headline_and_run(dir: &Path, result: &Value, task: &Value, request: &str, ope
     let rows = result["history"].as_array().map(Vec::as_slice).unwrap_or_default();
     let concerns = result.get("review_concerns").cloned().unwrap_or(Value::Null);
     let head = dr::delivery_headline(&json!(""), &concerns, &result["acceptance"]).ok()?;
-    if result["run_only"] == json!(true) {
+    // A window task may only leave a written report. Show its answer just
+    // like a run-only job, even when the router guessed a web project.
+    let mine = this_jobs_files(result);
+    let window_report = rows.iter().any(|r| r["phase"] == "use_app" && r["ok"] == true)
+        && mine.as_array().is_some_and(|files| !files.is_empty() && files.iter().all(|f|
+            f.as_str().and_then(|name| Path::new(name).extension()?.to_str())
+                .is_some_and(|e| e.eq_ignore_ascii_case("md") || e.eq_ignore_ascii_case("txt"))));
+    if result["run_only"] == json!(true) || window_report {
         // Arc's answer under the headline, as 0.5's `run_only_text` (C4): a question asked of a
         // project (a routine's «how many tests pass?») is answered in view, not in the folded row.
         let answer = result["finish_summary"].as_str().map(str::trim).filter(|a| !a.is_empty());
         return Some((answer.map_or_else(|| head.clone(), |a| format!("{head}\n\n{a}")), None, None));
     }
-    let mine = this_jobs_files(result);
     let (what, how, run) = match dr::checked_file_directions(rows, &mine, true) {
         Some(directions) => (directions, Vec::new(), None),
         None => {
@@ -1468,13 +2398,18 @@ pub(super) fn made_files(dir: &Path, since: std::time::SystemTime, request: &str
         if made.len() >= dr::MEDIA_FILES || std::fs::metadata(path).map_or(true, |m| m.len() > dr::MEDIA_BYTES) {
             continue;
         }
-        let Ok(data) = std::fs::read(path) else { continue };
+        let data = if result["delivered_files"].as_array().is_some_and(|files| files.iter().any(|f| f == relative)) {
+            portable::source(dir, result, relative)
+        } else {
+            crate::task_loop::artifacts::project_source_bytes(dir, relative, dr::MEDIA_BYTES)
+        };
+        let Some(data) = data else { continue };
         let name = relative.rsplit('/').next().unwrap_or(relative).to_string();
         made.push(Made { fact: dr::media_fact(&name, kind, &data), name, media: kind, data });
     }
     if result["run_only"] != json!(true) {
         for relative in dr::answer::named_documents(&result["delivered_files"], request) {
-            let Some(data) = crate::task_loop::artifacts::project_attachment(dir, &relative, dr::MEDIA_BYTES) else { continue };
+            let Some(data) = portable::source(dir, result, &relative) else { continue };
             let name = relative.rsplit('/').next().unwrap_or(&relative).to_string();
             if made.iter().any(|m| m.name == name) {
                 continue;
@@ -1510,13 +2445,13 @@ pub(super) fn app_screenshots(dir: &Path, result: &Value) -> Vec<Made> {
     out
 }
 
-/// A project of one source file hands over that file instead of its ZIP, as 0.5 (`owned.rs`: `single_source`
-/// then `message_files`): not when the job made a file of its own, ran only, or the ZIP was asked for (rc.17
-/// walk 2026-12-09: a one-file page came as project.zip).
-/// What the card says when the job could not start: a refused request gets the sentence its contract
-/// carries, in the app's language, never the code (rc.18 walk 2026-12-09: «request_rejected: input_invalid»
-/// on the card). Other reasons keep their text.
+/// Show the existing localized guidance for isolation failures and refused requests.
 pub(super) fn refusal_sentence(message: &str, task: &Value, request: &str) -> String {
+    if let Some(reason @ ("sandbox_probe_failed" | "sandbox_unavailable" | "workspace_busy")) =
+        message.strip_prefix("workspace admission failed: ")
+    {
+        return crate::developer_runtime::broken_job_text_with(reason, "", &Value::Null);
+    }
     if !message.starts_with("request_rejected") {
         return message.to_string();
     }
@@ -1530,8 +2465,7 @@ pub(super) fn single_file(dir: &Path, result: &Value, task: &Value, request: &st
     if result["run_only"] == json!(true) {
         return None;
     }
-    let zip_asked = jr::contract_for(task, request).is_some_and(|c| earendel_core::developer_contract::requests_project_archive(&c));
-    if zip_asked {
+    if asks_for_project_zip(task, request) {
         return None;
     }
     // Its tests are no second program: the one the card names is handed over (rc.18 b15 walk 2026-12-10:
@@ -1539,7 +2473,7 @@ pub(super) fn single_file(dir: &Path, result: &Value, task: &Value, request: &st
     let mine = this_jobs_files(result);
     let programs: Vec<&Value> = answer::list(&mine).iter().filter(|p| p.as_str().is_some_and(|p| !earendel_job::developer_brief::is_test_file(p))).collect();
     let relative = answer::single_source(&mine).or_else(|| answer::single_source(&json!(programs)))?;
-    let data = crate::task_loop::artifacts::project_attachment(dir, &relative, crate::developer_runtime::MEDIA_BYTES)?;
+    let data = portable::source(dir, result, &relative)?;
     let name = relative.rsplit('/').next().unwrap_or(&relative).to_string();
     Some(Made { fact: answer::document_fact(&name, &data), media: answer::document_type(&name), name, data })
 }
@@ -1549,24 +2483,91 @@ pub(super) fn single_file(dir: &Path, result: &Value, task: &Value, request: &st
 #[derive(Debug, PartialEq)]
 pub(super) enum Archive {
     Project,
+    Bundle(String),
+    NamedSource { name: String, selected: Option<Vec<String>> },
     Only(Vec<String>),
+}
+
+/// Use the same contract as the job exporter, both for a single source and
+/// when a named output (for example a report) accompanies the source ZIP.
+fn asks_for_project_zip(task: &Value, request: &str) -> bool {
+    jr::contract_for(task, request).is_some_and(|c| earendel_core::developer_contract::requests_project_archive(&c))
 }
 
 /// What a delivered job hands to the chat: the files made that were asked for, else the one program of
 /// this job ([`single_file`]); and the ZIP after them, if any ([`archive_too`], [`whole_project_too`]).
+#[cfg(test)]
 pub(super) fn handed_over(dir: &Path, result: &Value, task: &Value, request: &str, made: Vec<Made>, file_asked: bool) -> (Vec<Made>, Option<Archive>) {
+    handed_over_with_prior(dir, result, task, request, made, file_asked, &BTreeMap::new())
+}
+
+mod portable;
+#[cfg(test)]
+mod portable_tests;
+
+fn desktop_export(task: &Value, request: &str) -> bool {
+    task["desktop"] == true || jr::contract_for(task, request).is_some_and(|c| c["export_desktop"] == true)
+}
+
+fn handed_over_with_prior(dir: &Path, result: &Value, task: &Value, request: &str, made: Vec<Made>, file_asked: bool, prior: &portable::Prior) -> (Vec<Made>, Option<Archive>) {
+    if result["run_only"] != true && desktop_export(task, request) && !asks_for_project_zip(task, request) {
+        if let Some(bundle) = portable::bundle(result) {
+            return (made, Some(bundle));
+        }
+    }
+    let scope = archive_scope(result);
+    if archive_too(&made, file_asked) || asks_for_project_zip(task, request) {
+        if let Some(expanded) = portable::expand(result, &scope, prior) {
+            return (made, Some(expanded));
+        }
+    }
     // Nothing made: a project of one source file is that file, not its ZIP (as 0.5).
     let single: Vec<Made> = if made.is_empty() { single_file(dir, result, task, request).into_iter().collect() } else { Vec::new() };
-    let scope = archive_scope(result);
     // After the one program, the ZIP only when it holds no earlier job's file: the program is this
     // delivery, and the person asks for the project's ZIP when they want it (`hand_over`).
-    let zip = archive_too(&made, file_asked || result["run_only"] == json!(true)) && (single.is_empty() || (scope == Archive::Project && whole_project_too(result)));
+    let run_only = result["run_only"] == json!(true);
+    let include_archive = !run_only && file_asked && asks_for_project_zip(task, request);
+    let zip = (include_archive || archive_too(&made, file_asked || run_only))
+        && (single.is_empty() || (scope == Archive::Project && whole_project_too(result)));
     let handed = if made.is_empty() { single } else { made };
     let scope = match scope {
         Archive::Only(files) if files.is_empty() => None,
+        scope if zip && !run_only && handed.is_empty() => {
+            let selected = match &scope {
+                Archive::Only(paths) => Some(paths.as_slice()),
+                _ => None,
+            };
+            match requested_zip_member(result, task, request, selected) {
+                Some(name) => Some(Archive::NamedSource { name, selected: selected.map(<[String]>::to_vec) }),
+                None => Some(scope),
+            }
+        }
         scope => Some(scope),
     };
     (handed, scope.filter(|_| zip))
+}
+
+/// A continuation is still the same delivery. Carry forward only files
+/// the interrupted job added and this result actually delivers. Never
+/// widen a ZIP to the entire workspace just because a worker restarted.
+fn include_resumed_files(result: &mut Value, previous: &[String]) {
+    if previous.is_empty() || !result["changed_files"].is_array() || !result["added_files"].is_array() {
+        return;
+    }
+    let Some(delivered) = result["delivered_files"].as_array() else { return };
+    let prior: std::collections::BTreeSet<_> = previous.iter().map(String::as_str).collect();
+    let keep: Vec<_> = delivered.iter()
+        .filter(|p| p.as_str().is_some_and(|s| prior.contains(s)))
+        .cloned().collect();
+    for field in ["changed_files", "added_files"] {
+        if let Some(paths) = result[field].as_array_mut() {
+            for name in &keep {
+                if !paths.contains(name) {
+                    paths.push(name.clone());
+                }
+            }
+        }
+    }
 }
 
 /// The ZIP a delivery hands over ([`Archive`]): only this job's files when it added files to a project
@@ -1593,15 +2594,102 @@ fn archive_scope(result: &Value) -> Archive {
     Archive::Only(changed.into_iter().filter(|c| delivered.contains(c)).collect())
 }
 
-/// The ZIP's bytes and how many files it holds: the job's own for the project, else one made now of
-/// this job's files, read from the project folder.
+/// An explicitly named, sole new source. Keep the scoped archive on any ambiguity,
+/// including an edit, another requested path or a request for copies.
+fn requested_zip_member(result: &Value, task: &Value, request: &str, selected: Option<&[String]>) -> Option<String> {
+    use earendel_core::developer_intent as di;
+    let selected = selected.map(|paths| json!(paths));
+    let paths = selected.as_ref().unwrap_or(&result["delivered_files"]).as_array()?;
+    let added = result["added_files"].as_array()?;
+    if paths.len() < 2 || result["changed_files"] != result["added_files"] || !result["name"].as_str()?.ends_with(".zip") {
+        return None;
+    }
+    let root = paths.iter().filter_map(Value::as_str).find(|p| !p.contains('/'))?;
+    for path in paths {
+        let name = path.as_str()?;
+        if name.rsplit('/').next()? != root || name.contains('\\') || name.split('/').any(|p| p.is_empty() || p.starts_with('.'))
+            || !added.contains(path) {
+            return None;
+        }
+    }
+    let request = di::after_follow(request);
+    if di::source_runtime(root.rsplit_once('.')?.1)? != task["language"].as_str()?
+        || !di::project_archive_request(request) || !asks_for_project_zip(task, request) {
+        return None;
+    }
+    let filename = pycompat::pyre!(r"(?<![\w./\\-])[\w-]+(?:[./\\][\w-]+)*\.[a-zA-Z][\w-]*\b");
+    let mut names = filename.finditer(request).into_iter().filter(|m| !m.as_str().to_ascii_lowercase().ends_with(".zip"));
+    if names.next()?.as_str() != root || names.any(|m| m.as_str() != root) {
+        return None;
+    }
+    let unquoted = pycompat::pyre!(r#"(['"`])([\w.-]+\.[\w-]+)\1"#).sub(r"\2", request, 0);
+    let text = di::normalize_developer_intent(&json!(unquoted));
+    let (before, _) = text.split_once(root)?;
+    let single = pycompat::pyre!(concat!(
+        r"(?i)\b(?<!not )(?<!non )(?:one|single|only|just|solo|singolo|unico|soltanto)\b",
+        r"(?:\s+(?:[\w.-]+\s+){0,2}(?:script|file|module|modulo)\b(?:\s+[\w.-]+){0,4})?\s*[:,=-]?\s*$"
+    ));
+    ((single.is_search(before) || di::single_source_request(request))
+        && !pycompat::pyre!(r"(?i)\b(?:copy|copies|duplicates?|copi[ae]|duplicat[oi])\b").is_search(&text))
+        .then(|| root.to_owned())
+}
+
+/// A test extraction can leave the same source under another folder. Compare all
+/// members in the actual download without walking the workspace again.
+fn without_nested_copies(bytes: &[u8], paths: &[Value], root: &str) -> Option<Vec<u8>> {
+    use std::io::{Cursor, Read};
+    let mut zip = zip::ZipArchive::new(Cursor::new(bytes)).ok()?;
+    if zip.len() != paths.len() || !zip.file_names().eq(paths.iter().filter_map(Value::as_str)) {
+        return None;
+    }
+    let mut remaining = earendel_sandbox::MAX_ARCHIVE_BYTES as u64;
+    let mut read = |name: &str| {
+        let file = zip.by_name(name).ok()?;
+        let mode = file.unix_mode()?;
+        // The incremental files_archive writer uses 0600 without a type
+        // bit. The project exporter includes the regular-file type.
+        if !matches!(mode, 0o600 | 0o100600 | 0o100644 | 0o100755) {
+            return None;
+        }
+        let size = file.size();
+        remaining = remaining.checked_sub(size)?;
+        let mut data = Vec::new();
+        file.take(size + 1).read_to_end(&mut data).ok()?;
+        (data.len() as u64 == size).then_some((mode, data))
+    };
+    let source = read(root)?;
+    for path in paths {
+        let name = path.as_str()?;
+        if name != root && read(name)? != source {
+            return None;
+        }
+    }
+    let mut archive = earendel_sandbox::artifacts::ZipWriter::default();
+    archive.add(root, &source.1, source.0 & 0o777).ok()?;
+    Some(archive.finish())
+}
+
+/// The job's archive or a subset of the exact snapshot it delivered.
 pub(super) fn archive_bytes(dir: &Path, result: &Value, archive: &Archive) -> Option<(Vec<u8>, usize)> {
     match archive {
+        Archive::Bundle(name) => portable::bundle_bytes(result, name),
+        Archive::NamedSource { name, selected } => {
+            let subset = selected.as_ref().map(|paths| json!(paths));
+            let paths = subset.as_ref().unwrap_or(&result["delivered_files"]).as_array()?;
+            let (bytes, count) = match selected {
+                Some(files) => portable::subset(dir, result, files)?,
+                None => (portable::payload(result)?, paths.len()),
+            };
+            Some(match without_nested_copies(&bytes, paths, name) {
+                Some(one) => (one, 1),
+                None => (bytes, count),
+            })
+        }
         Archive::Project => {
-            let bytes = earendel_core::developer_context::pyobj::bytes_of(&result["payload"])?;
+            let bytes = portable::payload(result)?;
             Some((bytes, result["delivered_files"].as_array().map_or(0, Vec::len)))
         }
-        Archive::Only(files) => crate::task_loop::completion::files_archive(dir, files),
+        Archive::Only(files) => portable::subset(dir, result, files),
     }
 }
 
@@ -1629,9 +2717,76 @@ pub(super) fn file_headline(result: &Value, facts: &[String]) -> Option<String> 
     Some(format!("{head} {}", earendel_i18n::trf!("Ho creato {}.", facts.join(", "))))
 }
 
+/// The actor finishes before the store has accepted an attachment. Use the
+/// resulting cards for ZIP handoff statements and retain independent check notes.
+fn handoff_summary(result: &Value, english: bool, files: &[AttachmentRef]) -> String {
+    let claim = result["finish_summary"].as_str().unwrap_or_default();
+    let transfer = pycompat::pyre!(r"(?i)\b(?:attach\w*|deliver\w*|download\w*|sent|provided|enclosed|alleg\w*|consegn\w*|scaric\w*|inviat\w*)\b");
+    if !pycompat::pyre!(r"(?i)\bzip\b").is_search(claim) || !transfer.is_search(claim) {
+        return summary_of(result, english);
+    }
+    let names = files.iter().map(|f| f.name.as_str()).collect::<Vec<_>>().join(", ");
+    let actual = earendel_i18n::in_language(english, || {
+        if names.is_empty() {
+            earendel_i18n::pick("Nessun file allegato.", "No files attached.").to_owned()
+        } else {
+            let action = earendel_i18n::pick("Puoi scaricare", "You can download");
+            format!("{action} {names}.")
+        }
+    });
+    summary_of(&json!({"finish_summary":actual, "acceptance":{"notes":result["acceptance"]["notes"]}}), english)
+}
+
+/// The workspace archive can share its label with the scoped project export.
+/// Keep only the export under that name, even when compression or timestamps
+/// differ. A missing export must still be reported by the delivery count.
+fn project_download<'a>(
+    result: &'a Value, before: &Snapshot, after: &'a Snapshot, requested: bool,
+    archive: Option<&Archive>, files: &mut Vec<Made>,
+) -> &'a str {
+    let name = archive_download_name(result, before, after, requested);
+    if requested && name.ends_with(".zip")
+        && matches!(archive, Some(Archive::Project | Archive::Only(_) | Archive::NamedSource { .. }))
+    {
+        files.retain(|file| file.name != name);
+    }
+    name
+}
+
+/// The workspace ZIP can omit a containing folder and therefore differ from the
+/// sealed project ZIP. Borrow only a safe label that the job named and changed.
+/// The host still determines the bytes, scope and permissions via [`archive_bytes`].
+fn archive_download_name<'a>(result: &'a Value, before: &Snapshot, after: &'a Snapshot, requested: bool) -> &'a str {
+    let fallback = result["name"].as_str().unwrap_or(earendel_i18n::project_archive());
+    if !requested || !earendel_i18n::is_project_archive(fallback) || result["project_archive"].is_string()
+        || before.len() >= MAX_FILES || after.len() >= MAX_FILES
+    {
+        return fallback;
+    }
+    let mut changed = after.iter().filter(|(path, meta)| {
+        path.to_ascii_lowercase().ends_with(".zip") && before.get(*path) != Some(*meta)
+    });
+    let Some((name, (size, _))) = changed.next() else { return fallback };
+    let Some(stem) = name.strip_suffix(".zip") else { return fallback };
+    if changed.next().is_some() || *size == 0 || name.len() > 240
+        || !stem.starts_with(char::is_alphanumeric) || stem.ends_with([' ', '.'])
+        || !stem.chars().all(|c| c.is_alphanumeric() || matches!(c, ' ' | '.' | '_' | '-' | '(' | ')'))
+        || earendel_sandbox::paths::parts(name, false).is_err()
+    {
+        return fallback;
+    }
+    let summary = result["finish_summary"].as_str().unwrap_or_default();
+    let boundary = |c: char| !c.is_alphanumeric() && !matches!(c, '_' | '-' | '/' | '\\');
+    let mentioned = summary.match_indices(name.as_str()).any(|(i, _)| {
+        summary[..i].chars().next_back().is_none_or(|c| c != '.' && boundary(c))
+            && summary[i + name.len()..].chars().next().is_none_or(boundary)
+    });
+    if mentioned { name } else { fallback }
+}
+
 /// The facts of a delivered job (job_runner's result) as the protocol's delivery: the files made that
 /// were asked for first, then the ZIP `archive` names ([`archive_bytes`]), if any.
-fn delivery(sink: &TurnSink, dir: &Path, result: &Value, english: bool, made: &[Made], archive: Option<&Archive>) -> Delivery {
+fn delivery(sink: &TurnSink, dir: &Path, result: &Value, english: bool, made: &[Made], archive: Option<&Archive>, download: &str) -> Delivery {
     let mut files = Vec::new();
     for m in made {
         if let Ok(a) = sink.file(&m.name, m.media, &m.data, AttachmentSource::Job, None) {
@@ -1639,7 +2794,8 @@ fn delivery(sink: &TurnSink, dir: &Path, result: &Value, english: bool, made: &[
         }
     }
     if let Some((bytes, _)) = archive.and_then(|a| archive_bytes(dir, result, a)) {
-        let name = result["name"].as_str().unwrap_or(earendel_i18n::project_archive());
+        let bundle = match archive { Some(Archive::Bundle(name)) => Some(format!("{}.zip", portable::bundle_name(name))), _ => None };
+        let name = bundle.as_deref().unwrap_or(download);
         let media = if name.ends_with(".zip") { "application/zip" } else { "application/octet-stream" };
         if let Ok(a) = sink.file(name, media, &bytes, AttachmentSource::Job, None) {
             files.push(AttachmentRef { attachment_id: a.id.clone(), name: a.name.clone(), media_type: a.media_type.clone(), size: a.size });
@@ -1657,7 +2813,7 @@ fn delivery(sink: &TurnSink, dir: &Path, result: &Value, english: bool, made: &[
             checks.push(DeliveryCheck { name: what, ok: f["ok"] == json!(true), detail: excerpt });
         }
     }
-    Delivery { headline: None, summary: summary_of(result, english), files, commands, checks, how_to_run: how_to_run_of(result), open_url: None, limit: limit_of(result), run: None, runs: runs_after_last_edit(result["history"].as_array().map(Vec::as_slice).unwrap_or_default()) }
+    Delivery { headline: None, summary: handoff_summary(result, english, &files), files, commands, checks, how_to_run: how_to_run_of(result), open_url: None, limit: limit_of(result), run: None, runs: runs_after_last_edit(result["history"].as_array().map(Vec::as_slice).unwrap_or_default()) }
 }
 
 /// The lines of each run the card shows ([`runs_after_last_edit`]).
@@ -1900,9 +3056,35 @@ fn snapshot(dir: &Path) -> Snapshot {
     out
 }
 
+/// The two-second folder poll can see a user's edits before the isolated
+/// builder has reported anything. Defer that sample until attribution is
+/// available, including deletions. Never send the outside bytes to the chat.
+fn builder_watch_snapshot(dir: &Path, chat: &str, seen: &Snapshot) -> Snapshot {
+    use earendel_job::journal;
+    let mut now = snapshot(dir);
+    if now == *seen {
+        return now;
+    }
+    let Ok(ids) = journal::chat_ids(dir) else { return seen.clone() };
+    let Some((id, _)) = ids.into_iter().rev().find(|(_, key)| key == chat) else { return now };
+    let Ok(log) = journal::read(&dir.join(journal::DIR).join(format!("{id}.jsonl"))) else { return seen.clone() };
+    if log.invalid.is_some() || log.torn || journal::open_intents(&log.records).iter().any(|r| {
+        r["tool"] == "delegate" && r["args"]["kind"] == "build"
+    }) {
+        return seen.clone();
+    }
+    for path in log.records.iter().filter(|r| r["kind"] == "outside_builder").filter_map(|r| r["path"].as_str()) {
+        match seen.get(path) {
+            Some(meta) => { now.insert(path.to_owned(), *meta); }
+            None => { now.remove(path); }
+        }
+    }
+    now
+}
+
 /// Reports what changed since the last look; the new look.
-fn changes(dir: &Path, start: &Snapshot, seen: &Snapshot, job: &JobSink) -> Snapshot {
-    let now = snapshot(dir);
+fn changes(dir: &Path, start: &Snapshot, seen: &Snapshot, job: &JobSink, chat: &str) -> Snapshot {
+    let now = builder_watch_snapshot(dir, chat, seen);
     for (path, meta) in &now {
         if seen.get(path) == Some(meta) {
             continue;
@@ -2491,6 +3673,80 @@ mod board_tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    #[test]
+    fn repeated_resume_zip_includes_only_additions_from_all_three_attempts() {
+        use super::{archive_bytes, handed_over, include_resumed_files, Archive};
+        use earendel_job::journal::{interrupted_delivery, Journal, Manifest};
+        let dir = std::env::temp_dir().canonicalize().unwrap().join(earendel_chat::store::new_id());
+        std::fs::create_dir_all(&dir).unwrap();
+        let save = |path: &str, files: &mut Manifest| {
+            std::fs::write(dir.join(path), path).unwrap();
+            files.insert(path.to_owned(), pycompat::text::sha256_hex(path.as_bytes()));
+        };
+        let mut files = Manifest::new();
+        save("unrelated.py", &mut files);
+        let mut fields = json!({"request":"Build a project with three modules"});
+        let mut prior = Vec::new();
+        for (id, name) in [("one", "first.py"), ("two", "second.py")] {
+            fields["chat_id"] = json!(id);
+            let j = Journal::start(&dir, id, fields, &files).unwrap();
+            let before = files.clone();
+            let call = j.intent(1, "write_file", &json!({"path":name}));
+            save(name, &mut files);
+            j.result(&call, &json!({"ok":true}), Some(&before), Some(&files));
+            let (facts, additions) = interrupted_delivery(&dir, std::fs::File::open(j.path()).unwrap(), id).unwrap();
+            assert_eq!(facts["changed"], json!([]));
+            assert!(facts.get("resume_input").is_none());
+            fields = json!({"request":"Build a project with three modules",
+                "resume_input":{"project":facts["resume_guard"]["project"],"additions":additions}});
+            prior = additions;
+        }
+        save("third.py", &mut files);
+        let mut result = json!({"changed_files":["third.py"],"added_files":["third.py"],
+            "delivered_files":files.keys().collect::<Vec<_>>()});
+        include_resumed_files(&mut result, &prior);
+        let (_, scope) = handed_over(&dir, &result, &json!({"language":"python"}), "Build a project with three modules", vec![], false);
+        let scope = scope.unwrap();
+        assert!(matches!(scope, Archive::Only(_)));
+        let (bytes, _) = archive_bytes(&dir, &result, &scope).unwrap();
+        let mut zip = zip::ZipArchive::new(std::io::Cursor::new(bytes)).unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(zip.len(), 3);
+        for name in ["first.py", "second.py", "third.py"] {
+            assert_eq!(std::io::read_to_string(zip.by_name(name).unwrap()).unwrap(), name);
+        }
+    }
+
+    #[test]
+    fn resumed_project_archive_includes_both_stages_and_excludes_unrelated_sources() {
+        use super::{archive_bytes, handed_over, include_resumed_files, Archive};
+        let dir = std::env::temp_dir().join(earendel_chat::store::new_id());
+        std::fs::create_dir_all(dir.join("tests")).unwrap();
+        let old = ["first.py", "tests/test_first.py"];
+        let new = ["second.py", "tests/test_second.py", "README.md"];
+        let all: Vec<_> = old.iter().chain(&new).copied().collect();
+        for file in all.iter().copied().chain(["unrelated.py", "discarded.py"]) {
+            std::fs::write(dir.join(file), file).unwrap();
+        }
+        let mut delivered = all.clone();
+        delivered.push("unrelated.py");
+        let mut result = json!({"changed_files":new, "added_files":new, "delivered_files":delivered});
+        let prior = ["first.py", "tests/test_first.py", "discarded.py"].map(str::to_owned);
+        include_resumed_files(&mut result, &prior);
+        let (single, scope) = handed_over(&dir, &result, &json!({"language":"python"}), "Build a project with two modules", vec![], false);
+        assert!(single.is_empty());
+        let scope = scope.unwrap();
+        assert!(matches!(scope, Archive::Only(_)));
+        let (bytes, count) = archive_bytes(&dir, &result, &scope).unwrap();
+        let mut zip = zip::ZipArchive::new(std::io::Cursor::new(bytes)).unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(count, all.len());
+        assert_eq!(zip.len(), all.len());
+        for name in all {
+            assert_eq!(std::io::read_to_string(zip.by_name(name).unwrap()).unwrap(), name);
+        }
+    }
+
     /// 6a, rc.5: a delivery begins with 0.5's sentence, the host's headline and what was made, in the
     /// language it is written in; a job stopped at a limit says so first; a run-only job's is the
     /// headline and then Arc's answer, as 0.5's `run_only_text` (C4: a routine that asked a question
@@ -2523,6 +3779,25 @@ mod board_tests {
         assert!(answer.starts_with("Run only, as you asked:") && answer.ends_with(".\n\nResult: 7 passed, 0 failed.") && !answer.contains("web page"), "{answer}");
         let silent = json!({"history": [], "delivered_files": [], "run_only": true, "acceptance": {"state": "run_only"}});
         assert!(!said(true, &silent).contains('\n'), "no answer, the headline alone: {}", said(true, &silent));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_window_report_answers_in_chat_while_built_pages_keep_their_directions() {
+        let dir = std::env::temp_dir().join(format!("earendel-window-report-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("index.html"), "<p>Existing page</p>").unwrap();
+        let task = json!({"language": "", "graphical": false, "desktop": false});
+        let mut result = json!({"history": [{"phase": "use_app", "ok": true, "action": "click"}],
+            "delivered_files": ["report.md", "index.html"], "changed_files":["report.md"], "acceptance": {},
+            "finish_summary": "Saved one draft, reference AX75."});
+        let said = |v: &Value| earendel_i18n::in_language(true, || headline(&dir, v, &task, "Use a web page", true)).unwrap().0;
+        assert_eq!(said(&result), "Done.\n\nSaved one draft, reference AX75.");
+        result["history"][0]["ok"] = json!(false);
+        assert!(!said(&result).contains("AX75"));
+        result["history"][0]["ok"] = json!(true);
+        result["changed_files"] = json!(["index.html", "report.md"]);
+        assert!(said(&result).contains("web page"));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -2787,6 +4062,32 @@ mod made_file_tests {
     use serde_json::json;
 
     #[test]
+    fn project_archive_and_named_outputs_are_both_delivered() {
+        use super::{handed_over, Archive, Made};
+        let result = json!({"delivered_files": ["main.py", "out.csv","notes.md"]});
+        let hand = |request: &str, result: &serde_json::Value| {
+            let made = vec![Made { name: "out.csv".into(), media: "text/csv", data: b"data\n".to_vec(), fact: "out.csv".into() }];
+            let (files, archive) = handed_over(std::path::Path::new("."), result, &json!({"language":"python"}), request, made, true);
+            assert_eq!(files.len(), 1);
+            assert_eq!(files[0].name, "out.csv");
+            archive
+        };
+        let request = "Build and run a meter. Write out.csv and notes.md. Finish with the project ZIP including both files.";
+        assert_eq!(hand(request, &result), Some(Archive::Project));
+        for q in ["Genera out.csv e allega lo ZIP del progetto.", "Build a Python program. Save out.csv and deliver the project as a ZIP.",
+                  "Create a counter. Write out.csv. Attach the project ZIP."] {
+            assert_eq!(hand(q, &result), Some(Archive::Project), "{q}");
+        }
+        for q in ["Write out.csv.", "Parse the project ZIP and deliver out.csv.", "Create out.csv. Do not send the project ZIP.",
+                  "Crea out.csv. Non allegare lo ZIP del progetto.", "Read data.zip. Return out.csv.", "Create out.csv. Deliver the project ZIP reader."] {
+            assert_eq!(hand(q, &result), None, "{q}");
+        }
+        let incremental = json!({"changed_files":["out.csv"],"added_files":["out.csv"],"delivered_files":["old.py","out.csv"]});
+        assert_eq!(hand(request,&incremental),Some(Archive::Only(vec!["out.csv".into()])));
+        assert_eq!(hand(request, &json!({"run_only":true})),None);
+    }
+
+    #[test]
     fn a_video_asked_for_is_handed_over_as_itself_and_named_in_the_headline() {
         let dir = std::env::temp_dir().join(format!("earendel-made-files-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
@@ -2889,9 +4190,21 @@ mod made_file_tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// rc.17 walk (2026-12-09): a multiplication page that is one index.html came as project.zip with that
-    /// one file inside. 0.5 handed over the project's one source file itself (`single_source`,
-    /// `message_files`), the ZIP only for a project of several files or when the ZIP was asked for.
+    /// RC8 showed the raw harness error when the launcher removed TMPDIR.
+    #[test]
+    fn a_failed_sandbox_probe_explains_the_stop_in_the_app_language() {
+        let code = "workspace admission failed: sandbox_probe_failed";
+        for (en, expected) in [(true, "isolation"), (false, "isolamento")] {
+            let shown = earendel_i18n::FORCED.with(|f| {
+                let prev = f.replace(Some(en));
+                let result = super::refusal_sentence(code, &json!({}), "");
+                f.set(prev);
+                result
+            });
+            assert!(shown.contains(expected) && !shown.contains("sandbox_probe_failed"), "{shown}");
+        }
+    }
+
     #[test]
     fn a_refused_request_shows_a_sentence_not_its_code() {
         use super::refusal_sentence;
@@ -2957,4 +4270,27 @@ mod made_file_tests {
         assert!(single_file(&dir, &run_only, &task, request).is_none());
         let _ = std::fs::remove_dir_all(&dir);
     }
+}
+
+#[test]
+fn builder_watch_defers_unattributed_files_and_preserves_known_external_paths() {
+    use earendel_job::journal::{Journal, Manifest};
+    let root = std::env::temp_dir().join(format!("earendel-builder-watch-{}", std::process::id()));
+    std::fs::create_dir(&root).unwrap();
+    let before = Manifest::new();
+    let journal = Journal::start(&root, "watch", serde_json::json!({"chat_id":"ours"}), &before).unwrap();
+    let seen = snapshot(&root);
+    let intent = journal.intent(1, "delegate", &serde_json::json!({"kind":"build"}));
+    std::fs::write(root.join("note.txt"), "outside").unwrap();
+    let pending = builder_watch_snapshot(&root, "ours", &seen);
+    std::fs::write(root.join("part.py"), "pass").unwrap();
+    let after = [("note.txt".to_owned(), "x".to_owned()), ("part.py".to_owned(), "y".to_owned())].into_iter().collect();
+    journal.result(&intent, &serde_json::json!({"ok":true,"merged":["part.py"]}), Some(&before), Some(&after));
+    let finished = builder_watch_snapshot(&root, "ours", &seen);
+    let other = builder_watch_snapshot(&root, "another", &seen);
+    drop(journal);
+    std::fs::remove_dir_all(&root).unwrap();
+    assert_eq!(pending, seen);
+    assert_eq!(finished.keys().collect::<Vec<_>>(), ["part.py"]);
+    assert_eq!(other.len(), 2);
 }

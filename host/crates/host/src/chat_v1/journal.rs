@@ -31,6 +31,7 @@ impl earendel_chat::JobJournal for Journals {
         Ok(records(job)?
             .into_iter()
             .map(|r| JobCommand {
+                check_passed: r.check_passed.then_some(true),
                 output_id: output_id(&r),
                 call_id: r.call_id,
                 command: r.line,
@@ -139,35 +140,47 @@ impl Project {
     /// person. Before 2026-12-10 a job in an added project could not be reviewed or undone here.
     fn of(base: &Path, job: &Job, owner: Option<&str>) -> Result<Project, UndoRefused> {
         let refused = || UndoRefused::journal("workspace_refused", Vec::new());
-        let dir = Path::new(&job.project_dir).canonicalize().map_err(|_| refused())?;
-        let lane = |lanes: &std::ffi::OsStr, slug: &std::ffi::OsStr| -> Result<String, UndoRefused> {
-            match (lanes.to_str(), slug.to_str()) {
-                (Some(crate::git::LANES), Some(slug)) => Ok(format!("/{}/{slug}", crate::git::LANES)),
-                _ => Err(refused()),
-            }
+        // A fresh account may have only imported projects, with no chat/ yet.
+        // Allow a canonical alias of the base itself, never a redirected project or lane.
+        let root = base.canonicalize().map_err(|_| refused())?;
+        let path = Path::new(&job.project_dir);
+        let relative = path.strip_prefix(&root).or_else(|_| path.strip_prefix(base)).map_err(|_| refused())?;
+        let dir = path.canonicalize().map_err(|_| refused())?;
+        if dir != root.join(relative) {
+            return Err(refused());
+        }
+        let parts: Vec<Component> = relative.components().collect();
+        let [Component::Normal(folder), Component::Normal(name), tail @ ..] = parts.as_slice() else {
+            return Err(refused());
         };
-        let chats = base.join(chat_projects::FOLDER).canonicalize().map_err(|_| refused())?;
-        let id = if let Ok(rest) = dir.strip_prefix(&chats) {
-            let parts: Vec<Component> = rest.components().collect();
-            let name = match parts.as_slice() {
-                [Component::Normal(name)] => name.to_str().ok_or_else(refused)?.to_string(),
-                [Component::Normal(name), Component::Normal(lanes), Component::Normal(slug)] => format!("{}{}", name.to_str().ok_or_else(refused)?, lane(lanes, slug)?),
-                _ => return Err(refused()),
-            };
+        let name = name.to_str().ok_or_else(refused)?;
+        let mut id = if folder.to_str() == Some(chat_projects::FOLDER) {
             format!("{}{name}", chat_projects::PREFIX)
+        } else if owner.is_some() && folder.to_str() == owner && crate::developer_sessions::is_added_project(name) {
+            name.to_string()
         } else {
-            let base = base.canonicalize().map_err(|_| refused())?;
-            let parts: Vec<Component> = dir.strip_prefix(&base).map_err(|_| refused())?.components().collect();
-            let (folder, name, tail) = match parts.as_slice() {
-                [Component::Normal(folder), Component::Normal(name)] => (folder, name, String::new()),
-                [Component::Normal(folder), Component::Normal(name), Component::Normal(lanes), Component::Normal(slug)] => (folder, name, lane(lanes, slug)?),
-                _ => return Err(refused()),
-            };
-            if owner.is_none() || folder.to_str() != owner || !crate::developer_sessions::is_added_project(name.to_str().unwrap_or_default()) {
-                return Err(refused());
-            }
-            format!("{}{tail}", name.to_str().ok_or_else(refused)?)
+            return Err(refused());
         };
+        match tail {
+            [] => {}
+            [Component::Normal(lanes), Component::Normal(slug)] if lanes.to_str() == Some(crate::git::LANES) => {
+                let slug = slug.to_str().ok_or_else(refused)?;
+                let git = crate::git::Git::new(&root).map_err(|_| refused())?;
+                let home = git.home(&dir);
+                // Check the owning checkout first. A stale entry can outlive the lane,
+                // so the checkout there must still list itself and this same home.
+                for checkout in [&home, &dir] {
+                    let list = git.worktrees(checkout).map_err(|_| refused())?;
+                    if !list.worktrees.iter().any(|w| !w.is_main && !w.project.is_empty() && Path::new(&w.path) == dir)
+                        || !list.worktrees.iter().any(|w| Path::new(&w.path) == home)
+                    {
+                        return Err(refused());
+                    }
+                }
+                id.push_str(&format!("/{}/{slug}", crate::git::LANES));
+            }
+            _ => return Err(refused()),
+        }
         let journals = journal::chat_ids(&dir).map_err(|_| UndoRefused::journal("journal_unreadable", Vec::new()))?;
         Ok(Project { id, journals })
     }
@@ -253,6 +266,74 @@ mod tests {
             "steps": [], "changes": []
         }))
         .unwrap()
+    }
+
+    #[test]
+    fn review_of_an_added_project_lane_needs_no_chat_folder() {
+        let base = std::env::temp_dir().canonicalize().unwrap().join(earendel_chat::store::new_id());
+        let home = base.join("owner/progetto-ccde987131fa");
+        std::fs::create_dir_all(&home).unwrap();
+        let git = crate::git::Git::new(&base).unwrap();
+        let lane = git.add_worktree(&home, Some("earendel/agent-a-2a2ed7c8af97"), None, None).unwrap();
+        let dir = Path::new(&lane.path);
+        let mut mine = job(dir, "j1");
+        mine.project = dir.file_name().unwrap().to_string_lossy().into_owned();
+        let key = super::super::gate::key("c1", "m1", "j1");
+        let id = "20261204T100001000Z-bbbb";
+        Journal::start(dir, id, json!({"chat_id": key}), &Manifest::new()).unwrap();
+        let lane_project = Project::of(&base, &mine, Some("owner"));
+        let parent = Project::of(&base, &job(&home, "j1"), Some("owner"));
+        let other = Project::of(&base, &mine, Some("other"));
+        assert!(!base.join("chat").exists());
+        std::fs::remove_dir_all(&base).unwrap();
+        let project = lane_project.unwrap();
+        let review = project.review(&json!({"job_id":id}));
+        assert_eq!(review.project_id, "progetto-ccde987131fa/.worktrees/earendel-agent-a-2a2ed7c8af97");
+        assert_eq!(review.job_id.as_deref(), Some("j1"));
+        assert_eq!(project.journal_of(&mine).unwrap(), id);
+        assert_eq!(project.journal_of(&job(dir, "j2")).unwrap_err().code, "not_last_job");
+        assert_eq!(parent.unwrap().id, "progetto-ccde987131fa");
+        assert_eq!(other.err().unwrap().code, "workspace_refused");
+    }
+
+    #[test]
+    fn review_of_an_added_project_lane_rejects_unregistered_folders_and_links() {
+        let base = std::env::temp_dir().canonicalize().unwrap().join(earendel_chat::store::new_id());
+        let home = base.join("owner/progetto-ccde987131fa");
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::create_dir_all(base.join("chat")).unwrap();
+        let git = crate::git::Git::new(&base).unwrap();
+        let lane = git.add_worktree(&home, Some("real"), None, None).unwrap();
+        let fake = home.join(".worktrees/fake");
+        let link = home.join(".worktrees/link");
+        std::fs::create_dir_all(&fake).unwrap();
+        std::os::unix::fs::symlink(&lane.path, &link).unwrap();
+        let results = [fake, link].map(|dir| Project::of(&base, &job(&dir, "j1"), Some("owner")));
+        std::fs::remove_dir_all(&base).unwrap();
+        for result in results {
+            assert_eq!(result.err().unwrap().code, "workspace_refused");
+        }
+    }
+
+    #[test]
+    fn review_of_a_chat_lane_refuses_an_unrelated_repo_at_a_stale_registration() {
+        let base = std::env::temp_dir().canonicalize().unwrap().join(earendel_chat::store::new_id());
+        let home = base.join("chat/project");
+        std::fs::create_dir_all(&home).unwrap();
+        let git = crate::git::Git::new(&base).unwrap();
+        let lane = git.add_worktree(&home, Some("real"), None, None).unwrap();
+        let dir = Path::new(&lane.path);
+        let mine = job(dir, "j1");
+        let original = Project::of(&base, &mine, None);
+        let parent = Project::of(&base, &job(&home, "j1"), None);
+        // The parent repository still lists the path even though its checkout was replaced.
+        std::fs::rename(dir.join(".git"), dir.join("old-git")).unwrap();
+        assert_eq!(git.run(dir, &["init"]).unwrap().code, 0);
+        let replacement = Project::of(&base, &mine, None);
+        std::fs::remove_dir_all(&base).unwrap();
+        assert_eq!(original.unwrap().id, "chat/project/.worktrees/real");
+        assert_eq!(parent.unwrap().id, "chat/project");
+        assert_eq!(replacement.err().unwrap().code, "workspace_refused");
     }
 
     #[test]

@@ -1,5 +1,57 @@
 use super::*;
 
+// The separator before the result metadata can look like part of the text.
+// Report what the bytes actually end with, without normalising the file.
+pub(super) fn final_newline(bytes: &[u8]) -> &'static str {
+    match bytes {
+        [.., b'\r', b'\n'] => "CRLF",
+        [.., b'\n'] => "LF",
+        [.., b'\r'] => "CR",
+        _ => "none",
+    }
+}
+
+// An edit can quote a neighbour only in new, leaving the original just outside
+// the replacement. Compare the placed text, including indentation, before writing.
+fn duplicated_neighbour<'a>(path: &str, text: &'a str, old: &str, new: &str) -> Option<&'a str> {
+    let ext = path.rsplit_once('.')?.1;
+    if !matches!(ext, "py" | "js" | "ts" | "rs" | "go" | "java" | "swift" | "c" | "cpp") || new.lines().count() <= old.lines().count() {
+        return None;
+    }
+    let (left, right) = text.split_once(old)?;
+    if text[left.len() + old.chars().next()?.len_utf8()..].contains(old) {
+        return None; // Leave ambiguous matches to the writer.
+    }
+
+    // Only whole adjacent lines, with the separator on either side of the edit.
+    let previous = left.ends_with('\n').then(|| left.lines().next_back()).flatten();
+    let next = match (old.ends_with('\n'), new.ends_with('\n')) {
+        (true, true) => right.lines().next(),
+        (false, false) => right.strip_prefix("\r\n").or_else(|| right.strip_prefix('\n')).and_then(|r| r.lines().next()),
+        _ => None,
+    };
+    for (outside, inside, prefix) in [(previous, new.lines().next(), left), (next, new.lines().next_back(), &text[..left.len() + old.len()])] {
+        let Some(line) = outside else { continue };
+        if inside != Some(line) || old.lines().any(|l| l == line) {
+            continue;
+        }
+        // Restrict this hint to statement-like lines. Skip delimiters, comments,
+        // continued arguments and apparent multiline strings or block comments.
+        let code = line.trim_start();
+        let code = code.strip_suffix(';').unwrap_or(code);
+        if !code.starts_with(|c: char| c.is_alphabetic() || c == '_')
+            || code.ends_with([',', ':', '\\', '{', '}', '(', '[', '='])
+            || !(code.contains('=') || (code.contains('(') && code.ends_with(')')))
+            || ["\"\"\"", "'''", "`"].iter().any(|quote| prefix.matches(quote).count() % 2 == 1)
+            || prefix.rsplit_once("/*").is_some_and(|(_, rest)| !rest.contains("*/"))
+        {
+            continue;
+        }
+        return Some(line);
+    }
+    None
+}
+
 impl Job {
     /// Returns (result, final_job_result_or_None).
     pub async fn call_tool(&self, h: &Host<'_>, name: &str, arguments: &Value, turn: i64) -> JR<(Option<Value>, Option<Value>)> {
@@ -22,11 +74,25 @@ impl Job {
     /// [`Self::call_tool`] for a helper (a builder part, a subagent): a part rewrites the files it was
     /// given, so only Arc's own calls get the rewrite rule.
     pub async fn call_tool_for_helper(&self, h: &Host<'_>, name: &str, arguments: &Value, turn: i64) -> JR<(Option<Value>, Option<Value>)> {
+        // The coordinated builder can safely lose only reads and writes in
+        // its own copy. Both report-time checks and fallback checks pass here.
+        if !matches!(name, "list_files" | "read_file" | "search_files" | "write_file" | "apply_edit") {
+            if let Some(journal) = self.journal() {
+                journal.before_builder_effect()?;
+            }
+        }
         self.call_tool_as(h, name, arguments, turn, false).await
     }
 
     /// The tools themselves; `own`: Arc's own call rather than a helper's.
     async fn call_tool_as(&self, h: &Host<'_>, name: &str, arguments: &Value, turn: i64, own: bool) -> JR<(Option<Value>, Option<Value>)> {
+        // Check the person's constraint before approvals, background runs or
+        // replaying an input. Helpers use this same dispatch and original request.
+        if self.violates_python_stdlib(h, name, arguments) {
+            return Ok((Some(Reason::PythonStdlibOnly.with_detail(
+                "The request requires Python's standard library only. Use built-in modules and unittest for tests without installing packages."
+            )), None));
+        }
         if name == "find_tools" && own {
             return Ok((Some(discovery::find(self, h, arguments["query"].as_str().unwrap_or(""))), None));
         }
@@ -94,8 +160,8 @@ impl Job {
                     json!({"ok":true, "files":files})
                 };
                 if self.single_html() || self.web_job(h) {
-                    use earendel_sandbox::offline_html::{library_files, DELIVERY_NOTE, LIBRARY_DIR};
-                    let project_paths = library_files().map(|(name, _)| format!("{LIBRARY_DIR}/{name}"));
+                    use earendel_sandbox::offline_html::{managed_paths, DELIVERY_NOTE};
+                    let project_paths = managed_paths();
                     listing["managed_dependencies"] = json!({"project_paths":project_paths, "usage":DELIVERY_NOTE});
                 }
                 return Ok((Some(listing), None));
@@ -145,7 +211,9 @@ impl Job {
                     return Ok((Some(dt::read_lines(&path, get(&row, "sha256"), &t, &from, &lines, limit)), None));
                 }
                 let mut out = Value::from_iter([("ok", json!(true)), ("path", path.clone()), ("sha256", get(&row, "sha256").clone()), ("content", s(&dt::excerpt(&t, limit)))]);
-                if py::encode(&content)?.len() > limit {
+                let bytes = py::encode(&content)?;
+                out["final_newline"] = s(final_newline(&bytes));
+                if bytes.len() > limit {
                     out["truncated"] = json!(true);
                     out["note"] = s("The middle of the file is left out: read it with from_line, or find the lines with search_files.");
                 }
@@ -184,11 +252,13 @@ impl Job {
                 if let Some(failure) = self.write(h, &plan)? {
                     return Ok((Some(failure), None));
                 }
+                let bytes = py::encode(&content)?;
                 Ok((
                     Some(Value::from_iter([
                         ("ok", json!(true)),
                         ("path", path),
-                        ("bytes", json!(py::encode(&content)?.len())),
+                        ("bytes", json!(bytes.len())),
+                        ("final_newline", s(final_newline(&bytes))),
                         ("sha256", s(&after)),
                         ("changed", json!(!py::eq(&before, &s(&after)))),
                     ])),
@@ -212,6 +282,15 @@ impl Job {
                 if !wanted.is_empty() && !current.contains(&wanted) {
                     match crate::tolerant_edit::locate(&current, &wanted, &py::str_of(&new)) {
                         Ok(hit) => {
+                            // Matching may erase the only difference (e.g. trailing whitespace).
+                            // This is the same no-op as an identical literal pair above.
+                            if hit.old == hit.new {
+                                return Ok((Some(json!({
+                                    "ok": false, "reason": Reason::NoChange.as_str(), "path": path,
+                                    "matched": hit.rule, "line": hit.line,
+                                    "detail": "After matching the file's whitespace, old and new are identical. Use the exact text to change whitespace."
+                                })), None));
+                            }
                             old = s(&hit.old);
                             new = s(&hit.new);
                             placed = Some((hit.rule, hit.line));
@@ -228,6 +307,12 @@ impl Job {
                         }
                         Err(crate::tolerant_edit::Miss::NotFound) => {}
                     }
+                }
+                if let Some(line) = duplicated_neighbour(path.as_str().unwrap_or(""), &current, old.as_str().unwrap_or(""), new.as_str().unwrap_or("")) {
+                    return Ok((Some(json!({
+                        "ok": false, "reason": "edit_duplicate_context", "path": path, "neighbour": line,
+                        "detail": "This edit would duplicate the adjacent line shown in neighbour. Nothing was written. Omit it from new, or include it once in old and twice in new if the repetition is intentional."
+                    })), None));
                 }
                 let plan = Value::from_iter([
                     ("files", json!([])),
@@ -280,6 +365,7 @@ impl Job {
                 let t = h.workspace.read_file(&path)?;
                 let bytes = py::encode(&t)?;
                 let mut done = Value::from_iter([("ok", json!(true)), ("path", path), ("bytes", json!(bytes.len())), ("sha256", s(&text::sha256_hex(&bytes)))]);
+                done["final_newline"] = s(final_newline(&bytes));
                 if let Some((rule, line)) = placed {
                     done["matched"] = s(rule);
                     done["line"] = json!(line);
@@ -393,7 +479,8 @@ impl Job {
                     return Ok((Some(shown), None));
                 }
                 self.progress_event(h, Some("check"), true, vec![("checks_started", self.bump("checks_started"))]);
-                let row = self.run_one_check(h, &check, turn, "actor").await?;
+                let origin = if own && self.with_state(|st| !st.tl.combined_checks.is_empty()) { "combined" } else { "actor" };
+                let row = self.run_one_check(h, &check, turn, origin).await?;
                 let what = format!("{} {}", py::str_of(&check["profile"]), py::str_of(&check["path"])).trim().to_string();
                 self.note_ran(&what, &what, &row);
                 Ok((Some(self.check_feedback(h, &check, &row)?), None))
@@ -547,3 +634,7 @@ impl Job {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "dispatch_edit_tests.rs"]
+mod dispatch_edit_tests;

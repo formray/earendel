@@ -207,29 +207,47 @@ pub struct SaveOptions {
     pub start: Option<String>,
 }
 
-/// The native save panel; writes the text and answers the path, or None when cancelled.
-#[tauri::command]
-pub async fn save_file(app: AppHandle, options: SaveOptions) -> Result<Option<String>, String> {
+fn save_panel(app: &AppHandle, name: &str, title: Option<&str>, start: Option<&str>, filters: &[FileFilter]) -> Option<PathBuf> {
     use tauri_plugin_dialog::DialogExt;
-    use tauri::Manager;
-    let mut d = app.dialog().file().set_file_name(&options.default_name);
-    if let Some(w) = crate::main_window(&app) {
+    let mut d = app.dialog().file().set_file_name(name);
+    if let Some(w) = crate::main_window(app) {
         d = d.set_parent(&w);
     }
     let test_dir = std::env::var_os("EARENDEL_SHELL_SAVE_DIR").map(PathBuf::from);
-    if let Some(dir) = earendel_shell_core::ui::save_panel_folder(options.start.as_deref(), test_dir, app.path().download_dir().ok()) {
+    if let Some(dir) = earendel_shell_core::ui::save_panel_folder(start, test_dir, app.path().download_dir().ok()) {
         d = d.set_directory(dir);
     }
-    if let Some(t) = options.title {
+    if let Some(t) = title {
         d = d.set_title(t);
     }
-    for f in &options.filters {
+    for f in filters {
         let ext: Vec<&str> = f.extensions.iter().map(String::as_str).collect();
         d = d.add_filter(&f.name, &ext);
     }
-    let Some(path) = d.blocking_save_file().and_then(|p| p.into_path().ok()) else { return Ok(None) };
+    d.blocking_save_file()?.into_path().ok()
+}
+
+/// The native save panel; writes the text and answers the path, or None when cancelled.
+#[tauri::command]
+pub async fn save_file(app: AppHandle, options: SaveOptions) -> Result<Option<String>, String> {
+    let Some(path) = save_panel(&app, &options.default_name, options.title.as_deref(), options.start.as_deref(), &options.filters) else { return Ok(None) };
     std::fs::write(&path, options.text).map_err(|e| e.to_string())?;
     Ok(Some(path.display().to_string()))
+}
+
+/// The page can name an attachment, never a source or destination path.
+#[tauri::command]
+pub async fn save_attachment(app: AppHandle, shell: State<'_, Shared>, id: String) -> Result<Option<&'static str>, String> {
+    sheets(&shell, move |shell| {
+        let title = if shell.notices.english() { "Save As…" } else { "Salva con nome…" };
+        let choose = |name: &str| save_panel(&app, name, Some(title), Some("downloads"), &[]);
+        match earendel_shell_core::attachment::save(shell.endpoint, &shell.support, &id, choose) {
+            Ok(true) => Ok(Some("saved")),
+            Ok(false) => Ok(None),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Ok(Some("exists")),
+            Err(e) => Err(e.to_string()),
+        }
+    }).await
 }
 
 #[tauri::command]

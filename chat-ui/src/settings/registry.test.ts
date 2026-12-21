@@ -68,3 +68,14 @@ describe("settings sections", () => {
     }
   });
 });
+
+it("keeps local files on the Mac and opens both discovery results under Hugging Face without moving legacy links", () => {
+  const section = SECTIONS.find((s) => s.id === "models")!;
+  expect(section.menuOrder?.map((i) => section.subsections[i])).toEqual(["On the Mac", "Hugging Face", "Cloud providers", "Subagents", "Fallback"]);
+  for (const id of ["popularModels", "modelSearch"]) {
+    const row = settingsItem(id)!;
+    expect(breadcrumb(row.section, row.sub)).toEqual(["Settings", "Models", "Hugging Face"]);
+  }
+  expect(settingsItem("addModelFile")?.sub).toBe(0);
+  expect(ids("classifica", tIt)).toContain("popularModels");
+});

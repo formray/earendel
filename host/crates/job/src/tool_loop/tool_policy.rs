@@ -45,7 +45,7 @@ pub fn cargo_verb(command: &str) -> Option<(&'static str, String)> {
 }
 
 /// check_web's steps as a refusal lists them, one line each (football on build 23: three refusals in a row).
-pub const WEB_STEPS_HELP: &str = "Steps (at most 10), target optional unless said: click {\"action\":\"click\",\"target\":\"GIOCA\"} (no target: the page's drawing); type {\"action\":\"type\",\"target\":\"Nome\",\"text\":\"Ada\"} (target required); press a key {\"action\":\"press\",\"text\":\"Space\"} (Enter, ArrowLeft…, a letter); hold a key {\"action\":\"hold\",\"text\":\"ArrowUp\",\"seconds\":2}; drag {\"action\":\"drag\",\"target\":\"\",\"text\":\"100,0\"}; wait {\"action\":\"wait\",\"seconds\":3} (up to 5 s; the answer says which numbers changed meanwhile).";
+pub const WEB_STEPS_HELP: &str = "Steps (at most 10), target optional unless said: click {\"action\":\"click\",\"target\":\"GIOCA\"} (no target: the page's drawing); type {\"action\":\"type\",\"target\":\"Nome\",\"text\":\"Ada\"} (target required); press a key {\"action\":\"press\",\"text\":\"Space\"} (Enter, ArrowLeft…, a letter); hold a key {\"action\":\"hold\",\"text\":\"ArrowUp\",\"seconds\":2}; drag {\"action\":\"drag\",\"target\":\"\",\"text\":\"100,0\"}; wait {\"action\":\"wait\",\"seconds\":3} (consecutive waits share 5 s), wait_for (text: visible words, seconds: timeout, 50 s shared by waits and holds).";
 
 /// The numbers a page shows before and after, in order, and those that differ («0-0 → 0-3»), or
 /// «nothing changed (0:04)» when a page with numbers shows the same ones. None without numbers.
@@ -383,6 +383,63 @@ pub fn pip_install(command: &str) -> bool {
         let program = w[0].rsplit('/').next().unwrap_or(w[0]);
         (program == "pip" || program == "pip3") && w[1] == "install"
     }) || words.windows(3).any(|w| w[0] == "-m" && (w[1] == "pip" || w[1] == "pip3") && w[2] == "install")
+}
+
+/// Recognize a categorical dependency constraint in the original request.
+/// Leave conditional requests and explicit exceptions to the normal terminal policy.
+fn stdlib_only(request: &str) -> bool {
+    let mut required = false;
+    for clause in request.to_lowercase().split(['.', ',', ';', ':', '\n', '!', '?']) {
+        let words: Vec<_> = clause.split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).collect();
+        let has = |terms: &[&str]| words.iter().any(|w| terms.contains(w));
+        if has(&["except", "unless", "tranne", "eccetto", "salvo", "eccezione", "preferably", "preferibilmente"])
+            || words.windows(2).any(|p| matches!(p, ["if", "possible"] | ["se", "possibile"])) {
+            return false;
+        }
+        let negated = |prefix: &[&str]| prefix.iter().any(|w| matches!(*w, "not" | "don" | "non" | "senza" | "without" | "prefer" | "preferisco"));
+        if has(&["test", "tests", "testing"]) && !negated(&words)
+            && has(&["may", "can", "allowed", "permitted", "puoi", "ammesso", "ammessa", "ammessi", "ammesse",
+                     "consentito", "consentita", "consentiti", "consentite", "permesso", "permessa", "permessi", "permesse"]) {
+            return false;
+        }
+        let terms = words.into_iter().filter(|w| !matches!(*w, "the" | "la" | "le" | "use" | "python" | "python3" | "s"))
+            .collect::<Vec<_>>().join(" ").replace("standard library", "stdlib")
+            .replace("libreria standard", "stdlib").replace("librerie standard", "stdlib");
+        let terms: Vec<_> = terms.split_whitespace().collect();
+        let only = |w: &str| matches!(w, "only" | "exclusively" | "solely" | "solo" | "sola" | "sole" | "soltanto" | "esclusivamente" | "unicamente");
+        // "Without installing packages" after a positive constraint reinforces it.
+        required |= terms.windows(2).enumerate().any(|(i, p)| {
+            ((p[0] == "stdlib" && only(p[1])) || (only(p[0]) && p[1] == "stdlib")) && !negated(&terms[..i])
+        });
+    }
+    required
+}
+
+/// Check direct pip invocations, including a virtual environment activated
+/// earlier on the same line. Quoted examples and comments are not installs.
+fn invokes_pip_install(command: &str) -> bool {
+    if !command.contains("pip") || !command.contains("install") {
+        return false;
+    }
+    let line = dt::without_comments(command).replace([';', '&', '|', '\n'], " ; ");
+    let Ok(words) = pycompat::shlex::split(&line, false) else { return false };
+    words.split(|w| w == ";").any(|part| {
+        let Some(program) = part.iter().find(|w| !w.contains('=') && !matches!(w.as_str(), "env" | "command" | "exec")) else { return false };
+        let name = program.rsplit('/').next().unwrap_or(program);
+        let command = part.join(" ");
+        (matches!(name, "pip" | "pip3" | "uv") || (name.starts_with("python") && part.iter().any(|w| w == "-m")))
+            && pip_install(&command) && !dt::asks_help(&command)
+    })
+}
+
+impl Job {
+    pub(super) fn violates_python_stdlib(&self, h: &Host<'_>, tool: &str, args: &Value) -> bool {
+        self.inputs.runtime() == Some(Runtime::Python) && match tool {
+            "run_command" | "try_input_variants" => args["command"].as_str().is_some_and(invokes_pip_install),
+            "install_package" => h.workspace.terminal() != "open" && matches!(args["ecosystem"].as_str(), None | Some("" | "pip" | "python")),
+            _ => false,
+        } && self.inputs.request().is_some_and(stdlib_only)
+    }
 }
 
 /// A pip install that would put the library somewhere the project's Python does not look.

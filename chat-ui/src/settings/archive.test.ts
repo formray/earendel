@@ -14,6 +14,28 @@ beforeEach(async () => {
 });
 
 describe("settings archive", () => {
+  it("round-trips the custom look and drops malformed colors and contrast values", () => {
+    setPref("EarendelHighContrast", true);
+    setPref("EarendelTheme", "helix");
+    setPref("EarendelAccent", "custom");
+    setPref("EarendelCustomAccent", "#BAD100");
+    const file = exportArchive();
+    resetPrefs();
+    expect(pref("EarendelHighContrast")).toBe(false);
+    expect(pref("EarendelCustomAccent")).toBe("#7C5CFC");
+    expect(applyArchive(file)).toMatchObject({ applied: 4 });
+    expect(pref("EarendelTheme")).toBe("helix");
+    expect(pref("EarendelAccent")).toBe("custom");
+    expect(pref("EarendelHighContrast")).toBe(true);
+    expect(pref("EarendelCustomAccent")).toBe("#BAD100");
+    for (const invalid of ["red", "000000", "#000", "#000000ff", "#zzzzzz", "#000000\n", "var(--bg)", null]) {
+      const settings = { EarendelCustomAccent: invalid, EarendelHighContrast: "false" };
+      expect(applyArchive(JSON.stringify({ format: "earendel-settings", settings }))).toMatchObject({ applied: 0 });
+      expect(pref("EarendelCustomAccent")).toBe("#BAD100");
+      expect(pref("EarendelHighContrast")).toBe(true);
+    }
+  });
+
   it("exports today's format with the chosen preferences and v1's under today's names", () => {
     setPref("EarendelDensity", "compact");
     const file = JSON.parse(exportArchive(v1, { one_plan_per_round: false, arc: {} }));

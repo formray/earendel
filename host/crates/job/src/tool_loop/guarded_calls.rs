@@ -1,5 +1,20 @@
 use super::*;
 
+// Only the defaults dispatch uses for a built-in check. Keep the actual call intact
+// for the journal and never fold shell arguments, recipes or previous-source checks.
+fn repeat_arguments(name: &str, arguments: &Value) -> JR<String> {
+    if name == "run_check" && arguments["profile"].as_str().is_some_and(|p| dt::TOOL_PROFILES.contains(&p))
+        && (!py::has(arguments, "on") || arguments["on"] == "current") {
+        let mut current = arguments.clone();
+        current["on"] = s("current");
+        if !py::has(arguments, "path") {
+            current["path"] = s("");
+        }
+        return arguments_key(&current);
+    }
+    arguments_key(arguments)
+}
+
 impl Job {
     pub fn live(&self, h: &Host<'_>, kind: &str, t: &str) {
         if kind == "step" {
@@ -132,6 +147,11 @@ impl Job {
         } else {
             (name, arguments)
         };
+        // A public reply is neither a project action nor a reason to block on the
+        // workspace. Its chat receipt and cadence are independent of file fingerprints.
+        if name == dt::USER_MESSAGE {
+            return Ok((self.send_update(arguments, monotonic()), None));
+        }
         let mut outcome = self.guarded_call_inner(h, name, arguments, turn).await;
         if let Ok((result, _)) = &mut outcome {
             self.remind_plan(name, result);
@@ -272,7 +292,15 @@ impl Job {
             self.history_push(json!({"step": turn, "phase": "source_readonly", "tool": name, "ok": false}));
             return Ok((Reason::SourcePreservationRequired.with_detail(SOURCE_READONLY_REFUSAL), None));
         }
-        let key = (name.to_string(), arguments_key(arguments)?);
+        let click = name == crate::app_use::NAME && arguments["action"] == "click" && arguments.get("steps").is_none();
+        let session = click.then(|| self.with_state(|st| st.tl.apps.clone())).flatten();
+        let raw = (name.to_string(), repeat_arguments(name, arguments)?);
+        let button = session.as_ref().and_then(|apps| {
+            let mut session = apps.lock().ok()?;
+            session.dispatched_button = None;
+            session.button_identity(arguments["window"].as_str().unwrap_or(""), arguments["target"].as_str()?)
+        });
+        let mut key = button.map_or_else(|| raw.clone(), |id| (name.to_string(), id));
         let state = self.source_state(h)?;
         // A background command that started, stopped or ended changes what a call meets, like a
         // command that succeeded: the check refused beside it runs once it is over.
@@ -280,6 +308,11 @@ impl Job {
         let background_before = self.check_background();
         let outside_before = self.with_state(|st| st.tl.outside_changes);
         let state_met = Self::check_context(&state, outside_before, &background_before);
+        // Preserve the literal guard after uncertain input, even if a new
+        // button has appeared at that index since the lost acknowledgement.
+        if click && self.with_state(|st| st.tl.calls_seen.get(&raw).is_some_and(|(ctx, _, _)| ctx == &state_met)) {
+            key = raw.clone();
+        }
         let seen = self.with_state(|st| st.tl.calls_seen.get(&key).cloned());
         // command_status answers with what was printed since the last read: the same call is a new
         // question every time, never a repeat.
@@ -297,16 +330,21 @@ impl Job {
                             ("detail", Value::String(format!("The plan is already this since turn {seen_turn}. Do the step marked doing now with its own tool; update the plan only when a step's status changes."))),
                         ]), None));
                     }
+                    let earlier = self.with_state(|st| st.tl.earlier_results.get(&key).cloned());
                     // An edit or a write that succeeded and is sent again (i4 on 83bc1000: the same
                     // applied edit eight times): the answer says it is done, not that it «would give
                     // the same result».
                     if matches!(name, "apply_edit" | "write_file") && short.contains("\"ok\": true") {
                         let path = py::str_or_empty(get(arguments, "path"));
-                        return Ok((Value::from_iter([
+                        let mut done = Value::from_iter([
                             ("ok", json!(false)),
                             ("reason", Reason::RepeatedCall.value()),
                             ("detail", Value::String(format!("Already done in turn {seen_turn}: {path} contains this change now. Do not send it again. Go on to the next step: run the program to see the change, or finish."))),
-                        ]), None));
+                        ]);
+                        if let Some(receipt) = earlier.filter(|e| py::has(e, "final_newline")) {
+                            done["earlier"] = receipt;
+                        }
+                        return Ok((done, None));
                     }
                     // A read sent again (audit 2026-11-29): the view shortens earlier results and the
                     // host says «read files again», so the content comes back, marked unchanged; the
@@ -324,7 +362,6 @@ impl Job {
                     }
                     // Collaudo 2026-11-25: the refusal carried only {ok, exit_code}; two of its three
                     // refusals in the server job came after 44-51 s of generation each.
-                    let earlier = self.with_state(|st| st.tl.earlier_results.get(&key).cloned());
                     let shown = earlier.as_ref().is_some_and(|e| py::has(e, "stdout") || py::has(e, "stderr"));
                     let where_ = if shown { ", its output is in `earlier`" } else { "" };
                     let mut refusal = Value::from_iter([
@@ -332,7 +369,7 @@ impl Job {
                         ("reason", Reason::RepeatedCall.value()),
                         ("detail", Value::String(format!("Identical to your call in turn {seen_turn}, and nothing changed since (no file, no command that succeeded): it would give the same result ({short}){where_}. Change the code or do something different."))),
                     ]);
-                    if let (Some(earlier), true) = (earlier, shown) {
+                    if let Some(earlier) = earlier.filter(|e| shown || py::has(e, "final_newline")) {
                         refusal["earlier"] = earlier;
                     }
                     if name == "apply_edit" {
@@ -379,7 +416,27 @@ impl Job {
             }
             let _ = sink.call_sync(vec![s("call"), row], Map::new());
         }
+        if let Some(apps) = session {
+            let sent = apps.lock().ok().and_then(|mut s| s.dispatched_button.take());
+            if let Some(button) = sent {
+                key.1 = button;
+            } else {
+                key = raw.clone();
+            }
+        }
         let after = self.source_state(h)?;
+        if name == "read_file" && result["ok"] == true && after == state {
+            self.inspect_original_python(h, turn, &mut result).await;
+        }
+        // The loop already captured these bytes. A no-op needs the same end-of-file
+        // evidence as a successful write, without another read or a diagnostic run.
+        if after == state && matches!(name, "write_file" | "apply_edit") && result["reason"] == Reason::NoChange.as_str() {
+            if let Some(content) = before_change.as_ref().and_then(|files| files.get(arguments["path"].as_str()?)) {
+                let bytes = py::encode(content)?;
+                result["bytes"] = json!(bytes.len());
+                result["final_newline"] = s(super::dispatch::final_newline(&bytes));
+            }
+        }
         if changes && after != state {
             self.tl(|t| t.previous_sources = before_change);
         }
@@ -402,7 +459,12 @@ impl Job {
                 result = py::merge(&result, &json!({"still_open": note}));
             }
         }
-        let earlier = earlier_of(&result);
+        // Preserve the receipt for a repeated full write or no-op. No source text is cached.
+        let mut earlier = earlier_of(&result);
+        if (name == "write_file" || result["reason"] == Reason::NoChange.as_str()) && py::has(&result, "final_newline") {
+            earlier["bytes"] = result["bytes"].clone();
+            earlier["final_newline"] = result["final_newline"].clone();
+        }
         let changed_outside = matches!(name, "run_command" | "install_package") && py::truthy(get(&result, "ok"));
         let background_now = self.check_background();
         // Not kept as «seen», so the same call runs when it comes again: a refusal that asks for the
@@ -415,7 +477,13 @@ impl Job {
         let timed_out = py::truthy(get(&result, "timed_out")) && self.tl(|t| t.timed_out_retried.insert(key.clone()));
         // A run moved to the background is still running: the same command may be run again later.
         let moved = py::truthy(get(&result, "moved_to_background"));
-        let forget = name == dt::COMMAND_STATUS || invited || beside || timed_out || moved;
+        // A check cannot vouch for a source version or process state that appeared
+        // while it was running. The next explicit request must actually run.
+        let unstable_check = name == "run_check" && (state != after || background_before != background_now);
+        // A live window can change with no project write. This exemption
+        // is for reads only. Never replay a click or input on that basis.
+        let window_read = name == crate::app_use::NAME && arguments["action"] == "read";
+        let forget = name == dt::COMMAND_STATUS || window_read || invited || beside || timed_out || moved || unstable_check;
         self.tl(|t| {
             if changed_outside {
                 t.outside_changes += 1;
@@ -425,7 +493,11 @@ impl Job {
                 t.earlier_results.remove(&key);
             } else {
                 t.earlier_results.insert(key.clone(), earlier);
-                t.calls_seen.insert(key, (Self::check_context(&after, t.outside_changes, &background_now), turn, short));
+                let receipt = (Self::check_context(&after, t.outside_changes, &background_now), turn, short);
+                if click && result["ok"] != true && key != raw {
+                    t.calls_seen.insert(raw, receipt.clone());
+                }
+                t.calls_seen.insert(key, receipt);
             }
         });
         if name == "run_check" {

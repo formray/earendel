@@ -1,0 +1,38 @@
+[data-orb="helix"] { --orb-low: #ed8aff; --orb-mid: #987bff; --orb-high: #48fbff; }
+[data-orb="caldera"] { --orb-low: #ff426b; --orb-mid: #ff8845; --orb-high: #ffdb77; }
+html[data-theme="light"] [data-orb="helix"] { --orb-low: #a914ba; --orb-mid: #5944d9; --orb-high: #007997; }
+html[data-theme="light"] [data-orb="caldera"] { --orb-low: #af183a; --orb-mid: #cf401c; --orb-high: #a95d04; }
+
+.theme-orb { position: relative; display: inline-flex; flex: none; pointer-events: none; }
+.theme-orb > svg:last-child { fill: inherit; }
+.theme-orb[data-place="welcome"] { margin-bottom: 12px; }
+.theme-orb[data-place="welcome"]::before {
+  content: "";
+  position: absolute;
+  inset: -36%;
+  background: radial-gradient(closest-side, color-mix(in srgb, var(--orb-mid) 15%, transparent), transparent);
+}
+button:is([data-palette="helix"], [data-palette="caldera"]) > [data-palette-preview] {
+  position: relative;
+}
+button:is([data-palette="helix"], [data-palette="caldera"]) > [data-palette-preview] > :last-child {
+  padding-inline-end: 30%;
+}
+.theme-orb[data-place="sample"] { position: absolute; top: 1px; right: 6%; }
+
+html[data-palette="helix"] { --horizon: #5655fe; }
+html[data-palette="caldera"] { --horizon: #ff6032; }
+html[data-palette="helix"]:not([data-high-contrast="true"]) [data-chat-canvas="welcome"],
+html[data-palette="caldera"]:not([data-high-contrast="true"]) [data-chat-canvas="welcome"] {
+  background-image: radial-gradient(ellipse 66% 62% at 50% 20%, color-mix(in srgb, var(--horizon) 15%, transparent), transparent);
+}
+html:is([data-palette="helix"], [data-palette="caldera"]):not([data-high-contrast="true"]) [data-chat-sidebar] {
+  background-image: radial-gradient(ellipse 165% 36% at 0% 100%, color-mix(in srgb, var(--horizon) 16%, transparent), transparent 100%);
+}
+/* Retain the syntax distinction without depending on a fixed Shiki swatch. */
+html[data-high-contrast="true"] .code-block pre.shiki,
+html[data-high-contrast="true"] .code-block pre.shiki span { color: var(--ink) !important; }
+html[data-high-contrast="true"] .code-block pre.shiki span[style*="color"]:not([style*="#24292"]):not([style*="#E1E4E8"]) { color: var(--accent) !important; }
+html[data-high-contrast="true"] button[role="switch"][aria-checked="true"] > span { background: var(--on-fill); }
+html[data-high-contrast="true"] .sticky:has([data-setting="appearancePreview"]) { background-color: var(--raised); }
+html[data-high-contrast="true"] :focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }

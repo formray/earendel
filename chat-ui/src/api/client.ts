@@ -156,6 +156,9 @@ export class ChatApi {
   importStatus = () => this.request<{ import: ImportStatus | null }>("GET", "/import");
   jobs = (q: { conversation?: string; running?: boolean } = {}) =>
     this.request<JobList>("GET", `/jobs?${new URLSearchParams(Object.entries(q).filter(([, v]) => v !== undefined).map(([k, v]) => [k, String(v)]))}`);
+  jobRestart = (id: string, enabled?: boolean) => enabled === undefined
+    ? this.request<{ enabled: boolean }>("GET", `/jobs/${id}/restart`)
+    : this.request<{ enabled: boolean }>("POST", `/jobs/${id}/restart`, { enabled });
   job = (id: string) => this.request<Job>("GET", `/jobs/${id}`);
   /** Oldest first; `conversation` and `status: "all"` draw a reloaded chat's answered cards again (1.2.0). */
   approvals = (q: { status?: ApprovalFilter; conversation?: string } = {}) =>

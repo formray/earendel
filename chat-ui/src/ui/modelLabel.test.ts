@@ -61,3 +61,8 @@ describe("the reasoning level carried to the next model (thinking::nearest)", ()
     expect(nearestLevel("high", inkling, [])).toBeNull();
   });
 });
+
+it("keeps local aliases out of answers while the list loads and from incomplete model records", () => {
+  expect(answerModel("qwen3.8:27b", undefined)).toBe("Arc Medium");
+  expect(modelName(m("qwen3.5:9b", "qwen3.5:9b", "light"))).toBe("Arc Light");
+});

@@ -42,6 +42,7 @@ function PendingCard({ a }: { a: Approval }) {
   const now = useNow(true);
   const [busy, setBusy] = useState(false);
   const [text, setText] = useState("");
+  const signIn = a.kind === "question" && a.reason === "browser_sign_in";
   const left = a.expires_at - now;
   const act = async (answer: Omit<ApprovalAnswer, "answered_at">) => {
     setBusy(true);
@@ -84,35 +85,39 @@ function PendingCard({ a }: { a: Approval }) {
         <>
           <p className="mb-2 whitespace-pre-wrap">{a.question}</p>
           <div className="mb-2 flex flex-wrap gap-2">
-            {(a.options ?? []).map((o, i) => (
+            {(signIn ? a.options?.slice(0, 2) : a.options)?.map((o, i) => (
               <Button key={i} disabled={busy} onClick={() => act({ choice: i })}>
                 {o}
               </Button>
             ))}
-            <Button variant="quiet" disabled={busy} onClick={() => act({ choice: null })}>
-              {t("You decide")}
-            </Button>
+            {!signIn && (
+              <Button variant="quiet" disabled={busy} onClick={() => act({ choice: null })}>
+                {t("You decide")}
+              </Button>
+            )}
           </div>
-          <form
-            className="flex gap-2"
-            onSubmit={(e) => {
-              e.preventDefault();
-              if (text.trim()) void act({ text: text.trim() });
-            }}
-          >
-            <input
-              value={text}
-              onChange={(e) => setText(e.target.value)}
-              placeholder={t("Or write your answer")}
-              autoComplete="off"
-              autoCorrect="off"
-              spellCheck={false}
-              className="min-w-0 flex-1 rounded-md border border-edge bg-raised px-2 py-1.5 text-[13px] outline-none focus:border-accent"
-            />
-            <Button type="submit" disabled={busy || !text.trim()}>
-              {t("Send")}
-            </Button>
-          </form>
+          {!signIn && (
+            <form
+              className="flex gap-2"
+              onSubmit={(e) => {
+                e.preventDefault();
+                if (text.trim()) void act({ text: text.trim() });
+              }}
+            >
+              <input
+                value={text}
+                onChange={(e) => setText(e.target.value)}
+                placeholder={t("Or write your answer")}
+                autoComplete="off"
+                autoCorrect="off"
+                spellCheck={false}
+                className="min-w-0 flex-1 rounded-md border border-edge bg-raised px-2 py-1.5 text-[13px] outline-none focus:border-accent"
+              />
+              <Button type="submit" disabled={busy || !text.trim()}>
+                {t("Send")}
+              </Button>
+            </form>
+          )}
         </>
       )}
       {a.kind === "memory" && <MemoryProposal a={a} busy={busy} act={act} />}
@@ -173,6 +178,9 @@ function answerText(a: Approval, t: ReturnType<typeof useT>): string {
   const x = a.answer;
   if (!x) return t("Answered");
   if (a.kind === "question") {
+    if (a.reason === "browser_sign_in") {
+      return (x.choice === 0 || x.choice === 1) ? a.options?.[x.choice] ?? t("Answered") : t("Answered");
+    }
     if (x.text) return x.text;
     if (x.choice == null) return t("You decide");
     return a.options?.[x.choice] ?? t("Answered");

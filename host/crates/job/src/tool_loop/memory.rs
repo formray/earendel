@@ -155,6 +155,13 @@ impl Job {
         Ok(())
     }
 
+    pub(crate) fn remove_data_helper(&self, h: &Host<'_>, name: &str) -> bool {
+        match self.journal() {
+            Some(journal) => journal.remove_data_helper(name),
+            None => h.workspace.delete_file(&s(name)).is_ok(),
+        }
+    }
+
     /// A Python or Node project that reads the person's files starts with leggi_dati.py or .js
     /// (native tests 2026-10-20..23: data programs broke on real headers, date formats or
     /// separators).
@@ -176,7 +183,10 @@ impl Job {
         let source = self.cfg().scripts_dir.join("developer-support").join(name);
         let written = std::fs::read_to_string(&source)
             .map_err(|e| JobError::raise("OSError", e.to_string()))
-            .and_then(|t| h.workspace.write_file(&s(name), &s(&t)));
+            .and_then(|t| match self.journal() {
+                Some(journal) => journal.seed_data_helper(name, &t).map_err(|e| JobError::raise("OSError", e.to_string())),
+                None => h.workspace.write_file(&s(name), &s(&t)),
+            });
         match written {
             Ok(()) => self.tl(|t| t.data_helper = s(name)),
             Err(error) if error.is("OSError") || error.is("ValueError") => self.tl(|t| t.data_helper = json!(false)),

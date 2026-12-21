@@ -65,7 +65,7 @@ pub fn tools() -> Value {
         {"name": "list_artifacts", "description": "Files Arc delivered (documents, programs, exports), with their chat.", "inputSchema": schema(&[], json!({}))},
         {"name": "get_artifact", "description": "The content of one artifact from list_artifacts.", "inputSchema": schema(&["artifact_id"], json!({"artifact_id": {"type": "string"}}))},
         {"name": "list_routines", "description": "The person's routines (scheduled requests) and which one is running.", "inputSchema": schema(&[], json!({}))},
-        {"name": "run_routine", "description": "Run a routine now; the app starts it in its chat.", "inputSchema": schema(&["routine_id"], json!({"routine_id": {"type": "string"}}))},
+        {"name": "run_routine", "description": "Run a routine now. For an external trigger, reuse its event_id on retry. Event requests require an enabled, idle routine.", "inputSchema": schema(&["routine_id"], json!({"routine_id": {"type": "string"}, "event_id":{"type":"string","pattern":"^[A-Za-z0-9_-]{1,64}$"}}))},
         {"name": "agents_status", "description": "What Arc's agents are doing now: each running job's agents, their goal and state.", "inputSchema": schema(&[], json!({}))},
         {"name": "stop", "description": "Stop work: the running job of a chat (chat_id) or one agent (agent_id).",
          "inputSchema": schema(&[], json!({"chat_id": {"type": "string"}, "agent_id": {"type": "string"}}))}
@@ -309,7 +309,13 @@ impl ArcTools {
             "list_routines" => self.get("/earendel/routines"),
             "run_routine" => {
                 let id = id_arg(args, "routine_id")?;
-                let mut queued = self.post("/earendel/routines/run", json!({"id": id}))?;
+                let mut payload = json!({"id":id});
+                if args.get("event_id").is_some() { payload["event_id"] = json!(id_arg(args, "event_id")?); }
+                let mut queued = self.post("/earendel/routines/run", payload)?;
+                if queued["duplicate"] == true {
+                    queued["next"] = json!("event already received");
+                    return Ok(queued);
+                }
                 queued["next"] = json!("the app starts the routine in its chat; follow it with list_sessions");
                 Ok(queued)
             }
@@ -611,6 +617,8 @@ mod tests {
                 (m == "GET" && p == "/earendel/artifacts/a1/content").then(|| Reply { status: 200, content_type: "text/csv".into(), body: b"x,y\n1,2\n".to_vec() })
             }),
             rule(|m, p, _| (m == "GET" && p == "/earendel/artifacts/a2/content").then(|| Reply { status: 200, content_type: "image/png".into(), body: vec![0x89, b'P', 0xff] })),
+            rule(|m, p, b| (m == "POST" && p == "/earendel/routines/run" && *b == Body::Json(json!({"id":"r1","event_id":"tg_23"})))
+                .then(|| reply(200, json!({"routine":{"id":"r1"},"duplicate":true})))),
             rule(|m, p, b| (m == "POST" && p == "/earendel/routines/run" && *b == Body::Json(json!({"id": "r1"}))).then(|| reply(200, json!({"routine": {"id": "r1"}})))),
             rule(|m, p, _| (m == "GET" && p == "/earendel/agents").then(|| reply(200, json!({"agents": []})))),
             rule(|m, p, _| (m == "POST" && p == "/api/tasks/chat/c9/stop").then(|| reply(200, json!({"status": true})))),
@@ -621,6 +629,8 @@ mod tests {
         assert_eq!(tools.call("get_artifact", &json!({"artifact_id": "a1"})).unwrap()["text"], json!("x,y\n1,2\n"));
         assert_eq!(tools.call("get_artifact", &json!({"artifact_id": "a2"})).unwrap()["base64"], json!(base64_encode(&[0x89, b'P', 0xff])));
         assert!(tools.call("get_artifact", &json!({"artifact_id": "../etc"})).is_err());
+        assert_eq!(tools.call("run_routine", &json!({"routine_id":"r1","event_id":"tg_23"})).unwrap()["duplicate"], true);
+        assert!(tools.call("run_routine", &json!({"routine_id":"r1","event_id":"bad event"})).is_err());
         assert_eq!(tools.call("run_routine", &json!({"routine_id": "r1"})).unwrap()["routine"]["id"], json!("r1"));
         assert_eq!(tools.call("agents_status", &json!({})).unwrap(), json!({"agents": []}));
         assert_eq!(tools.call("stop", &json!({"chat_id": "c9"})).unwrap()["stopped"], json!(true));

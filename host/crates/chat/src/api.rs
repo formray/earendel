@@ -555,6 +555,13 @@ impl ChatService {
                 let list = st!(self.store().read(|c| Ok(TurnList { turns: store::running_turns(c)?, seq: store::seq_of(c, store::APP)? })));
                 Reply::json(200, &list)
             }
+            ("GET", ["jobs", id, "restart"]) => Reply::json(200, &st!(self.restart_permission(id, None))),
+            ("POST", ["jobs", id, "restart"]) => {
+                #[derive(serde::Deserialize)]
+                struct Permission { enabled: bool }
+                let cmd: Permission = tri!(parse_required(body));
+                Reply::json(200, &st!(self.restart_permission(id, Some(cmd.enabled))))
+            }
             ("GET", ["jobs", id, "commands"]) => self.job_commands(id, None),
             ("GET", ["jobs", id, "review"]) => self.job_undo_route(crate::workspace::undo::Ask::Review, id, body),
             ("POST", ["jobs", id, "undo"]) => self.job_undo_route(crate::workspace::undo::Ask::Undo, id, body),
@@ -1222,7 +1229,7 @@ fn known(segments: &[&str]) -> bool {
             | ["turns"]
             | ["jobs", _]
             | ["jobs", _, "commands"]
-            | ["jobs", _, "review" | "undo" | "redo"]
+            | ["jobs", _, "review" | "undo" | "redo" | "restart"]
             | ["jobs", _, "commands", _, "output"]
             | ["approvals"]
             | ["approvals", _]

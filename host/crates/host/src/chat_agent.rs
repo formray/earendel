@@ -686,7 +686,7 @@ pub fn router_system(format_in_chat: bool) -> String {
         file,
         "develop: build or change software to keep; give its runtime, graphical (native window) and desktop (save there). ",
         "command: run a program once on data now; a script the person asks to write is develop, even if they ask to try it. Classify the requested outcome, independently of the language of the request or formats consumed by the software. ",
-        "For develop, set delivery to project_zip if the person wants the project sources delivered as an archive. Omit irrelevant or unspecified fields.",
+        "For develop, set delivery to auto unless the person explicitly asks for a source archive (project_zip). Omit irrelevant or unspecified fields.",
     ]
     .concat()
 }
@@ -696,23 +696,35 @@ pub fn router_system(format_in_chat: bool) -> String {
 fn compact_payload(messages: &Value, model: &Value, project_mode: bool) -> Result<Value, Raise> {
     let messages = messages.as_array().ok_or_else(|| Raise::new("TypeError", "expected a list of classifier messages"))?;
     let said = last_user_text(messages);
-    let mut routes = vec!["chat", "question", "file"];
-    if !forbids_code(&said) {
-        routes.push("develop");
-        if !asks_latest_release(&said) {
-            routes.push("command");
+    // A flat grammar let the model end a development decision with just
+    // "delivery", even for an explicitly named runtime. Require the two
+    // choices only for software. Keep the existing route restrictions.
+    let mut alternatives = Vec::new();
+    let code = project_mode || !forbids_code(&said);
+    if !project_mode {
+        let mut replies = vec!["chat", "question"];
+        if code && !asks_latest_release(&said) {
+            replies.push("command");
         }
+        alternatives.push(json!({"type":"object","properties":{
+            "route":{"type":"string","enum":replies}
+        },"required":["route"],"additionalProperties":false}));
+        alternatives.push(json!({"type":"object","properties":{
+            "route":{"type":"string","enum":["file"]},
+            "format":{"type":"string","enum":FILE_FORMATS}
+        },"required":["route"],"additionalProperties":false}));
     }
-    if project_mode {
-        routes = vec!["develop"];
+    if code {
+        let mut runtimes = RUNTIMES.to_vec();
+        runtimes.push("unknown");
+        alternatives.push(json!({"type":"object","properties":{
+            "route":{"type":"string","enum":["develop"]},
+            "runtime":{"type":"string","enum":runtimes}, "delivery":{"type":"string","enum":["auto","project_zip"]},
+            "graphical":{"type":"boolean"},"desktop":{"type":"boolean"}
+        },"required":["route","runtime","delivery"],"additionalProperties":false}));
     }
+    let schema = json!({"oneOf":alternatives});
     let system = router_system(crate::arc_settings::ArcSettings::current().format_answers_in_chat);
-    let schema = json!({"type":"object","properties":{
-        "route":{"type":"string","enum":routes},
-        "format":{"type":"string","enum":FILE_FORMATS},
-        "runtime":{"type":"string","enum":RUNTIMES}, "delivery":{"type":"string","enum":["auto","project_zip"]},
-        "graphical":{"type":"boolean"},"desktop":{"type":"boolean"}
-    },"required":["route"],"additionalProperties":false});
     Ok(json!({"model":model, "stream":true, "think":false,
         // thinking_budget_tokens 0: on llama.cpp b12977 Gemma 4 E4B reasons under the schema although
         // enable_thinking is false, and spent the 64 tokens before any JSON (rc.12 check, 2026-12-08).
@@ -744,7 +756,9 @@ fn compact_action(messages: &Value, model: &Value, project_mode: bool, timeout: 
     let invalid = || AgentError::Unavailable("invalid_response".into());
     let choice: Value = serde_json::from_str(&text).map_err(|_| invalid())?;
     let route = choice["route"].as_str().ok_or_else(invalid)?;
-    if !body["format"]["properties"]["route"]["enum"].as_array().unwrap().contains(&choice["route"]) {
+    if !body["format"]["oneOf"].as_array().is_some_and(|branches| branches.iter().any(|b| {
+        b["properties"]["route"]["enum"].as_array().is_some_and(|routes| routes.contains(&choice["route"]))
+    })) {
         return Err(invalid());
     }
     if route == "command" {
@@ -806,11 +820,24 @@ pub fn prime_router(stream: &mut dyn ModelStream) -> Result<(), StreamError> {
     Ok(())
 }
 
-/// [`prime_router`] on a thread of its own at the host's start (the chat server is still starting),
-/// against the model port; off in test runs, as the router itself.
+/// Only one start fits in a single slot. The native chat goes straight to its
+/// tools, bypassing the compact classifier. After jobs and on two-model Macs
+/// keep the existing classifier primer. Never add a second prediction.
+fn prime_for_slot(stream: &mut dyn ModelStream, startup: bool, native: impl FnOnce() -> Option<Value>) -> Result<&'static str, StreamError> {
+    if startup && stream.one_model() && stream.compact_router() {
+        if let Some(body) = native() {
+            stream.start(&body, PRIME_TIMEOUT_S)?;
+            while stream.next_chunk()?.is_some() {}
+            return Ok("native chat");
+        }
+    }
+    prime_router(stream)?;
+    Ok("classifier")
+}
+
+/// The host can start before its working model finishes loading.
 pub fn prime_router_in_background() {
-    // The host can start before its working model finishes loading.
-    reprime_after_job_in_background(crate::task_loop::runtime_env::engine_jobs_open);
+    prime_in_background(crate::task_loop::runtime_env::engine_jobs_open, true);
 }
 
 /// How long after the last developer job the host waits for Light to be back, and how often it looks.
@@ -916,6 +943,10 @@ static REPRIMING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool:
 /// [`reprime_after_job`] on a thread of its own against the model port, one at a time; `jobs_open`
 /// counts the developer jobs this host has open in the engine.
 pub fn reprime_after_job_in_background(jobs_open: fn() -> usize) {
+    prime_in_background(jobs_open, false);
+}
+
+fn prime_in_background(jobs_open: fn() -> usize, startup: bool) {
     use std::sync::atomic::Ordering;
     if std::env::var("EARENDEL_AGENT_OFF").as_deref() == Ok("1") || REPRIMING.swap(true, Ordering::SeqCst) {
         return;
@@ -930,11 +961,20 @@ pub fn reprime_after_job_in_background(jobs_open: fn() -> usize) {
             return;
         }
         let mut may_prime = || router_may_prime_at(&base);
-        let mut prime = || prime_router(&mut OllamaHttp::new(&base).probing_router());
+        let mut kind = "background";
+        let mut prime = || {
+            let mut http = OllamaHttp::new(&base).probing_router();
+            if startup && crate::chat_v1::working() {
+                kind = "skipped (chat busy)";
+                return Ok(());
+            }
+            kind = prime_for_slot(&mut http, startup, crate::chat_v1::runner::startup_primer)?;
+            Ok(())
+        };
         let mut sleep = |s: f64| std::thread::sleep(std::time::Duration::from_secs_f64(s));
         let primed = reprime_after_job(&jobs_open, &mut may_prime, &mut prime, &mut sleep, REPRIME_WAIT_S, REPRIME_POLL_S);
-        let said = if primed { "primer request completed" } else { "not primed" };
-        eprintln!("[earendel-host] classifier prompt on {ROUTER_MODEL}: {said} in {:.1} s", monotonic() - started);
+        let said = if primed { kind } else { "not primed" };
+        eprintln!("[earendel-host] primer request: {said} in {:.1} s", monotonic() - started);
         REPRIMING.store(false, Ordering::SeqCst);
     });
 }

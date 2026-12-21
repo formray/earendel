@@ -2,6 +2,165 @@
 
 ## Unreleased
 
+## 0.7.0-rc.8 — 2026-12-21
+
+- Open a dedicated Chrome window for an explicit dashboard read with one HTTPS address. Ask before reading, and explain browser capabilities without opening a site when the user asks for an explanation only.
+- Keep an already executed browser control request separate from the report. Exclude a leading desktop-control refusal from PDF delivery.
+- Remap the build account’s home directory in the native Mac interface and share the compiler path settings with the host.
+- Make bundled chat dependencies readable when a different Mac account opens the installed app. Preserve executable permissions and leave symlink targets alone.
+- Follow a recent user-supplied link into a dedicated Chrome window when the user asks. Keep the requested PDF, pause for personal sign-in and require a decision before reading the original site. Keep credentials out of the sign-in card.
+- Reuse an explicitly named PDF source on a browser follow-up. Ask for a complete write if the last line breaks inside a parenthesis before an omission marker.
+- Update third-party notices for the Mac app, browser interface, audio and document tools. Include the native shell and the window driver in the dependency inventory.
+- Show one ZIP when the workspace archive and the project download have the same name. Keep the scoped project export and separate reports. Recognize instructions that place the offline opening action after the HTML filename.
+- When a new project is meant to open directly from index.html, check the page in the browser even if Arc chose Node for the ZIP. Keep Node checks for projects with scripts or a package. Honor a requested project ZIP even when the model leaves delivery on Auto and the page is the only file.
+- Arc can answer a question and send progress updates in a running project chat. Each reply stays with the relevant message, including after reopening the chat.
+- When Arc keeps inspecting previews without changing the source, remind it to run the core project before refining details.
+- Keep project startup and session checks working when a launcher removes its temporary directory. Repeat the normal isolation checks using the macOS user temporary directory. Show localized guidance if isolation cannot be confirmed.
+- Package standalone SwiftUI and AppKit apps from scoped sources in Protected. Preserve unchanged module files across edits and report incomplete app delivery when only sources are available.
+- Keep explanation-only requests from writing files. Preserve a safe requested ZIP name on download and check boundary inputs when a project calls for them.
+- Preserve an explicit ZIP request through project creation and export, including for a single source. Base the chat receipt on stored attachments.
+- Build scoped project downloads, individual sources and named reports from the job snapshot. Carry over linked local files from the last delivery on the same conversation branch when their contents still match. Report failed attachments explicitly.
+- Add Save As… for chat attachments and previews. Check the bytes against the original size and SHA-256, then save a new file without replacing an existing entry. Offer a verified desktop app as a bundle ZIP without an installer.
+- Keep feedback about a delivered project in that project. Keep read-only requests separate from corrections and reject attempts to call tools outside the available set.
+- Give main local project turns on Inkling 2 and Qwen4 a default High reasoning budget of 8,192 tokens. Preserve explicit settings and end the thinking indicator on an empty turn.
+
+## 0.7.0-rc.7 — 2026-12-19
+
+- Allow a slash as a translation character in a literal `tr` pipeline without treating it as a file operand.
+- Check generated commands, shell tests and npm test hooks before they start. Block attempts such as searching other home folders or changing to a directory outside the project. Open still runs with the person's permissions.
+- Keep the requested interpreter and output format for one-off commands in Italian and English. Decline conflicting interpreter choices and leave files out of the reply when only printed output was requested.
+- Distinguish limits on file and network use from a request to stop. Support numerical input before the instruction and a separate request to run once.
+- Allow the local model to supply Python or JavaScript directly when an interpreter is requested without attachments. Earendel constructs and checks one invocation before execution.
+- Open the composer's file picker from the File menu. Keep the selection action visible if WebKit blocks the picker.
+
+## 0.7.0-rc.6 — 2026-12-18
+
+- Give each Open terminal command and check its own temporary directory. Protect existing shared temporary files outside the project against deletion and overwriting by those commands and their children.
+- Run supported one-off commands from local chat in a private, restricted workspace. Show the execution result and honor approval decisions and Stop.
+- Recognize more ways to cancel a command or delay it until approval. Keep printed values in chat and support numeric line selection in a literal text pipeline.
+- Preserve quoted separators inside data when filtering text. Recognize interpreter names before and after the word “command” in a calculation request.
+- Deliver a requested source ZIP even for a single-file program or a project with a separate report. Keep earlier unrelated files out of partial downloads.
+- Recognize the name of the requested ZIP separately from the source files it should contain.
+- Keep the requested ZIP format when a program names a language version such as Python 3 or Node.js 22.
+- Omit identical nested test copies when a new chat ZIP should contain only one named source file. Leave the project and previous downloads intact.
+- Keep successful command details in the native tool disclosure. Show the printed output without exposing the report markup in chat, Copy or Read Aloud.
+
+## 0.7.0-rc.5 — 2026-12-18
+
+- Prevent two workers from claiming the same interrupted private task, including when a consumed ticket is recreated.
+- Preserve integrated files in the download across repeated interruptions. Ask for review if a recovered file changes outside Earendel.
+- Recognize requests for a downloadable MIDI score in Italian and English. Use the file writer and retry a missing attachment.
+- Focus the first tool choice for a named repair in an open local project. Diagnose original Python files even if another file also fails to compile.
+
+- Learn from bounded Python syntax checks on original files and point to the failing line. Let people restore an archived personal guide after leaving Memory or reopening the app.
+- Use the available resident model on Auto when the planned one cannot fit. Keep an explicit memory refusal visible and check the resident model during setup.
+- Surface a worker's question in the active chat. Hand an interrupted private draft to one replacement worker before verification, retaining the original budget. Hold uncertain deliveries for inspection.
+- Guard against ambiguous duplicated edits and direct package installs on standard-library-only Python jobs. Distinguish a program's future search feature from a request to inspect source. Clarify which local files the project tool can already read.
+- Include a previous worker's verified additions in a resumed project's ZIP. Keep unrelated files out of partial project deliveries.
+- Keep physical page numbers when reading PDF text directly in chat. Distinguish references to a file from references to a page within it.
+- Fit setup to the screen's usable area. Keep the sky switch, details and entry or recovery controls visible while the model loads. Keep the step number stable between events.
+- Open a requested web page in a dedicated browser window or a named Mac executable in the current project from local chat. Show Arc's pointer on the active window and read back changes before answering. Include an entry index with long discussion summaries.
+- Correct one-based program numbers for supported instruments explicitly named in a new MIDI request. Preserve supplied program overrides and ambiguous tracks.
+- Track the Python and Node data helper created by Earendel so an interrupted job can distinguish it from an outside addition. Preserve a replacement or edited helper during cleanup.
+
+- Read static text in linked Word headers and footers, including enabled first and even page variants.
+- Make exact text substitutions in named Word documents created by Arc. Refuse ambiguous spans and stale revisions. Mark downloads that may still change while Arc replies.
+- Honor explicit attachment-only delivery and read-only document follow-ups in Italian and English.
+- Choose document and Music guides for relevant local requests. Keep file-only replies in the conversation and flag missing tracked revisions in Word extractions.
+- Export multitrack MIDI, transpose selected bars, inspect PCM recordings, cut WAV files and render simple scores as aligned mixes and tracks in local chat.
+- Recheck the project and job journal immediately before a queued restart. Recognize reviewed shell repairs across independent projects.
+- Show a compact Arc pointer for visible window actions. Refresh browser fields, track replacement windows and distinguish a report from a newly built website.
+- Check for intervening results, outside edits and competing claims before resuming an interrupted private builder.
+- Add a developer-only importer for reviewing standalone MIT skill guides in an isolated directory.
+
+- Show Thinking Orbs on the welcome screen and while Arc works in Helix and Caldera. Either motion setting pauses the points. High contrast keeps the standard icons.
+- Deliver an explicitly requested project ZIP alongside a job’s named reports and data files.
+- Choose Helix or Caldera in Appearance, set a custom accent with the color picker or a hex value, and turn on high contrast independently of the theme.
+- Shorten provisional chat titles when Arc identifies the first task or a subject in its reply. Respect manual titles and keep existing project folders in place.
+- Give the native chat a final opportunity to write a requested document after research. Retry the original download locally, prepare a missing Downloads folder and surface the result.
+- Read small documents and query tables without loading the embedding model. Reopen named local deliveries with their current bytes and use the original formatting source for short PDF and Word revisions when available.
+- Preserve signs and multilingual text in PDFs, lay out long tables across pages and handle localized spreadsheet values and formula results. Expose query failures, matching subtotals and report figures absent from the queried data.
+- Draft repair guides from repeated checked outcomes across projects. Review or dismiss them in Memory and supply an approved guide after a matching failure.
+- Avoid duplicate built-in checks and unchanged edit diagnostics. Distinguish dispatched desktop actions from an observed result when a window is replaced.
+
+- Report the final newline on text file reads, writes and edits. Keep data formats inline when drafting a reference from a manual.
+- Run a requested Python test file independently of its siblings and nested packages. Keep full-suite discovery available.
+- Keep queued skill drafts when a foreground turn interrupts the writer. Avoid treating identifiers such as `missing_values` as negative feedback.
+- Reassign a named builder interrupted in its private copy before any checks or merge, subject to the original restart permission and unchanged project.
+- Show the one-time restart choice while a local Auto job is running. Show a shared interruption reason once in the chat.
+- Compare learned guide revisions in Memory and restore the previous wording. Label unapproved source candidates as drafts.
+- Prepare the default native tool menu on eligible single-model starts. Count reused context and show first token time in message usage.
+- Preserve the original diagnostic when a check passes after an edit and forget the repair if its target is deleted.
+- Allow a fresh parent turn after an interrupted read-only exploration when the existing restart checks pass.
+- Keep unrelated edits observed during a builder merge out of its live diff, review and Undo.
+- Check access to the desktop executable before offering it and reuse a confirmed window observation for an immediate matching wait.
+
+## 0.7.0-rc.4 — 2026-12-14
+
+- Plan independent Python, JavaScript and Rust modules before the first edit. Build them in separate copies, preserve concurrent edits and share combined check results with the integrating agent.
+- Choose a read-only explorer or diagnostician for coupled repairs and honor explicit requests to work alone. Keep the original brief with named modules.
+- Learn a reusable local project check from two successful jobs and let the person review, activate, revert or remove it.
+- Link a failed check, an edit and a passing retest only on the same target. Exclude deliveries with unresolved corrections even when the feedback includes praise.
+- Run a short sequence of actions in one Mac window started by the project. Observe each step, wait for delayed controls and avoid retrying uncertain input.
+- Route explicit local window tests from a selected project to the job that can operate the window when the user has enabled the required tools.
+- Bring relevant project tools forward using the initial request and file inventory, including browser checks for frontends without an HTML entry point. Keep the tool order stable after edits.
+- Offer one local recovery after an unexpected restart on a running project card. Stop, pending approvals, changed evidence and stale chats prevent automatic continuation.
+- Keep the setup help accurate while any model is loading.
+
+## 0.7.0-rc.3 — 2026-12-14
+
+- Recognize a single named output even when the request omits the word “file”. A requested HTML page now gets the built-in browser from the first turn in this case.
+- Refresh the speech executable when reusing an app bundle with a complete new host build.
+- Support explicit LF, CRLF and no trailing newline in plain text chat files. Leave ordinary file contents unchanged.
+- Reopen chat files after saving and check their size and SHA-256. Give the local model the exact contents of short text files for that turn only.
+- Read delayed labels after a browser drag, including in throttled WebKit windows.
+- Include the optional foreground Telegram routine adapter in the bundle and its offline tests in the full checks.
+- Allow a separate trusted OpenSSH configuration file for a named project check and its receipt.
+- Resume a stopped or failed project from the latest job card after checking its original chat, worktree and recorded files.
+- Interrupt engine retry and model-loading waits when a person presses Stop.
+- Queue two local assignments in independent Git worktrees. Let the person resume the queue and decide what to merge.
+- Show the complete line counts and load missing diffs for the assigned job. Allow review of registered worktrees on fresh profiles with only imported projects.
+- Keep a reviewed project check with its source and revisions. Sending an unchanged retry from Arc’s commands starts a local project job with web search off.
+- Deduplicate routine events across restarts. Add an optional Telegram bridge for one routine and a CLI for reconnecting to named SSH checks.
+- Request a runtime and an explicit delivery choice only on the software branch of compact routing.
+- Add a bilingual local gallery of four interactive demos. Let WebKit sample the inline Earendel mark when opening the site offline.
+- Measure time to the first saved edit separately from the first edit attempt in Quick Bench.
+- Keep one inspection queue and preserve the search when switching between On the Mac and Hugging Face.
+- Let browser checks finish a drag when WebKit suspends animation frames in a hidden window.
+- Report local browser exports to Arc with their file name, byte count and SHA-256. Keep page errors visible even when the file arrived.
+- Show compatible local copies in manual Hugging Face search as well as the ranking. Check visible files one at a time when switching bands.
+- Separate Hugging Face exploration from the Mac library. Compare download counts by size, read model notes and select a variant with an optional image projector.
+- Keep the selected projector with its model, show download progress and offer explicit assignment only after measuring the local file.
+- Omit a Hugging Face ranking entry when its model name and GGUF count point to different parameter ranges, including in the offline cache.
+- Let isolated test copies use the local package mirror without probing online registries.
+- Offer the browser check and bundled Three.js instructions from the first turn when a named project targets the browser in English or Italian.
+- Update both website languages to the public 0.6 RC21 download, notes, checksum and memory plans.
+
+## 0.7.0-rc.2 — 2026-12-14
+
+- Warn Arc that a successful shell pipeline can hide an earlier failed check. Preserve the actual shell status.
+- Show when Arc is preparing a file or edit. Ignore empty tool arrays in live output and first-content timing.
+- Let browser checks wait for visible text, report actual wait times and explain shortened waits.
+- Apply the chat's Web search choice to the managed search and page-reading tools of its projects.
+- Keep drafts, pending attachments, Web choices and voice responses with the selected project or call.
+- Use a static Reasoning disclosure, a single live activity timer, a round Web control and single-line project badges. Show new paragraphs without repeating the previous paragraph.
+- Preserve local resources when reopening delivered pages from Files. Drop closed browser tabs and prevent late previews from switching chats.
+- Offer browser checks at the start of web projects. Keep tools available when a single HTML delivery needs project checks. Report uncaptured WebGPU errors.
+- Bundle Three.js r187 with OrbitControls for new offline WebGL and WebGPU projects. Existing r128 projects keep their original dependency.
+- Reduce work for searches in the private session index and limit repeated prompt processing when image tools interrupt a long, growing task.
+
+## 0.7.0-rc.1 — 2026-12-14
+
+- After a substantial context rewrite, returning from an image request can reuse the shortened conversation.
+- Job reports separate commands with a negative status from commands that exited with an error.
+- A late first response preserves a newer draft and its settings.
+- In memory shows the model assigned to each level. Missing catalog data no longer exposes internal chat aliases.
+- Opening a new chat from a direct link and switching chats during a first send now respect the newer selection.
+- Settings can fetch popular Hugging Face GGUF chat repositories by reported parameter count and retain the last
+  successful ranking offline. Refreshing does not download weights or change the chosen model.
+
+- A job inspecting an image now asks for a brief visual description. macOS reads the text separately.
+
 ## 0.6.0-rc.21 — 2026-12-13
 
 - Jobs: a job that used all its steps (or reached another limit) while one of its own commands was still running in

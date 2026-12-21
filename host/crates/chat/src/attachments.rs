@@ -129,6 +129,11 @@ pub fn latest_written(svc: &ChatService, conversation_id: &str, name: &str) -> R
 /// A file Arc wrote, written again: its bytes replaced, its id kept, so every card of it opens the
 /// latest (`write_file`, the Python tool's behaviour). Only Arc's own files; `attachment.updated`.
 pub fn replace_written(svc: &ChatService, id: &str, media_type: &str, bytes: &[u8]) -> R<Attachment> {
+    replace_written_if_current(svc, id, media_type, bytes, None)
+}
+
+/// A scoped revision must never overwrite a later edit that arrived while the model was thinking.
+pub fn replace_written_if_current(svc: &ChatService, id: &str, media_type: &str, bytes: &[u8], expected: Option<&str>) -> R<Attachment> {
     let store = svc.store_of_row("attachments", id);
     let mut a = store.read(|c| store::get_attachment(c, id))?;
     if a.source != AttachmentSource::Arc {
@@ -143,10 +148,13 @@ pub fn replace_written(svc: &ChatService, id: &str, media_type: &str, bytes: &[u
     a.text_status = if readable { TextStatus::Pending } else { TextStatus::None };
     let saved = a.clone();
     store.write(|tx| {
-        tx.tx.execute(
-            "UPDATE attachments SET sha256 = ?2, size = ?3, media_type = ?4, text_status = ?5 WHERE id = ?1",
-            rusqlite::params![saved.id, saved.sha256, saved.size, saved.media_type, serde_json::to_value(saved.text_status)?.as_str()],
+        let affected = tx.tx.execute(
+            "UPDATE attachments SET sha256 = ?2, size = ?3, media_type = ?4, text_status = ?5 WHERE id = ?1 AND (?6 IS NULL OR sha256 = ?6)",
+            rusqlite::params![saved.id, saved.sha256, saved.size, saved.media_type, serde_json::to_value(saved.text_status)?.as_str(), expected],
         )?;
+        if affected != 1 {
+            return Err(StoreError::invalid("the file changed before this revision could be applied"));
+        }
         crate::documents::delete_passages(&tx.tx, "attachment_id = ?1", &saved.id)?;
         tx.emit(saved.conversation_id.as_deref(), EventBody::AttachmentUpdated(saved.clone()));
         Ok(())

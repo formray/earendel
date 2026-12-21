@@ -95,6 +95,23 @@ fn a_job_without_the_web_is_not_offered_it() {
 }
 
 /// Revisione 2026-11-29: every job read "Run the program ... and the page in check_web", though
+#[test]
+fn a_new_report_can_be_opened_with_a_query_before_the_next_job() {
+    let ws = MemWs::with(&[]);
+    *ws.web.lock().unwrap() = Some(json!({"ok": true}));
+    let cancel = Flag::default();
+    let h = host(&ws, &cancel, None, None, None);
+    let job = tool_job(contract("python"));
+    block(job.init(&h, Value::Null)).unwrap();
+    job.init_tool_loop(2);
+    let path = s("report.html?sort=alpha#results");
+    assert_eq!(block(job.check_web(&h, &json!([]), &path)).unwrap()["reason"], "not_a_web_page");
+    ws.files.lock().unwrap().insert("report.html".into(), "<main>report</main>".into());
+    let page = block(job.check_web(&h, &json!([]), &path)).unwrap();
+    assert_eq!(page["ok"], true, "{page}");
+    assert_eq!(page["path"], path);
+}
+
 /// check_web is offered only where there is a page; and a refusal listed the tools of the whole
 /// table (check_web, the web tools) instead of the ones this job is offered.
 #[test]

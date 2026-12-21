@@ -44,6 +44,7 @@ export type Choice = {
 };
 export type Transfer = { state: string; done: number; total: number; error?: string };
 export type Offer = {
+  repo?: string;
   role: Role;
   name: string;
   about: string;
@@ -111,6 +112,7 @@ export function parseCatalog(v: unknown): { choices: Choice[]; offers: Offer[]; 
         role: r.role,
         name,
         about: str(r.about) ?? "",
+        ...(str(r.repo) ? { repo: str(r.repo) } : {}),
         file,
         size: num(r.size_bytes) ?? 0,
         license: (str(r.license) ?? "").toUpperCase().replace("APACHE-2.0", "Apache 2.0"),

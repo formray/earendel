@@ -198,9 +198,13 @@ async fn a_send_while_a_job_runs_is_its_correction_and_stop_stops_the_job() {
     let conv = conversation(&svc).await;
     let mut stream = Stream::open(&svc, &format!("/conversations/{conv}/stream")).await;
     stream.next().await.unwrap();
-    let turn = send(&svc, &conv, "a", "[job] make a page").await;
+    let turn = send(&svc, &conv, "a", "[job] [prepare] make a page").await;
     let answer = turn["assistant"]["id"].as_str().unwrap().to_string();
     let started = stream.until(|f| f.1 == "job.file_changed").await;
+    let phases: Vec<_> = started.iter().filter(|f| f.1 == "job.progress")
+        .map(|f| f.2["data"]["progress"]["phase"].as_str().unwrap()).collect();
+    assert_eq!(phases, ["generation", "preparing_file", "preparing_edit", "generation"],
+        "rapid phase boundaries survive throttling, duplicate snapshots do not");
     let job_id = started.iter().find(|f| f.1 == "job.started").unwrap().2["data"]["id"]
         .as_str()
         .unwrap()
@@ -780,4 +784,206 @@ async fn the_project_a_job_made_is_stored_on_the_conversation() {
     assert_eq!(status, 200);
     let (_, got) = call(&svc, "GET", &format!("/conversations/{conv}"), Value::Null).await;
     assert_eq!(got["conversation"]["project"], Value::Null, "the move to «Chat» stays");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn guarded_project_sends_never_become_corrections_or_queued_work() {
+    let (svc, _) = service("guarded-running");
+    let chat = "agent_a_fe2134567890abcde1234567890abcde";
+    let path = format!("/conversations/{chat}");
+    assert_eq!(call(&svc, "POST", "/conversations", json!({"id":chat})).await.0, 201);
+    let mut stream = Stream::open(&svc, &format!("{path}/stream")).await;
+    stream.next().await.unwrap();
+    let turn = send(&svc, chat, "manual", "[job] test").await;
+    let answer = &turn["assistant"]["id"];
+    stream.until(|f| f.1 == "job.file_changed").await;
+    for body in [
+        json!({"client_message_id":"pair_a_fe2134567890abcde1234567890abcde","text":"build a UI"}),
+        json!({"client_message_id":"resume","parent_id":answer,"text":"Resume the interrupted project job"}),
+        json!({"client_message_id":"resume_it","parent_id":answer,"text":"Riprendi il lavoro interrotto sul progetto"}),
+        json!({"client_message_id":"check_a9abefe581534b96ac6be6f5c80f876a_1234567890abcdef12345678","parent_id":answer,"text":"Check the current project"}),
+    ] {
+        let (status, err) = call(&svc, "POST", &format!("{path}/messages"), body).await;
+        assert_eq!((status, err["error"]["code"].as_str()), (409, Some("busy")), "{err}");
+    }
+    let (_, snap) = call(&svc, "GET", &path, Value::Null).await;
+    assert_eq!(snap["messages"].as_array().unwrap().len(), 2);
+    assert_eq!(snap["conversation"]["current_message_id"], *answer);
+    call(&svc, "POST", &format!("{path}/stop"), json!({})).await;
+    stream.until(finished(answer.as_str().unwrap())).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_reviewed_check_stays_with_its_source_project_and_current_turn() {
+    let (svc, _) = service("check-origin");
+    let source = conversation(&svc).await;
+    let sent = send(&svc, &source, "first", "[jobin /tmp/projects/chat/demo/.worktrees/a]").await;
+    settled(&svc, &source, sent["assistant"]["id"].as_str().unwrap()).await;
+    let (_, snap) = call(&svc, "GET", &format!("/conversations/{source}"), Value::Null).await;
+    let job = snap["jobs"][0]["id"].as_str().unwrap();
+    let chat = conversation(&svc).await;
+    let path = format!("/conversations/{chat}/messages");
+    let request = json!({"client_message_id":format!("check_{job}_1234567890abcdef12345678"),"text":"Run the check"});
+    let different = send(&svc, &chat, "different", "[project chat/demo/.worktrees/b]").await;
+    let leaf = different["assistant"]["id"].as_str().unwrap();
+    settled(&svc, &chat, leaf).await;
+    let mut bound = request.clone();
+    bound["parent_id"] = json!(leaf);
+    assert_eq!(call(&svc, "POST", &path, bound.clone()).await.0, 409);
+    let same = send(&svc, &chat, "same", "[project chat/demo/.worktrees/a]").await;
+    let latest = same["assistant"]["id"].as_str().unwrap();
+    settled(&svc, &chat, latest).await;
+    assert_eq!(call(&svc, "POST", &path, bound.clone()).await.0, 409);
+    bound["parent_id"] = json!(latest);
+    let (status, result) = call(&svc, "POST", &path, bound.clone()).await;
+    assert_eq!(status, 202, "{result}");
+    settled(&svc, &chat, result["assistant"]["id"].as_str().unwrap()).await;
+    assert_eq!(call(&svc, "POST", &path, bound).await, (200, result));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn guarded_project_sends_check_the_saved_leaf_and_preserve_replays() {
+    let (svc, _) = service("guarded-leaf");
+    let chat = "agent_b_fe2134567890abcde1234567890abcde";
+    let path = format!("/conversations/{chat}/messages");
+    assert_eq!(call(&svc, "POST", "/conversations", json!({"id":chat})).await.0, 201);
+    let first = json!({"client_message_id":"pair_b_fe2134567890abcde1234567890abcde","text":"build a UI"});
+    let (status, sent) = call(&svc, "POST", &path, first.clone()).await;
+    assert_eq!(status, 202);
+    let parent = &sent["assistant"]["id"];
+    settled(&svc, chat, parent.as_str().unwrap()).await;
+    assert_eq!(call(&svc, "POST", &path, first).await, (200, sent.clone()));
+    let resume = json!({"client_message_id":"resume","parent_id":parent,"text":"Resume the interrupted project job"});
+    let (status, resumed) = call(&svc, "POST", &path, resume.clone()).await;
+    assert_eq!(status, 202);
+    assert_eq!(resumed["user"]["parent_id"], *parent);
+    settled(&svc, chat, resumed["assistant"]["id"].as_str().unwrap()).await;
+    assert_eq!(call(&svc, "POST", &path, resume).await, (200, resumed));
+    for body in [
+        json!({"client_message_id":"pair_other","text":"different assignment"}),
+        json!({"client_message_id":"late","parent_id":parent,"text":"Riprendi il lavoro interrotto sul progetto"}),
+    ] {
+        assert_eq!(call(&svc, "POST", &path, body).await.0, 409);
+    }
+    // Selecting a non-leaf in another window must not enable an old resume button.
+    let selected = call(&svc, "PATCH", &format!("/conversations/{chat}"), json!({"current_message_id":parent})).await;
+    assert_eq!(selected.1["current_message_id"], *parent);
+    let stale = json!({"client_message_id":"stale","parent_id":parent,"text":"Resume the interrupted project job"});
+    assert_eq!(call(&svc, "POST", &path, stale).await.0, 409);
+    // A plain send still follows the current branch.
+    assert_eq!(send(&svc, chat, "ordinary", "hello").await["assistant"]["status"], "running");
+}
+
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn only_the_first_active_answer_can_replace_an_automatic_title() {
+    use earendel_chat::service::{Config, Runner, TurnEnd, TurnFuture, TurnInput, TurnSink};
+    use std::sync::Arc;
+    use tokio::sync::Notify;
+    struct Naming(Arc<Notify>);
+    impl Runner for Naming {
+        fn run(&self, _: TurnInput, sink: TurnSink) -> TurnFuture {
+            let gate = self.0.clone();
+            Box::pin(async move {
+                gate.notified().await;
+                sink.suggest_title("Transit  routes").unwrap();
+                assert!(!sink.suggest_title("A second suggestion").unwrap());
+                sink.text("Ready").unwrap();
+                TurnEnd::complete()
+            })
+        }
+    }
+    let gate = Arc::new(Notify::new());
+    let svc = earendel_chat::ChatService::open(&temp_dir("provisional-title"), Config::default(), Arc::new(Naming(gate.clone()))).unwrap();
+    let question = "Please make a map of transit routes";
+    for (i, chosen) in [None, Some("My own title"), Some(question)].into_iter().enumerate() {
+        let conv = conversation(&svc).await;
+        let url = format!("/conversations/{conv}");
+        let mut stream = Stream::open(&svc, &format!("{url}/stream")).await;
+        let sent = send(&svc, &conv, "first", question).await;
+        if let Some(title) = chosen {
+            assert_eq!(call(&svc, "PATCH", &url, json!({"title":title})).await.0, 200);
+        }
+        gate.notify_one();
+        let frames = stream.until(finished(sent["assistant"]["id"].as_str().unwrap())).await;
+        let changes: Vec<_> = frames.iter().filter(|f| f.1 == "conversation.updated").map(|f| &f.2["data"]).collect();
+        if i == 0 {
+            let first = changes.iter().find(|c| c["title"] == question).unwrap();
+            let renamed = changes.iter().find(|c| c["title"] == "Transit routes").unwrap();
+            assert_eq!(first["updated_at"], renamed["updated_at"]);
+            assert_eq!(first["last_read_at"], renamed["last_read_at"]);
+        }
+        let expected = chosen.unwrap_or("Transit routes");
+        assert_eq!(call(&svc, "GET", &url, Value::Null).await.1["conversation"]["title"], expected);
+        let sent = send(&svc, &conv, "next", "Another request").await;
+        gate.notify_one();
+        settled(&svc, &conv, sent["assistant"]["id"].as_str().unwrap()).await;
+        assert_eq!(call(&svc, "GET", &url, Value::Null).await.1["conversation"]["title"], expected);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn live_project_updates_follow_the_message_the_actor_read_and_survive_delivery() {
+    let (svc, _) = service("live-project-updates");
+    let conv = conversation(&svc).await;
+    let mut stream = Stream::open(&svc, &format!("/conversations/{conv}/stream")).await;
+    stream.next().await.unwrap();
+    let turn = send(&svc, &conv, "a", "[updates]").await;
+    let answer = turn["assistant"]["id"].as_str().unwrap();
+    let frames = stream.until(|f| f.1 == "job.update").await;
+    let first = &frames.last().unwrap().2["data"];
+    assert_eq!(first["update"]["after_message_id"], answer);
+    let b = send(&svc, &conv, "b", "How is it going?").await;
+    let c = send(&svc, &conv, "c", "And the tests?").await;
+    assert_eq!(c["user"]["parent_id"], b["user"]["id"]);
+    let frames = stream.until(finished(answer)).await;
+    let replies: Vec<_> = frames.iter().filter(|f| f.1 == "job.update").collect();
+    assert_eq!(replies.len(), 2);
+    assert_eq!(replies[0].2["data"]["update"]["after_message_id"], b["user"]["id"]);
+    assert_eq!(replies[1].2["data"]["update"]["after_message_id"], c["user"]["id"]);
+    let (_, snap) = call(&svc, "GET", &format!("/conversations/{conv}"), Value::Null).await;
+    let job = &snap["jobs"][0];
+    assert_eq!(job["status"], "delivered");
+    assert_eq!(job["updates"].as_array().unwrap().len(), 3);
+    assert_eq!(job["updates"][2]["text"], "Running the checks.");
+    assert_eq!(job["steps"].as_array().unwrap().len(), 60);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn browser_sign_in_rejects_text_and_delegation_before_saving_an_answer() {
+    use earendel_chat::model::{ApprovalKind, ApprovalStatus};
+    let (svc, _) = service("browser-sign-in");
+    let conv = conversation(&svc).await;
+    for choice in [0, 1] {
+        let ask = earendel_chat::Ask {
+            kind: Some(ApprovalKind::Question),
+            reason: Some("browser_sign_in".into()),
+            question: Some("Ready to read this page?".into()),
+            options: Some(vec!["Close".into(), "Read".into()]),
+            ..Default::default()
+        };
+        let card = svc
+            .request_approval(Some(&conv), None, None, ask, std::time::Duration::from_secs(60))
+            .unwrap();
+        let path = format!("/approvals/{}", card.id);
+        for body in [
+            json!({"answer_id":"bad", "text":"unexpected content"}),
+            json!({"answer_id":"bad", "choice":1, "text":"unexpected content"}),
+            json!({"answer_id":"bad", "choice":null}),
+            json!({"answer_id":"bad", "choice":2}),
+            json!({"answer_id":"bad", "allow":true}),
+        ] {
+            let (status, response) = call(&svc, "POST", &path, body).await;
+            assert_eq!(status, 400);
+            assert!(!response.to_string().contains("unexpected content"));
+            let pending = svc.poll_approval(&card.id).unwrap();
+            assert_eq!(pending.status, ApprovalStatus::Pending);
+            assert!(pending.answer.is_none());
+        }
+        let body = json!({"answer_id":"explicit", "choice":choice});
+        let (status, result) = call(&svc, "POST", &path, body).await;
+        assert_eq!(status, 200);
+        assert_eq!(result["answer"]["choice"], choice);
+        assert!(result["answer"].get("text").is_none());
+    }
 }

@@ -18,7 +18,7 @@ const MAX_CELLS: u64 = 200_000_000;
 const MAX_COLUMNS: usize = 2_000;
 
 fn source(table: String, file: PathBuf, header: &[String]) -> Source {
-    Source { table, sheet: None, element: None, path: file, delim: ',', encoding: "utf-8", skip: 1, names: names(header, header.len()), title_lines: 0 }
+    Source { table, sheet: None, outline: None, element: None, path: file, delim: ',', encoding: "utf-8", skip: 1, names: names(header, header.len()), title_lines: 0 }
 }
 
 /// A record's fields, nested objects flattened as `a.b`; arrays and other values kept as JSON text.

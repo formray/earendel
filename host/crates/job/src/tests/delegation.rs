@@ -238,6 +238,7 @@ struct Parts {
     hang: Option<String>,
     flight: Mutex<(usize, usize)>,
     dropped: Arc<AtomicBool>,
+    observe: Option<Box<dyn Fn(&str) + Send + Sync>>,
 }
 
 impl Parts {
@@ -291,6 +292,9 @@ impl Callable for Parts {
                 parts.iter_mut().find(|(k, _)| *k == key).and_then(|(_, q)| q.pop_front())
             };
             let reply = reply.unwrap_or_else(|| turn(vec![call("report", json!({"result": "done"}))]));
+            if let Some(observe) = &self.observe {
+                observe(&messages);
+            }
             // `{"error": "thinking_budget"}`: the model's call fails as the engine's does.
             if let Some(error) = reply.get("error").and_then(Value::as_str) {
                 return Err(JobError::raise("ValueError", error));
@@ -967,4 +971,227 @@ fn a_failed_host_started_builder_goes_back_to_arc() {
     assert_eq!(rows.len(), 3);
     assert!(rows.iter().all(|r| r["ok"] == json!(false)), "{rows:?}");
     assert!(chat.arc.lock().unwrap().is_empty(), "Arc took over in turn 2");
+}
+
+#[test]
+fn autonomous_builders_do_not_overwrite_newer_files_or_existing_sources_on_failure() {
+    for changed in [true, false] {
+        let ws = builder_ws(&[("part.py", "old\n")]);
+        ws.results.lock().unwrap().insert("python_test".into(), json!({"ok":false,"exit_code":1,"stderr":"AssertionError"}));
+        let cancel = Flag::default();
+        let chat = Parts::new(vec![], vec![("Work", vec![
+            turn(vec![call("write_file", json!({"path":"part.py","content":"new\n"}))]),
+            json!({"content":"Draft only."}),
+        ])]);
+        let h = host(&ws, &cancel, Some(&chat), None, None);
+        let job = builder_job(1);
+        block(job.init(&h, Value::Null)).unwrap();
+        job.init_tool_loop(3);
+        job.note_start_files(&h).unwrap();
+        job.with_state(|st| st.tl.combined_checks = vec![json!({"profile":"python_test","path":""})]);
+        if changed {
+            ws.files.lock().unwrap().insert("part.py".into(), "edited while queued\n".into());
+        }
+        let part = crate::developer_builder::Part { files: vec!["part.py".into()], check: json!({"profile":"python_test","path":""}) };
+        let result = block(crate::developer_builder::build(&job, &h, "Work".into(), part, 1)).unwrap();
+        assert_eq!(result["reason"], if changed { "merge_conflict" } else { "part_check_failed" });
+        assert_eq!(ws.files.lock().unwrap()["part.py"], if changed { "edited while queued\n" } else { "old\n" });
+        if changed {
+            assert_eq!(chat.max_in_flight(), 0);
+        } else {
+            assert_eq!(result["part_version"]["part.py"], "new\n");
+        }
+    }
+}
+
+fn interrupted_assignment(job: &Job, ws: &MemWs, chat: &Parts, retries: usize) -> Value {
+    let cancel = Flag::default();
+    let h = host(ws, &cancel, Some(chat), None, None);
+    block(job.init(&h, Value::Null)).unwrap();
+    job.init_tool_loop(3);
+    job.note_start_files(&h).unwrap();
+    let check = json!({"profile":"python_test","path":""});
+    job.with_state(|st| {
+        st.tl.combined_checks = vec![check.clone()];
+        st.tl.cfg.generation_retries = retries;
+    });
+    let part = crate::developer_builder::Part { files: vec!["part.py".into()], check };
+    block(crate::developer_builder::build(job, &h, "Work".into(), part, 1)).unwrap()
+}
+
+#[test]
+fn interrupted_assignment_hands_private_writes_to_one_fresh_worker() {
+    let ws = builder_ws(&[]);
+    *ws.pass_when.lock().unwrap() = Some("n = 42".into());
+    let mut chat = Parts::new(vec![], vec![("Work", vec![
+        turn(vec![call("write_file", json!({"path":"part.py", "content":"n = 1\n"}))]),
+        json!({"error":"local_model_incomplete"}),
+        json!({"error":"local_model_truncated"}),
+        turn(vec![call("apply_edit", json!({"path":"part.py","old":"n = 1","new":"n = 42"}))]),
+        turn(vec![call("report", json!({"result":"Finished"}))]),
+    ])]);
+    let sent = Arc::new(Mutex::new(Vec::new()));
+    let capture = sent.clone();
+    chat.observe = Some(Box::new(move |messages| capture.lock().unwrap().push(messages.to_string())));
+    let job = builder_job(1);
+    let result = interrupted_assignment(&job, &ws, &chat, 1);
+    assert_eq!(result["merged"], json!(["part.py"]), "{result}");
+    assert_eq!(ws.files.lock().unwrap()["part.py"], "n = 42\n");
+    assert_eq!(result["turns"], 4, "the spent turns remain charged");
+    assert_eq!(job.history().iter().filter(|r| r["phase"] == "builder_handoff").count(), 1);
+    assert_eq!(ws.log.lock().unwrap().iter().filter(|l| *l == "project:write:part.py").count(), 1);
+    let requests = sent.lock().unwrap();
+    assert!(requests[2].contains("n = 1"), "ordinary generation retry retains the conversation");
+    assert!(!requests[3].contains("n = 1"), "the replacement gets a fresh context");
+    assert!(requests[3].contains("part.py"), "the assignment and private files remain visible");
+}
+
+#[test]
+fn interrupted_assignment_does_not_restart_over_an_edit_in_the_project() {
+    let ws = Arc::new(builder_ws(&[("part.py", "original\n")]));
+    let mut chat = Parts::new(vec![], vec![("Work", vec![
+        turn(vec![call("write_file", json!({"path":"part.py","content":"private\n"}))]),
+        json!({"error":"local_model_incomplete"}),
+        json!({"error":"local_model_incomplete"}),
+    ])]);
+    let project = ws.clone();
+    chat.observe = Some(Box::new(move |messages| {
+        if messages.contains("private\\n") {
+            project.files.lock().unwrap().insert("part.py".into(), "edited\n".into());
+        }
+    }));
+    let job = builder_job(1);
+    let result = interrupted_assignment(&job, &ws, &chat, 1);
+    assert_eq!(ws.files.lock().unwrap()["part.py"], "edited\n");
+    assert_eq!(result["conflicts"], json!(["part.py"]));
+    assert!(result.get("check").is_none());
+    assert!(!job.history().iter().any(|r| r["phase"] == "builder_handoff"));
+}
+
+#[test]
+fn interrupted_assignment_never_runs_or_promotes_abandoned_drafts() {
+    for (retries, checked, handoffs) in [(0, false, 0), (1, false, 1), (1, true, 0)] {
+        let ws = builder_ws(&[]);
+        if checked {
+            *ws.pass_when.lock().unwrap() = Some("impossible".into());
+        }
+        let mut replies = vec![turn(vec![call("write_file", json!({"path":"part.py","content":"unfinished\n"}))])];
+        if checked {
+            replies.push(turn(vec![call("report", json!({"result":"First check"}))]));
+        }
+        replies.extend(vec![json!({"error":"local_model_incomplete"}); 4]);
+        let chat = Parts::new(vec![], vec![("Work", replies)]);
+        let job = builder_job(1);
+        let result = interrupted_assignment(&job, &ws, &chat, retries);
+        assert_eq!(result["reason"], "subagent_local_model_incomplete", "{result}");
+        assert!(result.get("check").is_none(), "must not run an implicit check: {result}");
+        if !checked {
+            assert_eq!(job.board().snapshot(monotonic())["agents"][0]["last_step"]["tool"], "write_file");
+        }
+        assert!(!ws.files.lock().unwrap().contains_key("part.py"));
+        assert_eq!(result["part_version"]["part.py"], "unfinished\n");
+        assert_eq!(job.history().iter().filter(|r| r["phase"] == "builder_handoff").count(), handoffs);
+    }
+}
+
+#[test]
+fn interrupted_assignment_requires_an_explicit_report_before_testing_the_draft() {
+    let ws = builder_ws(&[]);
+    let chat = Parts::new(vec![], vec![("Work", vec![
+        turn(vec![call("write_file", json!({"path":"part.py", "content":"private\n"}))]),
+        json!({"error":"local_model_incomplete"}),
+        json!({"error":"local_model_truncated"}),
+        json!({"content":"I could not complete this part."}),
+    ])]);
+    let job = builder_job(1);
+    let result = interrupted_assignment(&job, &ws, &chat, 1);
+    assert_eq!(result["reason"], "subagent_no_report", "{result}");
+    assert_eq!(result["part_version"]["part.py"], "private\n");
+    assert_eq!(job.board().snapshot(monotonic())["agents"][0]["last_step"]["tool"], "write_file");
+    assert!(!ws.files.lock().unwrap().contains_key("part.py"));
+}
+
+#[test]
+fn interrupted_assignment_stop_wins_even_as_a_replacement_reports() {
+    let ws = builder_ws(&[]);
+    let job = builder_job(1);
+    let board = job.board();
+    let mut chat = Parts::new(vec![], vec![("Work", vec![
+        turn(vec![call("write_file", json!({"path":"part.py", "content":"private\n"}))]),
+        json!({"error":"local_model_incomplete"}),
+        json!({"error":"local_model_truncated"}),
+        turn(vec![call("report", json!({"result":"Finished"}))]),
+    ])]);
+    let calls = std::sync::atomic::AtomicUsize::new(0);
+    chat.observe = Some(Box::new(move |_| {
+        if calls.fetch_add(1, Ordering::SeqCst) == 3 {
+            let tree = board.snapshot(monotonic());
+            assert_eq!(tree["agents"].as_array().unwrap().len(), 1);
+            assert_eq!(board.stop(tree["agents"][0]["id"].as_str().unwrap()), crate::agent_board::Stop::Asked);
+        }
+    }));
+    let result = interrupted_assignment(&job, &ws, &chat, 1);
+    assert_eq!(result["reason"], "stopped_by_person", "{result}");
+    assert!(result.get("check").is_none());
+    assert_eq!(job.board().snapshot(monotonic())["agents"][0]["last_step"]["tool"], "write_file");
+    assert!(!ws.files.lock().unwrap().contains_key("part.py"));
+}
+
+#[test]
+fn autonomous_builders_fall_back_to_the_actor_for_a_rejected_plan() {
+    let ws = builder_ws(&[]);
+    let mut inputs = contract("python");
+    inputs["request"] = json!("Create two independent modules and test them.");
+    let job = Job::new(Kind { tool_loop: true, review_v2: false }, ClassAttrs { delegate: true, ..ClassAttrs::default() }, cfg(),
+                       inputs, s("fixture-model"), Value::Null);
+    let chat = Parts::new(vec![json!({"content":"not JSON"}),turn(vec![call("write_file",json!({"path":"solo.py","content":"ok = True\n"}))])], vec![]);
+    run_builders(&ws, &chat, &job, 2);
+    assert!(job.history().iter().any(|row| row["phase"] == "orchestration" && row["reason"] == "invalid_split"));
+    assert!(delegate_rows(&job).is_empty());
+    assert_eq!(ws.files.lock().unwrap()["solo.py"],"ok = True\n");
+}
+
+#[test]
+fn delegate_opt_out_closes_the_catalog_gateway_and_direct_execution() {
+    use earendel_core::developer_intent::{FOLLOW_LABEL, FOLLOW_LABEL_EN};
+    let previous = format!("Non delegare.{FOLLOW_LABEL}Ora usa più agenti.");
+    let current = format!("Use agents.{FOLLOW_LABEL_EN}Now do not delegate.");
+    for (request, allowed) in [
+        ("Correggi i moduli. NON delegare.", false),
+        ("Non usare sottoagenti per questa modifica.", false),
+        ("Build two independent modules without subagents.", false),
+        ("Please don’t delegate.", false),
+        ("Only change a single file, no tests. Delegate inspection.", true),
+        ("Scrivi «non delegare» nella guida, poi delega la verifica.", true),
+        ("Translate 'do not delegate' and \"no agents\".", true),
+        ("Keep the label `non delegare`. Use subagents.", true),
+        ("Example:\n> Non delegare\nNow delegate.", true),
+        ("Costruisci moduli con sottoagenti e non delegareX.", true),
+        ("Build a single agent simulator. Delegate the tests.", true),
+        (&previous, true),
+        (&current, false),
+    ] {
+        let ws = MemWs::with(&[]);
+        let cancel = Flag::default();
+        let h = host(&ws, &cancel, None, None, None);
+        let mut terms = contract("python");
+        terms["request"] = json!(request);
+        let job = Job::new(Kind { tool_loop: true, review_v2: false }, ClassAttrs { delegate: true, small_toolset: true, shell: true, ..Default::default() }, cfg(),
+            terms, s("fixture-model"), Value::Null);
+        block(job.init(&h, Value::Null)).unwrap();
+        job.init_tool_loop(5);
+        let offered = || tool_names(&crate::tool_loop::offered_tools(&job, &h)).contains(&"delegate".into());
+        assert_eq!(offered(), allowed, "{request}");
+        let found = guarded(&job, &h, "find_tools", json!({"query":"delegate"}), 1);
+        assert_eq!(py::list(&found["matches"]).iter().any(|m| m["name"] == "delegate"), allowed, "{request}");
+        if allowed {
+            job.add_correction("Non delegare.");
+            assert!(!offered());
+        }
+        let args = json!({"kind":"explore","task":"Inspect files."});
+        assert_eq!(job.tool_arguments("delegate", &args).unwrap_err().message(), "unknown_tool");
+        assert_eq!(guarded(&job, &h, "use_tool", json!({"name":"delegate","arguments":args}), 2)["reason"], "unknown_tool");
+        assert_eq!(block(crate::developer_subagent::delegate(&job, &h, &args, 3)).unwrap()["reason"], "delegate_disabled");
+        assert_eq!(job.with_state(|st| st.tl.delegations), 0);
+    }
 }

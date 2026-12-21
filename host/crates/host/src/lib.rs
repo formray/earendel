@@ -43,3 +43,5 @@ pub mod task_loop;
 pub mod tables_route;
 pub mod media_route;
 pub mod web_search;
+
+pub mod remote;

@@ -16,6 +16,9 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 
+mod builder_restart;
+mod queued_resume;
+
 struct Temp(PathBuf);
 
 impl Temp {
@@ -106,10 +109,11 @@ fn read(root: &Path, path: &str) -> Option<String> {
 fn run_job(root: &Path, calls: &[(&str, Value)]) -> String {
     let ws = RustWs::open(root, &config(), None, earendel_sandbox::exec::Event::new()).unwrap();
     let cancel = Flag::default();
-    let h = host(&ws, &cancel);
     let contract = json!({"request": "Correggi il programma.", "runtime": "python", "role": "development", "needs_launch": false, "limit_s": 3600});
     let job = Job::new(Kind { tool_loop: true, review_v2: false }, ClassAttrs::default(), JobsConfig::default(), contract.clone(), s("fixture-model"), Value::Null);
     let opened = journal::begin(&ws, json!({"model": "fixture-model", "request": contract["request"], "route": "developer"})).expect("journal");
+    let journaled = journal::Journaled::new(&ws, opened.clone());
+    let h = host(&journaled, &cancel);
     job.attach_journal(opened.clone());
     crate::bridge::block_on(job.init(&h, Value::Null)).unwrap();
     job.init_tool_loop(80);
@@ -338,14 +342,94 @@ fn a_torn_last_line_is_ignored_and_never_repaired() {
     assert_eq!(read.invalid, Some(read.records.len() + 1));
 }
 
+/// Stand in only for inference. The child reaches the real delegate dispatcher
+/// and its restricted tool set before the parent kills the whole test process.
+struct WaitingExplorer;
+
+impl crate::jobs_host::Callable for WaitingExplorer {
+    fn identity(&self) -> u64 { 8 }
+    fn call<'a>(&'a self, args: Vec<Value>, _: serde_json::Map<String, Value>, _: crate::jobs_host::Scope) -> Fut<'a, JR<Value>> {
+        Box::pin(async move {
+            use std::io::Write as _;
+            assert!(args[1].to_string().contains("Locate constant"));
+            assert!(args[2].to_string().contains("read_file"));
+            assert!(!args[2].to_string().contains("write_file"));
+            println!("READY explore");
+            std::io::stdout().flush().unwrap();
+            std::thread::sleep(std::time::Duration::from_secs(60));
+            unreachable!()
+        })
+    }
+    fn call_sync(&self, _: Vec<Value>, _: serde_json::Map<String, Value>) -> JR<Value> { unreachable!() }
+}
+
+#[test]
+fn interrupted_delegate_after_sigkill_keeps_external_edits_visible() {
+    let dir = Temp::new("kill-explorer");
+    write(&dir.0, "main.py", "constant = 15");
+    let lines = kill_after("explore", &dir.0, |line| line == "READY explore");
+    assert_eq!(lines.last().unwrap(), "READY explore");
+    let path = dir.0.join(journal::DIR).join("child-job.jsonl");
+    let load = || journal::interrupted_snapshot(&dir.0, std::fs::File::open(&path).unwrap(), "job").unwrap();
+    let snapshot = load();
+    assert_eq!(snapshot["changed"], json!([]));
+    assert_eq!(snapshot["damaged"], false);
+    assert_eq!(snapshot["uncertain"], 0);
+    assert_eq!(snapshot["interrupted_explorations"], 1);
+    write(&dir.0, "main.py", "constant = 37");
+    assert_eq!(load()["changed"], json!(["main.py"]));
+    assert_eq!(read(&dir.0, "main.py").unwrap(), "constant = 37");
+}
+
 /// The child half of the SIGKILL tests: does nothing unless the parent set the variables.
 #[test]
 #[ignore]
 fn kill_child() {
+    use std::io::Write as _;
     let (Ok(mode), Ok(root)) = (std::env::var("EARENDEL_JOURNAL_CHILD"), std::env::var("EARENDEL_JOURNAL_ROOT")) else { return };
     let root = PathBuf::from(root);
+    if mode.starts_with("builder") {
+        builder_restart::run(&root, &mode, None);
+        unreachable!();
+    }
+    if mode == "explore" {
+        let ws = RustWs::open(&root, &config(), None, earendel_sandbox::exec::Event::new()).unwrap();
+        let cancel = Flag::default();
+        let mut h = host(&ws, &cancel);
+        h.chat = Some(&WaitingExplorer);
+        let job = Job::new(Kind { tool_loop: true, review_v2: false }, ClassAttrs { delegate: true, ..ClassAttrs::default() },
+            JobsConfig::default(), json!({"request":"Inspect the code","runtime":"python","role":"development","needs_launch":false,"limit_s":3600}),
+            s("fixture-model"), Value::Null);
+        let opened = Journal::start(&root, "child-job", json!({"chat_id":"job","request":"Inspect the code"}), &journal::manifest_of(&ws).unwrap()).unwrap();
+        job.attach_journal(std::sync::Arc::new(opened));
+        crate::bridge::block_on(job.init(&h, Value::Null)).unwrap();
+        job.init_tool_loop(80);
+        let _ = crate::bridge::block_on(job.guarded_call(&h, "delegate", &json!({"kind":"explore","task":"Locate constant"}), 1)).unwrap();
+        unreachable!();
+    }
+    if mode == "finish" {
+        let ws = RustWs::open(&root, &config(), None, earendel_sandbox::exec::Event::new()).unwrap();
+        let cancel = Flag::default();
+        let h = host(&ws, &cancel);
+        let request = "Read the constant in main.py";
+        let job = Job::new(Kind { tool_loop: true, review_v2: false }, ClassAttrs::default(),
+            JobsConfig::default(), json!({"request":request,"runtime":"python","role":"development","run_only":true,"needs_launch":false,"limit_s":3600}),
+            s("fixture-model"), Value::Null);
+        let opened = Journal::start(&root, "child-job", json!({"chat_id":"job","request":request}), &journal::manifest_of(&ws).unwrap()).unwrap();
+        job.attach_journal(std::sync::Arc::new(opened));
+        crate::bridge::block_on(job.init(&h, Value::Null)).unwrap();
+        job.init_tool_loop(80);
+        let (source, _) = crate::bridge::block_on(job.guarded_call(&h, "read_file", &json!({"path":"main.py"}), 1)).unwrap();
+        assert_eq!(source["ok"], true, "{source}");
+        let (result, delivery) = crate::bridge::block_on(job.guarded_call(&h, "finish", &json!({"summary":"The constant is 15."}), 2)).unwrap();
+        assert_eq!(result["ok"], true, "{result}");
+        assert_eq!(delivery.unwrap()["ok"], true);
+        println!("READY finish");
+        std::io::stdout().flush().unwrap();
+        std::thread::sleep(std::time::Duration::from_secs(60));
+        unreachable!();
+    }
     let opened = Journal::start(&root, "child-job", json!({"request": "probe"}), &Default::default()).unwrap();
-    use std::io::Write as _;
     let mut out = std::io::stdout();
     match mode.as_str() {
         "intent" => {
@@ -374,7 +458,7 @@ fn kill_after(mode: &str, root: &Path, mut stop: impl FnMut(&str) -> bool) -> Ve
         .env("EARENDEL_JOURNAL_CHILD", mode)
         .env("EARENDEL_JOURNAL_ROOT", root)
         .stdout(Stdio::piped())
-        .stderr(Stdio::null())
+        .stderr(if mode.starts_with("builder") || mode == "finish" { Stdio::inherit() } else { Stdio::null() })
         .spawn()
         .unwrap();
     let mut lines = Vec::new();
@@ -395,6 +479,37 @@ fn kill_after(mode: &str, root: &Path, mut stop: impl FnMut(&str) -> bool) -> Ve
     use std::os::unix::process::ExitStatusExt as _;
     assert_eq!(status.signal(), Some(libc::SIGKILL));
     lines
+}
+
+#[test]
+fn sigkill_after_applied_finish_before_end_requires_review_without_claiming_delivery() {
+    let dir = Temp::new("finish-before-end");
+    write(&dir.0, "main.py", "constant = 15");
+    let lines = kill_after("finish", &dir.0, |line| line == "READY finish");
+    assert_eq!(lines.last().unwrap(), "READY finish");
+    let file = std::fs::File::open(dir.0.join(journal::DIR).join("child-job.jsonl")).unwrap();
+    let facts = journal::interrupted_snapshot(&dir.0, file, "job").unwrap();
+    assert_eq!(facts["delivered"], false);
+    assert_eq!(facts["uncertain"], 1);
+    assert!(facts.get("resume_guard").is_none());
+    assert_eq!(read(&dir.0, "main.py").as_deref(), Some("constant = 15"));
+}
+
+#[test]
+fn interrupted_snapshot_distinguishes_refused_finish_and_confirmed_delivery() {
+    let dir = Temp::new("refused-finish");
+    let j = Journal::start(&dir.0, "job", json!({"chat_id":"job","request":"probe"}), &Default::default()).unwrap();
+    let load = || journal::interrupted_snapshot(&dir.0, std::fs::File::open(j.path()).unwrap(), "job").unwrap();
+    let declined = j.intent(1, "finish", &json!({"summary":"Draft"}));
+    j.result(&declined, &json!({"ok":false,"stage":"mandatory_checks"}), None, None);
+    assert_eq!(load()["uncertain"], 0);
+    assert!(load()["resume_guard"].is_object());
+    let applied = j.intent(2, "finish", &json!({"summary":"Done"}));
+    j.result(&applied, &json!({"ok":true,"verified":false}), None, None);
+    j.end("delivered", &Value::Null, Some(&Default::default()));
+    assert_eq!(load()["delivered"], true);
+    assert_eq!(load()["uncertain"], 0);
+    assert!(load().get("resume_guard").is_none());
 }
 
 #[test]
@@ -1309,4 +1424,445 @@ fn a_fenced_level_job_copies_its_listed_files_instead_of_cloning_the_folder() {
     assert!(blobs(&t.0).contains(&sha("a = 1\n")));
     let rows = records(&t.0, &job_id);
     assert!(rows.iter().find(|r| r["kind"] == "baseline").unwrap().get("snapshot").is_none());
+}
+
+#[test]
+fn repeated_resume_requires_exact_inherited_names_and_the_admitted_baseline() {
+    let dir = Temp::new("recover-lineage");
+    let root = &dir.0;
+    write(root, "first.py", "original");
+    let before = journal::Manifest::from([("first.py".to_owned(), sha("original"))]);
+    let project = journal::project_digest(before.clone());
+    let load = |id: &str, baseline: &journal::Manifest, names: Value| {
+        let fields = json!({"chat_id":id,"request":"make modules",
+            "resume_input":{"project":project,"additions":names}});
+        let j = Journal::start(root, id, fields, baseline).unwrap();
+        journal::interrupted_delivery(root, std::fs::File::open(j.path()).unwrap(), id)
+    };
+    for (id, names) in [("missing", json!(["missing.py"])), ("duplicate", json!(["first.py","first.py"])),
+        ("bad", json!([false])), ("escape", json!(["../first.py"]))] {
+        assert!(load(id, &before, names).is_none(), "{id}");
+    }
+    // A user edit during admission must not become the next restart's approved input.
+    write(root, "first.py", "external");
+    let changed = journal::Manifest::from([("first.py".to_owned(), sha("external"))]);
+    let (facts, prior) = load("drift", &changed, json!(["first.py"])).unwrap();
+    assert_eq!(facts["damaged"], true);
+    assert!(facts.get("resume_guard").is_none() && prior.is_empty());
+    let (facts, prior) = load("late", &before, json!(["first.py"])).unwrap();
+    assert_eq!(facts["changed"], json!(["first.py"]));
+    assert!(facts.get("resume_guard").is_none() && prior.is_empty());
+    assert_eq!(read(root, "first.py").as_deref(), Some("external"));
+}
+
+#[test]
+fn repeated_resume_does_not_adopt_an_untracked_edit_from_a_failed_attempt() {
+    let dir = Temp::new("recover-end-drift");
+    let root = &dir.0;
+    write(root, "first.py", "original");
+    let before = journal::Manifest::from([("first.py".to_owned(), sha("original"))]);
+    let fields = json!({"chat_id":"job","request":"make modules",
+        "resume_input":{"project":journal::project_digest(before.clone()),"additions":["first.py"]}});
+    let j = Journal::start(root, "stopped", fields, &before).unwrap();
+    write(root, "first.py", "external");
+    let now = journal::Manifest::from([("first.py".to_owned(), sha("external"))]);
+    j.end("failed", &Value::Null, Some(&now));
+    let (facts, prior) = journal::interrupted_delivery(root, std::fs::File::open(j.path()).unwrap(), "job").unwrap();
+    assert_eq!(facts["damaged"], true);
+    assert!(facts.get("resume_guard").is_none() && prior.is_empty());
+}
+
+#[test]
+fn interrupted_snapshot_detects_drift_and_remembers_checks_without_reading_output() {
+    let dir = Temp::new("recover");
+    let root = &dir.0;
+    let j = Journal::start(root, "first", json!({"chat_id":"specific-job","request":"original"}), &Default::default()).unwrap();
+    let write = j.intent(1, "write_file", &json!({"path":"entry.py"}));
+    std::fs::write(root.join("entry.py"), "one").unwrap();
+    let saved = [("entry.py".to_owned(), sha("one"))].into_iter().collect();
+    j.result(&write, &json!({"ok":true}), Some(&Default::default()), Some(&saved));
+    let check = j.intent(2, "run_check", &json!({"profile":"python_test","path":"tests"}));
+    j.result(&check, &json!({"ok":false,"output":"secret output","exit_code":1}), None, None);
+    let load = |id| journal::interrupted_snapshot(root, std::fs::File::open(j.path()).unwrap(), id);
+    assert!(load("different-job").is_none());
+    let snap = load("specific-job").unwrap();
+    assert_eq!(snap["last_check"]["ok"], false);
+    assert_eq!(snap["last_check"]["profile"], "python_test");
+    assert_eq!(snap["last_check"]["exit_code"], 1);
+    assert_eq!(snap["uncertain"], 0);
+    assert_eq!(snap["changed"], json!([]));
+    assert!(!snap.to_string().contains("secret output"));
+    std::fs::write(root.join("entry.py"), "external").unwrap();
+    assert_eq!(load("specific-job").unwrap()["changed"], json!(["entry.py"]));
+    assert_eq!(std::fs::read_to_string(root.join("entry.py")).unwrap(), "external");
+    std::fs::remove_file(root.join("entry.py")).unwrap();
+    assert_eq!(load("specific-job").unwrap()["changed"], json!(["entry.py"]));
+    std::os::unix::fs::symlink("/etc/hosts", root.join("entry.py")).unwrap();
+    assert_eq!(load("specific-job").unwrap()["unreadable"], json!(["entry.py"]));
+    j.intent(3, "run_command", &json!({"command":"never repeat this"}));
+    assert_eq!(load("specific-job").unwrap()["uncertain"], 1);
+}
+
+#[test]
+fn interrupted_snapshot_distinguishes_previous_and_superseded_checks() {
+    let dir = Temp::new("recover-check-target");
+    let root = &dir.0;
+    let j = Journal::start(root, "job", json!({"chat_id":"job","request":"probe"}), &Default::default()).unwrap();
+    let load = || journal::interrupted_snapshot(root, std::fs::File::open(j.path()).unwrap(), "job").unwrap();
+    let check = |turn, target| {
+        let call = j.intent(turn, "run_check", &json!({"profile":"python_test","on":target}));
+        j.result(&call, &json!({"ok":true,"exit_code":0}), None, None);
+    };
+    check(1, "previous");
+    assert_eq!(load()["last_check"]["on"], "previous");
+    check(2, "current");
+    assert_ne!(load()["last_check"]["on"], "previous");
+    let write = j.intent(3, "write_file", &json!({"path":"entry.py"}));
+    std::fs::write(root.join("entry.py"), "two").unwrap();
+    let saved = [("entry.py".to_owned(), sha("two"))].into_iter().collect();
+    j.result(&write, &json!({"ok":true}), Some(&Default::default()), Some(&saved));
+    let snapshot = load();
+    assert_eq!(snapshot["last_check"]["files_changed_since"], true);
+    assert_eq!(snapshot["last_check"]["ok"], true);
+    assert!(snapshot["resume_guard"].is_object());
+    check(4, "current");
+    assert_ne!(load()["last_check"]["files_changed_since"], true);
+    // A background command can first appear in the final inventory.
+    std::fs::write(root.join("entry.py"), "three").unwrap();
+    let updated = [("entry.py".to_owned(), sha("three"))].into_iter().collect();
+    j.end("failed", &Value::Null, Some(&updated));
+    assert_eq!(load()["last_check"]["files_changed_since"], true);
+}
+
+#[test]
+fn reusable_check_requires_a_successful_current_run_not_just_exit_zero() {
+    let dir = Temp::new("reusable");
+    let j = Journal::start(&dir.0, "job", json!({"chat_id":"job"}), &Default::default()).unwrap();
+    for (n, (tool, target, result)) in [
+        ("run_check", "current", true), ("run_check", "previous", true),
+        ("run_check", "current", false), ("run_command", "current", true)
+    ].into_iter().enumerate() {
+        let a = json!({"profile":"node_check","path":"main.js","on":target});
+        let call = j.intent(n as i64+1, tool, &a);
+        j.command(a.as_object().unwrap().clone(), "", &json!({"ok":true,"exit_code":0}), "2026-12-04T10:00:02.000Z");
+        j.result(&call, &json!({"ok":result}), None, None);
+    }
+    let list = journal::chat_commands(&dir.0, "job").unwrap();
+    assert_eq!(list.iter().map(|r| r.check_passed).collect::<Vec<_>>(), vec![true, false, false, false]);
+}
+
+#[test]
+fn interrupted_snapshot_honours_a_durable_delivery_and_the_final_manifest() {
+    let dir = Temp::new("durable-end");
+    let digest = sha("original with personal paths");
+    let j = Journal::start(&dir.0, "job", json!({"chat_id":"job","request":"redacted","chat_request_sha256":digest}), &Default::default()).unwrap();
+    let load = || journal::interrupted_snapshot(&dir.0, std::fs::File::open(j.path()).unwrap(), "job").unwrap();
+    assert_eq!(load()["request_sha256"], digest);
+    assert_eq!(load()["delivered"], false);
+    std::fs::write(dir.0.join("main.py"),"changed outside the job").unwrap();
+    j.end("delivered",&Value::Null,Some(&[("main.py".to_owned(),sha("delivery"))].into_iter().collect()));
+    let record = load();
+    assert_eq!(record["delivered"], true);
+    assert_eq!(record["changed"], json!(["main.py"]));
+    assert!(!record.to_string().contains("personal paths"));
+}
+
+#[test]
+fn reusable_check_replays_the_same_profile_on_a_real_project_regression() {
+    let dir = Temp::new("replay-change");
+    let source = dir.0.join("main.py");
+    std::fs::write(&source, "def value(): return 42\n").unwrap();
+    let id = run_job(&dir.0, &[("run_check", json!({"profile":"python_check","path":"main.py"}))]);
+    let cmds = journal::commands_of(&id, &records(&dir.0, &id));
+    let learned = cmds.iter().find(|r| r.check_passed).unwrap_or_else(|| panic!("expected successful check, got {cmds:?}"));
+    let (profile,path) = (learned.profile.as_deref().unwrap(), learned.path.as_deref().unwrap());
+    assert_eq!((profile,path),("python_check","main.py"));
+    let mut ws = earendel_sandbox::Workspace::new(&dir.0, &config()).unwrap();
+    std::fs::write(&source, "def value(: return 42\n").unwrap();
+    let bad = ws.run(profile,path,None,30.).unwrap();
+    assert!(!bad.ok && bad.exit_code.is_some_and(|code| code != 0),"{bad:?}");
+    assert!(bad.stderr.contains("SyntaxError") || bad.stdout.contains("SyntaxError"), "{bad:?}");
+    std::fs::write(&source, "def value(): return 43\n").unwrap();
+    assert!(ws.run(profile,path,None,30.).unwrap().ok);
+}
+
+#[test]
+fn interrupted_snapshot_rechecks_the_baseline_before_any_write_and_a_worktree_pointer_after_stop() {
+    let dir = Temp::new("recover-lane");
+    let root = &dir.0;
+    let pointer = "gitdir: /private/test/opaque-reference\n";
+    std::fs::write(root.join(".git"),pointer).unwrap();
+    std::fs::write(root.join("main.py"),"initial").unwrap();
+    let files = [(".git".to_owned(),sha(pointer)),("main.py".to_owned(),sha("initial"))].into_iter().collect();
+    let j = Journal::start(root, "first", json!({"chat_id":"job","request":"original"}), &files).unwrap();
+    let load = || journal::interrupted_snapshot(root, std::fs::File::open(j.path()).unwrap(), "job").unwrap();
+    std::fs::write(root.join("main.py"),"changed").unwrap();
+    assert_eq!(load()["changed"],json!(["main.py"]));
+    j.end("failed",&Value::Null,Some(&files));
+    let state = load();
+    assert_eq!(state["unreadable"],json!([]));
+    assert_eq!(state["paths"],json!(["main.py"]));
+    assert!(!state.to_string().contains("opaque-reference"));
+    std::fs::write(root.join(".git"),"unexpected pointer").unwrap();
+    assert_eq!(load()["changed"],json!([".git","main.py"]));
+    std::fs::remove_file(root.join(".git")).unwrap();
+    std::os::unix::fs::symlink("main.py",root.join(".git")).unwrap();
+    assert_eq!(load()["unreadable"],json!([".git"]));
+}
+
+#[test]
+fn interrupted_snapshot_detects_unrecorded_sources_and_data_against_the_real_inventory() {
+    let dir = Temp::new("recover-additions");
+    let root = &dir.0;
+    write(root, "main.py", "print(42)\n");
+    write(root, ".gitignore", "build/\n");
+    let ws = RustWs::open_at(root, &config(), None, earendel_sandbox::exec::Event::new(), "open").unwrap();
+    let baseline = journal::manifest_of(&ws).unwrap();
+    let j = Journal::start(root, "job", json!({"chat_id":"job","request":"original"}), &baseline).unwrap();
+    let load = || journal::interrupted_snapshot(root, std::fs::File::open(j.path()).unwrap(), "job").unwrap();
+    for path in [
+        "ARC.md", ".earendel/tmp.py", ".earendel-tmp/cache", "build/output.js", "venv/bin/tool",
+        ".git/logs/HEAD", ".worktrees/a/source.py", "src/__pycache__/import.pyc", "src/node_modules/tool/a.js",
+        "target/debug/tool", ".pytest_cache/state", ".venv/settings",
+    ] {
+        write(root, path, "ignored");
+    }
+    write(root, &earendel_sandbox::offline_html::managed_paths()[0], "library");
+    let outside = Temp::new("recover-outside");
+    write(&outside.0, "external.py", "not in the project");
+    std::os::unix::fs::symlink(&outside.0, root.join("linked-dir")).unwrap();
+    std::os::unix::fs::symlink(outside.0.join("external.py"), root.join("linked-file")).unwrap();
+    assert_eq!(journal::manifest_of(&ws).unwrap(), baseline);
+    let unchanged = load();
+    assert_eq!(unchanged["changed"], json!([]));
+    assert_eq!(unchanged["unreadable"], json!([]));
+    assert_eq!(unchanged["damaged"], false);
+    assert_eq!(unchanged["uncertain"], 0);
+
+    // A command finished but its after-listing was lost. There is no outstanding intent.
+    let call = j.intent(1, "run_command", &json!({"command":"generate"}));
+    write(root, "src/new.py", "inserted");
+    std::fs::write(root.join("image.bin"), [0xff, 0x00, 0x02]).unwrap();
+    j.result(&call, &json!({"ok":true}), Some(&baseline), None);
+    let current = journal::manifest_of(&ws).unwrap();
+    let added: Vec<_> = current.keys().filter(|name| !baseline.contains_key(*name)).collect();
+    assert_eq!(added, vec!["image.bin", "src/new.py"]);
+    assert_eq!(load()["changed"], json!(added));
+    // A durable final inventory makes both files legitimate.
+    j.end("failed", &Value::Null, Some(&current));
+    assert_eq!(load()["changed"], json!([]));
+    write(root, "src/later.py", "outside change");
+    assert_eq!(load()["changed"], json!(["src/later.py"]));
+}
+
+#[test]
+fn interrupted_snapshot_requires_a_complete_baseline_but_not_an_end_record() {
+    let dir = Temp::new("recover-baseline");
+    let j = Journal::start(&dir.0, "job", json!({"chat_id":"job","request":"original"}), &Default::default()).unwrap();
+    let load = || journal::interrupted_snapshot(&dir.0, std::fs::File::open(j.path()).unwrap(), "job").unwrap();
+    assert_eq!(load()["damaged"], false);
+    let lines = std::fs::read_to_string(j.path()).unwrap();
+    let prefix = lines.split_inclusive('\n').take(2).collect::<String>();
+    assert!(prefix.contains("request") && !prefix.contains("baseline"));
+    std::fs::write(j.path(), prefix).unwrap();
+    assert_eq!(load()["damaged"], true);
+}
+
+#[test]
+fn interrupted_snapshot_does_not_expose_unsafe_or_internal_names_from_new_files() {
+    let dir = Temp::new("recover-names");
+    let j = Journal::start(&dir.0, "job", json!({"chat_id":"job","request":"original"}), &Default::default()).unwrap();
+    let load = || journal::interrupted_snapshot(&dir.0, std::fs::File::open(j.path()).unwrap(), "job").unwrap();
+    write(&dir.0, ".DS_Store", "finder");
+    write(&dir.0, ".env", "private");
+    write(&dir.0, "credentials.json", "private");
+    assert_eq!(load()["changed"], json!([]));
+    write(&dir.0, "unsafe\nname.py", "project");
+    let observed = load();
+    assert_ne!(observed["changed"], json!([]));
+    assert!(!observed.to_string().contains("unsafe"));
+    assert!(!observed.to_string().contains("private"));
+}
+
+#[test]
+fn interrupted_snapshot_allows_finder_metadata_already_in_an_open_project() {
+    let dir = Temp::new("recover-finder");
+    let root = &dir.0;
+    write(root, "docs/.DS_Store", "finder state");
+    write(root, "docs/guide.md", "public");
+    let ws = RustWs::open_at(root, &config(), None, earendel_sandbox::exec::Event::new(), "open").unwrap();
+    let baseline = journal::manifest_of(&ws).unwrap();
+    let j = Journal::start(root, "job", json!({"chat_id":"job","request":"original"}), &baseline).unwrap();
+    write(root, "docs/.DS_Store", "updated finder state");
+    let record = journal::interrupted_snapshot(root, std::fs::File::open(j.path()).unwrap(), "job").unwrap();
+    assert_eq!(record["unreadable"], json!([]));
+    assert_eq!(record["changed"], json!([]));
+    assert_eq!(record["paths"], json!(["docs/guide.md"]));
+}
+
+#[test]
+fn interrupted_snapshot_never_claims_an_unidentified_record() {
+    let dir = Temp::new("recover-unidentified");
+    write(&dir.0, "torn", "{");
+    let record = std::fs::File::open(dir.0.join("torn")).unwrap();
+    assert!(journal::interrupted_snapshot(&dir.0, record, "job").is_none());
+}
+
+#[test]
+fn interrupted_delegate_releases_only_read_only_exploration_without_replaying_its_task() {
+    let dir = Temp::new("recover-delegate");
+    let root = &dir.0;
+    write(root, "lib.rs", "original");
+    let baseline = [("lib.rs".to_owned(), sha("original"))].into_iter().collect();
+    let j = Journal::start(root, "job", json!({"chat_id":"job","request":"original"}), &baseline).unwrap();
+    let load = || journal::interrupted_snapshot(root, std::fs::File::open(j.path()).unwrap(), "job").unwrap();
+    let explore = j.intent(1, "delegate", &json!({"kind":"explore","task":"untrusted child instruction"}));
+    let interrupted = load();
+    assert_eq!(interrupted["uncertain"], 0);
+    assert_eq!(interrupted["interrupted_explorations"], 1);
+    assert!(!interrupted.to_string().contains("untrusted child instruction"));
+    write(root, "lib.rs", "external edit");
+    write(root, "notes.md", "external addition");
+    assert_eq!(load()["changed"], json!(["lib.rs","notes.md"]));
+    assert_eq!(std::fs::read_to_string(root.join("lib.rs")).unwrap(), "external edit");
+    for kind in ["diagnose", "experiment", "build", "unknown", ""] {
+        let other = j.intent(1, "delegate", &json!({"kind":kind,"task":"untrusted"}));
+        assert_eq!(load()["uncertain"], 1, "{kind}");
+        j.result(&other, &json!({"ok":false}), None, None);
+    }
+    j.result(&explore, &json!({"ok":false}), None, None);
+    assert!(load().get("interrupted_explorations").is_none());
+}
+
+#[test]
+fn interrupted_delegate_never_adopts_an_external_edit_during_exploration() {
+    let dir = Temp::new("recover-race");
+    let root = &dir.0;
+    write(root, "lib.rs", "original");
+    let before = [("lib.rs".to_owned(), sha("original"))].into_iter().collect();
+    let j = Journal::start(root, "job", json!({"chat_id":"job","request":"original"}), &before).unwrap();
+    let explore = j.intent(1, "delegate", &json!({"kind":"explore","task":"Read the source"}));
+    write(root, "lib.rs", "external edit");
+    let after = [("lib.rs".to_owned(), sha("external edit"))].into_iter().collect();
+    j.result(&explore, &json!({"ok":true}), Some(&before), Some(&after));
+    let snap = journal::interrupted_snapshot(root, std::fs::File::open(j.path()).unwrap(), "job").unwrap();
+    assert_eq!(snap["damaged"], true);
+    assert_eq!(read(root, "lib.rs").unwrap(), "external edit");
+}
+
+#[test]
+fn builder_receipt_excludes_concurrent_work_from_live_diff_review_and_undo() {
+    for receipt in [json!({"ok":true,"merged":["part.py"]}), json!({"ok":false,"kept":["part.py"],"conflicts":["notes.txt"]})] {
+        let t = Temp::new("builder-external");
+        write(&t.0, "notes.txt", "old");
+        let ws = RustWs::open(&t.0, &config(), None, earendel_sandbox::exec::Event::new()).unwrap();
+        let opened = journal::begin(&ws, json!({"request":"build"})).unwrap();
+        let before = journal::manifest_of(&ws).unwrap();
+        let call = opened.intent(1, "delegate", &json!({"kind":"build"}));
+        write(&t.0, "notes.txt", "operator edit");
+        write(&t.0, "operator.txt", "outside");
+        write(&t.0, "part.py", "print(1)");
+        let after = journal::manifest_of(&ws).unwrap();
+        let live = opened.result(&call, &receipt, Some(&before), Some(&after));
+        journal::finish_job(&opened, &Ok(json!({"ok":true})), &ws);
+        drop(ws);
+        let review = journal::review(&t.0).unwrap();
+        restore(&t.0, opened.job_id()).unwrap();
+        assert_eq!(read(&t.0, "operator.txt").as_deref(), Some("outside"));
+        assert_eq!(read(&t.0, "notes.txt").as_deref(), Some("operator edit"));
+        assert!(read(&t.0, "part.py").is_none());
+        assert_eq!(live.len(), 1);
+        assert_eq!(live[0].path, "part.py");
+        assert_eq!(review["files"].as_array().unwrap().len(), 1);
+    }
+}
+
+#[test]
+fn overlapping_builders_keep_each_others_confirmed_changes_undoable() {
+    let t = Temp::new("builder-overlap");
+    let ws = RustWs::open(&t.0, &config(), None, earendel_sandbox::exec::Event::new()).unwrap();
+    let j = journal::begin(&ws, json!({"request":"build"})).unwrap();
+    let start = journal::manifest_of(&ws).unwrap();
+    let a = j.intent(1, "delegate", &json!({"kind":"build"}));
+    let b = j.intent(1, "delegate", &json!({"kind":"build"}));
+    for (call, name) in [(a, "one.py"), (b, "two.py")] {
+        write(&t.0, name, "pass");
+        let after = journal::manifest_of(&ws).unwrap();
+        let live = j.result(&call, &json!({"ok":true,"merged":[name]}), Some(&start), Some(&after));
+        assert_eq!(live.len(), 1);
+        assert_eq!(live[0].path, name);
+    }
+    journal::finish_job(&j, &Ok(json!({"ok":true})), &ws);
+    drop(ws);
+    restore(&t.0, j.job_id()).unwrap();
+    assert!(read(&t.0, "one.py").is_none());
+    assert!(read(&t.0, "two.py").is_none());
+}
+
+#[test]
+fn interrupted_data_helper_tracks_the_exact_seed_without_trusting_other_edits() {
+    for (runtime, name) in [("python", "leggi_dati.py"), ("node", "leggi_dati.js")] {
+        let dir = Temp::new("recover-helper");
+        let root = &dir.0;
+        let scripts = Temp::new("helper-source");
+        let content = "fixture = 27\n";
+        write(&scripts.0, &format!("developer-support/{name}"), content);
+        let ws = RustWs::open_at(root, &config(), None, earendel_sandbox::exec::Event::new(), "open").unwrap();
+        let cancel = Flag::default();
+        let cfg = JobsConfig { scripts_dir: scripts.0.clone(), ..Default::default() };
+        let request = "Read a CSV table and summarize each column.";
+        let contract = json!({"request":request, "runtime":runtime, "role":"development", "needs_launch":false,"limit_s":3600});
+        let job = Job::new(Kind { tool_loop:true, review_v2:false }, ClassAttrs::default(), cfg, contract, s("fixture-model"), Value::Null);
+        let opened = journal::begin(&ws, json!({"chat_id":"job","request":request})).unwrap();
+        let journaled = journal::Journaled::new(&ws, opened.clone());
+        let h = host(&journaled, &cancel);
+        job.attach_journal(opened.clone());
+        crate::bridge::block_on(job.init(&h, Value::Null)).unwrap();
+        job.init_tool_loop(80);
+        job.seed_data_helper(&h).unwrap();
+        let load = || journal::interrupted_snapshot(root, std::fs::File::open(opened.path()).unwrap(), "job").unwrap();
+        assert_eq!(read(root, name).as_deref(), Some(content), "{runtime}");
+        let snapshot = load();
+        assert_eq!(snapshot["changed"], json!([]), "{runtime}");
+        assert_eq!(snapshot["uncertain"], 0);
+        assert_eq!(snapshot["damaged"], false);
+        write(root, "unrelated.py", "external");
+        assert_eq!(load()["changed"], json!(["unrelated.py"]));
+        std::fs::remove_file(root.join("unrelated.py")).unwrap();
+        write(root, name, "external");
+        assert!(!job.remove_data_helper(&h, name), "edited source belongs to the person");
+        assert_eq!(read(root, name).as_deref(), Some("external"));
+        assert_eq!(load()["changed"], json!([name]));
+        write(root, name, content);
+        assert!(job.remove_data_helper(&h, name));
+        assert_eq!(load()["changed"], json!([]));
+        write(root, name, "external addition");
+        assert_eq!(load()["changed"], json!([name]));
+        assert!(!job.remove_data_helper(&h, name));
+        assert_eq!(read(root, name).as_deref(), Some("external addition"));
+    }
+}
+
+#[test]
+fn interrupted_data_helper_never_overwrites_a_racing_file_or_recreates_a_removed_source() {
+    let dir = Temp::new("recover-race");
+    let root = &dir.0;
+    let name = "leggi_dati.py";
+    let j = Journal::start(root, "race", json!({"chat_id":"job"}), &Default::default()).unwrap();
+    let load = |j: &Journal| journal::interrupted_snapshot(root, std::fs::File::open(j.path()).unwrap(), "job").unwrap();
+    // Arrived between the empty project check and the attempted seed.
+    write(root, name, "my version");
+    assert!(j.seed_data_helper(name, "bundle").is_err());
+    assert_eq!(read(root, name).as_deref(), Some("my version"));
+    assert_eq!(load(&j)["changed"], json!([name]));
+    let baseline = journal::Manifest::from([(name.into(), crate::jobs_py::sha256_hex(b"my version"))]);
+    let j = Journal::start(root, "removed", json!({"chat_id":"job"}), &baseline).unwrap();
+    std::fs::remove_file(root.join(name)).unwrap();
+    assert!(j.seed_data_helper(name, "bundle").is_err());
+    assert!(!root.join(name).exists());
+    assert_eq!(load(&j)["changed"], json!([name]));
+    let j = Journal::start(root, "seed", json!({"chat_id":"job"}), &Default::default()).unwrap();
+    j.seed_data_helper(name, "bundle").unwrap();
+    std::fs::remove_file(root.join(name)).unwrap();
+    assert_eq!(load(&j)["changed"], json!([name]));
 }

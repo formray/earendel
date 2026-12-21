@@ -61,6 +61,19 @@ fn the_persons_words_classify_the_delivery() {
 }
 
 #[test]
+fn feedback_does_not_read_code_identifiers_as_the_persons_verdict() {
+    assert_eq!(classify("Add missing_ranges.py with missing_ranges(xs)."), Signal::Iteration);
+    assert_eq!(classify("Aggiungi anche la colonna errore_medio."), Signal::Iteration);
+    assert_eq!(classify("Now log the error_count and the failed_jobs field."), Signal::Iteration);
+    assert_eq!(classify("Aggiungi sbagliato_flag alla lista."), Signal::Iteration);
+    assert_eq!(classify("Add works_today to the export."), Signal::Iteration);
+    assert_eq!(classify("The _missing_ value is still a problem."), Signal::Correction);
+    assert_eq!(classify("Il risultato di errore_medio è __sbagliato__."), Signal::Correction);
+    assert_eq!(classify("The error_count column is missing."), Signal::Correction);
+    assert_eq!(classify("It works, but failed_jobs is wrong."), Signal::Correction);
+}
+
+#[test]
 fn the_journal_gives_the_facts_and_their_lines() {
     let root = scratch("facts");
     let facts = facts_of_journal(&journal(&root, "job-facts"));
@@ -343,5 +356,71 @@ fn a_job_the_person_let_stand_is_queued_for_a_learned_skill() {
     assert!(root.join(format!("learned-skills/pending/{id}.json")).is_file());
     assert_eq!(spoke_at(&file, &ctx, &db, "c2", "non funziona, la pagina è bianca", 200).skills_queued, 0);
     assert!(root.join("learned-skills/declined/other-job.json").is_file());
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+const MIXED_CORRECTION: &str = "The output is correct, but extend_from_slice still copies the entire input into another vector. Restore the original public function signature fn expand(v: &mut Vec<i32>) and keep that single vector throughout. Append doubles of the original elements in order, even when it reallocates. Adapt tests and run them, including empty and negative inputs.";
+
+#[test]
+fn feedback_distinguishes_an_unresolved_problem_from_a_new_feature() {
+    for reply in [
+        MIXED_CORRECTION,
+        "Looks good, but the export still drops the last row. Please fix that before adding the footer.",
+        "I colori vanno bene, però il grafico taglia ancora le etichette più lunghe.",
+        "I valori sono corretti, ma crea ancora una copia di ogni documento. Ripristina la versione precedente.",
+        "Funziona, ma continua a duplicare i titoli.",
+        "Grazie, ma il programma continua a sovrascrivere i documenti originali. Correggilo.",
+        "Funziona, ma hai rimosso la scorciatoia. Ripristina la versione originale.",
+        "Great, however it still duplicates records when there is a blank line.",
+    ] {
+        assert_eq!(classify(reply), Signal::Correction, "{reply}");
+    }
+    for (reply, expected) in [
+        ("Add a button to restore the original settings.", Signal::Iteration),
+        ("Aggiungi anche il ripristino delle impostazioni originali.", Signal::Iteration),
+        ("Now add a preview, but keep the original format.", Signal::Iteration),
+        ("Aggiungi i grafici ma continua a usare lo stesso tema.", Signal::Iteration),
+        ("Perfetto, ma vorrei anche un altro tema.", Signal::Confirm),
+        ("Looks good, but I still want to add a dark theme.", Signal::Confirm),
+        ("Grazie, ma sarebbe ancora meglio con un tema scuro.", Signal::Confirm),
+        ("It still works after a restart, thanks!", Signal::Confirm),
+        ("Funziona ancora, grazie!", Signal::Confirm),
+        ("Thanks. Can you also add a print view?", Signal::Confirm),
+        ("Great, but can we add another chart while still keeping the first?", Signal::Confirm),
+    ] {
+        assert_eq!(classify(reply), expected, "{reply}");
+    }
+}
+
+#[test]
+fn mixed_feedback_declines_the_original_job_and_only_queues_the_confirmed_fix() {
+    use earendel_core::developer_skill_learning::{self as dsl, Ctx};
+    use earendel_core::skill_usage::pyval::Py;
+    let root = scratch("mixed-response");
+    let skills = root.join("learned-skills");
+    let ctx = Ctx { learned_dir: Some(skills.display().to_string()), home: root.join("home"), ..Ctx::default() };
+    let file = root.join("person.json");
+    let db = root.join("absent.db");
+    let deliver = |id: &str, at| {
+        let py = |v: Value| Py::from_value(&v).unwrap();
+        let receipt = dsl::after_job(&ctx, &json!(id), &py(json!({"ok":true})), &py(json!([])),
+            &Py::s("Update the data processor"), &Py::s("rust"), &json!("local"), &Py::None).unwrap();
+        assert_eq!(receipt["outcome"], "awaiting_person");
+        update(&file, |s| after_job(s, &finished(id, "chat", "Update the data processor", "rust", at), json!({})));
+    };
+    deliver("initial", 100);
+    let response = spoke_at(&file, &ctx, &db, "chat", MIXED_CORRECTION, 101);
+    assert_eq!(response.skills_queued, 0);
+    assert_eq!(response.changed[0].outcome, "failure");
+    assert!(skills.join("declined/initial.json").is_file());
+    assert_eq!(spoke_at(&file, &ctx, &db, "chat", "Thanks", 102).skills_queued, 0);
+    assert!(!skills.join("pending/initial.json").exists());
+    deliver("revision", 103);
+    assert_eq!(spoke_at(&file, &ctx, &db, "chat", "Perfetto, grazie!", 104).skills_queued, 1);
+    let store = load(&file);
+    assert_eq!(store["jobs"][0]["outcome"], "failure");
+    assert_eq!(store["jobs"][1]["fix_of"], "initial");
+    assert_eq!(items_of(&store, "lesson")[0]["fixed_by"], "revision");
+    assert!(skills.join("pending/revision.json").is_file());
     let _ = std::fs::remove_dir_all(&root);
 }

@@ -1,3 +1,4 @@
+import { displayModel } from "@/modelSlots";
 import { translate, type Lang } from "@/i18n/i18n";
 import { arr, bool, num, obj, str } from "./host";
 import { engineLabel } from "./machine";
@@ -51,7 +52,7 @@ export function parseDownloads(status: unknown, lang: Lang): Downloads | null {
       return [
         {
           name,
-          label: engineLabel(text(m.label) ?? name, lang),
+          label: engineLabel(displayModel(text(m.label) ?? name), lang),
           role: str(m.role) ?? "",
           state: str(m.state) ?? "queued",
           usable: bool(m.usable) ?? false,
@@ -215,8 +216,12 @@ const LEVELS = [
 
 const contextText = (c: number) => (c >= 1024 ? `${Math.floor(c / 1024)}K` : `${c}`);
 
+export function downloadTitle(m: ModelDownload): string {
+  return displayModel(m.title?.trim() || m.model?.trim() || m.name);
+}
+
 export function modelFacts(m: ModelDownload, lang: Lang): string {
-  const parts = [m.title ?? m.model ?? m.name];
+  const parts = [downloadTitle(m)];
   if (m.quant) parts.push(m.quant);
   if (m.size && m.size > 0) parts.push(size(m.size, lang));
   if (m.context && m.context > 0) parts.push(translate(lang, "context {c}", { c: contextText(m.context) }));
@@ -235,7 +240,7 @@ export function levels(d: Downloads | null | undefined, lang: Lang): Level[] {
       canDownload: !!listed && !listed.usable && ["paused", "missing", "failed", "on_request"].includes(listed.state),
       facts: listed ? modelFacts(listed, lang) : "",
       path: listed?.path,
-      model: listed ? (listed.title ?? listed.model ?? listed.name) : "",
+      model: listed ? downloadTitle(listed) : "",
       size: listed?.size,
       context: listed?.context,
       state: listed?.state,

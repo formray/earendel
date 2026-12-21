@@ -89,6 +89,7 @@ struct Row {
     last_step: Value,
     summary: String,
     stop_asked: bool,
+    checkpoint: std::sync::Weak<crate::journal::Journal>,
     wake: Arc<Notify>,
 }
 
@@ -105,6 +106,7 @@ impl Row {
             last_step: Value::Null,
             summary: String::new(),
             stop_asked: false,
+            checkpoint: std::sync::Weak::new(),
             wake: Arc::new(Notify::new()),
         }
     }
@@ -160,6 +162,8 @@ impl Default for Board {
 pub enum Stop {
     /// The subagent will stop at its next safe point.
     Asked,
+    /// Cancelled in memory, but neither durable revocation path succeeded.
+    RestartNotRevoked,
     /// It had already ended (or a stop was already asked).
     AlreadyEnded,
     /// No subagent with that id on this board.
@@ -175,6 +179,16 @@ pub struct Agent {
 }
 
 impl Agent {
+    /// Serialize the opening of a private checkpoint with the panel's Stop.
+    /// The board outlives the job, so never keep its journal open here.
+    pub(crate) fn checkpoint(&self, journal: &Arc<crate::journal::Journal>, copy: &str) {
+        let mut b = self.board.lock();
+        if let Some(row) = b.agents.iter_mut().find(|r| r.id == self.id && !r.stop_asked) {
+            row.checkpoint = Arc::downgrade(journal);
+            journal.builder_copy(copy);
+        }
+    }
+
     /// True once the person asked this subagent to stop.
     pub fn stop_asked(&self) -> bool {
         self.board.lock().agents.iter().any(|r| r.id == self.id && r.stop_asked)
@@ -315,10 +329,11 @@ impl Board {
         if row.status.ended() || row.stop_asked {
             return Stop::AlreadyEnded;
         }
+        let revoked = row.checkpoint.upgrade().is_none_or(|journal| journal.builder_stopped());
         row.stop_asked = true;
         // notify_one keeps a permit when nobody waits yet: the next wait returns at once.
         row.wake.notify_one();
-        Stop::Asked
+        if revoked { Stop::Asked } else { Stop::RestartNotRevoked }
     }
 
     pub fn has_agent(&self, id: &str) -> bool {

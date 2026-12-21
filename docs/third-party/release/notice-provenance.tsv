@@ -1,6 +1,62 @@
 kind	component	version	provenance	details
+bundle-notice	ts-rs-MIT.txt	0.7.0-rc.8	upstream and packaged notices	The contract generator is a development dependency. The archive retains the bundled text and the MIT notice published by Aleph Alpha GmbH at the commit pinned by ts-rs 12.0.1.
+bundled	Three.js	r187	upstream package notice	LICENSE from three 0.187.0 (https://registry.npmjs.org/three/-/three-0.187.0.tgz). Both local classic builds include OrbitControls and the MIT notice. See host/crates/sandbox/assets/three-r187/README.md for the pinned source and build procedure.
+chat-ui	react-remove-scroll-bar	2.3.8	publisher declaration with supplemental upstream notice	2.3.8 identifies Anton Korzunov and MIT in package.json. The project added the standalone MIT notice to its distribution in 2.3.9. The archive preserves both sources.
+chat-ui	rehype-katex	7.0.1	upstream project notice	The npm version metadata pins the root licence through gitHead.
+chat-ui	remark-math	6.0.0	upstream project notice	The npm version metadata pins the root licence through gitHead.
 crate	adobe-cmap-parser	0.4.1	publisher declaration with standard terms	Manifest names the author and declares MIT. The pinned crate and source tree contain no independent copyright notice. The SPDX reference text is supplemental.
+crate	alloc-stdlib	0.2.4	upstream project notice	The published crate records the source commit in .cargo_vcs_info.json.
+crate	block2	0.6.2	upstream project notice	The published crate records the source commit in .cargo_vcs_info.json. The archive includes the upstream licensing statement, the package manifest and the standard MIT reference from SPDX.
+crate	dispatch2	0.3.1	upstream project notice	The published crate records the source commit in .cargo_vcs_info.json. The archive includes the upstream licensing statement, the package manifest and the standard MIT reference from SPDX.
+crate	midly	0.5.3	upstream project notice	The published crate records the source commit in .cargo_vcs_info.json.
+crate	objc2	0.6.5	upstream project notice	The published crate records the source commit in .cargo_vcs_info.json. The archive includes the upstream licensing statement, the package manifest and the standard MIT reference from SPDX.
+crate	objc2-app-kit	0.3.2	upstream project notice	The published crate records the source commit in .cargo_vcs_info.json. The archive includes the upstream licensing statement, the package manifest and the standard MIT reference from SPDX.
+crate	objc2-core-foundation	0.3.2	upstream project notice	The published crate records the source commit in .cargo_vcs_info.json. The archive includes the upstream licensing statement, the package manifest and the standard MIT reference from SPDX.
+crate	objc2-encode	4.1.0	upstream project notice	The published crate records the source commit in .cargo_vcs_info.json. The archive includes the upstream licensing statement, the package manifest and the standard MIT reference from SPDX.
+crate	objc2-exception-helper	0.1.1	upstream project notice	The published crate records the source commit in .cargo_vcs_info.json. The archive includes the upstream licensing statement, the package manifest and the standard MIT reference from SPDX.
+crate	objc2-foundation	0.3.2	upstream project notice	The published crate records the source commit in .cargo_vcs_info.json. The archive includes the upstream licensing statement, the package manifest and the standard MIT reference from SPDX.
+crate	objc2-user-notifications	0.3.2	upstream project notice	The published crate records the source commit in .cargo_vcs_info.json. The archive includes the upstream licensing statement, the package manifest and the standard MIT reference from SPDX.
+crate	objc2-web-kit	0.3.2	upstream project notice	The published crate records the source commit in .cargo_vcs_info.json. The archive includes the upstream licensing statement, the package manifest and the standard MIT reference from SPDX.
+crate	selectors	0.36.1	publisher declaration with standard terms	The lib.rs header refers to Mozilla’s MPL 2.0. The archive contains the full terms from Mozilla.
+crate	sqlite-vec	0.1.6	upstream project notice	SQLITE_VEC_SOURCE in the published sqlite-vec.h pins the commit. The archive includes both upstream options and the packaged MIT text.
 crate	type1-encoding-parser	0.1.1	publisher declaration with standard terms	Manifest names the author and declares MIT. The pinned crate and source tree contain no independent copyright notice. The SPDX reference text is supplemental.
+crate	unic-char-property	0.9.0	upstream project notice	The published crate records the source commit in .cargo_vcs_info.json.
+crate	unic-char-range	0.9.0	upstream project notice	The published crate records the source commit in .cargo_vcs_info.json.
+crate	unic-common	0.9.0	upstream project notice	The published crate records the source commit in .cargo_vcs_info.json.
+crate	unic-ucd-ident	0.9.0	upstream project notice	The published crate records the source commit in .cargo_vcs_info.json.
+crate	unic-ucd-version	0.9.0	upstream project notice	The published crate records the source commit in .cargo_vcs_info.json.
+cua-crate	block2	0.5.1	upstream project notice	Root licence at the revision recorded by the published crate.
+cua-crate	block2	0.6.2	publisher declaration with standard terms	Root LICENSE.md at the crate revision points to the MIT terms. The SPDX reference text is supplemental.
+cua-crate	include_dir	0.7.4	upstream project notice	Root licence at the revision recorded by the published crate.
+cua-crate	include_dir_macros	0.7.4	upstream project notice	Root licence at the revision recorded by the published crate.
+cua-crate	jsonschema-regex	0.46.10	upstream project notice	Root licence at the revision recorded by the published crate.
+cua-crate	objc-sys	0.3.5	upstream project notice	Root licence at the revision recorded by the published crate.
+cua-crate	objc2	0.5.2	upstream project notice	Root licence at the revision recorded by the published crate.
+cua-crate	objc2	0.6.4	publisher declaration with standard terms	Root LICENSE.md at the crate revision points to the MIT terms. The SPDX reference text is supplemental.
+cua-crate	objc2-app-kit	0.2.2	upstream project notice	Root licence at the revision recorded by the published crate.
+cua-crate	objc2-app-kit	0.3.2	publisher declaration with standard terms	Root LICENSE.md at the crate revision points to the MIT terms. The SPDX reference text is supplemental.
+cua-crate	objc2-cloud-kit	0.3.2	publisher declaration with standard terms	Root LICENSE.md at the crate revision points to the MIT terms. The SPDX reference text is supplemental.
+cua-crate	objc2-core-data	0.3.2	publisher declaration with standard terms	Root LICENSE.md at the crate revision points to the MIT terms. The SPDX reference text is supplemental.
+cua-crate	objc2-core-foundation	0.3.2	publisher declaration with standard terms	Root LICENSE.md at the crate revision points to the MIT terms. The SPDX reference text is supplemental.
+cua-crate	objc2-core-graphics	0.3.2	publisher declaration with standard terms	Root LICENSE.md at the crate revision points to the MIT terms. The SPDX reference text is supplemental.
+cua-crate	objc2-core-image	0.3.2	publisher declaration with standard terms	Root LICENSE.md at the crate revision points to the MIT terms. The SPDX reference text is supplemental.
+cua-crate	objc2-core-text	0.3.2	publisher declaration with standard terms	Root LICENSE.md at the crate revision points to the MIT terms. The SPDX reference text is supplemental.
+cua-crate	objc2-core-video	0.3.2	publisher declaration with standard terms	Root LICENSE.md at the crate revision points to the MIT terms. The SPDX reference text is supplemental.
+cua-crate	objc2-encode	4.1.0	publisher declaration with standard terms	Root LICENSE.md at the crate revision points to the MIT terms. The SPDX reference text is supplemental.
+cua-crate	objc2-foundation	0.2.2	upstream project notice	Root licence at the revision recorded by the published crate.
+cua-crate	objc2-foundation	0.3.2	publisher declaration with standard terms	Root LICENSE.md at the crate revision points to the MIT terms. The SPDX reference text is supplemental.
+cua-crate	objc2-quartz-core	0.2.2	upstream project notice	Root licence at the revision recorded by the published crate.
+cua-crate	objc2-quartz-core	0.3.2	publisher declaration with standard terms	Root LICENSE.md at the crate revision points to the MIT terms. The SPDX reference text is supplemental.
+cua-crate	rquickjs-core	0.14.0	upstream project notice	Root licence at the revision recorded by the published crate.
+cua-crate	rquickjs-sys	0.14.0	upstream project notice	Root licence at the revision recorded by the published crate.
+cua-crate	uniffi	0.31.0	upstream project notice	Root licence at the revision recorded by the published crate.
+cua-crate	uniffi_core	0.31.0	upstream project notice	Root licence at the revision recorded by the published crate.
+cua-crate	uniffi_internal_macros	0.31.0	upstream project notice	Root licence at the revision recorded by the published crate.
+cua-crate	uniffi_macros	0.31.0	upstream project notice	Root licence at the revision recorded by the published crate.
+cua-crate	uniffi_meta	0.31.0	upstream project notice	Root licence at the revision recorded by the published crate.
+cua-crate	uniffi_pipeline	0.31.0	upstream project notice	Root licence at the revision recorded by the published crate.
+cua-crate	uuid-simd	0.8.0	upstream project notice	Root licence at the revision recorded by the published crate.
+cua-crate	vsimd	0.8.0	upstream project notice	Root licence at the revision recorded by the published crate.
 frontend-lock	@svelte-put/shortcut	3.1.1	upstream project notice	The publisher restored the root licence for all packages. The shortcut source tree is identical to the 3.1.1 tag.
 frontend-lock	@ungap/with-resolvers	0.1.0	lock candidate, publisher declaration	No source entry in the packaged Svelte maps or in the two examined upstream sub-bundle maps. Publisher manifest retained with supplemental standard terms.
 frontend-lock	codedent	0.1.2	lock candidate, publisher declaration	No source entry in the packaged Svelte maps or in the two examined upstream sub-bundle maps. Publisher manifest retained with supplemental standard terms.

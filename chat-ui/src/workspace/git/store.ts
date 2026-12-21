@@ -16,7 +16,7 @@ export const folderKey = ({ project, conversation }: GitRead) => project || (con
 const readOf = (key: string): GitRead => (key.startsWith("c:") ? { conversation: key.slice(2) } : { project: key });
 
 /** What the dialog was opened for: one project (a lane's id included), an optional base, or straight in «Open an existing branch». */
-export type WorktreeIntent = { project: string; base?: string; convert?: boolean };
+export type WorktreeIntent = { project: string; base?: string; convert?: boolean; pair?: boolean };
 
 type Git = {
   /** By folder key. */
@@ -106,7 +106,7 @@ function refreshRepo(project: string) {
 /** The folder of a worktree the app already listed, "" when none did. */
 const pathOf = (project: string) => Object.values(get().worktrees).flat().find((w) => w.project === project)?.path ?? "";
 
-export function openWorktreeDialog(project: string, o: { base?: string; convert?: boolean } = {}) {
+export function openWorktreeDialog(project: string, o: Omit<WorktreeIntent, "project"> = {}) {
   if (project) set({ dialog: { project, ...o } });
 }
 

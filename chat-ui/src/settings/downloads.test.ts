@@ -116,3 +116,11 @@ describe("Models › On the Mac › the level cards and This Mac", () => {
     expect(parseMachine({ roles: [{ role: "light", file: "/m/g8.gguf" }, { role: "heavy" }] })!.changed).toEqual({ light: "/m/g8.gguf" });
   });
 });
+
+it("keeps the protocol key but hides it in download and level labels without metadata", () => {
+  const name = "qwen3.6:35b-coding";
+  const d = at({ models: [{ name, role: "heavy", model: name }] });
+  expect(d.models[0]?.name).toBe(name);
+  expect(d.models[0]?.label).toBe("Arc Heavy");
+  expect(levels(d, "it")[2]?.facts).toBe("Arc Heavy");
+});

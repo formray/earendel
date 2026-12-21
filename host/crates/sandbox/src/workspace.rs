@@ -821,7 +821,15 @@ impl Workspace {
             idle_lifted: None,
             hashes: crate::hash_cache::HashCache::default(),
             persist_hashes: true,
-            registries: crate::registry_proxy::Reach::Auto,
+            // Isolated QA may need the real protected shell with no registry probes or downloads.
+            // This controls package sources only. An open terminal still has the Mac's network.
+            registries: if std::env::var("EARENDEL_TEST_ISOLATION").as_deref() == Ok("1")
+                && std::env::var("EARENDEL_TEST_OFFLINE_REGISTRIES").as_deref() == Ok("1")
+            {
+                crate::registry_proxy::Reach::Offline
+            } else {
+                crate::registry_proxy::Reach::Auto
+            },
             migration_stages: HashMap::new(),
             #[cfg(test)]
             hooks: Mutex::new(Hooks::default()),

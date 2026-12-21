@@ -574,3 +574,52 @@ fn cloud_project_provider_refusal_is_terminal_on_the_first_attempt() {
     assert_eq!(result["reason"], "cloud_project_failed");
     assert_eq!(result["history"].as_array().unwrap().last().unwrap()["metrics"]["upstream_error"], "Cloud usage limit reached.");
 }
+
+#[test]
+fn pipeline_exit_zero_does_not_confirm_the_upstream_check() {
+    let ws = MemWs::with(&[]);
+    *ws.shell.lock().unwrap() = Some(json!({"ok":true,"exit_code":0,"stdout":"last lines\n","stderr":""}));
+    let cancel = Flag::default();
+    let h = host(&ws, &cancel, None, None, None);
+    let job = tool_job(contract("node"));
+    block(job.init(&h, Value::Null)).unwrap();
+    job.init_tool_loop(12);
+    let run = |cmd| block(job.run_command_with(&h, cmd, 1, &Value::Null, false, false)).unwrap();
+    for cmd in ["npm test 2>&1 | tail -30", "cargo test|tee build/log", "pytest | grep result | sort"] {
+        let reply = run(cmd);
+        assert_eq!(reply["ok"], true, "{reply}");
+        assert_eq!(reply["exit_code"], 0);
+        assert_eq!(reply["stdout"], "last lines\n");
+        assert!(reply["pipeline_note"].as_str().is_some_and(|s| s.contains("exit") && s.contains("directly")), "{cmd}: {reply}");
+    }
+    for cmd in ["echo 'a|b'", "echo \"a|b\"", "echo a\\|b", "false || true", "echo x # a | b",
+        "echo x >| build/out", "cat <<EOF\na | b\nEOF", "set -o pipefail && npm test | tail"] {
+        let reply = run(cmd);
+        assert_eq!(reply["ok"], true, "{cmd}: {reply}");
+        assert!(reply.get("pipeline_note").is_none(), "{cmd}: {reply}");
+    }
+    *ws.shell.lock().unwrap() = Some(json!({"ok":false,"exit_code":2}));
+    let failed = run("false | grep missing");
+    assert_eq!(failed["exit_code"], 2);
+    assert!(failed.get("pipeline_note").is_none());
+}
+
+#[test]
+fn pipeline_note_reaches_the_completed_background_command() {
+    let ws = MemWs::with(&[]);
+    let run = Arc::new(FakeRun::default());
+    *ws.background.lock().unwrap() = Some(run.clone());
+    let cancel = Flag::default();
+    let h = host(&ws, &cancel, None, None, None);
+    let job = tool_job(contract("python"));
+    block(job.init(&h, Value::Null)).unwrap();
+    job.init_tool_loop(8);
+    let launched = guarded(&job, &h, "run_command", json!({"command":"pytest | tail","background":"true"}), 1);
+    assert_eq!(launched["running"], true);
+    let poll = || guarded(&job, &h, "command_status", json!({"id":"1"}), 2);
+    assert!(poll().get("pipeline_note").is_none());
+    *run.result.lock().unwrap() = Some(json!({"ok":true,"exit_code":0}));
+    let done = poll();
+    assert_eq!(done["exit_code"], 0);
+    assert!(done["pipeline_note"].is_string(), "{done}");
+}

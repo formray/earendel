@@ -3,7 +3,7 @@ import { newId } from "@/api/client";
 import type { Conversation } from "@/contract";
 import { appLang, translate } from "@/i18n/i18n";
 import { useDraftChoice } from "./choice";
-import { chipsOf, draftOf, saveChips, saveDraft } from "./drafts";
+import { chipsOf, draftKey, draftOf, saveChips, saveDraft } from "./drafts";
 import { currentRoute, navigate } from "./route";
 import { api, errorText, onConversationSaved, toast, useStore } from "./store";
 import { forget, getTabs, setTabs } from "./tabs";
@@ -27,71 +27,100 @@ export const isTemporary = (c: Conversation | null | undefined): boolean => !!c 
 type State = {
   /** The new chat's switch. */
   on: boolean;
-  /** The chat made for the new chat before its first send (a file attached first), with the project it was made in. */
-  pending: { id: string; project: string | null } | null;
+  /** Before a first send, each project's draft owns its own temporary uploads. */
+  pending: Record<string, { id: string; project: string | null }>;
   /** The temporary chats this page made or shows, by id, with their titles for the tabs. */
   live: Record<string, string>;
 };
 
-export const useTemporary = create<State>(() => ({ on: false, pending: null, live: {} }));
+export const useTemporary = create<State>(() => ({ on: false, pending: {}, live: {} }));
 
-let creating: Promise<string> | null = null;
+const creating = new Map<string, Promise<string>>();
+const keyFor = (project: string | null) => draftKey(null, project) ?? "";
 
-/** The new chat's temporary conversation, made once however many files ask for it at the same time. */
-export function ensureTemporaryId(): Promise<string> {
-  const pending = useTemporary.getState().pending;
-  if (pending) return Promise.resolve(pending.id);
-  creating ??= (async () => {
-    const choice = useDraftChoice.getState();
-    const use = turnModel(useStore.getState().models, choice.model);
-    const made = await api().createConversation({
-      temporary: true,
-      model: choice.model,
-      reasoning: sentReasoning(use, choice.reasoning),
-      project: choice.project,
-    } as Parameters<ReturnType<typeof api>["createConversation"]>[0]);
-    useTemporary.setState((s) => ({ pending: { id: made.id, project: choice.project }, live: { ...s.live, [made.id]: made.title ?? "" } }));
-    return made.id;
-  })().finally(() => {
-    creating = null;
-  });
-  return creating;
+/** An explicit project picker change moves the draft, unlike opening a different project's chat. */
+export function movePendingDraft(from: string | null, to: string | null) {
+  const source = keyFor(from);
+  const target = keyFor(to);
+  const { [source]: made, ...others } = useTemporary.getState().pending;
+  if (others[target] || creating.has(source) || creating.has(target)) return false;
+  if (made) useTemporary.setState({ pending: { ...others, [target]: made } });
+  return true;
 }
 
-/** The new chat's temporary chat for its first send, with the project chosen since it was made. It stays the new
- *  chat's until the send is taken (`sentPending`), so a refused send keeps it for the next try. */
+/** Concurrent files in one draft share one creation, even when another draft opens meanwhile. */
+export function ensureTemporaryId(): Promise<string> {
+  const choice = useDraftChoice.getState();
+  const key = keyFor(choice.project);
+  const pending = useTemporary.getState().pending[key];
+  if (pending) return Promise.resolve(pending.id);
+  const existing = creating.get(key);
+  if (existing) return existing;
+  const use = turnModel(useStore.getState().models, choice.model);
+  const request = api().createConversation({
+    temporary: true,
+    model: choice.model,
+    reasoning: sentReasoning(use, choice.reasoning),
+    project: choice.project,
+  } as Parameters<ReturnType<typeof api>["createConversation"]>[0]).then((made) => {
+    if (creating.get(key) !== request) {
+      void api().deleteConversation(made.id).catch(() => undefined);
+      throw new Error("Temporary chat closed");
+    }
+    useTemporary.setState((s) => ({
+      pending: { ...s.pending, [key]: { id: made.id, project: choice.project } },
+      live: { ...s.live, [made.id]: made.title ?? "" },
+    }));
+    return made.id;
+  }).finally(() => {
+    if (creating.get(key) === request) creating.delete(key);
+  });
+  creating.set(key, request);
+  return request;
+}
+
+/** Only an explicit move needs a project patch. A late reply cannot replace another pending chat. */
 export async function readyPending(project: string | null): Promise<string> {
+  const key = keyFor(project);
   const id = await ensureTemporaryId();
-  const made = useTemporary.getState().pending;
-  if (made && made.project !== project) {
+  const made = useTemporary.getState().pending[key];
+  if (made?.id === id && made.project !== project) {
     await api().patchConversation(id, { project });
-    useTemporary.setState({ pending: { id, project } });
+    const pending = useTemporary.getState().pending;
+    if (pending[key] === made) useTemporary.setState({ pending: { ...pending, [key]: { id, project } } });
   }
   return id;
 }
 
-export const sentPending = () => useTemporary.setState({ pending: null });
+export function sentPending(id: string) {
+  const pending = useTemporary.getState().pending;
+  const key = Object.keys(pending).find((k) => pending[k]?.id === id);
+  if (key === undefined) return;
+  const { [key]: _sent, ...rest } = pending;
+  useTemporary.setState({ pending: rest });
+}
 
 /** The composer writes its text when it goes or 500 ms after a change: this asks it to write now. */
 export const FLUSH_DRAFT_EVENT = "earendel:flush-draft";
 
-/** Files uploaded for the new chat's temporary chat are its own: when it ends they leave the new chat's draft. */
-function dropNewChatFiles() {
-  const c = chipsOf(null);
-  if (c.files.length) saveChips(null, { ...c, files: [] });
+/** Files uploaded for the temporary chat leave only that draft when the chat ends. */
+function dropNewChatFiles(key: string) {
+  const c = chipsOf(key);
+  if (c.files.length) saveChips(key, { ...c, files: [] });
 }
 
 /** Forgotten here without a request (the host has ended it, or ends it itself). */
 export function forgetTemporary(id: string) {
+  sentPending(id);
   useTemporary.setState((s) => {
     const { [id]: _gone, ...live } = s.live;
-    return { live, pending: s.pending?.id === id ? null : s.pending };
+    return { live };
   });
 }
 
 /** Ends a temporary chat on the host and forgets it here, with its unsent text and files. */
 export function endTemporary(id: string) {
-  if (useTemporary.getState().pending?.id === id) dropNewChatFiles();
+  for (const [key, draft] of Object.entries(useTemporary.getState().pending)) if (draft.id === id) dropNewChatFiles(key);
   forgetTemporary(id);
   saveDraft(id, "");
   saveChips(id, { files: [], refs: [] });
@@ -104,7 +133,10 @@ export function endTemporary(id: string) {
 export function setTemporary(on: boolean) {
   const { pending } = useTemporary.getState();
   useTemporary.setState({ on });
-  if (!on && pending) endTemporary(pending.id);
+  if (!on) {
+    creating.clear();
+    for (const draft of Object.values(pending)) endTemporary(draft.id);
+  }
 }
 
 /** A temporary chat on screen is one of this page's (again after a reload, while the host still has it). */
@@ -116,14 +148,15 @@ export function adoptTemporary(id: string, title?: string) {
 /** Every temporary chat this page made but that no tab shows and that is not the new chat's ends. */
 export function endUnshown(shown: (string | null)[]) {
   const { live, pending } = useTemporary.getState();
-  for (const id of Object.keys(live)) if (!shown.includes(id) && id !== pending?.id) endTemporary(id);
+  for (const id of Object.keys(live)) if (!shown.includes(id) && !Object.values(pending).some((draft) => draft.id === id)) endTemporary(id);
 }
 
 /** The page goes (closed, reloaded): its temporary chats end, with a request that outlives it. */
 export function endAllOnLeave() {
   const { live, pending } = useTemporary.getState();
-  const ids = new Set([...Object.keys(live), ...(pending ? [pending.id] : [])]);
-  if (pending) dropNewChatFiles();
+  creating.clear();
+  const ids = new Set([...Object.keys(live), ...Object.values(pending).map((draft) => draft.id)]);
+  for (const key of Object.keys(pending)) dropNewChatFiles(key);
   const a = useStore.getState().api;
   if (!a) return;
   for (const id of ids) {
@@ -156,7 +189,7 @@ export function temporarySaved(id: string, saved: Conversation) {
   // The host's event and Save Chat's answer may both come, in either order: the second finds nothing left here.
   if (useTemporary.getState().live[id] === undefined && !getTabs().ids.includes(id) && currentRoute() !== id) return;
   forgetTemporary(id);
-  useTemporary.setState({ on: false });
+  setTemporary(false);
   // Before the saved chat's composer reads them.
   const text = draftOf(id);
   if (text) saveDraft(saved.id, text);

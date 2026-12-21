@@ -98,9 +98,52 @@ pub fn save_panel_folder(start: Option<&str>, test_dir: Option<PathBuf>, downloa
     })
 }
 
+/// A download goes to ~/Downloads under its own name, numbered when the name is taken.
+pub fn download_path(home: &Path, destination: &Path) -> std::io::Result<PathBuf> {
+    if !home.is_absolute() || !home.is_dir() {
+        return Err(std::io::Error::new(std::io::ErrorKind::NotFound, "Missing home folder"));
+    }
+    let downloads = home.join("Downloads");
+    if !downloads.is_dir() {
+        std::fs::create_dir_all(&downloads)?;
+    }
+    let name = destination.file_name().map(|n| n.to_owned()).unwrap_or_else(|| "download".into());
+    let mut target = downloads.join(&name);
+    let mut n = 1;
+    while target.try_exists()? || target.is_symlink() {
+        let stem = std::path::Path::new(&name).file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
+        let ext = std::path::Path::new(&name).extension().map(|e| format!(".{}", e.to_string_lossy())).unwrap_or_default();
+        target = downloads.join(format!("{stem} ({n}){ext}"));
+        n += 1;
+    }
+    Ok(target)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn download_from_a_fresh_home_can_be_written_without_replacing_an_older_copy() {
+        let home = std::env::temp_dir().join(format!("earendel-save-{}-{}", std::process::id(), std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
+        std::fs::create_dir(&home).unwrap();
+        let name = Path::new("ignored/Analisi 2026.pdf");
+        let file = download_path(&home, name).unwrap();
+        assert_eq!(file, home.join("Downloads/Analisi 2026.pdf"));
+        std::fs::write(&file, b"one").unwrap();
+        let next = download_path(&home, name).unwrap();
+        assert_eq!(next, home.join("Downloads/Analisi 2026 (1).pdf"));
+        std::fs::write(&next, b"two").unwrap();
+        assert_eq!(std::fs::read(file).unwrap(), b"one");
+        assert!(download_path(Path::new(""), name).is_err());
+        let blocked = home.join("blocked");
+        std::fs::create_dir(&blocked).unwrap();
+        std::fs::write(blocked.join("Downloads"), b"keep").unwrap();
+        assert!(download_path(&blocked, name).is_err());
+        assert_eq!(std::fs::read(blocked.join("Downloads")).unwrap(), b"keep");
+        std::fs::remove_dir_all(home).unwrap();
+    }
+
 
     #[test]
     fn a_chat_export_opens_the_save_panel_in_downloads() {

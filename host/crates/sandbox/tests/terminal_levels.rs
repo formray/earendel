@@ -1,6 +1,6 @@
 //! The terminal levels, for real (founder decision 2026-11-26): in the protected terminal a job's
 //! commands work as on any Mac inside the project (writes anywhere in it, one Python, any usual
-//! program) and stay closed outside; in the open terminal nothing is closed. A workspace nobody
+//! program) and stay closed outside. Open protects existing shared scratch entries. A workspace nobody
 //! set keeps the strict rules (workspace_tests.rs).
 
 use earendel_sandbox::runs::{Argv, Input};
@@ -196,6 +196,79 @@ fn cargo_is_cargo_in_the_protected_terminal() {
     // rustc alone finds its linker too (collaudo 2026-11-26: «linker `cc` not found»).
     let report = sh(&mut workspace, "rustc --edition 2021 src/main.rs -o build/direct 2>&1 && ./build/direct");
     assert!(report.ok && report.stdout.contains("Hello, world!"), "{report:?}");
+}
+
+#[test]
+fn temporary_path_is_one_operand_on_a_volume_with_spaces() {
+    for level in [Terminal::Open, Terminal::Protected, Terminal::Strict] {
+        let (_temp, top, original) = project(level);
+        let root = top.join("Volume with spaces");
+        std::fs::create_dir(&root).unwrap();
+        let config = HostConfig { python: original.tools.python.clone(), support_dir: None };
+        let mut workspace = Workspace::new(&root, &config).unwrap();
+        workspace.set_terminal(level);
+        // Do not touch the paths. Check the actual argv the shell would
+        // give a cleanup utility, including the unquoted expansion.
+        let report = sh(&mut workspace, r#"set -- $TMPDIR/probe ${TMPDIR}/other
+            test "$#" = 2 && test "$1" = "$TMPDIR/probe" && test "$2" = "$TMPDIR/other" && test -d "$TMPDIR""#);
+        assert!(report.ok, "{level:?}: {report:?}");
+        let ordinary = sh(&mut workspace, r#"words='one two'; set -- $words; test "$#" = 2"#);
+        assert!(ordinary.ok, "{ordinary:?}");
+    }
+}
+
+#[test]
+fn open_scratch_is_new_per_command_and_disappears_after_exit() {
+    let (_temp, top, mut workspace) = project(Terminal::Open);
+    let mut previous = String::new();
+    for _ in 0..2 {
+        let report = sh(&mut workspace, r#"test "$TMPDIR" = "$TEMP" && test "$TMPDIR" = "$TMP" &&
+            test -d "$TMPDIR" && test "$(stat -f %Lp "$TMPDIR")" = 700 &&
+            dir=$(mktemp -d "$TMPDIR/probe.XXXXXXXX") && echo ok > "$dir/check" &&
+            test "$(cat "$dir/check")" = ok && printf '%s' "$TMPDIR""#);
+        assert!(report.ok, "{report:?}");
+        let tmp = Path::new(&report.stdout);
+        assert!(tmp.starts_with(top.join("project/.earendel-tmp")), "{report:?}");
+        assert!(!tmp.exists(), "stale command scratch {tmp:?}");
+        assert_ne!(previous, report.stdout);
+        previous = report.stdout;
+    }
+}
+
+#[test]
+fn open_scratch_protects_preexisting_shared_files_even_in_children_and_checks() {
+    use std::os::unix::fs::DirBuilderExt;
+    let (_temp, top, mut workspace) = project(Terminal::Open);
+    for shared in ["/tmp", "/var/tmp"] {
+        let path = Path::new(shared).join(format!("ea-guard-{}", top.file_name().unwrap().to_string_lossy()));
+        std::fs::DirBuilder::new().mode(0o700).create(&path).unwrap();
+        let _owned = Temp(path.clone());
+        let sentinel = path.join("keep.txt");
+        std::fs::write(&sentinel, "untouched").unwrap();
+        // Only this test's newly created directory is targeted. Use a symlink,
+        // a relative name and a glob in a child shell.
+        let link = top.join("project").join(if shared == "/tmp" { "link1" } else { "link2" });
+        std::os::unix::fs::symlink(&path, &link).unwrap();
+        let line = format!("cd '{}' && /bin/sh -c '/bin/rm -f keep.*'", link.display());
+        let report = sh(&mut workspace, &line);
+        assert!(!report.ok, "{report:?}");
+        assert_eq!(std::fs::read_to_string(&sentinel).unwrap(), "untouched");
+        let rewrite = format!("printf overwritten > '{}'", sentinel.canonicalize().unwrap().display());
+        assert!(!sh(&mut workspace, &rewrite).ok);
+        assert_eq!(std::fs::read_to_string(&sentinel).unwrap(), "untouched");
+        workspace.set_terminal(Terminal::Protected);
+        let replace = format!("printf new > replacement && /bin/mv -f replacement '{}'", sentinel.display());
+        let once = workspace.run_shell_open(Some(&replace), None, 30.0, &Input::None).unwrap();
+        assert_eq!(once.backend, Some("open"));
+        assert!(!once.ok, "{once:?}");
+        assert_eq!(std::fs::read_to_string(&sentinel).unwrap(), "untouched");
+        workspace.set_terminal(Terminal::Open);
+        let test = format!("import os, unittest\nclass Test(unittest.TestCase):\n def test_no_unlink(self):\n  with self.assertRaises(PermissionError): os.unlink({sentinel:?})\n");
+        workspace.write_file("tests/test_shared.py", &test).unwrap();
+        let check = workspace.run("python_test", "tests", None, 60.0).unwrap();
+        assert!(check.ok, "{check:?}");
+        assert_eq!(std::fs::read_to_string(&sentinel).unwrap(), "untouched");
+    }
 }
 
 #[test]
@@ -546,7 +619,7 @@ fn a_python_server_on_a_fixed_port_is_served_on_a_leased_one() {
 
 /// Audit 2026-11-29: at the open level the checks (run_check, and the build and tests at finish)
 /// still ran in the offline sandbox, so a test that worked as a command failed as a check. At the
-/// open level a check runs like the open commands: without the sandbox, and its report says so.
+/// open level a check runs like the open commands, and its report says so.
 #[test]
 fn checks_run_open_at_the_open_level() {
     let (_temp, top, mut workspace) = project(Terminal::Open);
@@ -750,4 +823,32 @@ fn open_terminal_in_this_home(case: &str) {
     let open: Vec<&str> = lines[0].split(':').collect();
     assert_eq!(open[..persons.len()], persons.iter().map(String::as_str).collect::<Vec<_>>()[..], "{}", lines[0]);
     assert_eq!(lines[1], top.join("project").to_string_lossy());
+}
+
+/// Keep this line harmless even if the scope check regresses. The only possible
+/// side effect is a marker inside our disposable project.
+#[test]
+fn project_scope_preflights_shell_and_npm_tests_before_running_any_of_them() {
+    for level in [Terminal::Open, Terminal::Protected] {
+        let (_temp, top, mut workspace) = project(level);
+        let root = top.join("project");
+        workspace.write_file("tests/a.sh", "touch ran\n").unwrap();
+        workspace.write_file("tests/b.sh", "cd ../outside && pwd\n").unwrap();
+        let check = workspace.run("shell_test", "", None, 30.0).unwrap();
+        assert_eq!(check.reason.as_deref(), Some("command_path_outside_project"), "{level:?}: {check:?}");
+        assert!(!root.join("ran").exists(), "no earlier script ran");
+        workspace.write_file("tests/b.sh", "cd tests && test -f a.sh\n").unwrap();
+        let check = workspace.run("shell_test", "", None, 30.0).unwrap();
+        assert!(check.ok && root.join("ran").exists(), "{level:?}: {check:?}");
+        if level == Terminal::Open {
+            workspace.write_file("package.json", r#"{"scripts":{"pretest":"touch ran-npm && cd ../outside","test":"echo ok"}}"#).unwrap();
+            let check = workspace.run("node_test", "", None, 30.0).unwrap();
+            assert_eq!(check.reason.as_deref(), Some("command_path_outside_project"), "{check:?}");
+            assert!(!root.join("ran-npm").exists());
+            workspace.write_recipe().unwrap();
+            let recipe = workspace.run_recipe("test", None, 30.0).unwrap();
+            assert_eq!(recipe.reason.as_deref(), Some("command_path_outside_project"), "{recipe:?}");
+            assert!(!root.join("build/recipe-src/ran-npm").exists());
+        }
+    }
 }

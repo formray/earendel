@@ -22,6 +22,9 @@ fn main() {
     // First: `mcp`, `mcp pair` and `acp` below speak to the person too (English app, 2026-11-29).
     earendel_host::language::install();
     let args: Vec<String> = std::env::args().collect();
+    if args.get(1).map(String::as_str) == Some("remote") {
+        std::process::exit(earendel_host::remote::cli(&args[2..]));
+    }
     if args.get(1).map(String::as_str) == Some("mcp") {
         if args.get(2).map(String::as_str) == Some("pair") {
             std::process::exit(earendel_host::external::mcp_http::pair(&args[3..]));

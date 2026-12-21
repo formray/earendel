@@ -15,33 +15,30 @@ export function ThisMac({ machine }: { machine: Machine | null }) {
   const [open, setOpen] = useState(false);
   const warning = machine ? machineWarning(machine, lang) : undefined;
   return (
-    <div className="space-y-2 text-[12.5px] text-muted">
-      <div className="flex flex-wrap items-center gap-x-4 gap-y-1">
-        {machine ? (
-          machineFacts(machine, lang).map((f) => {
-            const Icon = ICON[f.icon];
-            return (
-              <span key={f.icon} className="inline-flex items-center gap-1.5">
-                <Icon size={13} aria-hidden />
-                {f.text}
-              </span>
-            );
-          })
-        ) : (
-          <span className="inline-flex items-center gap-1.5">
-            <Monitor size={13} aria-hidden />
-            {t("This Mac")}
-          </span>
-        )}
+    <div className="space-y-2.5 rounded-xl border border-line bg-panel/50 px-4 py-3 text-[12.5px] text-muted">
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <button type="button" aria-expanded={open} onClick={() => setOpen(!open)} className="focus-ring inline-flex items-center gap-1 rounded font-medium text-ink">
+          {open ? <ChevronDown size={12} aria-hidden /> : <ChevronRight size={12} aria-hidden />}
+          {t("This Mac")}
+        </button>
         <span className="inline-flex items-center gap-1.5">
           <Cpu size={13} aria-hidden />
           {machine?.runtime ?? t("Local engine")}
         </span>
       </div>
-      <button type="button" aria-expanded={open} onClick={() => setOpen(!open)} className="focus-ring inline-flex items-center gap-1 rounded font-medium text-ink">
-        {open ? <ChevronDown size={12} aria-hidden /> : <ChevronRight size={12} aria-hidden />}
-        {t("This Mac")}
-      </button>
+      <div className="grid grid-cols-2 gap-x-3 gap-y-1.5 tabular-nums">
+        {machine ? (
+          machineFacts(machine, lang).map((f) => {
+            const Icon = ICON[f.icon];
+            return (
+              <span key={f.icon} className="inline-flex items-center gap-1.5">
+                <Icon size={13} className="shrink-0" aria-hidden />
+                <span className="text-balance">{f.text.replace(/ (?=GB$)/, "\u00a0")}</span>
+              </span>
+            );
+          })
+        ) : null}
+      </div>
       {open && (
         <div className="space-y-1 pl-4">
           {machine?.budgetGB !== undefined && <p>{t("Up to {gb} for Arc’s models together: the rest stays with macOS and your apps.", { gb: memory(machine.budgetGB, lang) })}</p>}

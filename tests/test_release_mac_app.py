@@ -42,6 +42,10 @@ class ReleaseKitTests(unittest.TestCase):
                                + segment + section + b"code")
         self.catalog = self.repo / "docs/third-party/release"
         self.catalog.mkdir(parents=True)
+        chat = "<main>Fixture chat</main>"
+        self.write(resources + "chat-ui/index.html", chat)
+        digest = hashlib.sha256(chat.encode()).hexdigest()
+        (self.catalog / "chat-ui-payload.tsv").write_text(f"path\tsha256\nindex.html\t{digest}\n")
         notice = hashlib.sha256(b"terms").hexdigest() + ".txt"
         (self.catalog / "components.tsv").write_text(f"kind\tcomponent\tversion\tnotices\ncrate\texample\t1\t{notice}\n")
         (self.catalog / "files.tsv").write_text("path\tdistribution\n")
@@ -60,6 +64,7 @@ cp -R fixture/Earendel.app "$EARENDEL_DIST_DIR/"
 r="$EARENDEL_DIST_DIR/Earendel.app/Contents/Resources/licenses/release"
 cp docs/third-party/release/* "$r"
 if [ "${DAMAGE:-}" = notice ]; then echo altered > "$r/notices.zip"; fi
+if [ "${DAMAGE:-}" = chat ]; then echo altered > "$r/../../chat-ui/index.html"; fi
 if [ "${DAMAGE:-}" = payload ]; then echo extra > "$r/../new-data"; fi
 echo "fixture archive" > "$EARENDEL_DIST_DIR/Earendel-1.0.zip"
 ''')
@@ -131,6 +136,12 @@ esac''',
         result = self.release(DAMAGE="notice")
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("missing or altered packaged licence material", result.stdout)
+
+    def test_modified_chat_blocks_submission(self):
+        result = self.release(DAMAGE="chat", EARENDEL_NOTARY_PROFILE="fixture")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("changed browser payload index.html", result.stdout)
+        self.assertNotIn("notarytool submit", self.log.read_text())
 
     def test_missing_runtime_blocks_submission(self):
         result = self.release(DAMAGE="runtime", EARENDEL_NOTARY_PROFILE="fixture")

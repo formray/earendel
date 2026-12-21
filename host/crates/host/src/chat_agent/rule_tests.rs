@@ -232,8 +232,22 @@ fn the_adaptive_thinking_level_follows_the_question() {
     assert_eq!(adaptive_thinking_level(&"parola ".repeat(300)), "medio", "a very long message");
 }
 
-/// The live measure of the routing sets through this host's router (rules, then Light without
-/// thinking): `EARENDEL_LIVE_ROUTING=<out.jsonl> cargo test -p earendel-host --lib live_routing_sets
+fn live_router(url: &str) -> OllamaHttp {
+    // Match NativeRouteModel, including compact routing and the engine memory mode.
+    OllamaHttp::new(url).probing_router()
+}
+
+#[test]
+fn live_probes_use_the_engine_routing_protocol() {
+    for (mode, compact) in [("one", true), ("two", false)] {
+        let mut router = live_router(&super::tests::fake_engine_protocol(mode, 1, compact));
+        assert_eq!(router.compact_router(), compact);
+        assert_eq!(router.one_model(), mode == "one");
+    }
+}
+
+/// The live measure of the routing sets through this host's router, using the same engine
+/// capabilities as chat: `EARENDEL_LIVE_ROUTING=<out.jsonl> cargo test -p earendel-host --lib live_routing_sets
 /// -- --ignored`, with the engine on 127.0.0.1:11434 and no other model job. One JSON line per case:
 /// set, id, expected route and runtime, the route chosen, who chose it and the time.
 #[test]
@@ -262,7 +276,7 @@ fn live_routing_sets() {
             let chat = std::env::var("EARENDEL_LIVE_ROUTING_CHAT").unwrap_or_else(|_| "qwen3.6:35b-coding".into());
             let mut body = json!({"model": chat, "messages": messages, "files": files});
             let mut routes = Routes::new();
-            let mut stream = OllamaHttp::new(&std::env::var("EARENDEL_LIVE_ROUTING_URL").unwrap_or_else(|_| earendel_address::url()));
+            let mut stream = live_router(&std::env::var("EARENDEL_LIVE_ROUTING_URL").unwrap_or_else(|_| earendel_address::url()));
             let started = monotonic();
             let route = route_request(&mut body, false, None, None, &mut routes, None, &mut stream);
             let seconds = monotonic() - started;
@@ -972,7 +986,7 @@ fn live_turns() {
     for (i, text) in turns.iter().enumerate() {
         messages.push(json!({"role": "user", "content": text}));
         let mut body = json!({"model": chat, "messages": messages, "files": []});
-        let mut stream = OllamaHttp::new(&url);
+        let mut stream = live_router(&url);
         let started = monotonic();
         let route = route_request(&mut body, false, None, None, &mut routes, None, &mut stream);
         let routed = monotonic() - started;

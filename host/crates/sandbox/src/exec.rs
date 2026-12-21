@@ -428,7 +428,7 @@ pub struct Request<'a> {
     pub env_set: Vec<(String, String)>,
     /// Written as `$CARGO_HOME/config.toml` in the run's private home before it starts.
     pub cargo_config: Option<String>,
-    /// The open terminal: no sandbox, the host's own environment with `env_set` on top.
+    /// Open terminal with the person's tools and a narrow shared scratch guard.
     pub open: bool,
     /// Stop the run once it has printed nothing and its processes have used no CPU time for this
     /// many seconds (founder decision 2026-11-29: only a dead or silent and idle process is
@@ -778,9 +778,8 @@ impl Sandbox {
             }
         }
         if request.open {
-            // The person's own shell environment (crate::terminal::open_environment: their PATH,
-            // HOME and tool settings, as their Terminal has them); only what the caller sets is added.
-            // A fenced run's lease, if one was handed over, is not named (2026-11-30).
+            // Keep the person's PATH, HOME and tools. Do not lose the private
+            // scratch directory already created exclusively by environment().
             environment = crate::terminal::open_environment();
         }
         for (key, value) in &request.env_set {
@@ -789,9 +788,16 @@ impl Sandbox {
         if let Some(test_ports) = request.test_ports.as_deref_mut() {
             test_ports.hand_over();
         }
-        let sandbox_exec = if request.open { request.argv.first().cloned().unwrap_or_default() } else { self.host.tools.sandbox_exec.clone().unwrap_or_default() };
+        let sandbox_exec = if request.open { "/usr/bin/sandbox-exec".to_owned() } else { self.host.tools.sandbox_exec.clone().unwrap_or_default() };
         let mut argv = if request.open {
-            Vec::new()
+            let tmp = format!("{}/", path_text(&request.private.join("tmp")));
+            for name in ["TMPDIR", "TMP", "TEMP"] {
+                set(&mut environment, name, tmp.clone());
+            }
+            // Apply to children and project tests too. Never retry unrestricted
+            // if the system refuses this policy. Pass the text directly so a
+            // process in the workspace cannot replace it before exec.
+            vec![sandbox_exec.clone(), "-p".into(), crate::terminal::open_scratch_policy(self.root.path())]
         } else {
             vec![
                 sandbox_exec.clone(),

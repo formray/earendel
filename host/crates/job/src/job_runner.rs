@@ -149,11 +149,33 @@ pub struct Spec {
     pub extras: Extras,
 }
 
+/// Native-only authorization. Never constructed from a contract, a prompt, or CLI JSON.
+/// The host rechecks the approved revision and learning switch just before each use.
+#[derive(Clone)]
+pub struct ReviewedSuite {
+    pub profile: String,
+    pub path: String,
+    pub current: Arc<dyn Fn() -> bool + Send + Sync>,
+    pub gate: &'static dyn crate::command_approval::CommandApprovals,
+}
+
+/// Bound to the originating chat. The model supplies only the public text.
+/// The receipt is true only after the chat has persisted it and queued the event.
+pub type UserMessageSink = Arc<dyn Fn(&str, usize) -> bool + Send + Sync>;
+
 /// What the app's jobs read beside the request, as the Open WebUI chat's jobs do (runtime_env
 /// `job_future`): web search, the person's connectors, and the context line (today, the person's
 /// Memoria profile, what earlier jobs of theirs taught, the personality). The bench runs without.
 #[derive(Clone, Default)]
 pub struct Extras {
+    pub user_message: Option<UserMessageSink>,
+    /// Set only for a native local chat with memory. Never accepted from CLI or contract JSON.
+    pub experience: Option<earendel_core::developer_skill_learning::Ctx>,
+    pub reviewed_suite: Option<ReviewedSuite>,
+    /// Validated facts about an interrupted native job. No model or CLI parameters set this.
+    pub recovery: Option<Value>,
+    /// Archive provenance for the next interrupted turn. Never part of the model's contract.
+    pub prior_additions: Vec<String>,
     pub web: Option<&'static earendel_web::Web>,
     pub connectors: Option<&'static dyn crate::connector_tool::Connectors>,
     pub today: Option<String>,
@@ -258,7 +280,7 @@ pub fn contract_for(task: &Value, request: &str) -> Option<Value> {
     body.insert("user_message".into(), s(request));
     let current = di::current(&Value::Object(body.clone()));
     let flag = |key: &str| json!(task.get(key).map(py::truthy).unwrap_or(false));
-    let route = py::dict(vec![
+    let mut route = py::dict(vec![
         ("route", s("develop")),
         ("runtime", task.get("language").cloned().unwrap_or(Value::Null)),
         ("graphical", flag("graphical")),
@@ -268,8 +290,22 @@ pub fn contract_for(task: &Value, request: &str) -> Option<Value> {
         ("source", s("bench")),
         ("text_sha256", s(&py::sha256_hex(current.as_bytes()))),
     ]);
+    // Keep the native start_project decision through both job export and chat handoff.
+    // Older callers without a delivery choice retain the original contract.
+    if let Some(format @ ("auto" | "project_zip")) = task["delivery"].as_str() {
+        route["delivery"] = s(format);
+    }
     body.insert("earendel_route".into(), route);
-    di::developer_request(&Value::Object(body), true, &di::Routes::new())
+    let mut contract = di::developer_request(&Value::Object(body), true, &di::Routes::new())?;
+    // A native app the person wants to open on the Desktop is itself the delivery.
+    // A model can select project_zip merely because the bundle travels in a ZIP.
+    if contract["export_desktop"] == true && di::asks_for_window(request)
+        && !di::requests_web_app(request) && !di::requests_cli(request)
+        && !pycompat::pyre!(r"(?i)\b(?:zip|archiv\w*|sorgent\w*|sources?|codice|code|compress\w*|project files)\b").is_search(request) {
+        if contract["delivery"] == "project_zip" { contract["delivery"] = s("auto"); }
+        if contract["runtime"] == "generic" { contract["window_app"] = json!(true); }
+    }
+    Some(contract)
 }
 
 /// `developer_runtime.developer_job_class(contract)` with the app setting forced to the bench
@@ -814,6 +850,10 @@ impl Workspace for RustWs {
     fn package_app(&self) -> JR<()> {
         self.with(|ws| ws.package_app("Progetto")).map(|_| ())
     }
+    fn package_swift_app(&self, files: Vec<(String, String)>) -> Fut<'_, JR<Value>> {
+        let cancel = self.cancel.clone();
+        self.blocking(move |ws| ws.package_swift_app(&files, &cancel).map(Value::Bool))
+    }
     fn export_declared_archive(&self, name: &str, digest: &str) -> JR<(Value, bool)> {
         self.with(|ws| ws.export_project_zip(Some((name, digest)))).map(|(bytes, matched)| (py::bytes_value(&bytes), matched))
     }
@@ -995,6 +1035,9 @@ impl earendel_core::ollama_stream::Sink for StreamSink<'_> {
 
     /// A write_file the rewrite rule refuses stops the turn as soon as the engine names it.
     fn call_started(&mut self, name: &str, path: &str) -> Result<(), earendel_core::ollama_stream::Fail> {
+        // The model can spend minutes composing arguments without sending a text
+        // delta. Close the live reasoning block at the actual call boundary.
+        self.live("tool", "");
         if let Some(o) = self.observers {
             if o.job.refuse_rewrite_early(&o.host(), name, path) {
                 return Err(earendel_core::ollama_stream::Fail::Value(crate::tool_loop::EARLY_REFUSAL.into()));
@@ -1163,7 +1206,7 @@ impl Callable for NotifyFn<'_> {
     }
 }
 
-/// `live_sink(kind, text)`: the model's stream (`turn`, `thinking`, `text`) as `live` lines, for a chat
+/// `live_sink(kind, text)`: the model's stream (`turn`, `thinking`, `text`, `tool`) as `live` lines, for a chat
 /// job's card (B13).
 pub struct LiveFn<'a>(pub &'a Out);
 
@@ -1263,6 +1306,10 @@ pub async fn run(spec: &Spec, out: &Out) -> Outcome {
     let Some(mut contract) = contract_for(&spec.task, &spec.request) else {
         return Outcome::Harness("request_not_selected: developer_request() returned no contract".into());
     };
+    if let Some(context) = &spec.extras.recovery {
+        contract[Field::Continues.name()] = json!(true);
+        contract[Field::ResumeContext.name()] = context.clone();
+    }
     if py::truthy(py::get(&contract, Field::SkillError.name())) {
         return Outcome::Harness(format!("request_rejected: {}", py::str_of(py::get(&contract, Field::SkillError.name()))));
     }
@@ -1338,8 +1385,22 @@ pub async fn run(spec: &Spec, out: &Out) -> Outcome {
         }
     }
     let review_name = class.review_v2_model();
-    let journal_fields = json!({"route": "developer", "engine": class.name, "model": spec.model, "runtime": py::get(&contract, Field::Runtime.name()), "request": py::get(&contract, Field::Request.name())});
-    let job = Job::new(class.kind.clone(), class.attrs.clone(), cfg.clone(), contract, s(&spec.model), Value::Null);
+    let mut journal_fields = json!({"route": "developer", "engine": class.name, "model": spec.model, "runtime": py::get(&contract, Field::Runtime.name()), "request": py::get(&contract, Field::Request.name())});
+    // Bind recovery to the chat text even when the fenced workspace redacts paths.
+    // The full unredacted text does not enter the journal.
+    if spec.chat.is_some() {
+        journal_fields["chat_request_sha256"] = json!(py::sha256_hex(spec.request.as_bytes()));
+        if let Some(context) = &spec.extras.recovery {
+            let project = context.get("builder_manifest").unwrap_or(&context["resume_guard"]["project"]);
+            journal_fields["resume_input"] = json!({"project":project,"additions":spec.extras.prior_additions});
+        }
+    }
+    let mut job = Job::new(class.kind.clone(), class.attrs.clone(), cfg.clone(), contract, s(&spec.model), Value::Null);
+    if spec.chat.is_some() {
+        job.user_message = spec.extras.user_message.clone();
+        job.experience = spec.extras.experience.clone();
+        job.reviewed_suite = spec.extras.reviewed_suite.clone();
+    }
     job.with_state(|st| st.tl.parallel = spec.parallel);
     if let Some(chat) = &spec.chat {
         job.with_state(|st| st.tl.chat_id = chat.clone());
@@ -1457,6 +1518,10 @@ pub async fn run(spec: &Spec, out: &Out) -> Outcome {
             let learning = Learning { brief: job.with_state(|st| st.tl.brief.clone()), journal_id: job.journal().map(|j| j.job_id().to_string()) };
             Outcome::Result { result, transcript, learning }
         }
+        Err(error) if error.message() == "recovery_requires_review" => Outcome::Harness(earendel_i18n::pick(
+            "Il progetto o il registro è cambiato durante l’attesa. Controlla il progetto prima di riprendere.",
+            "The project or its record changed while waiting. Review the project before resuming.",
+        ).to_owned()),
         Err(error) => Outcome::Exception { kind: error.type_name(), message: error.message().to_string(), transcript },
     }
 }
@@ -1650,6 +1715,8 @@ mod tests {
         assert!(!first && !second);
         assert!(!server.join().unwrap(), "the second transport asked /api/show again");
     }
+
+    include!("job_runner/orchestration_tests.rs");
 
     /// An engine that answers each `/api/chat` with the next scripted message (then «done»), as the
     /// host's chat tests do; every other request gets `{}`.

@@ -208,6 +208,50 @@ def job_calls():
 
 
 class Breakdown(unittest.TestCase):
+    def test_first_saved_edit_needs_a_recorded_change_and_counts_only_completed_actor_turns(self):
+        def at(second, kind, **fields):
+            return dict(t=iso(T0 + second), kind=kind, **fields)
+
+        rows = [at(0, 'job_start'), at(2, 'model', role='helper', prompt_s=2, output_s=1, output_tokens=7),
+                at(3, 'intent', call_id='1.1', tool='write_file'), at(4, 'result', call_id='1.1', ok=False),
+                at(5, 'intent', call_id='1.2', tool='run_command'), at(6, 'file', call_id='1.2', op='create'),
+                at(12, 'model', role='actor', prompt_s=2.1, output_s=5, output_tokens=72),
+                at(13, 'intent', call_id='2.1', tool='apply_edit'), at(14, 'file', call_id='2.1', op='delete'),
+                at(15, 'file', call_id='2.1', op='modify'), at(16, 'result', call_id='2.1', ok=True),
+                at(20, 'model', role='actor', prompt_s=1, output_s=3, output_tokens=40), at(21, 'end')]
+        timing = breakdown.breakdown([], rows, [])
+        self.assertEqual(timing['first_write_s'], 3)
+        self.assertEqual(timing['first_saved_edit'], dict(wall_s=15, tool='apply_edit', actor_calls=1,
+                                                         prefill_s=2.1, decode_s=5, output_tokens=72))
+        self.assertIsNone(breakdown.breakdown([], rows[:9] + rows[-1:], [])['first_saved_edit'])
+        rows[6].pop('output_s')
+        self.assertIsNone(breakdown.breakdown([], rows, [])['first_saved_edit']['decode_s'])
+
+    def test_expensive_transition_can_reuse_almost_all_of_the_previous_prompt(self):
+        # A long generation can dwarf the prompt. The old prompt-only metric sees no miss.
+        rows = [
+            dict(seq=1, t_open=0, prompt_cached_count=18603, prompt_eval_count=392, eval_count=24085),
+            dict(seq=2, t_open=620, prompt_cached_count=18991, prompt_eval_count=24637, prompt_eval_s=72.86, eval_count=768),
+            dict(seq=3, t_open=710, prompt_cached_count=44395, prompt_eval_count=459, prompt_eval_s=1.44),
+        ]
+        result = breakdown.cache(rows, {1: 'actor', 2: 'actor', 3: 'actor'})
+        self.assertEqual(result['actor_misses'], 0)
+        self.assertEqual(result['largest_actor_gap'], {
+            'previous_seq': 1, 'seq': 2, 'previous_input': 18995, 'previous_output': 24085,
+            'cached': 18991, 'evaluated': 24637, 'gap': 24089, 'prefill_s': 72.86})
+
+    def test_shorter_context_and_missing_counts_do_not_invent_cache_gaps(self):
+        rows = [
+            dict(seq=1, t_open=0, prompt_cached_count=0, prompt_eval_count=50, eval_count=300),
+            dict(seq=2, t_open=1, prompt_cached_count=40, prompt_eval_count=0, eval_count=20),
+            dict(seq=3, t_open=2, prompt_cached_count=None, prompt_eval_count=300, eval_count=400),
+            dict(seq=4, t_open=3, prompt_cached_count=1, prompt_eval_count=650, eval_count=None),
+            dict(seq=5, t_open=4, prompt_cached_count=600, prompt_eval_count=600, eval_count=2),
+        ]
+        result = breakdown.cache(rows, {r['seq']: 'actor' for r in rows})
+        self.assertIsNone(result['largest_actor_gap'])
+        self.assertEqual(result['actor_misses'], 0)
+
     def test_roles_phases_cache_and_accounting_of_a_job(self):
         transcript = [{'role': 'assistant'}, {'role': 'tool', 'content': '{"ok": true}'},
                       {'role': 'assistant'}, {'role': 'tool', 'content': '{"ok": false, "reason": "repeated_call"}'},

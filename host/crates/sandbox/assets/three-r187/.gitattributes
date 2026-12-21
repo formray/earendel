@@ -1,0 +1,2 @@
+# Keep generated bundles (including literal upstream shaders) byte-exact.
+*.min.js -text -diff linguist-generated=true

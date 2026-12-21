@@ -161,6 +161,8 @@ reasons! {
     OpensOnScreen => "opens_on_screen",
     /// Use the package tool at the fenced terminal level.
     UseInstallPackage => "use_install_package",
+    /// The person explicitly required only Python's standard library. Use built-in modules and unittest.
+    PythonStdlibOnly => "python_stdlib_only",
     /// The variant could not be written. The detail carries the underlying error.
     VariantsNotWritten => "variants_not_written",
     /// Finish needs source files. Repeated attempts are capped by SOURCE_REFUSALS.
@@ -323,7 +325,7 @@ mod tests {
             "source_preservation_required", "not_a_source", "invalid_plan", "unknown_skill",
             "person_wrote", "web_after_connector", "no_previous_source", "restore_failed",
             "not_a_web_page", "observation_unavailable", "not_a_window_app", "pip_install_elsewhere", "opens_on_screen",
-            "use_install_package", "variants_not_written", "source_creation_required", "media_file_required",
+            "use_install_package", "python_stdlib_only", "variants_not_written", "source_creation_required", "media_file_required",
             "media_unchanged", "host_prerequisite", "migration_not_verified", "needs_clarification",
             "turn_timeout", "thinking_budget", "cut_off", "no_image_text",
             "image_unreadable", "ambiguous_static_file", "background_unavailable", "offline",

@@ -75,3 +75,39 @@ describe("a memory proposal in the chat (protocol 1.30.0)", () => {
     expect(location.hash).toBe("#/memory");
   });
 });
+
+describe("personal browser sign-in", () => {
+  afterEach(cleanup);
+  const card = (over: Partial<Approval> = {}) => proposal({
+    id: "sign-in",
+    kind: "question",
+    reason: "browser_sign_in",
+    question: "Ready to read this page?",
+    options: ["Close without reading", "Read the page"],
+    expires_at: Date.now() + 60_000,
+    text: undefined,
+    ...over,
+  });
+
+  it.each([0, 1])("offers only explicit choices and sends index %i without text", async (choice) => {
+    const answer = show(card({ id: `sign-in-${choice}` }));
+    const buttons = screen.getAllByRole("button");
+    expect(buttons.map(b => b.textContent)).toEqual(["Close without reading", "Read the page"]);
+    expect(screen.queryByRole("textbox")).toBeNull();
+    fireEvent.click(buttons[choice]!);
+    await waitFor(() => expect(answer).toHaveBeenCalledTimes(1));
+    expect(answer.mock.calls[0]![1]).toEqual({ answer_id: expect.any(String), choice });
+    await waitFor(() => expect(screen.getAllByRole("button")).toHaveLength(1));
+  });
+
+  it("does not echo free text from a stale or malformed answer", () => {
+    show(card({ status: "answered", answer: { text: "unexpected content", answered_at: 4 } }));
+    expect(screen.queryByText("unexpected content")).toBeNull();
+  });
+
+  it("ordinary questions still allow a written answer and delegation", () => {
+    show(card({ reason: undefined }));
+    expect(screen.getByRole("textbox")).toBeTruthy();
+    expect(screen.getByRole("button", { name: "You decide" })).toBeTruthy();
+  });
+});

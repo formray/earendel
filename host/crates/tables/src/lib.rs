@@ -18,11 +18,12 @@ use std::path::{Path, PathBuf};
 use std::sync::{mpsc, Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
+mod outline;
 mod records;
 mod xml;
 
 /// Part of every cache key: a change in how files are prepared prepares them again.
-const VERSION: &str = "earendel-tables-3";
+const VERSION: &str = "earendel-tables-5";
 /// Rows a query shows unless asked for more, and the most it ever shows.
 pub const SHOWN_ROWS: usize = 50;
 pub const MAX_ROWS: usize = 200;
@@ -126,6 +127,9 @@ impl Tables {
                 result["ms"] = json!(start.elapsed().as_millis() as u64);
                 if let Some(warning) = currency_warning(&card, sql) {
                     result["warning"] = json!(warning);
+                }
+                if let Some(warning) = outline::warning(&card, sql) {
+                    result["outline_warning"] = json!(warning);
                 }
                 result
             }
@@ -414,6 +418,7 @@ fn with_today(query: &str, (y, m, d): (i32, u32, u32)) -> String {
 struct Source {
     table: String,
     sheet: Option<String>,
+    outline: Option<Value>,
     /// The XML element whose occurrences are the rows.
     element: Option<String>,
     path: PathBuf,
@@ -479,6 +484,7 @@ fn text_source(path: &Path, work: &Path, need_delim: bool) -> Result<Source, Fai
     Ok(Source {
         table: "t".into(),
         sheet: None,
+        outline: None,
         element: None,
         path: source,
         delim,
@@ -612,7 +618,7 @@ fn cell_text(cell: &calamine::Data) -> String {
                 format!("{y:04}-{mo:02}-{d:02} {h:02}:{mi:02}:{s:02}")
             }
         }
-        Data::String(text) => text.trim().to_string(),
+        Data::String(text) => text.trim_end().to_string(),
         other => other.to_string(),
     }
 }
@@ -655,11 +661,12 @@ struct SheetWriter {
     writer: Option<csv::Writer<std::fs::File>>,
     rows: usize,
     cells: u64,
+    outline: outline::Outline,
 }
 
 impl SheetWriter {
     fn new(path: PathBuf, merged: Vec<calamine::Dimensions>) -> SheetWriter {
-        SheetWriter { path, merged, head: Vec::new(), plan: None, writer: None, rows: 0, cells: 0 }
+        SheetWriter { path, merged, head: Vec::new(), plan: None, writer: None, rows: 0, cells: 0, outline: outline::Outline::default() }
     }
 
     fn push(&mut self, row: u32, cells: Vec<String>) -> Result<(), Failure> {
@@ -727,13 +734,14 @@ impl SheetWriter {
         if cells.iter().all(|c| c.is_empty()) || end == 0 {
             return Ok(());
         }
-        let row: Vec<String> = (left..end).map(|i| cells.get(i).cloned().unwrap_or_default()).collect();
+        self.outline.observe(&cells[left.min(cells.len())..end.min(cells.len())]);
+        let row: Vec<_> = (left..end).map(|i| cells.get(i).map_or("", |v| v.trim_start())).collect();
         self.rows += 1;
         self.writer.as_mut().expect("started").write_record(&row).map_err(|e| fail("cache_unavailable", e.to_string()))
     }
 
-    /// (names, title lines) of a sheet that holds a table, None for an empty one.
-    fn finish(mut self) -> Result<Option<(Vec<String>, usize)>, Failure> {
+    /// (names, title lines, detected subtotals) of a sheet that holds a table, None for an empty one.
+    fn finish(mut self) -> Result<Option<(Vec<String>, usize, Option<Value>)>, Failure> {
         if self.plan.is_none() {
             if self.head.len() < 2 {
                 return Ok(None);
@@ -744,7 +752,7 @@ impl SheetWriter {
             writer.flush().map_err(|e| fail("cache_unavailable", e.to_string()))?;
         }
         let (_, end, names, titles) = self.plan.take().expect("started");
-        Ok((self.rows > 0 && end > 0).then_some((names, titles)))
+        Ok((self.rows > 0 && end > 0).then_some((names, titles, self.outline.summary(self.rows))))
     }
 }
 
@@ -806,10 +814,10 @@ fn workbook(path: &Path, work: &Path) -> Result<Vec<Source>, Failure> {
                 out.finish()?
             }
         };
-        let Some((names, titles)) = found else { continue };
+        let Some((names, titles, outline)) = found else { continue };
         let table = sheet_table(&sheet, &taken, index);
         taken.push(table.clone());
-        sources.push(Source { table, sheet: Some(sheet), element: None, path: csv_path, delim: ',', encoding: "utf-8", skip: 1, names, title_lines: titles });
+        sources.push(Source { table, sheet: Some(sheet), outline, element: None, path: csv_path, delim: ',', encoding: "utf-8", skip: 1, names, title_lines: titles });
     }
     if sources.is_empty() {
         return Err(fail("not_a_table", "No sheet holds a table."));
@@ -1064,6 +1072,27 @@ fn import(conn: &duckdb::Connection, source: &Source, work: &Path) -> Result<Val
     }
     if let Some(sheet) = &source.sheet {
         out["sheet"] = json!(sheet);
+        if let Some(outline) = &source.outline {
+            let labels: Vec<_> = if let Some(total) = outline.get("total_row") {
+                out["total_row"] = total.clone();
+                vec![&total["label"]]
+            } else {
+                out["outline"] = outline.clone();
+                outline["roots"].as_array().into_iter().flatten().collect()
+            };
+            // Read the displayed values from the same typed columns as query_table.
+            // Detection uses approximate sums; those never become reported figures.
+            let keys: Vec<_> = labels.iter().filter_map(|s| s.as_str()).map(literal).collect();
+            if !keys.is_empty() && width > 0 {
+                let cols = source.names.iter().take(9).map(|name| format!("{}::VARCHAR", ident(name))).collect::<Vec<_>>().join(", ");
+                let sql = format!("SELECT {cols} FROM {table} WHERE {}::VARCHAR IN ({}) LIMIT 12", ident(&source.names[0]), keys.join(", "));
+                let mut stmt = conn.prepare(&sql).map_err(|e| e.to_string())?;
+                let summary: Vec<Value> = stmt.query_map([], |r| {
+                    Ok(Value::Array((0..width.min(9)).map(|i| r.get::<usize, Option<String>>(i).ok().flatten().map_or(Value::Null, |v| json!(head(&v, 100)))).collect()))
+                }).map_err(|e| e.to_string())?.collect::<Result<_, _>>().map_err(|e| e.to_string())?;
+                out["summary_rows"] = Value::Array(summary);
+            }
+        }
         out["title_lines"] = json!(source.title_lines);
     } else if encoding != source.encoding {
         out["encoding"] = json!(encoding);
@@ -1140,6 +1169,9 @@ pub fn card_text(card: &Value) -> String {
             .or_else(|| table["element"].as_str().map(|e| format!(" (one row per <{e}>; {} joins a nested table to its record)", xml::RECORD_KEY)))
             .unwrap_or_default();
         out.push_str(&format!("Table {name}{sheet}: {} rows. Columns:\n", table["rows"]));
+        if let Some(note) = outline::note(table) {
+            out.push_str(&format!("{note}\n"));
+        }
         for c in table["columns"].as_array().into_iter().flatten() {
             let mut line = format!("- {} {}", ident(c["name"].as_str().unwrap_or("")), c["type"].as_str().unwrap_or("text"));
             if let Some(f) = c["format"].as_str() {
@@ -1171,6 +1203,9 @@ pub fn card_text(card: &Value) -> String {
             out.push('\n');
         }
         let names: Vec<&str> = table["columns"].as_array().into_iter().flatten().filter_map(|c| c["name"].as_str()).collect();
+        if let Some(summary) = table.get("summary_rows") {
+            out.push_str(&format!("Summary rows from {name} (data, first {} columns in order): {summary}\n", names.len().min(9)));
+        }
         out.push_str(&format!("First rows: {}\n", names.join(" | ")));
         for row in table["sample"].as_array().into_iter().flatten().take(3) {
             let cells: Vec<String> = row.as_array().into_iter().flatten().map(|v| head_str(v.as_str().unwrap_or(""), 24).to_string()).collect();

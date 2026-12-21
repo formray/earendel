@@ -169,7 +169,8 @@ the run's table is `output/bench-quick/<run>/summary.md`.
 | `wall_s` | job start to end (journal `job_start` → `end`) |
 | `phases.before_first_actor_s` | routing is not exercised (bench requests enter the job directly), so this is the brief and its check: everything before Arc's first tool turn |
 | `phases.actor_loop_s`, `after_last_actor_s` | Arc's turns; then acceptance, review and delivery |
-| `first_write_s` | job start to the first `write_file` / `apply_edit` / `notebook_edit` |
+| `first_write_s` | job start to the first `write_file` / `apply_edit` / `notebook_edit` intent, including attempts the host refuses |
+| `first_saved_edit` | elapsed seconds to the first journaled creation or modification by one of those tools, plus the completed actor calls, prefill and decode seconds and output tokens up to that record. Missing measurements stay null. Command output, deletions and edits without changes do not qualify. This measures a file change only. |
 | `model.by_role.<role>` | per role (`brief`, `actor`, `helper`, `side`, `after_finish`, `other`): calls, wall, prompt tokens evaluated and cached, prefill seconds and tok/s, output tokens, decode seconds and tok/s, thinking vs answer bytes, thinking tokens (estimate: output × thinking share), call overhead (open time beyond prefill + decode) |
 | `cache` | hit rate = cached / (cached + evaluated) over calls that reported both; `actor_misses`: actor turns that re-read more than half of the prompt the previous turn left in the slot, and the prefill seconds they cost |
 | `tools` | per tool: calls, seconds (intent → result), failures; their union in `wall_s` |

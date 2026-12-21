@@ -12,6 +12,8 @@ publish.workspace = true
 [dependencies]
 earendel-i18n = { path = "../i18n" }
 serde_json.workspace = true
+serde = { workspace = true, features = ["derive"] }
+midly = { version = "=0.5.3", default-features = false, features = ["std"] }
 # write: Python-compatible regular expressions and csv (the Markdown and CSV the model writes).
 pycompat = { path = "../pycompat" }
 sha2.workspace = true

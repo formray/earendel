@@ -103,6 +103,8 @@ export const PHASE_LABEL: Record<string, string> = {
   brief: "Reading the request",
   checking_brief: "Checking the plan",
   first_action: "Starting work",
+  preparing_file: "Preparing a file",
+  preparing_edit: "Preparing an edit",
   generation: "Writing the code",
   generating_content: "Writing the content",
   check: "Running checks",
@@ -111,6 +113,17 @@ export const PHASE_LABEL: Record<string, string> = {
 };
 
 export type Live = { label: string; since: number; round?: number; limit?: number };
+
+type ActiveJob = Pick<Job, "progress" | "status"> & Partial<Pick<Job, "steps">>;
+
+/** Generation includes time spent reasoning before any file or edit is proposed. */
+export function jobPhaseLabel(job: ActiveJob): string {
+  const phase = job.progress?.phase;
+  const latest = job.steps?.at(-1);
+  if ((phase === "first_action" || phase === "generation") && latest?.kind === "thinking" && latest.status === "running")
+    return "Thinking";
+  return (phase && PHASE_LABEL[phase]) || "Working on the project";
+}
 
 /** Every label `liveActivity` can return, for the translation test. */
 export const LIVE_LABELS = ["Waiting for the previous answer", "Waiting for your answer", "Stopping", "Working on the project", "Thinking", "Writing", "Using a tool"];
@@ -121,9 +134,10 @@ export const LIVE_LABELS = ["Waiting for the previous answer", "Waiting for your
  */
 export function liveActivity(
   m: Pick<Message, "status" | "created_at" | "parts">,
-  jobs: Record<string, Pick<Job, "status" | "progress">>,
+  jobs: Record<string, ActiveJob>,
   approvals: Record<string, Pick<Approval, "status">>,
   started?: number,
+  preparingFile = false,
 ): Live {
   if (m.status === "queued") return { label: "Waiting for the previous answer", since: m.created_at };
   const since = started ?? m.created_at;
@@ -135,10 +149,11 @@ export function liveActivity(
   if (job && (job.status === "running" || job.status === "stopping")) {
     if (job.status === "stopping") return { label: "Stopping", since };
     const pr = job.progress;
-    const label = (pr && PHASE_LABEL[pr.phase]) || "Working on the project";
+    const label = jobPhaseLabel(job);
     if (!pr?.round) return { label, since };
     return pr.round_limit ? { label, since, round: pr.round, limit: pr.round_limit } : { label, since, round: pr.round };
   }
+  if (preparingFile && m.status === "running") return { label: "Preparing a file", since };
   if (!last) return { label: "Thinking", since };
   if (last.type === "thinking") return { label: "Thinking", since };
   if (last.type === "tool_call" && last.status === "running") return { label: toolLabel(last.name), since };

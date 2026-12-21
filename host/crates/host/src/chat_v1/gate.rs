@@ -1,10 +1,11 @@
-//! Command approvals of jobs started from Earendel's own chat: the card goes into the
+//! Approvals and questions of jobs started from Earendel's own chat: the card goes into the
 //! conversation (`approval.requested`, chat protocol §5.3) instead of the app's list. The job names
 //! its chat as [`key`]; any other chat goes to [`crate::command_approval::shared`] as before.
 
 use earendel_chat::model::{ApprovalKind, ApprovalStatus};
 use earendel_chat::ChatService;
 use earendel_job::command_approval::{Ask, CommandApprovals};
+use earendel_job::person_questions::{Answer, Questions};
 use std::sync::OnceLock;
 
 /// How a job started by the chat names its chat (`st.tl.chat_id`).
@@ -130,6 +131,57 @@ impl CommandApprovals for Gate {
     fn withdraw(&self, id: &str) {
         if !id.starts_with("chat-") {
             return crate::command_approval::shared().withdraw(id);
+        }
+        if let Some(svc) = SERVICE.get() {
+            svc.withdraw_approval(id);
+        }
+    }
+}
+
+// A worker can ask while the native message is still open. Sending its
+// question to the older app's queue would leave the chat silently waiting.
+impl Questions for Gate {
+    fn ask(&self, question: &str, options: &[String], chat: &str) -> String {
+        if !chat.starts_with(PREFIX) {
+            return crate::person_questions::shared().ask(question, options, chat);
+        }
+        let Some((svc, c, m, j)) = target(chat) else { return REFUSED.into() };
+        let ask = earendel_chat::Ask {
+            kind: Some(ApprovalKind::Question),
+            question: Some(question.into()),
+            options: Some(options.to_vec()),
+            ..Default::default()
+        };
+        svc.request_approval(Some(&c), Some(&m), Some(&j), ask, crate::command_approval::shared().wait())
+            .map(|card| card.id)
+            .unwrap_or_else(|_| REFUSED.into())
+    }
+
+    fn answer(&self, id: &str) -> Option<Answer> {
+        if !id.starts_with("chat-") {
+            return crate::person_questions::shared().answer(id);
+        }
+        let Some(card) = SERVICE.get().and_then(|svc| svc.poll_approval(id).ok())
+            .filter(|card| card.kind == ApprovalKind::Question) else { return Some(Answer::Arc) };
+        match card.status {
+            ApprovalStatus::Pending => None,
+            ApprovalStatus::Answered => {
+                let answer = card.answer.unwrap_or_default();
+                Some(if let Some(text) = answer.text.filter(|t| !t.trim().is_empty()) {
+                    Answer::Text(text)
+                } else if let Some(index) = answer.choice.flatten().and_then(|i| usize::try_from(i).ok()) {
+                    Answer::Choice(index)
+                } else {
+                    Answer::Arc
+                })
+            }
+            _ => Some(Answer::Arc),
+        }
+    }
+
+    fn withdraw(&self, id: &str) {
+        if !id.starts_with("chat-") {
+            return crate::person_questions::shared().withdraw(id);
         }
         if let Some(svc) = SERVICE.get() {
             svc.withdraw_approval(id);

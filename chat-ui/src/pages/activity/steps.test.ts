@@ -28,6 +28,13 @@ describe("commandStep", () => {
     expect(step("ls -la", null)).toMatchObject({ text: "Ran a command", ok: null });
     expect(step("ls -la").command.command).toBe("ls -la");
   });
+  it("separates the process status from any test totals in its output", () => {
+    expect(step("sleep 50", -9)).toMatchObject({ text: "Ran a command · No normal exit (status -9)", ok: null });
+    expect(step("node --test", -9, "# pass 21\n# fail 0")).toMatchObject({ text: "Ran the tests: 21 passed · No normal exit (status -9)", ok: null });
+    expect(step("node --test", -9, "# pass 20\n# fail 1")).toMatchObject({ text: "Ran the tests: 1 failed of 21 · No normal exit (status -9)", ok: false });
+    expect(step("npm test && npm run build", 2, "# pass 21\n# fail 0")).toMatchObject({ text: "Ran the tests: 21 passed · Exit 2", ok: false });
+  });
+
   it("speaks Italian when the app does", () => {
     expect(commandStep("it", { command: "pytest -q", exit_code: 1, output_tail: "1 passed, 2 failed" }).text).toBe("Ha eseguito i test: 2 falliti su 3");
     expect(commandStep("it", { command: "cargo test", exit_code: 0, output_tail: "test result: ok. 1 passed; 0 failed;" }).text).toBe("Ha eseguito i test: 1 passato");

@@ -946,6 +946,7 @@ async fn agents_route(host: &Arc<Host>, account: &Path, auth: &Headers, chat_ses
     if let Some(board) = boards.iter().find(|b| b.has_agent(id)) {
         return writer.write(&match board.stop(id) {
             Stop::Asked => reply(200, json!({"stopped": true})),
+            Stop::RestartNotRevoked => reply(503, json!({"stopped":true,"restart_revoked":false,"reason":"restart_revocation_failed"})),
             _ => reply(409, json!({"reason": "already_ended"})),
         })
         .await;

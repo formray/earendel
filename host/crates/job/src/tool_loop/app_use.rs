@@ -39,9 +39,25 @@ impl Job {
         };
         let call = arguments.clone();
         let session = shared.clone();
-        let out = tokio::task::spawn_blocking(move || session.lock().unwrap_or_else(|e| e.into_inner()).act(&call))
-            .await
-            .map_err(|e| JobError::raise("RuntimeError", e.to_string()))?;
+        if h.cancel.is_set() {
+            return Err(JobError::cancelled());
+        }
+        // A dropped tool future must stop a blocking sequence too. The current driver
+        // operation may finish, but no subsequent input may be dispatched.
+        let (stop, mut guard) = tokio::sync::oneshot::channel::<()>();
+        let work = tokio::task::spawn_blocking(move || {
+            session.lock().unwrap_or_else(|e| e.into_inner()).act_until(&call, &|| stop.is_closed())
+        });
+        if arguments["action"] == "sequence" {
+            while !work.is_finished() {
+                if h.cancel.is_set() {
+                    guard.close();
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(40)).await;
+            }
+        }
+        let out = work.await.map_err(|e| JobError::raise("RuntimeError", e.to_string()))?;
         let facts = shared.lock().unwrap_or_else(|e| e.into_inner()).facts.clone();
         for fact in facts {
             self.delivery_note(fact);

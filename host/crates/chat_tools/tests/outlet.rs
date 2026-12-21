@@ -397,3 +397,14 @@ fn an_answer_whose_table_was_not_queried_is_kept_with_its_figures_named() {
         assert_eq!(out, format!("{answer}\n\n_Careful: the attached table was not queried, so these figures do not come from it and need checking: 48213._"));
     });
 }
+
+#[test]
+fn an_unfiltered_sum_of_nested_rows_is_flagged_even_for_a_file_only_reply() {
+    italian(|| {
+        let result = json!({"ok":true,"columns":["amount"],"rows":[["200"]],"outline_warning":"May double-count."});
+        let on = TableTurn {on:true,figures:vec![]};
+        let now = Query {sql: Some("SELECT sum(amount) FROM zones"),answer:&result,this_turn:true};
+        assert_eq!(outlet_of("", &on, &[now,now]).matches("subtotali").count(), 1);
+        assert_eq!(outlet_of("Ricevuto.", &on, &[Query {this_turn:false,..now}]), "Ricevuto.");
+    });
+}

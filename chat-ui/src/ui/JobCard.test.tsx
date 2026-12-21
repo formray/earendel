@@ -253,6 +253,56 @@ describe("a finished job's report as 0.5's: the result on top, the rest in one c
   });
 });
 
+describe("job card: command outcomes and printed test results", () => {
+  afterEach(() => {
+    cleanup();
+    useStore.setState({ settings: { language: "en" } as never });
+  });
+
+  // sandbox::exec can stop a test runner after its final summary. The delivery retains the
+  // negative process status, but neither the stop reason nor the result inferred by the sandbox.
+  it.each(["# pass 21\n# fail 0", "# pass 20\n# fail 1"])("reports an abnormal stop without judging the printed summary %s", (output) => {
+    const run = { command: "node --test", output, exit_code: -9 };
+    show({ ...job("delivered"), delivery: { summary: "Done.", files: [], checks: [], commands: [run], runs: [run] } });
+    expect(screen.queryByText(/command.*ended with an error/)).toBeNull();
+    const block = screen.getByRole("figure", { name: "A run after the last change" });
+    expect(block.textContent).toContain(output);
+    expect(block.textContent).toContain("No normal exit (status -9)");
+    expect(screen.getAllByText("No normal exit (status -9)")).toHaveLength(1);
+    fireEvent.click(screen.getByRole("button", { name: /^What Arc did/ }));
+    expect(screen.queryByText("exit -9")).toBeNull();
+  });
+
+  it("names the failed command even when a different command printed a passing suite", () => {
+    const good = { command: "node --test", output: "# pass 21\n# fail 0", exit_code: 0 };
+    const commands = [good, { command: "sleep 50", exit_code: -9 }, { command: "npm run build", exit_code: 2 }, { command: "not started", exit_code: null }, { command: "no code" }];
+    show({ ...job("delivered"), delivery: { summary: "Done.", files: [], checks: [], commands, runs: [good] } });
+    expect(screen.getByText("1 command ended with an error")).toBeTruthy();
+    expect(screen.getByText("npm run build").closest("li")?.textContent).toContain("exit 2");
+    expect(screen.getByText("sleep 50").closest("li")?.textContent).toContain("No normal exit (status -9)");
+    expect(screen.queryByText("not started")).toBeNull();
+    expect(screen.queryByText("no code")).toBeNull();
+    expect(screen.getByRole("figure").textContent).toContain("exit 0");
+  });
+
+  it("keeps a failed check and a command error visible even beside a successful run", () => {
+    const run = { command: "node --test", output: "# pass 21\n# fail 0", exit_code: 0 };
+    const commands = [{ command: "node --test", exit_code: 1 }, { command: "npm run build", exit_code: 2 }];
+    show({ ...job("delivered"), delivery: { summary: "Done.", files: [], checks: [{ name: "host check", ok: false }], commands, runs: [run] } });
+    expect(screen.getByText("host check")).toBeTruthy();
+    expect(screen.getByText("2 commands ended with an error")).toBeTruthy();
+    expect(screen.getByText("node --test").closest("li")?.textContent).toContain("exit 1");
+    expect(screen.getByRole("figure").textContent).toContain("exit 0");
+  });
+
+  it("reports a negative fallback status in Italian without guessing a signal", () => {
+    useStore.setState({ settings: { language: "it" } as never });
+    show({ ...job("delivered"), delivery: { summary: "Fatto.", files: [], checks: [], commands: [{ command: "make", exit_code: -1 }] } });
+    expect(screen.getByText("Uscita anomala (stato -1)")).toBeTruthy();
+    expect(screen.queryByText(/comando.*errore/)).toBeNull();
+  });
+});
+
 describe("job card header in a narrow chat (B5)", () => {
   afterEach(cleanup);
 
@@ -286,11 +336,11 @@ describe("job card: the model's reasoning (B13)", () => {
 
   it("shows each turn's reasoning as the chat shows an answer's: its first sentence, folded in Normal", () => {
     show(working);
-    expect(screen.getByText("Thinking")).toBeTruthy(); // the turn under way
+    expect(screen.getByText("Reasoning")).toBeTruthy(); // the turn under way
     expect(screen.getByText("Thought")).toBeTruthy(); // the turn before
     expect(screen.getByText("The page needs a grid.")).toBeTruthy();
     expect(screen.queryByText("Now the tests. They check the header.")).toBeNull();
-    fireEvent.click(screen.getByText("Thinking"));
+    fireEvent.click(screen.getByText("Reasoning"));
     expect(screen.getByText("Now the tests. They check the header.")).toBeTruthy();
     expect(screen.getByText("Wrote index.html")).toBeTruthy();
   });
@@ -301,6 +351,7 @@ describe("job card: the model's reasoning (B13)", () => {
     expect(screen.getByText("The page needs a grid. Then a header.")).toBeTruthy();
     expect(screen.getByText("Now the tests. They check the header.")).toBeTruthy();
     expect(screen.queryByText("Thinking")).toBeNull();
+    expect(screen.queryByText("Reasoning")).toBeNull();
   });
 });
 

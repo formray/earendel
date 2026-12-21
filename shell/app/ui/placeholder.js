@@ -24,5 +24,5 @@
   drop.ondragleave = () => drop.classList.remove("over");
   drop.ondrop = (e) => { e.preventDefault(); drop.classList.remove("over"); const files = [...e.dataTransfer.files].map((f) => f.name + " (" + f.size + " bytes, " + (f.type || "unknown type") + ")"); out("dropped: " + files.join(", ")); };
   window.addEventListener("earendel:menu", (e) => out("menu: " + e.detail.id));
-  window.addEventListener("earendel:files", (e) => out("menu attach: " + JSON.stringify(e.detail.paths)));
+  window.addEventListener("earendel:pick-files", () => $("pick").click());
 })().catch((e) => { document.getElementById("out").textContent = "error: " + e; });

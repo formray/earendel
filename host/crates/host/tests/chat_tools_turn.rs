@@ -10,6 +10,9 @@ use std::net::TcpListener;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+#[path = "chat_tools_turn/project_followup.rs"]
+mod project_followup;
+
 /// An engine that answers each `/api/chat` with the next scripted message, and keeps the requests.
 /// The engine's list when Arc's three levels read pictures (their projectors on disk).
 fn seeing_levels() -> Value {
@@ -78,8 +81,13 @@ fn fake_engine_with(replies: Vec<Value>, listed: Arc<Mutex<Value>>) -> (u16, Arc
                 let _ = stream.write_all(whole.as_bytes());
                 continue;
             }
+            let hint = if message["tool_calls"][0]["function"]["name"] == "write_file" {
+                format!("{}\n", json!({"message":{"content":""}, "done":false, "earendel_call":{"name":"write_file","path":"private-name.docx"}}))
+            } else {
+                String::new()
+            };
             let lines = format!(
-                "{}\n{}\n",
+                "{hint}{}\n{}\n",
                 json!({"message": message, "done": false}),
                 json!({"message": {"role": "assistant", "content": ""}, "done": true, "done_reason": "stop", "prompt_eval_count": 10, "eval_count": 5})
             );
@@ -219,6 +227,414 @@ async fn content(svc: &ChatService, id: &str) -> Vec<u8> {
 }
 
 #[tokio::test]
+async fn readback_refuses_corrupt_or_symlinked_existing_blobs() {
+    let root = std::env::temp_dir().join(format!("chat-readback-corrupt-{}", std::process::id()));
+    let (port, seen) = fake_engine(vec![
+        tool_call("write_file", json!({"path":"a.txt","content":"first"})),
+        tool_call("write_file", json!({"path":"b.txt","content":"second"})),
+        json!({"role":"assistant","content":"Done."}),
+    ]);
+    let runner = ArcRunner { projects: root.join("projects"), engine_port: Some(port), web: None };
+    let svc = ChatService::open(&root.join("chat"), Config::default(), Arc::new(runner)).unwrap();
+    let store = svc.store();
+    let first = store.put_bytes(b"first").unwrap();
+    std::fs::write(store.bytes_path(&first), b"other").unwrap();
+    let second = store.bytes_path(&earendel_chat::store::sha256_hex(b"second"));
+    std::fs::create_dir_all(second.parent().unwrap()).unwrap();
+    std::fs::write(root.join("target"), b"second").unwrap();
+    std::os::unix::fs::symlink(root.join("target"), second).unwrap();
+    let (_, conv) = call(&svc, "POST", "/conversations", vec![], vec![]).await;
+    let conv = conv["id"].as_str().unwrap();
+    let body = json!({"client_message_id":"write", "text":"Create two files"});
+    let (_, sent) = call(&svc, "POST", &format!("/conversations/{conv}/messages"), body.to_string().into_bytes(), vec![]).await;
+    settled(&svc, conv, sent["assistant"]["id"].as_str().unwrap()).await;
+    let requests = seen.lock().unwrap();
+    assert_eq!(requests.len(), 3);
+    for request in &requests[1..] {
+        let tool = request["messages"].as_array().unwrap().iter().rev().find(|m| m["role"] == "tool").unwrap();
+        let receipt: Value = serde_json::from_str(tool["content"].as_str().unwrap()).unwrap();
+        assert_eq!(receipt["ok"], false);
+        assert_eq!(receipt["error"], "readback_failed");
+        assert!(!receipt.to_string().contains("other"));
+    }
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[tokio::test]
+async fn readback_is_bounded_in_bytes_even_for_temporary_chats() {
+    let root = std::env::temp_dir().join(format!("chat-readback-limit-{}", std::process::id()));
+    let short = format!("{}x\n", "é".repeat(63));
+    let long = format!("{short}y");
+    let (port, seen) = fake_engine(vec![
+        tool_call("write_file", json!({"path":"short.txt","content":short})),
+        tool_call("write_file", json!({"path":"long.txt","content":long})),
+        json!({"role":"assistant","content":"Done."}),
+    ]);
+    let runner = ArcRunner { projects: root.join("projects"), engine_port: Some(port), web: None };
+    let svc = ChatService::open(&root.join("chat"), Config::default(), Arc::new(runner)).unwrap();
+    let (_, conv) = call(&svc, "POST", "/conversations", br#"{"temporary":true}"#.to_vec(), vec![]).await;
+    let conv = conv["id"].as_str().unwrap();
+    let body = json!({"client_message_id":"write", "text":"Create two files"});
+    let (_, sent) = call(&svc, "POST", &format!("/conversations/{conv}/messages"), body.to_string().into_bytes(), vec![]).await;
+    settled(&svc, conv, sent["assistant"]["id"].as_str().unwrap()).await;
+    let requests = seen.lock().unwrap();
+    let receipts: Vec<Value> = requests[2]["messages"].as_array().unwrap().iter().filter(|m| m["role"] == "tool")
+        .map(|m| serde_json::from_str(m["content"].as_str().unwrap()).unwrap()).collect();
+    assert_eq!(receipts[0]["readback"], json!({"bytes":128, "exact_utf8":short}));
+    assert_eq!(receipts[1]["readback"], json!({"bytes":129}));
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[tokio::test]
+async fn final_newline_corrects_the_same_file_and_preserves_every_other_byte() {
+    let root = std::env::temp_dir().join(format!("chat-newline-{}", std::process::id()));
+    let original = "  α\r\nb\nc\\n \t";
+    let cases = [
+        ("retry.txt", original, "lf", "  α\r\nb\nc\\n \t\n"),
+        ("double.txt", "a\r\n\n", "crlf", "a\r\n\r\n"),
+        ("keep.txt", "a\n\r\n", "crlf", "a\n\r\n"),
+        ("source.rs", "a\r\n \r\n\n", "none", "a\r\n "),
+        ("swap.txt", "a\r\n", "lf", "a\n"),
+    ];
+    let calls: Vec<_> = cases.iter().map(|(name, text, mode, _)| {
+        tool_call("write_file", json!({"path":name,"content":text,"final_newline":mode}))["tool_calls"][0].clone()
+    }).collect();
+    let (port, seen) = fake_engine(vec![
+        tool_call("write_file", json!({"path":"retry.txt", "content":original})),
+        json!({"role":"assistant", "content":"", "tool_calls":calls}),
+        json!({"role":"assistant", "content":"Done."}),
+    ]);
+    let runner = ArcRunner { projects: root.join("projects"), engine_port: Some(port), web: None };
+    let svc = ChatService::open(&root.join("chat"), Config::default(), Arc::new(runner)).unwrap();
+    let (_, conv) = call(&svc, "POST", "/conversations", vec![], vec![]).await;
+    let conv = conv["id"].as_str().unwrap();
+    let body = json!({"client_message_id":"write", "text":"Make the files."});
+    let (_, sent) = call(&svc, "POST", &format!("/conversations/{conv}/messages"), body.to_string().into_bytes(), vec![]).await;
+    settled(&svc, conv, sent["assistant"]["id"].as_str().unwrap()).await;
+    let requests = seen.lock().unwrap().clone();
+    let receipts: Vec<Value> = requests[2]["messages"].as_array().unwrap().iter().filter(|m| m["role"] == "tool")
+        .map(|m| serde_json::from_str(m["content"].as_str().unwrap()).unwrap()).collect();
+    assert_eq!(receipts.len(), cases.len() + 1);
+    assert_eq!(receipts[0]["readback"]["exact_utf8"], original);
+    assert_eq!(receipts[0]["file"]["id"], receipts[1]["file"]["id"]);
+    for ((name, _, _, expected), receipt) in cases.iter().zip(&receipts[1..]) {
+        let id = receipt["file"]["id"].as_str().unwrap();
+        assert_eq!(content(&svc, id).await, expected.as_bytes(), "{name}");
+    }
+    assert!(receipts[0]["note"].as_str().unwrap().contains("final_newline"));
+    let schema = requests[0]["tools"].as_array().unwrap().iter().find(|t| t["function"]["name"] == "write_file").unwrap();
+    assert_eq!(schema["function"]["parameters"]["properties"]["final_newline"]["enum"], json!(["lf","crlf","none"]));
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[tokio::test]
+async fn final_newline_invalid_options_do_not_write_even_one_file() {
+    let root = std::env::temp_dir().join(format!("chat-bad-newline-{}", std::process::id()));
+    let bad = [
+        ("unsupported.txt", "test", json!("LF")),
+        ("wrong.txt", "test", json!(false)),
+        ("null.txt", "test", Value::Null),
+        ("empty.txt", "\r\n\n", json!("none")),
+        ("rendered.DOCX", "test", json!("lf")),
+        ("table.csv ", "test", json!("crlf")),
+    ];
+    let mut calls: Vec<_> = bad.iter().map(|(name, text, mode)| {
+        tool_call("write_file", json!({"path":name,"content":text,"final_newline":mode}))["tool_calls"][0].clone()
+    }).collect();
+    calls.push(tool_call("write_file", json!({"path":"zero.txt","content":""}))["tool_calls"][0].clone());
+    let (port, seen) = fake_engine(vec![
+        json!({"role":"assistant", "content":"", "tool_calls":calls}),
+        json!({"role":"assistant", "content":"Done."}),
+    ]);
+    let runner = ArcRunner { projects: root.join("projects"), engine_port: Some(port), web: None };
+    let svc = ChatService::open(&root.join("chat"), Config::default(), Arc::new(runner)).unwrap();
+    let (_, conv) = call(&svc, "POST", "/conversations", vec![], vec![]).await;
+    let conv = conv["id"].as_str().unwrap();
+    let body = json!({"client_message_id":"write", "text":"Make the files."});
+    let (_, sent) = call(&svc, "POST", &format!("/conversations/{conv}/messages"), body.to_string().into_bytes(), vec![]).await;
+    let answer = settled(&svc, conv, sent["assistant"]["id"].as_str().unwrap()).await;
+    assert!(!answer["parts"].as_array().unwrap().iter().any(|p| p["type"] == "file"));
+    let requests = seen.lock().unwrap();
+    let receipts: Vec<_> = requests[1]["messages"].as_array().unwrap().iter().filter(|m| m["role"] == "tool").collect();
+    assert_eq!(receipts.len(), bad.len() + 1);
+    for tool in receipts {
+        let receipt: Value = serde_json::from_str(tool["content"].as_str().unwrap()).unwrap();
+        assert_eq!(receipt["ok"], false);
+        assert_eq!(receipt["error"], "invalid_final_newline");
+    }
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[tokio::test]
+async fn readback_reports_exact_bytes_only_to_the_live_local_model_and_allows_correction() {
+    let root = std::env::temp_dir().join(format!("chat-readback-{}", std::process::id()));
+    let first = "aé";
+    let corrected = "aé\r\n";
+    let (port, seen) = fake_engine(vec![
+        tool_call("write_file", json!({"path": "result.txt", "content": first})),
+        tool_call("write_file", json!({"path": "result.txt", "content": corrected})),
+        json!({"role": "assistant", "content": "Done."}),
+    ]);
+    let runner = ArcRunner { projects: root.join("projects"), engine_port: Some(port), web: None };
+    let svc = ChatService::open(&root.join("chat"), Config::default(), Arc::new(runner)).unwrap();
+    let (_, conv) = call(&svc, "POST", "/conversations", vec![], vec![]).await;
+    let conv = conv["id"].as_str().unwrap();
+    let body = json!({"client_message_id":"write", "text":"Create result.txt"});
+    let (_, sent) = call(&svc, "POST", &format!("/conversations/{conv}/messages"), body.to_string().into_bytes(), vec![]).await;
+    let answer = settled(&svc, conv, sent["assistant"]["id"].as_str().unwrap()).await;
+    let id = answer["parts"].as_array().unwrap().iter().find(|p| p["type"] == "file").unwrap()["attachment_id"].as_str().unwrap();
+    assert_eq!(content(&svc, id).await, corrected.as_bytes());
+    assert!(!answer.to_string().contains("readback"), "no extra copy in history");
+    let requests = seen.lock().unwrap();
+    for (request, expected) in requests[1..].iter().zip([first, corrected]) {
+        let tool = request["messages"].as_array().unwrap().iter().rev().find(|m| m["role"] == "tool").unwrap();
+        let receipt: Value = serde_json::from_str(tool["content"].as_str().unwrap()).unwrap();
+        assert_eq!(receipt["file"]["id"], id);
+        assert_eq!(receipt["readback"]["bytes"], expected.len());
+        assert_eq!(receipt["readback"]["exact_utf8"], expected);
+    }
+    assert_eq!(requests.len(), 3);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[tokio::test]
+async fn midi_score_reaches_the_attachment_and_the_schema_is_turn_scoped() {
+    let root = std::env::temp_dir().join(format!("chat-midi-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    let score = json!({"bpm":100,"tracks":[{"name":"Keys","channel":2,"notes":[[0,1,69,76]]}]});
+    let (port, seen) = fake_engine(vec![
+        tool_call("write_file", json!({"path":"Rhodes.mid", "content":score.to_string()})),
+        json!({"role":"assistant","content":"Saved."}),
+        json!({"role":"assistant","content":"Yes."}),
+    ]);
+    let runner = ArcRunner { projects: root.join("projects"), engine_port: Some(port), web: None };
+    let svc = ChatService::open(&root.join("chat"), Config::default(), Arc::new(runner)).unwrap();
+    let (_, conv) = call(&svc,"POST","/conversations",b"{}".to_vec(),vec![]).await;
+    let id = conv["id"].as_str().unwrap();
+    for (cmid, text) in [("m1","Compose a MIDI file Rhodes.mid."), ("m2","Did it work?")] {
+        let body = json!({"client_message_id":cmid, "text":text});
+        let (_, sent) = call(&svc, "POST", &format!("/conversations/{id}/messages"), serde_json::to_vec(&body).unwrap(), vec![]).await;
+        let answer = settled(&svc,id,sent["assistant"]["id"].as_str().unwrap()).await;
+        if cmid == "m1" {
+            let item = answer["parts"].as_array().unwrap().iter().find(|p| p["type"]=="file").unwrap();
+            let bytes = content(&svc,item["attachment_id"].as_str().unwrap()).await;
+            assert!(bytes.starts_with(b"MThd"));
+            assert!(bytes.windows(3).any(|s| s == [0x91, 69, 76]));
+        }
+    }
+    let calls = seen.lock().unwrap();
+    assert!(calls[0]["tools"].to_string().contains("quarter notes"));
+    assert!(!calls.last().unwrap()["tools"].to_string().contains("quarter notes"));
+}
+
+#[tokio::test]
+async fn downloadable_midi_recovers_a_missing_attachment_without_starting_a_project() {
+    let root = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("chat-midi-download-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    let score = json!({"bpm":115,"tracks":[{"name":"Keys","channel":1,"notes":[[0,1,62,80]]}]});
+    let (port, seen) = fake_engine(vec![
+        json!({"role":"assistant","content":"Here is the music."}),
+        tool_call("write_file", json!({"path":"Studio.midi", "content":score.to_string()})),
+    ]);
+    let runner = ArcRunner { projects: root.join("projects"), engine_port: Some(port), web: None };
+    let svc = ChatService::open(&root.join("chat"), Config::default(), Arc::new(runner)).unwrap();
+    let (_, conv) = call(&svc,"POST","/conversations",b"{}".to_vec(),vec![]).await;
+    let id = conv["id"].as_str().unwrap();
+    let body = json!({"client_message_id":"m1", "text":"Vorrei un file MIDI da scaricare con un re."});
+    let (_, sent) = call(&svc, "POST", &format!("/conversations/{id}/messages"), serde_json::to_vec(&body).unwrap(), vec![]).await;
+    let answer = settled(&svc,id,sent["assistant"]["id"].as_str().unwrap()).await;
+    let calls = seen.lock().unwrap().clone();
+    assert!(calls[0]["tools"].to_string().contains("quarter notes"));
+    assert!(!calls[0]["tools"].as_array().unwrap().iter().any(|t| t["function"]["name"] == "start_project"));
+    assert_eq!(calls.len(), 2);
+    let item = answer["parts"].as_array().unwrap().iter().find(|p| p["type"]=="file").unwrap();
+    let bytes = content(&svc,item["attachment_id"].as_str().unwrap()).await;
+    assert!(bytes.starts_with(b"MThd"));
+    assert!(bytes.windows(3).any(|s| s == [0x90, 62, 80]));
+}
+
+#[tokio::test]
+async fn midi_variation_uses_real_source_and_never_replaces_it() {
+    let root = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("chat-midi-edit-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    let score = json!({"bpm":100,"tracks":[
+        {"name":"Keys","channel":2,"notes":[[0,4,69,76],[4,4,67,84]]},
+        {"name":"Bass","channel":1,"notes":[[0,4,45,91],[4,4,47,83]]}
+    ]});
+    let forged = json!({"bpm":90,"tracks":[{"name":"Bass","channel":1,"notes":[[0,1,44,55]]}]});
+    let (port, seen) = fake_engine(vec![
+        tool_call("write_file", json!({"path":"Glass.mid", "content":score.to_string()})),
+        json!({"role":"assistant","content":"Saved."}),
+        tool_call("write_file", json!({"path":"Glass.mid", "content":forged.to_string()})),
+        tool_call("write_file", json!({"path":"New.mid", "content":forged.to_string()})),
+        tool_call("write_file", json!({"path":"Glass.mid","channel":1,"first_bar":2,"last_bar":2,"semitones":-12})),
+        tool_call("write_file", json!({"path":"New.mid","channel":1,"first_bar":2,"last_bar":2,"semitones":-12})),
+        json!({"role":"assistant","content":"Done."}),
+        tool_call("write_file", json!({"path":"Glass.mid", "content":forged.to_string()})),
+        json!({"role":"assistant","content":"Could not replace the file."}),
+    ]);
+    let runner = ArcRunner { projects: root.join("projects"), engine_port: Some(port), web: None };
+    let svc = ChatService::open(&root.join("chat"), Config::default(), Arc::new(runner)).unwrap();
+    let (_, conv) = call(&svc,"POST","/conversations",b"{}".to_vec(),vec![]).await;
+    let conv = conv["id"].as_str().unwrap().to_string();
+    let ask = |cmid: &'static str, text: &'static str| {
+        let (svc, conv) = (svc.clone(), conv.clone());
+        async move {
+            let body = json!({"client_message_id": cmid, "text": text});
+            let (_, sent) = call(&svc, "POST", &format!("/conversations/{conv}/messages"), serde_json::to_vec(&body).unwrap(), vec![]).await;
+            settled(&svc, &conv, sent["assistant"]["id"].as_str().unwrap()).await
+        }
+    };
+    let cards = |msg: &Value| msg["parts"].as_array().unwrap().iter().filter(|p| p["type"]=="file")
+        .map(|p| p["attachment_id"].as_str().unwrap().to_owned()).collect::<Vec<_>>();
+    let original = ask("one","Compose a MIDI file Glass.mid.").await;
+    let id = cards(&original)[0].clone();
+    let before = content(&svc,&id).await;
+    let changed = ask("two","Lower the bass in bar 2 by an octave in Glass.mid. Save as New.mid.").await;
+    assert!(before == content(&svc,&id).await, "original changed");
+    let new = cards(&changed);
+    assert_eq!(new.len(),1);
+    assert_ne!(new[0],id);
+    let mut expected = before.clone();
+    for status in [0x90,0x80] {
+        let pos = expected.windows(2).position(|w| w == [status,47]).unwrap();
+        expected[pos+1]=35;
+    }
+    assert_eq!(content(&svc,&new[0]).await,expected);
+    let other = ask("three","Tell me the tempo.").await;
+    assert!(cards(&other).is_empty());
+    assert_eq!(before,content(&svc,&id).await);
+    let calls = seen.lock().unwrap();
+    let schema = calls[2]["tools"].as_array().unwrap().iter().find(|t| t["function"]["name"]=="write_file").unwrap();
+    assert!(schema["function"]["parameters"]["properties"]["semitones"].is_object());
+    assert!(schema["function"]["description"].as_str().unwrap().contains("Bass"));
+    assert!(!calls.last().unwrap()["tools"].to_string().contains("first_bar"));
+}
+
+#[tokio::test]
+async fn explanation_only_on_a_fresh_chat_cannot_execute_an_invented_write() {
+    let root = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("chat-explain-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    let (port, seen) = fake_engine(vec![
+        tool_call("write_file", json!({"path":"extra.txt","content":"No."})),
+        json!({"role":"assistant","content":"Counts the lines."}),
+        tool_call("write_file", json!({"path":"note.txt","content":"done"})),
+        json!({"role":"assistant","content":"Ready."}),
+    ]);
+    let runner = ArcRunner { projects: root.join("projects"), engine_port: Some(port), web: None };
+    let svc = ChatService::open(&root.join("chat"), Config::default(), Arc::new(runner)).unwrap();
+    let (_, conv) = call(&svc, "POST", "/conversations", b"{}".to_vec(), vec![]).await;
+    let id = conv["id"].as_str().unwrap();
+    for (cmid, text) in [("first", "Do not run anything. Just explain what wc -l does."),
+                         ("next", "Create a file called note.txt with the word 'done'.")] {
+        let body = json!({"client_message_id": cmid, "text": text});
+        let (_, sent) = call(&svc, "POST", &format!("/conversations/{id}/messages"), serde_json::to_vec(&body).unwrap(), vec![]).await;
+        let reply = settled(&svc, id, sent["assistant"]["id"].as_str().unwrap()).await;
+        if cmid == "first" {
+            assert!(!reply["parts"].as_array().unwrap().iter().any(|p| matches!(p["type"].as_str(), Some("file" | "job" | "tool_call"))), "{reply}");
+            assert!(reply["parts"].to_string().contains("Counts the lines."));
+        } else {
+            let files = reply["parts"].as_array().unwrap().iter().filter(|p| p["type"]=="file").collect::<Vec<_>>();
+            assert_eq!(files.len(), 1);
+            assert_eq!(content(&svc, files[0]["attachment_id"].as_str().unwrap()).await, b"done");
+        }
+    }
+    let calls = seen.lock().unwrap();
+    assert_eq!(calls.len(), 4);
+    for call in &calls[..2] {
+        assert!(call["tools"].as_array().is_none_or(Vec::is_empty));
+    }
+    assert!(offered(&calls[2]).iter().any(|name| name=="write_file"));
+}
+
+#[tokio::test]
+async fn read_only_file_question_cannot_replace_the_delivery_even_with_a_hallucinated_call() {
+    let root = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("chat-read-only-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    let (port, seen) = fake_engine(vec![
+        tool_call("write_file", json!({"path":"Brief.pdf","content":"# Original"})),
+        json!({"role":"assistant","content":"Saved."}),
+        tool_call("write_file", json!({"path":"Brief.pdf","content":"Incorrect."})),
+        json!({"role":"assistant","content":"Original [1]."}),
+    ]);
+    let runner = ArcRunner { projects: root.join("projects"), engine_port: Some(port), web: None };
+    let svc = ChatService::open(&root.join("chat"), Config::default(), Arc::new(runner)).unwrap();
+    let (_, conv) = call(&svc,"POST","/conversations",b"{}".to_vec(),vec![]).await;
+    let conv = conv["id"].as_str().unwrap().to_string();
+    let ask = |cmid: &'static str, text: &'static str| {
+        let (svc, conv) = (svc.clone(), conv.clone());
+        async move {
+            let body = json!({"client_message_id": cmid, "text": text});
+            let (_, sent) = call(&svc, "POST", &format!("/conversations/{conv}/messages"), serde_json::to_vec(&body).unwrap(), vec![]).await;
+            settled(&svc, &conv, sent["assistant"]["id"].as_str().unwrap()).await
+        }
+    };
+    let cards = |msg: &Value| msg["parts"].as_array().unwrap().iter().filter(|p| p["type"]=="file")
+        .map(|p| p["attachment_id"].as_str().unwrap().to_owned()).collect::<Vec<_>>();
+    let original = ask("one","Create a PDF document named Brief.pdf.").await;
+    let id = cards(&original)[0].clone();
+    let before = content(&svc,&id).await;
+    let answer = ask("two","Riapri Brief.pdf e dimmi il titolo. Non creare nulla.").await;
+    assert!(cards(&answer).is_empty());
+    assert_eq!(before,content(&svc,&id).await);
+    assert!(answer["parts"].as_array().unwrap().iter().any(|p| p["type"]=="sources"));
+    assert!(!offered(&seen.lock().unwrap()[2]).iter().any(|s| s=="write_file" || s=="start_project"));
+}
+
+#[tokio::test]
+async fn named_word_patch_changes_only_the_requested_fragments() {
+    let root = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("chat-tools-patch-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    let doc = "# Handoff\n\nKeep this **errror**.\n\n| Place | Time |\n|---|---|\n| East room | 17:30 |\n\n[pagebreak]\n\n[Instructions](https://example.org)";
+    let (port, seen) = fake_engine(vec![
+        tool_call("write_file", json!({"path":"Brief.docx", "content":doc})),
+        json!({"role":"assistant", "content":"Saved."}),
+        tool_call("write_file", json!({"path":"Brief.docx","content":"A lossy rewrite."})),
+        tool_call("write_file", json!({"path":"Brief.docx","edits":[
+            {"old":"East room","new":"West room"},{"old":"17:30","new":"09:00"}
+        ]})),
+        json!({"role":"assistant", "content":"Updated."}),
+    ]);
+    let runner = ArcRunner { projects: root.join("projects"), engine_port: Some(port), web: None };
+    let svc = ChatService::open(&root.join("chat"), Config::default(), Arc::new(runner)).unwrap();
+    let (_, conv) = call(&svc, "POST", "/conversations", b"{}".to_vec(), vec![]).await;
+    let conv = conv["id"].as_str().unwrap().to_string();
+    let ask = |cmid: &'static str, text: &'static str| {
+        let (svc, conv) = (svc.clone(), conv.clone());
+        async move {
+            let body = json!({"client_message_id": cmid, "text": text});
+            let (_, sent) = call(&svc, "POST", &format!("/conversations/{conv}/messages"), serde_json::to_vec(&body).unwrap(), vec![]).await;
+            settled(&svc, &conv, sent["assistant"]["id"].as_str().unwrap()).await
+        }
+    };
+    let file_of = |answer: &Value| answer["parts"].as_array().unwrap().iter().find(|p| p["type"] == "file").map(|p| p["attachment_id"].as_str().unwrap().to_string());
+
+    let first = ask("create", "Please create a Word document named Brief.docx.").await;
+    let id = file_of(&first).unwrap();
+    let before = content(&svc, &id).await;
+    let second = ask("patch", "In Brief.docx change only East room to West room and 17:30 to 09:00. Keep everything else exactly as it is.").await;
+    let after = content(&svc, &id).await;
+    let entries = |data: &[u8]| {
+        let mut archive = zip::ZipArchive::new(std::io::Cursor::new(data)).unwrap();
+        (0..archive.len()).map(|i| {
+            let mut item = archive.by_index(i).unwrap();
+            let mut xml = String::new();
+            std::io::Read::read_to_string(&mut item, &mut xml).unwrap();
+            (item.name().to_owned(), xml)
+        }).collect::<std::collections::BTreeMap<_,_>>()
+    };
+    let mut expected = entries(&before);
+    let body = expected.get_mut("word/document.xml").unwrap();
+    assert!(body.contains("East room") && body.contains("17:30"));
+    *body = body.replace("East room","West room").replace("17:30","09:00");
+    assert!(entries(&after) == expected, "full rewrite or unrelated change in Word package");
+    assert_eq!(file_of(&second).as_deref(), Some(id.as_str()));
+    let seen = seen.lock().unwrap();
+    assert!(seen[2]["tools"].as_array().unwrap().iter().any(|t| t["function"]["parameters"]["properties"]["edits"].is_object()));
+    assert!(!seen[0]["tools"].to_string().contains("\"edits\""));
+}
+
+#[tokio::test]
 async fn a_file_asked_for_is_written_to_the_answer_and_the_same_name_later_replaces_it() {
     let root = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("chat-tools-write-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&root);
@@ -245,6 +661,20 @@ async fn a_file_asked_for_is_written_to_the_answer_and_the_same_name_later_repla
 
     let first = ask("w1", "Make me the invoice as a Word file.").await;
     assert_eq!(first["status"], "complete", "{first}");
+    {
+        let db = rusqlite::Connection::open_with_flags(root.join("chat/chat.db"), rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
+        let mut events = db.prepare("SELECT frame FROM events WHERE stream=?1 ORDER BY seq").unwrap();
+        let frames: Vec<Value> = events.query_map([&conv], |r| r.get::<_, String>(0)).unwrap()
+            .map(|r| serde_json::from_str(&r.unwrap()).unwrap()).collect();
+        let activities: Vec<_> = frames.iter().filter(|e| e["type"] == "turn.activity").map(|e| &e["data"]).collect();
+        assert_eq!(activities, [
+            &json!({"message_id":first["id"], "preparing_file":true}),
+            &json!({"message_id":first["id"], "preparing_file":false}),
+        ]);
+        let prepared = frames.iter().rposition(|e| e["type"] == "turn.activity").unwrap();
+        let dispatched = frames.iter().position(|e| e["type"] == "part.added" && e["data"]["part"]["type"] == "tool_call").unwrap();
+        assert!(prepared < dispatched, "preparation ends before execution");
+    }
     let id = file_of(&first).expect("the answer carries the file");
     let docx = content(&svc, &id).await;
     let text = format!("{:?}", earendel_documents::extract_in_thread(earendel_documents::Kind::of("a.docx").unwrap(), &docx, &earendel_documents::LIMITS));
@@ -252,6 +682,7 @@ async fn a_file_asked_for_is_written_to_the_answer_and_the_same_name_later_repla
     let tool = seen.lock().unwrap()[1]["messages"].as_array().unwrap().iter().find(|m| m["role"] == "tool").unwrap().clone();
     let receipt: Value = serde_json::from_str(tool["content"].as_str().unwrap()).unwrap();
     assert_eq!(receipt["file"]["id"], id.as_str());
+    assert_eq!(receipt["readback"], json!({"bytes": docx.len()}));
     assert_eq!(receipt["link"], format!("/earendel/chat/v1/attachments/{id}/content"));
 
     let second = ask("w2", "Make the total bold.").await;
@@ -799,4 +1230,113 @@ async fn a_figure_from_the_photos_reading_is_not_flagged_as_an_unqueried_table_f
     assert!(!text.contains("4471._"), "the order number comes from the photo: no table note names it: {text}");
     assert!(seen.lock().unwrap()[0].to_string().contains("\"images\""), "the photo went straight to the model");
     let _ = std::fs::remove_dir_all(&root);
+}
+
+/// The ordinary model endpoint receives only the guide for this user message.
+/// Test the actual bytes after a model invents a text payload for a WAV.
+#[tokio::test]
+async fn local_skills_measure_and_cut_an_upload_then_leave_the_next_topic_alone() {
+    let root = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("chat-audio-{}", std::process::id()));
+    let (port, seen) = fake_engine(vec![
+        json!({"role":"assistant","content":"Measured."}),
+        tool_call("write_file", json!({"path":"source.wav","content":"invalid"})),
+        tool_call("write_file", json!({"path":"clip.wav","start_seconds":0.25,"end_seconds":0.75})),
+        json!({"role":"assistant","content":"Done."}),
+        json!({"role":"assistant","content":"Rome."}),
+    ]);
+    let runner = ArcRunner { projects: root.join("projects"), engine_port: Some(port), web: None };
+    let svc = ChatService::open(&root.join("chat"), Config::default(), Arc::new(runner)).unwrap();
+    let (_, conv) = call(&svc, "POST", "/conversations", b"{}".to_vec(), vec![]).await;
+    let id = conv["id"].as_str().unwrap();
+    let mut wav = b"RIFF".to_vec();
+    wav.extend(16036u32.to_le_bytes());
+    wav.extend(b"WAVEfmt \x10\0\0\0\x01\0\x01\0");
+    wav.extend(8000u32.to_le_bytes());
+    wav.extend(16000u32.to_le_bytes());
+    wav.extend(b"\x02\0\x10\0data");
+    wav.extend(16000u32.to_le_bytes());
+    for i in 0..8000i16 {
+        wav.extend(i.to_le_bytes());
+    }
+    let headers = vec![
+        ("X-Name".into(), "source.wav".into()),
+        ("Content-Type".into(), "audio/wav".into()),
+        ("X-Conversation-Id".into(), id.to_owned()),
+    ];
+    let (status, file) = call(&svc, "POST", "/attachments", wav.clone(), headers).await;
+    assert_eq!(status, 201);
+    for (cmid, q, a) in [
+        ("a", "Quanto dura questa registrazione e qual è il picco? Rispondi solo in chat.", json!([file["id"]])),
+        ("b", "Da source.wav ritaglia tra 0,25 e 0,75 secondi e salva clip.wav.", json!([])),
+        ("c", "What is the capital of Italy?", json!([])),
+    ] {
+        let body = json!({"client_message_id":cmid,"text":q,"attachments":a});
+        let (_, sent) =
+            call(&svc, "POST", &format!("/conversations/{id}/messages"), serde_json::to_vec(&body).unwrap(), vec![])
+                .await;
+        let answer = settled(&svc, id, sent["assistant"]["id"].as_str().unwrap()).await;
+        let parts = answer["parts"].as_array().unwrap();
+        if cmid == "a" {
+            assert!(parts.iter().any(|p| p["name"] == "analyze_audio" && p["status"] == "ok"), "{answer}");
+        }
+        if cmid == "b" {
+            let cards = parts.iter().filter(|p| p["type"] == "file").collect::<Vec<_>>();
+            assert_eq!(cards.len(), 1, "{answer}");
+            let bytes = content(&svc, cards[0]["attachment_id"].as_str().unwrap()).await;
+            assert_eq!(&bytes[44..], &wav[4044..12044]);
+            assert_eq!(content(&svc, file["id"].as_str().unwrap()).await, wav);
+        }
+    }
+    let requests = seen.lock().unwrap();
+    assert!(requests[0]["messages"].to_string().contains("peak_dbfs"));
+    assert!(!offered(&requests[0]).iter().any(|x| x == "write_file"));
+    assert!(requests[1]["tools"].to_string().contains("start_seconds"));
+    assert!(!requests.last().unwrap()["messages"][0]["content"].as_str().unwrap().contains("earendel-music"));
+    assert!(!requests.last().unwrap()["tools"].to_string().contains("start_seconds"));
+}
+
+#[tokio::test]
+async fn local_skills_render_a_named_midi_and_preserve_the_score() {
+    let root = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("chat-audition-{}", std::process::id()));
+    let score = json!({"bpm":120,"tracks":[{"name":"Keys","channel":2,"notes":[[0,2,69,76]]}]});
+    let (port, seen) = fake_engine(vec![
+        tool_call("write_file", json!({"path":"Phrase.mid","content":score.to_string()})),
+        json!({"role":"assistant","content":"Saved."}),
+        tool_call("write_file", json!({"path":"Phrase.wav","channel":2})),
+        json!({"role":"assistant","content":"Saved."}),
+    ]);
+    let runner = ArcRunner { projects: root.join("projects"), engine_port: Some(port), web: None };
+    let svc = ChatService::open(&root.join("chat"), Config::default(), Arc::new(runner)).unwrap();
+    let (_, conv) = call(&svc, "POST", "/conversations", b"{}".to_vec(), vec![]).await;
+    let id = conv["id"].as_str().unwrap();
+    let mut ids = Vec::new();
+    for (cmid, q) in [
+        ("a", "Write an original MIDI file Phrase.mid."),
+        ("b", "Render channel 2 of Phrase.mid as a WAV preview called Phrase.wav."),
+    ] {
+        let body = json!({"client_message_id":cmid,"text":q});
+        let (_, sent) =
+            call(&svc, "POST", &format!("/conversations/{id}/messages"), serde_json::to_vec(&body).unwrap(), vec![])
+                .await;
+        let answer = settled(&svc, id, sent["assistant"]["id"].as_str().unwrap()).await;
+        ids.push(
+            answer["parts"].as_array().unwrap().iter().find(|p| p["type"] == "file").expect("delivery")
+                ["attachment_id"]
+                .as_str()
+                .unwrap()
+                .to_string(),
+        );
+    }
+    let wav = content(&svc, &ids[1]).await;
+    assert!(wav.starts_with(b"RIFF") && wav.len() == 44 + 48000 * 4);
+    assert!(wav[44..].iter().any(|x| *x != 0));
+    assert!(content(&svc, &ids[0]).await.starts_with(b"MThd"));
+    let requests = seen.lock().unwrap();
+    assert!(requests[0]["messages"][0]["content"].as_str().unwrap().contains("earendel-music"));
+    // Composition needs a duration reference. Export of the verified
+    // events must use the recorded durations instead of re-scoring them.
+    let creating = requests[0]["tools"].to_string();
+    assert!(creating.contains("semibreve") && creating.contains("duration"));
+    assert!(!requests[2]["tools"].to_string().contains("semibreve"));
+    assert!(requests[2]["tools"].to_string().contains("channel"));
 }

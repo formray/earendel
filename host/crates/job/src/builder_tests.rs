@@ -84,6 +84,9 @@ impl Callable for Model {
             let reply = match reply {
                 Some(r) => {
                     tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+                    if let Some(error) = r.get("error").and_then(Value::as_str) {
+                        return Err(crate::jobs_host::JobError::value(error));
+                    }
                     r
                 }
                 None => {
@@ -138,6 +141,40 @@ fn part(task: &str, module: &str, function: &str, body: &str, expected: &str) ->
         turn(vec![call("report", json!({"result": format!("{module}.{function} with its test")}))]),
     ];
     (delegate, (task.to_string(), script))
+}
+
+/// The transport is scripted. The draft, edit, Python test and promotion all use the real workspace.
+#[test]
+fn interrupted_assignment_continues_in_the_same_sandbox_and_runs_python() {
+    let root = std::env::temp_dir().join(format!("earendel-handoff-{}", crate::journal::new_job_id()));
+    std::fs::create_dir_all(&root).unwrap();
+    let root = Temp(root.canonicalize().unwrap());
+    let task = "Count the words in a string.";
+    let (delegate, (key, mut script)) = part(task, "words", "count_words", "    return 0", "5");
+    script.splice(1..1, [
+        json!({"error":"local_model_incomplete"}),
+        json!({"error":"local_model_truncated"}),
+        turn(vec![call("apply_edit", json!({"path":"words.py","old":"return 0","new":"return len(text.split())"}))]),
+    ]);
+    let model = Model { arc: Mutex::new(vec![]), parts: Mutex::new(vec![(key, script)]) };
+    let config = earendel_sandbox::HostConfig { python: python(), support_dir: None };
+    let ws = RustWs::open(&root.0, &config, None, earendel_sandbox::exec::Event::new()).unwrap();
+    let cancel = Flag::default();
+    let h = host(&ws, &cancel, &model);
+    let contract = json!({"request":task,"runtime":"python","role":"development","needs_launch":false,"limit_s":3600});
+    let job = Job::new(Kind { tool_loop: true, review_v2: false }, ClassAttrs { delegate: true, ..ClassAttrs::default() },
+                       JobsConfig::default(), contract, s("fixture-model"), Value::Null);
+    crate::bridge::block_on(job.init(&h, Value::Null)).unwrap();
+    job.init_tool_loop(3);
+    job.note_start_files(&h).unwrap();
+    let part = crate::developer_builder::Part::of(&delegate["function"]["arguments"]).unwrap();
+    job.with_state(|st| st.tl.combined_checks = vec![part.check.clone()]);
+    let result = crate::bridge::block_on(crate::developer_builder::build(&job, &h, task.into(), part, 1)).unwrap();
+    assert_eq!(result["check"]["ok"], true, "{result}");
+    assert_eq!(result["merged"], json!(["tests/test_words.py","words.py"]), "{result}");
+    assert_eq!(std::fs::read_to_string(root.0.join("words.py")).unwrap(), "def count_words(text):\n    return len(text.split())\n");
+    assert!(root.0.join("tests/test_words.py").is_file());
+    assert_eq!(job.history().iter().filter(|r| r["phase"] == "builder_handoff").count(), 1);
 }
 
 /// Two parts at once on the real sandbox: each in its own folder, its check run by Python, both

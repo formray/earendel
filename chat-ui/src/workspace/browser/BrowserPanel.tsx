@@ -8,7 +8,7 @@ import { useT } from "@/i18n/i18n";
 import { cx, IconButton, menuContent, MenuItem, SLID } from "@/kit";
 import { browserUrl, frameSandbox, isLocalPage } from "./address";
 import { stopLivePage } from "./delivered";
-import { closePage, goBack, goForward, useBrowser, visit } from "./history";
+import { disposeBrowserPage, goBack, goForward, useBrowser, visit } from "./history";
 
 /**
  * The Browser section (ChatBrowser.swift): ← → ↻, the address or search field, «…», ✕. Inside the
@@ -46,8 +46,7 @@ export function BrowserPanel() {
     forward: () => (native ? void native.forward() : useBrowser.setState(goForward)),
     reload: () => (native ? void native.reload() : setFrameKey((k) => k + 1)),
     close: () => {
-      if (native) void native.close();
-      else useBrowser.setState(closePage());
+      disposeBrowserPage();
       void stopLivePage();
     },
   };

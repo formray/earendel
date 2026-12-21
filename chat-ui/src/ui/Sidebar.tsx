@@ -112,7 +112,7 @@ export function Sidebar({ onSearch, onSettings, onHide }: { onSearch: () => void
   );
   const [width, setWidth] = useSidebarWidth();
   return (
-    <nav aria-label={t("Chats")} style={{ width }} className="relative flex h-full shrink-0 flex-col border-r border-line bg-panel">
+    <nav data-chat-sidebar="" aria-label={t("Chats")} style={{ width }} className="relative flex h-full shrink-0 flex-col border-r border-line bg-panel">
       <WidthHandle width={width} onWidth={setWidth} />
       {/* The three buttons always stay inside the sidebar, down to its 200 px. No brand here: the empty chat shows it
           (founder, 2026-12-07); the space between the traffic lights and the buttons stays a drag region. */}

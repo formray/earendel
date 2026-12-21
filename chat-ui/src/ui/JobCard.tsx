@@ -1,24 +1,30 @@
-import { useState } from "react";
-import { Check, ChevronRight, CircleDot, CircleStop, ExternalLink, FileDiff, FolderGit2, ListChecks, TerminalSquare, Undo2, X } from "lucide-react";
+import { useEffect, useState } from "react";
+import { Check, ChevronRight, CircleDot, CircleStop, ExternalLink, FileDiff, FolderGit2, ListChecks, Play, TerminalSquare, Undo2, X } from "lucide-react";
 import type { DeliveredRun, FileChange, Job, JobStep } from "@/contract";
 import { runCommand } from "@/frame/shell";
 import { deliveredPageId, openDeliveredPage } from "@/state/answerLinks";
+import { commandStatus } from "@/state/commandStatus";
 import { splitReport } from "@/state/report";
 import { foldRepeats } from "@/state/steps";
 import { plural, useLang, useT } from "@/i18n/i18n";
-import { PHASE_LABEL } from "@/state/blocks";
-import { useJobProjectName } from "@/state/projects";
-import { useStore } from "@/state/store";
+import { jobPhaseLabel } from "@/state/blocks";
+import { chatProject, projectIdOfDir, useJobProjectName } from "@/state/projects";
+import { currentRoute } from "@/state/route";
+import { errorText, toast, useStore } from "@/state/store";
+import { useIdleComposer } from "@/state/idleComposer";
+import { FALLBACK_SLOTS } from "@/modelSlots";
 import { useViewMode } from "@/state/viewMode";
 import { ApprovalList } from "./ApprovalCard";
 import { useDiffView, useTranscript, type DiffView } from "./appearance";
-import { cx, duration, Spinner, useNow } from "./common";
+import { Button, cx, duration, Spinner, useNow } from "./common";
 import { FileCard } from "./FileCard";
 import { Thinking } from "./Thinking";
 import { CodeBlock, Markdown } from "./Markdown";
 
 /** A project job inside the answer (inventory 5.2–5.5): live line, grouped steps, changes, delivery. */
-export function JobCard({ jobId, approvals, files }: { jobId: string; approvals: string[]; files: string[] }) {
+export function JobCard({ jobId, approvals, files, pinned = false, answerRunning = false, answerError }: {
+  jobId: string; approvals: string[]; files: string[]; pinned?: boolean; answerRunning?: boolean; answerError?: string | null;
+}) {
   const job = useStore((s) => s.conv?.jobs[jobId] ?? s.app.jobs[jobId]);
   const t = useT();
   const projectName = useJobProjectName(job);
@@ -28,9 +34,15 @@ export function JobCard({ jobId, approvals, files }: { jobId: string; approvals:
   const extraFiles = files.filter((f) => !deliveredIds.has(f));
   return (
     <section aria-label={t("Project {name}", { name: projectName })} className="my-2 overflow-hidden rounded-xl border border-line bg-raised">
-      <Header job={job} live={live} name={projectName} />
+      {live && pinned ? (
+        <div className="flex items-center gap-2 px-3 py-2">
+          <FolderGit2 size={15} className="shrink-0 text-muted" aria-hidden />
+          <span className="truncate text-[13.5px] font-medium" title={projectName}>{projectName}</span>
+        </div>
+      ) : <Header job={job} live={live} name={projectName} />}
       <div className="px-3 pb-2">
         {live && <ChecksLine job={job} />}
+        {job.status === "running" && <RestartPermission key={job.id} job={job} />}
         {!job.delivery && (
           <>
             <Steps steps={job.steps} live={live} />
@@ -38,13 +50,14 @@ export function JobCard({ jobId, approvals, files }: { jobId: string; approvals:
           </>
         )}
         <ApprovalList ids={approvals} />
-        {job.delivery && <DeliveryView job={job} />}
-        {/* A stopped job ends because the person said so: its cancellation is not an error. */}
-        {!job.delivery && job.error && job.status !== "stopped" && <p className="my-1 text-[13px] text-bad">{job.error}</p>}
+        {job.delivery && <DeliveryView job={job} answerRunning={answerRunning} />}
+        {/* A failed answer already explains its own error and offers Retry. Keep distinct project diagnostics. */}
+        {!job.delivery && job.error && job.status !== "stopped" && job.error.trim() !== answerError?.trim() && <p className="my-1 text-[13px] text-bad">{job.error}</p>}
+        {!pinned && !job.delivery && !job.undone && (job.status === "failed" || job.status === "stopped") && <ResumeJob key={job.id} job={job} />}
         {extraFiles.length > 0 && (
           <div className="mt-1 flex flex-wrap gap-2">
             {extraFiles.map((f) => (
-              <FileCard key={f} id={f} />
+              <FileCard key={f} id={f} provisional={answerRunning} />
             ))}
           </div>
         )}
@@ -53,12 +66,87 @@ export function JobCard({ jobId, approvals, files }: { jobId: string; approvals:
   );
 }
 
+/** The host saves a one-time grant for this exact job. A draft, a new tab or
+ * a subsequent job must never inherit it. */
+function RestartPermission({ job }: { job: Job }) {
+  const t = useT();
+  const api = useStore((s) => s.api);
+  const local = useStore((s) => {
+    const conv = s.conv?.conversation;
+    const message = s.conv?.messages[job.message_id];
+    return !!conv?.project && !conv.temporary && !conv.archived && conv.id === job.conversation_id &&
+      conv.current_message_id === job.message_id && FALLBACK_SLOTS.some((slot) => slot.id === message?.model);
+  });
+  const [enabled, setEnabled] = useState<boolean | undefined>(undefined);
+  const [saving, setSaving] = useState(false);
+  useEffect(() => {
+    if (!local || !api?.jobRestart) return;
+    let active = true;
+    const refresh = () => {
+      if (!saving) void api.jobRestart(job.id).then((value) => {
+        if (active) setEnabled(value.enabled);
+      }).catch(() => { if (active) setEnabled(undefined); });
+    };
+    refresh();
+    window.addEventListener("focus", refresh);
+    return () => { active = false; window.removeEventListener("focus", refresh); };
+  }, [api, job.id, local, saving]);
+  if (!local || !api || enabled === undefined) return null;
+  const choose = async (on: boolean) => {
+    setSaving(true);
+    try {
+      setEnabled((await api.jobRestart(job.id, on)).enabled);
+    } catch (error) {
+      toast(errorText(error));
+    } finally {
+      setSaving(false);
+    }
+  };
+  return <label className="my-1 flex w-fit items-center gap-2 text-[12.5px] text-muted"
+    title={t("Only this job. Stop cancels recovery. Changed files and uncertain actions require review.")}>
+    <input className="size-3.5 accent-accent" type="checkbox" checked={enabled} disabled={saving}
+      onChange={(e) => { void choose(e.target.checked); }} />
+    {t("Resume once after an unexpected restart")}
+  </label>;
+}
+
+/** Resume only the last job in the current leaf. A sibling, a project move or a stale card
+ * must never turn this into a fresh request elsewhere. The host checks the binding again. */
+function ResumeJob({ job }: { job: Job }) {
+  const t = useT();
+  const [submitted, setSubmitted] = useState(false);
+  const sender = useIdleComposer((s) => s.sender);
+  const eligible = (s: ReturnType<typeof useStore.getState>) => {
+    const conv = s.conv;
+    const message = conv?.messages[job.message_id];
+    if (!conv || !message || s.activeId !== job.conversation_id || conv.conversation.id !== job.conversation_id ||
+        conv.conversation.current_message_id !== message.id || conv.jobs[job.id] !== job ||
+        !conv.conversation.project || chatProject(conv.conversation) !== projectIdOfDir(job.project_dir)) return false;
+    const last = message.parts.findLast((p) => p.type === "job");
+    return last?.type === "job" && last.job_id === job.id && !Object.values(conv.messages).some((m) => m.parent_id === message.id);
+  };
+  const allowed = useStore(eligible);
+  if (!allowed || sender?.id !== job.conversation_id || submitted) return null;
+  const label = t("Resume the interrupted project job");
+  const resume = async () => {
+    if (currentRoute() !== sender.id || useIdleComposer.getState().sender !== sender || !eligible(useStore.getState())) return;
+    setSubmitted(true);
+    try {
+      await sender.send(label, job.message_id);
+    } catch (error) {
+      setSubmitted(false);
+      toast(errorText(error));
+    }
+  };
+  return <Button variant="quiet" size="xs" className="mt-1" onClick={resume}><Play size={12} />{label}</Button>;
+}
+
 function Header({ job, live, name }: { job: Job; live: boolean; name: string }) {
   const t = useT();
   const now = useNow(live);
   const end = job.finished_at ?? now;
   const pr = job.progress;
-  const phase = (pr && PHASE_LABEL[pr.phase]) || "Working on the project";
+  const phase = jobPhaseLabel(job);
   // An undone job's files are back as before it: that wins over how it ended (0.5's Activity, C1).
   const undone = !live && job.undone === true;
   // A job that stopped at a limit delivered its files as they were: it says it stopped, and at which
@@ -153,6 +241,11 @@ function Steps({ steps, live }: { steps: JobStep[]; live: boolean }) {
   );
 }
 
+function CommandExit({ code }: { code: number }) {
+  const lang = useLang();
+  return <span className={cx("shrink-0", code < 0 ? "text-warn" : code === 0 ? "text-ok" : "text-bad")}>{code < 0 ? commandStatus(lang, code) : `exit ${code}`}</span>;
+}
+
 function StepGroup({ label, steps, kind, latest, ended }: { label: string; steps: JobStep[]; kind: JobStep["kind"]; latest: boolean; ended: boolean }) {
   const [open, setOpen] = useState(false);
   const failed = steps.some((s) => s.status === "error");
@@ -180,7 +273,7 @@ function StepGroup({ label, steps, kind, latest, ended }: { label: string; steps
                 {s.status === "running" ? <Spinner /> : s.status === "ok" ? <Check size={12} className="text-ok" /> : <X size={12} className="text-bad" />}
                 <span className={cx("min-w-0 truncate", s.kind === "command" || s.kind === "check" ? "font-mono text-[12px]" : "text-[12.5px]")}>{s.title}</span>
                 {count > 1 && <span className="shrink-0 text-[11.5px] text-faint">×{count}</span>}
-                {s.exit_code != null && <span className="text-[11.5px] text-faint">exit {s.exit_code}</span>}
+                {s.exit_code != null && <CommandExit code={s.exit_code} />}
               </div>
               {s.detail && <pre className="mt-0.5 max-h-40 overflow-auto rounded border border-line bg-panel px-2 py-1 font-mono text-[11.5px] whitespace-pre-wrap">{s.detail}</pre>}
             </li>
@@ -328,7 +421,7 @@ function RunAfterEdit({ run }: { run: DeliveredRun }) {
     <figure aria-label={t("A run after the last change")} className="mt-1">
       <pre className="max-h-64 overflow-auto rounded border border-line bg-panel px-2 py-1 font-mono text-[11.5px] whitespace-pre">
         <span className="text-muted">$ {run.command}</span>
-        {run.exit_code != null && <span className={cx("ml-2", run.exit_code === 0 ? "text-ok" : "text-bad")}>exit {run.exit_code}</span>}
+        {run.exit_code != null && <span className="ml-2"><CommandExit code={run.exit_code} /></span>}
         {output && "\n"}
         {output}
       </pre>
@@ -341,11 +434,9 @@ function RunAfterEdit({ run }: { run: DeliveredRun }) {
  * 5, as Hermes»), facts of what ran: the first five open, the rest under one closed row. A run the delivery
  * already quotes on the face (`run`) is not repeated.
  */
-function RunsAfterEdit({ runs, quoted }: { runs: DeliveredRun[]; quoted?: string }) {
+function RunsAfterEdit({ list }: { list: DeliveredRun[] }) {
   const t = useT();
   const [open, setOpen] = useState(false);
-  const list = runs.filter((r) => r.command !== quoted);
-  if (list.length === 0) return null;
   const rest = list.slice(RUNS_OPEN);
   return (
     <div className="mt-2">
@@ -396,7 +487,7 @@ function DiffBody({ diff }: { diff: string }) {
  * rest in one closed row «What Arc did · N steps · time»: Arc's account, how to run it, the commands with
  * their output, the checks, the steps and the changes. The Detailed view shows the row open, as 0.5's did.
  */
-function DeliveryView({ job }: { job: Job }) {
+function DeliveryView({ job, answerRunning }: { job: Job; answerRunning: boolean }) {
   const t = useT();
   const lang = useLang();
   const d = job.delivery!;
@@ -409,7 +500,16 @@ function DeliveryView({ job }: { job: Job }) {
   // Lines the headline already says (a run-only answer ending in a list) are not repeated as facts.
   const facts = report.facts.filter((f) => !d.headline?.includes(`- ${f}`));
   const failedChecks = d.checks.filter((c) => !c.ok);
-  const failedCommands = d.commands.filter((c) => c.exit_code != null && c.exit_code !== 0).length;
+  // The command facts can include earlier work unrelated to the runs visible after the last edit.
+  // Name each nonzero status, and count only actual error exits in the summary.
+  const quoted = d.run?.output.trim() ? d.run : undefined;
+  const runs = d.runs?.filter((r) => r.command !== quoted?.command) ?? [];
+  const visibleRuns = runs.slice(0, RUNS_OPEN);
+  const failedCommands = d.commands.filter((c) => c.exit_code != null && c.exit_code > 0).length;
+  const issues = d.commands.flatMap(({ command, exit_code }) => {
+    if (exit_code == null || exit_code === 0 || visibleRuns.some((r) => r.command === command && r.exit_code === exit_code)) return [];
+    return [{ command, code: exit_code }];
+  });
   const steps = job.steps.filter((s) => s.kind !== "thinking").length; // the model's reasoning is not a step it took
   const took = job.finished_at != null ? duration(job.finished_at - job.started_at) : null;
   const title = [t("What Arc did"), steps > 0 ? plural(lang, steps, "1 step", "{n} steps") : null, took].filter(Boolean).join(" · ");
@@ -435,7 +535,7 @@ function DeliveryView({ job }: { job: Job }) {
           )}
         </div>
       )}
-      {(facts.length > 0 || failedChecks.length > 0 || failedCommands > 0) && (
+      {(facts.length > 0 || failedChecks.length > 0 || failedCommands > 0 || issues.length > 0) && (
         <ul className="mt-1 space-y-0.5 text-[12.5px] text-muted">
           {facts.map((f, i) => (
             <li key={`f${i}`} className="[&_p]:my-0">
@@ -457,14 +557,20 @@ function DeliveryView({ job }: { job: Job }) {
               {plural(lang, failedCommands, "1 command ended with an error", "{n} commands ended with an error")}
             </li>
           )}
+          {issues.map(({ command, code }, i) => (
+            <li key={`status${i}`} className="flex items-center gap-2 font-mono text-[12px]">
+              <span className="min-w-0 truncate" title={command}>{command}</span>
+              <CommandExit code={code} />
+            </li>
+          ))}
         </ul>
       )}
-      {d.run && d.run.output.trim() && <RunOutput run={d.run} />}
-      {d.runs && d.runs.length > 0 && <RunsAfterEdit runs={d.runs} quoted={d.run && d.run.output.trim() ? d.run.command : undefined} />}
+      {quoted && <RunOutput run={quoted} />}
+      {runs.length > 0 && <RunsAfterEdit list={runs} />}
       {d.files.length > 0 && (
         <div className="mt-2 flex flex-wrap gap-2">
           {d.files.map((f) => (
-            <FileCard key={f.attachment_id} id={f.attachment_id} given={f} />
+            <FileCard key={f.attachment_id} id={f.attachment_id} given={f} provisional={answerRunning} />
           ))}
         </div>
       )}
@@ -501,7 +607,7 @@ function DeliveryView({ job }: { job: Job }) {
                     <li key={i}>
                       <div className="flex items-center gap-2 font-mono text-[12px]">
                         <span className="min-w-0 truncate">{c.command}</span>
-                        {c.exit_code != null && <span className={cx("shrink-0", c.exit_code === 0 ? "text-ok" : "text-bad")}>exit {c.exit_code}</span>}
+                        {c.exit_code != null && <CommandExit code={c.exit_code} />}
                       </div>
                       {c.output_tail && <pre className="mt-0.5 max-h-40 overflow-auto rounded border border-line bg-panel px-2 py-1 font-mono text-[11.5px] whitespace-pre-wrap">{c.output_tail}</pre>}
                     </li>

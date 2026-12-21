@@ -1,4 +1,5 @@
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { useBrowser } from "./browser/history";
 import { applyLayout } from "@/settings/layout";
 import { pref, setPref, usePrefs } from "@/settings/prefs";
 import { closeTab, openSection, restored, setBottomHeight, setPanelWidth, toggleBottom, togglePanel, useWorkspace } from "./store";
@@ -140,5 +141,36 @@ describe("an undo or redo made in another of the app's windows", () => {
     restored();
     await settle();
     expect(heard).toEqual(["restored"]);
+  });
+});
+
+describe("the Browser tab owns its page", () => {
+  afterEach(() => {
+    vi.unstubAllGlobals();
+    useBrowser.setState({ url: null, back: [], forward: [] });
+  });
+
+  it("disposes the native page only on tab close, including when a chat change closes a hidden tab", () => {
+    const close = vi.fn(async () => {});
+    vi.stubGlobal("earendelShell", { browser: { close } });
+    openSection("browser");
+    openSection("files");
+    closeTab("files");
+    togglePanel();
+    expect(close).not.toHaveBeenCalled();
+    closeTab("browser");
+    expect(close).toHaveBeenCalledTimes(1);
+    closeTab("browser");
+    expect(close).toHaveBeenCalledTimes(1);
+  });
+
+  it("clears the fallback frame and both navigation stacks before another chat opens the tab", () => {
+    openSection("browser");
+    useBrowser.setState({ url: "https://example.org/a", back: ["first"], forward: ["last"] });
+    togglePanel();
+    expect(useBrowser.getState().url).toBe("https://example.org/a");
+    closeTab("browser");
+    openSection("browser");
+    expect(useBrowser.getState()).toEqual({ url: null, back: [], forward: [] });
   });
 });

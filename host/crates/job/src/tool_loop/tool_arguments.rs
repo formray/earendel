@@ -4,6 +4,7 @@ impl Job {
     /// A tool behind a switch (delegate, report_environment) is known only to a job that offers it.
     pub(crate) fn offers_switched(&self, name: &str) -> bool {
         match name {
+            dt::USER_MESSAGE => self.user_message.is_some(),
             "delegate" => self.a().delegate,
             crate::env_report::NAME => self.a().env_report,
             crate::app_use::NAME => self.a().use_app,
@@ -47,6 +48,9 @@ impl Job {
             let allowed: Vec<String> = required.iter().chain(optional.iter()).map(|n| n.to_string()).collect();
             let detail = format!("{}. Send the call again with only these arguments: {}.", detail.join("; "), quoted(&allowed));
             return Err(JobError::value(Reason::ArgumentsMismatch.as_str()).with("unknown", json!(unknown)).with("missing", json!(missing)).with("detail", s(&detail)));
+        }
+        if name == dt::USER_MESSAGE && !arguments["message"].is_string() {
+            return Err(JobError::value(Reason::InvalidArguments.as_str()));
         }
         if name == "update_plan" {
             if let Some(steps) = arguments["steps"].as_str() {

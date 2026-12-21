@@ -58,7 +58,7 @@ describe("Settings › Appearance › Chat in the conversation", () => {
   it("Normal still shows a block that is thinking, so a slow model does not look stuck", () => {
     setPref("EarendelTranscriptView", "normal");
     answer([{ type: "thinking", text: "…", duration_ms: null }], "running");
-    expect(screen.getByRole("button", { name: /Thinking/ })).toBeTruthy();
+    expect(screen.getByRole("button", { name: /Reasoning/ })).toBeTruthy();
   });
 
   it("a chat's own view from its header menu wins over Appearance's, and only for that chat", async () => {

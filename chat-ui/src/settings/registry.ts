@@ -19,7 +19,7 @@ export type SectionId =
   | "diagnostics"
   | "advanced";
 
-export type Section = { id: SectionId; title: string; summary: string; subsections: string[] };
+export type Section = { id: SectionId; title: string; summary: string; subsections: string[]; menuOrder?: number[] };
 
 export const SECTIONS: Section[] = [
   { id: "general", title: "General", summary: "The language, Arc’s work and how you appear to each other in the chat.", subsections: ["Language", "Arc’s work", "Your avatar", "Arc’s avatar", "Quick Entry", "Introduction"] },
@@ -28,7 +28,7 @@ export const SECTIONS: Section[] = [
   { id: "shortcuts", title: "Shortcuts", summary: "All of Earendel’s keyboard shortcuts. Click one and press the new combination.", subsections: ["Shortcuts"] },
   { id: "chat", title: "Chat", summary: "How Arc answers and what time it is for Arc.", subsections: ["Personality", "Time zone", "System prompt", "Advanced parameters", "User variables"] },
   { id: "sessions", title: "Sessions", summary: "The chat archive and the folder for new projects.", subsections: ["Archiving", "Archived", "New projects"] },
-  { id: "models", title: "Models", summary: "Arc’s models, on the Mac and in the cloud, the subagents and the fallback.", subsections: ["On the Mac", "Cloud providers", "Subagents", "Fallback"] },
+  { id: "models", title: "Models", summary: "Arc’s models, on the Mac and in the cloud, the subagents and the fallback.", subsections: ["On the Mac", "Cloud providers", "Subagents", "Fallback", "Hugging Face"], menuOrder: [0, 4, 1, 2, 3] },
   { id: "projects", title: "Projects", summary: "The folders on this Mac that Arc works on.", subsections: ["Local projects"] },
   { id: "workspace", title: "Workspace", summary: "The folders you work in and Earendel’s terminal.", subsections: ["Working folder", "Repository", "Terminal"] },
   { id: "security", title: "Security", summary: "What Arc can do on its own and what the model sees.", subsections: ["Arc’s commands", "Secrets"] },
@@ -83,8 +83,9 @@ export const SETTINGS_INDEX: SettingsItem[] = [
   item("redoOnboarding", "general", 5, "Redo the introduction", "Name, color, theme, language, what you do, projects folder and voice, with Arc. Skip changes nothing.", "presentazione benvenuto inizio primo avvio onboarding configurazione rifai introduction welcome setup"),
   item("appearancePreview", "appearance", 0, "Appearance preview", "A message and code drawn with your choices, at the top of the Appearance pages that change the chat.", "anteprima esempio prova aspetto preview sample"),
   item("theme", "appearance", 0, "Light or dark", "System follows the Mac; Light and Dark stay fixed.", "tema chiaro scuro dark light sistema notte modalità theme system night mode"),
-  item("palette", "appearance", 0, "Theme", "Earendel’s colors or an open palette. Each one has its light and dark version.", "tema palette colori galleria catppuccin solarized everforest nord rose pine tokyo night one carta ardesia notte theme colors gallery"),
-  item("accent", "appearance", 0, "Accent color", "Links, buttons, icons and headings. All readable in light and dark.", "colore accento tinta blu indaco salvia verde prugna viola grafite grigio arancio corallo lampone oro caldo accent color blue indigo sage green plum purple graphite gray orange coral raspberry gold warm"),
+  item("highContrast", "appearance", 0, "High contrast", "Make text, controls and borders easier to see.", "alto contrasto accessibilità leggibilità high contrast accessibility readability"),
+  item("accent", "appearance", 0, "Accent color", "Earendel adjusts the shade for readability and keeps your original color.", "colore accento tinta blu indaco salvia verde prugna viola grafite grigio arancio corallo lampone oro caldo accent color blue indigo sage green plum purple graphite gray orange coral raspberry gold warm personalizzato selettore esadecimale custom picker hex rgb"),
+  item("palette", "appearance", 0, "Theme", "Earendel’s colors or an open palette. Each one has its light and dark version.", "tema palette colori galleria helix caldera catppuccin solarized everforest nord rose pine tokyo night one carta ardesia notte theme colors gallery"),
   item("interfaceFont", "appearance", 1, "Interface font", "For the chat and the sidebar.", "carattere font tipografia serif arrotondato avenir charter typography rounded"),
   item("interfaceScale", "appearance", 1, "Interface scale", "The whole chat and the sidebar. ⌘+ zooms in, ⌘− zooms out, ⌘0 goes back to 110 %.", "scala zoom ingrandisci rimpicciolisci percentuale dimensione interfaccia grande piccolo scale size interface large small"),
   item("chatText", "appearance", 1, "Chat text", "Only the messages, on top of the interface scale.", "dimensione testo messaggi chat grande piccolo leggibilità corpo percentuale size text messages large small readability"),
@@ -102,7 +103,9 @@ export const SETTINGS_INDEX: SettingsItem[] = [
   item("layoutPreset", "appearance", 6, "Window layout", "Simple, Develop or Focus: sessions, chat and the panel with files and terminal. Also in the introduction.", "disposizione layout finestra colonne pannello terminale sessioni barra laterale semplice sviluppo concentrato window columns panel terminal sessions sidebar simple develop development focus focused"),
   item("localModels", "models", 0, "Arc’s models", "Arc Light, Medium and Heavy answer without internet: model, file, context and status.", "light medium heavy locale offline qwen modello quantizzazione contesto slot percorso scarica local model quantization context path download"),
   item("externalModels", "models", 0, "External models folder", "A folder on an external disk for models, beside this Mac’s own. A model kept there is not available while the disk is unplugged.", "disco esterno ssd cartella modelli esterna volume usb thunderbolt external disk drive folder models"),
-  item("modelSearch", "models", 0, "Find more models", "Add model file…", "hugging face gguf import file model search cerca aggiungi add"),
+  item("popularModels", "models", 4, "Most downloaded on Hugging Face", "Repository downloads over the last 30 days", "gguf popular ranking classifica più scaricati popolari"),
+  item("modelSearch", "models", 4, "Find more models", "Search Hugging Face", "hugging face gguf model search cerca"),
+  item("addModelFile", "models", 0, "Add model file…", "Added from the Mac", "gguf import file model aggiungi add"),
   item("defaultReasoning", "models", 0, "Default reasoning", "Used when a chat leaves reasoning on Auto.", "ragionamento predefinito automatico reasoning default auto"),
   item("cloud", "models", 1, "Cloud models", "Keys, daily budget and a log of what leaves the Mac.", "fornitori providers cloud anthropic openai xai grok claude gpt chiave budget key"),
   item("customEndpoint", "models", 1, "Custom endpoints", "A server compatible with OpenAI: LM Studio on the Mac or your company’s proxy.", "endpoint personalizzato openai compatibile lm studio server proxy indirizzo custom compatible address"),

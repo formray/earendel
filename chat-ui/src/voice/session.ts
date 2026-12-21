@@ -2,9 +2,12 @@ import { create } from "zustand";
 import type { Conversation, Message } from "@/contract";
 import { appLang, translate } from "@/i18n/i18n";
 import { currentPage } from "@/pages/route";
+import { useDraftChoice } from "@/state/choice";
+import { chipsOf, draftKey } from "@/state/drafts";
 import { currentRoute } from "@/state/route";
 import { api, errorText, toast, useStore } from "@/state/store";
 import { submit } from "@/state/submit";
+import { FLUSH_DRAFT_EVENT } from "@/state/temporary";
 import { VoiceCall, type Playback, type Recording } from "./call";
 import { openMic } from "./mic";
 import { voiceError } from "./voice";
@@ -30,6 +33,7 @@ export function startCall(conversation: Conversation | null) {
       openMic({
         log,
         onEnded: () => {
+          if (useCall.getState().call !== call) return;
           toast(say("The microphone was closed, so the call ended. Open Voice mode again to talk."));
           endCall("ended");
         },
@@ -37,14 +41,23 @@ export function startCall(conversation: Conversation | null) {
     record,
     transcribe: (audio) => api().transcribe(audio).then((r) => r.text),
     send: async (text) => {
+      const session = useCall.getState();
+      if (session.call !== call) return;
+      const chat = chatOf(session.conversationId, conversation);
+      // The composer's last Web toggle may still be waiting for its debounced draft save.
+      window.dispatchEvent(new Event(FLUSH_DRAFT_EVENT));
+      const key = draftKey(session.conversationId, useDraftChoice.getState().project);
+      const webSearch = chipsOf(key).web ?? useStore.getState().settings?.web_search_default ?? true;
       // The last answer is over for the call: until this one's id is known, nothing is read.
       useCall.setState({ sending: true, answer: null });
       try {
-        const { conversationId, sent } = await submit(chatOf(useCall.getState().conversationId, conversation), { text });
+        const { conversationId, sent } = await submit(chat, { text, webSearch });
+        // The reply may arrive after another call has opened, even in the same chat.
+        if (useCall.getState().call !== call) return;
         useCall.setState({ conversationId, answer: sent.assistant.id });
         follow();
       } finally {
-        useCall.setState({ sending: false });
+        if (useCall.getState().call === call) useCall.setState({ sending: false });
       }
     },
     speak: (text) => api().speak({ text }),
@@ -82,14 +95,21 @@ useStore.subscribe(follow);
 // Another chat, or a page that goes: the call ends. A new chat saved under its id by the call's own
 // question is the same chat.
 if (typeof window !== "undefined") {
+  // Two unsaved chats can have exactly the same URL. A first send clears its project
+  // immediately before navigating to the saved chat, so check the address after that turn.
+  useDraftChoice.subscribe((next, prev) => {
+    const { call, conversationId } = useCall.getState();
+    if (!call || conversationId !== null || next.project === prev.project) return;
+    queueMicrotask(() => {
+      if (useCall.getState().call === call && !currentRoute()) endCall("navigation");
+    });
+  });
   window.addEventListener("hashchange", () => {
-    const { call, conversationId, sending } = useCall.getState();
+    const { call, conversationId } = useCall.getState();
     if (!call) return;
-    // A page (Memory, Settings…) shows no call: it ends, as today's call ended on any move.
-    const route = currentPage() ? undefined : currentRoute();
-    if (route === conversationId) return;
-    if (sending && conversationId === null && route) return useCall.setState({ conversationId: route });
-    endCall("navigation");
+    // submit resolves with its own chat id before the browser delivers hashchange.
+    // A different route, even while sending, belongs to another chat or page.
+    if (currentPage() || currentRoute() !== conversationId) endCall("navigation");
   });
   window.addEventListener("pagehide", () => endCall("pagehide"));
 }

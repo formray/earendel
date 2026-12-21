@@ -1,0 +1,1 @@
+../../host/crates/sandbox/assets/three-r187/LICENSE

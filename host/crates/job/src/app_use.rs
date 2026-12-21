@@ -25,13 +25,18 @@ use std::process::{Child, ChildStdin, Stdio};
 use std::sync::{mpsc, Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
+mod sequence;
+mod pointer;
+mod chrome_pipe;
+pub mod browser;
+
 pub const NAME: &str = "use_app";
 /// `EARENDEL_USE_APP`: `0`/`off` takes the tool away, `1`/`on` offers it; unset, the settings decide.
 pub const SWITCH: &str = "EARENDEL_USE_APP";
 /// The key of developer-settings.json: on unless it says `false`.
 pub const KEY: &str = "use_app";
 /// (required, optional).
-pub const ARGUMENTS: (&[&str], &[&str]) = (&["action"], &["command", "window", "target", "text", "path"]);
+pub const ARGUMENTS: (&[&str], &[&str]) = (&["action"], &["command", "window", "target", "text", "path", "steps"]);
 /// The driver binary for tests and development; the app uses the one beside earendel-host.
 pub const DRIVER_ENV: &str = "EARENDEL_CUA_DRIVER";
 /// Where the screenshots and each launched app's output go, inside the project.
@@ -69,16 +74,27 @@ pub fn tool() -> &'static Value {
     CELL.get_or_init(|| {
         json!({"type": "function", "function": {
             "name": NAME,
-            "description": "See and use a window app as a person would, to try what you built against what was asked. launch starts the app you built (a .app bundle in the project, an executable, or a command such as python3 app.py) and lists its windows; windows lists every window on the Mac; read returns a window's controls, text and menu bar, with a screenshot when the Mac allows it; click presses a control; type writes text into a field; menu runs a menu item; each action reads the window again. screen photographs the whole screen. close quits the apps you launched (they also end with the job).",
+            "description": "See and use a window app as a person would, to try what you built against what was asked. launch starts the app you built (a .app bundle in the project, an executable, or a command such as python3 app.py) and lists its windows; windows lists every window on the Mac; read returns a window's controls, text and menu bar, with a screenshot when the Mac allows it; click presses a control. Use one action at a time for numbered rows. Check the current selection after acting. Text may exist off screen; type inserts at the caret without clearing or submitting. Prefer dedicated controls over typing into populated fields; menu runs a menu item; each action reads the window again. screen photographs the whole screen. close quits the apps you launched (they also end with the job).",
             "parameters": {"type": "object", "properties": {
-                "action": {"type": "string", "enum": ["launch", "windows", "read", "click", "type", "menu", "screen", "close"]},
+                "action": {"type": "string", "enum": ["launch", "windows", "read", "click", "type", "menu", "screen", "close", "sequence"]},
+                "steps": {"type":"array", "minItems":1, "maxItems":6,
+                    "description":"sequence: in a launched window, click or type by exact label, or wait for exact visible text. A final wait may observe its replacement. Inspect failures before continuing. Never repeat completed steps.",
+                    "items":{"type":"object","additionalProperties":false,"required":["action","target"],"properties":{
+                        "action":{"type":"string","enum":["click","type","wait"]},
+                        "target":{"type":"string","description":"Exact label or text, never a row number."},
+                        "text":{"type":"string","description":"Required for type only."}
+                    }}},
                 "command": {"type": "string", "description": "launch: a project .app or executable path, or the command that starts the app."},
                 "window": {"type": "string", "description": "A window's number from windows or its title (default: the launched app's first window)."},
-                "target": {"type": "string", "description": "click/type: a control's [number] from the last read, or its exact label."},
+                "target": {"type": "string", "description": "Single click/type only: a control's [number] from the last read, or its exact label."},
                 "text": {"type": "string", "description": "type: the text to write."},
                 "path": {"type": "string", "description": "menu: the menu item's path, e.g. File > Save."}
             }, "required": ["action"]}}})
     })
+}
+
+fn usable_driver(path: &Path) -> bool {
+    path.is_file() && rustix::fs::access(path, rustix::fs::Access::EXEC_OK).is_ok()
 }
 
 /// The bundled driver: `EARENDEL_CUA_DRIVER` when set, else `cua-driver/cua-driver` beside the host's
@@ -86,11 +102,11 @@ pub fn tool() -> &'static Value {
 pub fn driver_path() -> Option<PathBuf> {
     if let Ok(path) = std::env::var(DRIVER_ENV) {
         if !path.trim().is_empty() {
-            return Some(PathBuf::from(path)).filter(|p| p.is_file());
+            return Some(PathBuf::from(path)).filter(|p| usable_driver(p));
         }
     }
     let beside = std::env::current_exe().ok()?.parent()?.join("cua-driver").join("cua-driver");
-    beside.is_file().then_some(beside)
+    usable_driver(&beside).then_some(beside)
 }
 
 #[cfg(test)]
@@ -146,11 +162,41 @@ pub fn members(groups: &[i32]) -> Vec<i32> {
     pids
 }
 
+// Some apps put the name on an inert radio container and the sole
+// press action on an unnamed button below it. Expose that button's own
+// snapshot number and the name together. Never synthesize a click or
+// choose among siblings. Preserve all other rows exactly as read.
+fn radio_leaf(rows: &[&str]) -> Option<String> {
+    let parent = *rows.first()?;
+    let (indent, row) = parent.split_once("- [")?;
+    if !indent.trim().is_empty() { return None; }
+    let (id, label) = row.split_once("] AXRadioButton ")?;
+    let parent_id = id.parse::<usize>().ok()?;
+    let (name, tail) = quoted(label)?;
+    if name.trim().is_empty() || !tail.is_empty() { return None; }
+    let child = rows.get(1)?.strip_prefix(indent)?.strip_prefix("  - [")?;
+    let child_id = child.strip_suffix("] AXButton [actions=[press]]")?;
+    if child_id.parse::<usize>().ok()? == parent_id { return None; }
+    if rows.get(2).is_some_and(|s| s.len() - s.trim_start().len() > indent.len()) { return None; }
+    Some(format!("{indent}- AXRadioButton\n{indent}  - [{child_id}] AXButton {label} [actions=[press]]"))
+}
+
 /// The rows of `get_window_state`'s Markdown tree a model reads: every row (the window, its sheets
 /// and the app's menu bar), without the header lines.
 pub fn window_tree(markdown: &str) -> String {
     let kept: Vec<&str> = markdown.lines().filter(|line| line.trim_start().starts_with("- ")).collect();
-    let text = kept.join("\n");
+    let mut rows = kept.as_slice();
+    let mut text = String::new();
+    while let Some((line, remaining)) = rows.split_first() {
+        if !text.is_empty() { text.push('\n'); }
+        if let Some(pair) = radio_leaf(rows) {
+            text.push_str(&pair);
+            rows = &remaining[1..];
+        } else {
+            text.push_str(line);
+            rows = remaining;
+        }
+    }
     if text.chars().count() > TREE_CHARS {
         format!("{}\n… (cut at {TREE_CHARS} characters)", text.chars().take(TREE_CHARS).collect::<String>())
     } else {
@@ -284,6 +330,7 @@ pub struct McpDriver {
     stdin: ChildStdin,
     lines: mpsc::Receiver<String>,
     next: u64,
+    pointer: Option<pointer::Pointer>,
 }
 
 impl McpDriver {
@@ -313,9 +360,10 @@ impl McpDriver {
                 }
             }
         });
-        let mut driver = McpDriver { child, stdin, lines, next: 0 };
+        let mut driver = McpDriver { child, stdin, lines, next: 0, pointer: None };
         driver.request("initialize", json!({"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "earendel", "version": env!("CARGO_PKG_VERSION")}}), Duration::from_secs(30))?;
         driver.send(&json!({"jsonrpc": "2.0", "method": "notifications/initialized"}))?;
+        driver.pointer = pointer::Pointer::start(home);
         Ok(driver)
     }
 
@@ -344,8 +392,32 @@ impl McpDriver {
 }
 
 impl Driver for McpDriver {
-    fn call(&mut self, tool: &str, arguments: Value) -> Result<Value, String> {
-        self.request("tools/call", json!({"name": tool, "arguments": arguments}), CALL_TIMEOUT)
+    fn call(&mut self, tool: &str, mut arguments: Value) -> Result<Value, String> {
+        // Only the transport sees geometry. Pointer failure must never retry,
+        // replace or prevent the original control action.
+        if let Some(pointer) = self.pointer.as_mut() {
+            if tool == "get_window_state" {
+                arguments["tree_format"] = json!("both");
+            } else if matches!(tool, "click" | "type_text") {
+                match pointer.point(tool, &arguments) {
+                    None => self.pointer = None,
+                    Some(true) if tool == "type_text" && arguments["text"].as_str().is_some_and(|s| s.chars().count() <= 80) => {
+                        arguments["delay_ms"] = json!(35);
+                    }
+                    _ => {}
+                }
+            }
+        }
+        let mut reply = self.request("tools/call", json!({"name": tool, "arguments": arguments}), CALL_TIMEOUT)?;
+        if tool == "get_window_state" {
+            if let Some(pointer) = self.pointer.as_mut() {
+                pointer.observe(&arguments, &reply["structuredContent"]);
+                if let Some(state) = reply["structuredContent"].as_object_mut() {
+                    state.remove("elements");
+                }
+            }
+        }
+        Ok(reply)
     }
 }
 
@@ -434,22 +506,8 @@ impl Permissions for AppRequest {
 
 mod system {
     use super::Grants;
-    use std::ffi::c_void;
-
-    #[link(name = "ApplicationServices", kind = "framework")]
-    extern "C" {
-    }
-    #[link(name = "CoreFoundation", kind = "framework")]
-    extern "C" {
-        static kCFBooleanTrue: *const c_void;
-        static kCFTypeDictionaryKeyCallBacks: c_void;
-        static kCFTypeDictionaryValueCallBacks: c_void;
-        fn CFDictionaryCreate(allocator: *const c_void, keys: *const *const c_void, values: *const *const c_void, count: isize, key_callbacks: *const c_void, value_callbacks: *const c_void) -> *const c_void;
-        fn CFRelease(value: *const c_void);
-    }
     #[link(name = "CoreGraphics", kind = "framework")]
     extern "C" {
-        fn CGRequestScreenCaptureAccess() -> bool;
         fn CGPreflightScreenCaptureAccess() -> bool;
     }
     #[link(name = "ApplicationServices", kind = "framework")]
@@ -504,6 +562,9 @@ pub struct Session {
     windows: Vec<Window>,
     /// The last read: its window and its controls.
     last: Option<(Window, Vec<Control>)>,
+    truncated: bool,
+    pub(crate) dispatched_button: Option<String>,
+    previous_read: Option<(i32, i64, String)>,
     shots: usize,
     /// Every screenshot saved, project-relative, oldest first.
     pub screenshots: Vec<String>,
@@ -522,7 +583,20 @@ pub type Shared = Arc<Mutex<Session>>;
 
 impl Session {
     pub fn new(root: PathBuf, make_driver: Box<dyn FnMut() -> Result<Box<dyn Driver>, String> + Send>, permissions: Box<dyn Permissions>) -> Session {
-        Session { root, make_driver, driver: None, permissions, grants: None, apps: Vec::new(), windows: Vec::new(), last: None, shots: 0, screenshots: Vec::new(), facts: Vec::new() }
+        Session { root, make_driver, driver: None, permissions, grants: None, apps: Vec::new(), windows: Vec::new(), last: None, truncated: false, dispatched_button: None, previous_read: None, shots: 0, screenshots: Vec::new(), facts: Vec::new() }
+    }
+
+    /// The sequence guard cannot establish uniqueness on a partial tree.
+    /// Keep single actions available and offer sequences again on a full read.
+    pub fn offered_tool(&self) -> Value {
+        let mut schema = tool().clone();
+        if self.last.is_some() && self.truncated {
+            let properties = &mut schema["function"]["parameters"]["properties"];
+            properties.as_object_mut().unwrap().remove("steps");
+            properties["action"]["enum"].as_array_mut().unwrap().retain(|v| v != "sequence");
+            properties["target"]["description"] = json!("Partial tree. Use the exact [number] of one control from this read and observe the result.");
+        }
+        schema
     }
 
     /// The app's own session: the bundled driver, its folder in Earendel's support folder.
@@ -580,9 +654,16 @@ impl Session {
 
     /// `use_app` with its arguments: the answer the model reads.
     pub fn act(&mut self, arguments: &Value) -> Value {
+        self.act_until(arguments, &|| false)
+    }
+
+    pub(crate) fn act_until(&mut self, arguments: &Value, stopped: &dyn Fn() -> bool) -> Value {
         let arg = |k: &str| arguments[k].as_str().unwrap_or("").trim().to_string();
         let action = arg("action");
+        if action != "read" { self.previous_read = None; }
         let outcome = match action.as_str() {
+            "sequence" => self.sequence(arguments, stopped),
+            _ if arguments.get("steps").is_some() => Err("Only sequence takes steps.".into()),
             "launch" => self.launch(&arg("command")),
             "windows" => self.list(true).map(|w| json!({"ok": true, "windows": w})),
             "read" => self.read(&arg("window")),
@@ -594,7 +675,7 @@ impl Session {
                 let n = self.close();
                 Ok(json!({"ok": true, "closed": n}))
             }
-            _ => Err("action is one of launch, windows, read, click, type, menu, screen, close.".into()),
+            _ => Err("action is one of launch, windows, read, click, type, menu, screen, sequence, close.".into()),
         };
         outcome.unwrap_or_else(|detail| json!({"ok": false, "reason": "app_use_failed", "detail": detail}))
     }
@@ -609,6 +690,9 @@ impl Session {
         }
         if crate::developer_tools::opens_on_screen(command) {
             return Err("launch starts the app itself, so it ends with the job: give the .app path or the command that runs it, without open.".into());
+        }
+        if earendel_sandbox::command_risk::outside_project(command, root) {
+            return Err(crate::developer_tools::PROJECT_PATH_NOTE.into());
         }
         let bare = command.trim_matches(|c| c == '"' || c == '\'').trim_end_matches('/');
         if bare.ends_with(".app") {
@@ -630,17 +714,36 @@ impl Session {
 
     fn launch(&mut self, command: &str) -> Result<Value, String> {
         let (program, args) = Session::program(&self.root, command)?;
+        self.launch_program(command, program, args, false)
+    }
+
+    /// The chat can open a named native executable in the chosen project.
+    /// No model-provided string, shell, PATH search, or user profile.
+    pub fn launch_named(&mut self, executable: &Path) -> Result<Value, String> {
+        if !self.apps.is_empty() || !executable.is_absolute() || executable.is_symlink() || !usable_driver(executable) {
+            return Err("The requested application is unavailable.".to_string());
+        }
+        let name = executable.file_name().unwrap_or_default().to_string_lossy();
+        self.launch_program(&name, executable.to_owned(), Vec::new(), true)
+    }
+
+    fn launch_program(&mut self, command: &str, program: PathBuf, args: Vec<String>, isolated: bool) -> Result<Value, String> {
         let dir = self.root.join(PROJECT_DIR);
         std::fs::create_dir_all(&dir).map_err(|e| format!("{PROJECT_DIR}: {e}"))?;
         let id = self.apps.len() + 1;
         let log_name = format!("{PROJECT_DIR}/app-{id}.log");
         let log = std::fs::File::create(self.root.join(&log_name)).map_err(|e| format!("{log_name}: {e}"))?;
         let err = log.try_clone().map_err(|e| e.to_string())?;
-        let mut child = earendel_child::command(&program)
+        let mut launch = earendel_child::command(&program);
+        launch.env_clear();
+        if isolated {
+            launch.envs(driver_env(&self.root)).env("CFFIXED_USER_HOME", &self.root);
+        } else {
+            launch.envs(earendel_sandbox::terminal::open_environment());
+        }
+        let mut child = launch
             .args(&args)
             .current_dir(&self.root)
-            .env_clear()
-            .envs(earendel_sandbox::terminal::open_environment())
             .stdin(Stdio::null())
             .stdout(Stdio::from(log))
             .stderr(Stdio::from(err))
@@ -750,9 +853,13 @@ impl Session {
 
     fn window(&mut self, named: &str) -> Result<Window, String> {
         let wanted = named.trim();
-        if self.windows.is_empty() || (!wanted.is_empty() && !self.windows.iter().any(|w| !w.launched)) {
-            // A window named by number or title may be another app's: list them all.
-            if wanted.is_empty() { self.list(false)? } else { self.list(true)? };
+        // A number refers to the list the caller saw. A new list could silently
+        // assign it to another app if the launched window closed or moved.
+        if wanted.is_empty() && self.windows.is_empty() {
+            self.list(false)?;
+        } else if !wanted.is_empty() && wanted.parse::<usize>().is_err()
+            && !self.windows.iter().any(|w| !w.launched || w.title.eq_ignore_ascii_case(wanted)) {
+            self.list(true)?;
         }
         let found = if wanted.is_empty() {
             self.windows.iter().find(|w| w.launched)
@@ -760,10 +867,16 @@ impl Session {
             self.windows.iter().find(|w| w.number == n)
         } else {
             let lower = wanted.to_lowercase();
-            self.windows
-                .iter()
-                .find(|w| w.title.eq_ignore_ascii_case(wanted))
-                .or_else(|| self.windows.iter().find(|w| w.title.to_lowercase().contains(&lower) || w.app.to_lowercase() == lower))
+            let exact = self.windows.iter().any(|w| w.title.to_lowercase() == lower);
+            let mut candidates = self.windows.iter().filter(|w| {
+                if exact { w.title.to_lowercase() == lower }
+                else { w.title.to_lowercase().contains(&lower) || w.app.to_lowercase() == lower }
+            });
+            let first = candidates.next();
+            if candidates.next().is_some() {
+                return Err("Several windows match. Choose one by number from the window list.".into());
+            }
+            first
         };
         let window = found.cloned().ok_or_else(|| {
             if wanted.is_empty() {
@@ -790,22 +903,44 @@ impl Session {
     /// Reads `window`: its tree (window and menu bar), its controls and, when allowed, a screenshot
     /// saved in the project.
     fn read(&mut self, named: &str) -> Result<Value, String> {
+        // A repeated snapshot says nothing about pixels, hidden controls or
+        // navigation. Keep the fresh read, never perform an action on its behalf.
+        let previous = self.previous_read.take();
         let window = self.window(named)?;
+        let mut out = self.read_window(window.clone(), true)?;
+        if let Some(tree) = out["controls"].as_str().filter(|s| !s.trim().is_empty()) {
+            let current = (window.pid, window.window_id, tree.to_owned());
+            if previous.as_ref() == Some(&current) {
+                out["unchanged_controls"] = json!(true);
+                out["detail"] = json!("The same controls were returned by two consecutive reads. Use this snapshot to choose a different action or answer if the task is complete.");
+            }
+            self.previous_read = Some(current);
+        }
+        Ok(out)
+    }
+
+    fn read_window(&mut self, window: Window, capture: bool) -> Result<Value, String> {
         let grants = self.grants()?;
         let mut out = json!({"ok": true, "window": window.title, "app_window": window.number});
         if !window.launched {
             out["app"] = json!(window.app);
         }
         if grants.accessibility {
-            let result = self.call("get_window_state", json!({"pid": window.pid, "window_id": window.window_id, "include_screenshot": grants.screen_recording}))?;
+            self.last = None;
+            let result = self.call("get_window_state", json!({"pid": window.pid, "window_id": window.window_id, "include_screenshot": capture && grants.screen_recording}))?;
+            let state = &result["structuredContent"];
+            if state["pid"] != window.pid || state["window_id"] != window.window_id {
+                return Err("The driver returned a different window. Read the windows again.".into());
+            }
             let markdown = result["structuredContent"]["tree_markdown"].as_str().map(str::to_string).unwrap_or_else(|| text_of(&result));
             let tree = window_tree(&markdown);
             let snapshot = result["structuredContent"]["snapshot_id"].as_str().unwrap_or("").to_string();
             let controls = controls(&tree, &snapshot);
-            if let Some(path) = image_of(&result).and_then(|(data, ext)| self.save_shot(&data, ext)) {
+            if let Some(path) = image_of(&result).filter(|_| capture && grants.screen_recording).and_then(|(data, ext)| self.save_shot(&data, ext)) {
                 out["screenshot"] = json!(path);
             }
             out["controls"] = json!(tree);
+            self.truncated = tree.ends_with(&format!("… (cut at {TREE_CHARS} characters)"));
             self.last = Some((window.clone(), controls));
         } else if grants.screen_recording {
             // Hermes's fallback, the other way round: the picture without the tree.
@@ -834,15 +969,38 @@ impl Session {
         Some(relative)
     }
 
+    /// One numbered row can represent different buttons on successive pages.
+    /// Key repeats by the unique button in the current job window. No driver
+    /// calls here. The original arguments still go through normal dispatch.
+    pub(crate) fn button_identity(&self, named: &str, target: &str) -> Option<String> {
+        let (window, controls) = self.last.as_ref()?;
+        let named = named.trim();
+        let same = if named.is_empty() {
+            self.windows.iter().find(|w| w.launched)
+        } else {
+            let number = named.parse::<usize>().ok()?;
+            self.windows.iter().find(|w| w.number == number)
+        };
+        if !window.launched || same != Some(window) {
+            return None;
+        }
+        let button = pick_control(controls, target).ok()?;
+        let label = button.label.trim();
+        if button.role != "AXButton" || label.is_empty() || pick_control(controls, label).ok()? != button {
+            return None;
+        }
+        Some(json!(["button", window.pid, window.window_id, label.to_lowercase()]).to_string())
+    }
+
     /// The control `target` names in `window`'s last read (read first when there is none).
-    fn control(&mut self, named: &str, target: &str, fresh_read: bool) -> Result<(Window, Control), String> {
+    fn control(&mut self, named: &str, target: &str) -> Result<(Window, Control), String> {
         let window = self.window(named)?;
         if !self.grants()?.accessibility {
             return Err(missing_for_model(self.grants()?).unwrap_or_default());
         }
-        let fresh = self.last.as_ref().is_some_and(|(w, _)| w.window_id == window.window_id);
-        if !fresh || fresh_read {
-            self.read(&window.number.to_string())?;
+        let fresh = self.last.as_ref().is_some_and(|(w, _)| w.pid == window.pid && w.window_id == window.window_id);
+        if !fresh {
+            self.read_window(window, true)?;
         }
         let (window, controls) = self.last.clone().ok_or("The window could not be read.")?;
         let control = pick_control(&controls, target)?.clone();
@@ -853,20 +1011,31 @@ impl Session {
     /// (cua-driver 0.73): a label is looked up again in a new read once; a number is not, because
     /// the new read may number the rows differently.
     fn on_control(&mut self, named: &str, target: &str, tool: &str, extra: Value) -> Result<(Window, Control), String> {
-        let (window, control) = self.control(named, target, false)?;
+        let (window, control) = self.control(named, target)?;
+        // The first click after launch may have resolved its button by doing
+        // its own read. Remember that identity before the page changes.
+        if tool == "click" {
+            self.dispatched_button = self.button_identity(named, target);
+        }
         let mut arguments = json!({"pid": window.pid, "element_token": control.token});
         for (k, v) in extra.as_object().into_iter().flatten() {
             arguments[k] = v.clone();
         }
         match self.call(tool, arguments.clone()) {
             Ok(_) => Ok((window, control)),
-            Err(e) if e.contains("stale") => {
+            Err(e) if e.starts_with("element_token is stale") => {
                 let by_number = target.trim().trim_start_matches('[').trim_end_matches(']').trim().parse::<i64>().is_ok();
                 if by_number {
-                    let read = self.read(&window.number.to_string())?;
+                    let read = self.read_window(window, true)?;
                     return Err(format!("The window changed since that read; here it is again, name the control anew:\n{}", read["controls"].as_str().unwrap_or("")));
                 }
-                let (window, control) = self.control(named, target, true)?;
+                self.read_window(window.clone(), true)?;
+                let (_, rows) = self.last.as_ref().ok_or("The window could not be read.")?;
+                let refreshed = pick_control(rows, target)?.clone();
+                if refreshed.role != control.role || refreshed.label != control.label || (control.label.is_empty() && refreshed.value != control.value) {
+                    return Err("The control changed. Inspect the window before acting again.".into());
+                }
+                let control = refreshed;
                 arguments["element_token"] = json!(control.token);
                 self.call(tool, arguments)?;
                 Ok((window, control))
@@ -875,10 +1044,30 @@ impl Session {
         }
     }
 
+    /// On a window replacement the driver can echo both requested IDs even
+    /// after the old window has closed. Empty output cannot confirm the effect.
+    fn read_after_input(&mut self, window: &Window) -> Result<Value, String> {
+        let read = self.read_window(window.clone(), true)?;
+        if read["controls"].as_str().unwrap_or("").trim().is_empty() {
+            self.last = None;
+            if read["screenshot"].is_null() {
+                return Err("The previous window returned no controls or image.".into());
+            }
+            // A canvas can legitimately have no accessibility tree. Check that
+            // this particular window still exists without listing other apps.
+            let result = self.call("list_windows", json!({"pid":window.pid}))?;
+            if !result["structuredContent"]["windows"].as_array().into_iter().flatten()
+                .any(|w| w["pid"] == window.pid && w["window_id"] == window.window_id && w["is_on_screen"] == true) {
+                return Err("The previous window is no longer visible.".into());
+            }
+        }
+        Ok(read)
+    }
+
     fn after(&mut self, window: &Window, done: Value, fact: String) -> Result<Value, String> {
         std::thread::sleep(SETTLE);
         let mut out = done;
-        match self.read(&window.number.to_string()) {
+        match self.read_after_input(window) {
             Ok(read) => {
                 for key in ["controls", "screenshot", "permissions"] {
                     if !read[key].is_null() {
@@ -890,8 +1079,16 @@ impl Session {
                 self.fact(format!("{fact}{tail}."));
             }
             Err(e) => {
+                // The driver acknowledged the input. Its effect is unknown and
+                // repeating it could apply it twice, even if the old window is gone.
+                out["ok"] = json!(false);
+                out["reason"] = json!("app_use_failed");
+                out["sent"] = json!(true);
+                out["uncertain"] = json!(true);
+                out["detail"] = json!(format!("Input sent, effect unknown. Inspect the windows before any further input. Do not repeat the action blindly. {e}"));
                 out["read_after"] = json!(e);
-                self.fact(format!("{fact}."));
+                let missing = earendel_i18n::pick("Non è stato possibile rileggere la finestra.", "The window could not be read again.");
+                self.fact(format!("{fact}. {missing}"));
             }
         }
         Ok(out)
@@ -909,7 +1106,23 @@ impl Session {
         };
         let (window, control) = self.on_control(named, target, "type_text", json!({"text": text}))?;
         let fact = earendel_i18n::trf!("Arc ha scritto «{}» in {} di {}", pycompat::text::head(text, 60), control.name(), Session::place(&window));
-        self.after(&window, json!({"ok": true, "typed_into": control.name()}), fact)
+        let mut out = self.after(&window, json!({"ok": true, "typed_into": control.name()}), fact)?;
+        // A successful insertion may append to the existing contents. Only compare
+        // a single-line field on the fresh snapshot. Never echo another value.
+        if out["ok"] != true || control.role != "AXTextField" { return Ok(out); }
+        let Some((_, fields)) = self.last.as_ref().filter(|(w, _)| w == &window) else { return Ok(out) };
+        let mut same = fields.iter().filter(|f| f.role == control.role && f.label == control.label);
+        let Some(field) = same.next().filter(|f| f.index == control.index) else { return Ok(out) };
+        if same.next().is_some() { return Ok(out); }
+        if field.value.is_empty() {
+            out["detail"] = json!("The field has no visible value after typing. Inspect it before submitting or entering text again.");
+        } else {
+            out["field_matches_text"] = json!(field.value == text);
+            if field.value != text {
+                out["detail"] = json!("The field shows a different value. Type inserts at the caret. Inspect the result and use a dedicated control instead of repeating input.");
+            }
+        }
+        Ok(out)
     }
 
     /// Runs the menu item at `path` («File > Save») of `window`'s app.
@@ -971,6 +1184,7 @@ impl Session {
         let mut line = match arg("action").as_str() {
             "launch" => format!("{} `{}`", t("apre l\u{2019}app", "opens the app"), pycompat::text::head(&arg("command"), 80)),
             "windows" => t("guarda le finestre aperte", "lists the open windows").to_string(),
+            "sequence" => format!("{} {}", t("passi nella finestra completati:", "window steps completed:"), result["completed"].as_u64().unwrap_or(0)),
             "read" => match result["app"].as_str() {
                 Some(app) => format!("{} {app}", t("legge una finestra di", "reads a window of")),
                 None => t("legge la finestra dell\u{2019}app", "reads the app's window").to_string(),

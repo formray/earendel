@@ -10,8 +10,10 @@
 pub mod gate;
 pub mod fence;
 pub mod journal;
+mod recovery;
 pub mod project_git;
 pub mod runner;
+mod titles;
 pub mod tools;
 pub mod context;
 pub mod vision;
@@ -25,6 +27,7 @@ pub mod cloud;
 pub mod language;
 pub mod open_webui;
 pub mod skills;
+mod auto_skills;
 pub mod workspace_model;
 pub mod time;
 pub mod tool_menu;
@@ -194,14 +197,35 @@ fn downloading(rows: &Option<Value>, id: &str) -> Option<earendel_chat::model::P
     })
 }
 
-/// Auto's model (no model chosen): the engine's working level (`GET /earendel/downloads` «working», a
+/// Native chat and the bundled engine share these markers. Ollama preserves
+/// only the error string on a refused turn, not extra JSON fields.
+pub const MEMORY_REFUSAL: &str = "earendel_memory_refusal: ";
+pub const AUTO_STAND_IN: &str = "earendel_auto_stand_in";
+
+/// Never pick an arbitrary loaded level. The engine must have admitted this
+/// resident for the exact planned model in the same snapshot.
+fn auto_stand_in(rows: &Option<Value>) -> Option<&str> {
+    let rows = rows.as_ref()?;
+    let advice = &rows["auto_stand_in"];
+    let asked = rows["working"].as_str()?;
+    let by = advice["model"].as_str()?;
+    if advice["asked"] != asked || asked == by
+        || ![asked, by].iter().all(|id| crate::chat_agent::CHAT_MODELS.contains(id)) {
+        return None;
+    }
+    let models = rows["models"].as_array()?;
+    let ready = |id: &str, state: &str| models.iter().any(|m| m["name"] == id && m["usable"] == true && m["state"] == state);
+    (ready(asked, "downloaded") && ready(by, "loaded")).then_some(by)
+}
+
+/// Auto's model (no model chosen): the current stand-in or the engine's working level (`GET /earendel/downloads` «working», a
 /// chat level's caller name), as 0.5.0's chat had it for its default (setup pinned Open WebUI's
 /// DEFAULT_MODELS to it); else Light's name, as before. Light's name in a person's call is their pick
 /// to an engine that keeps one model (6a, trunk build 9b9198f22: the 64 GB Mac sent Qwen4 away for
 /// Gemma 4 E4B, 11 s, and back for the job).
 pub(crate) fn auto_model_in(rows: &Option<Value>) -> String {
-    rows.as_ref()
-        .and_then(|r| r["working"].as_str())
+    auto_stand_in(rows)
+        .or_else(|| rows.as_ref().and_then(|r| r["working"].as_str()))
         .filter(|w| crate::chat_agent::CHAT_MODELS.contains(w))
         .unwrap_or(crate::chat_agent::DEFAULT_MODEL)
         .to_string()
@@ -253,7 +277,7 @@ pub(crate) fn chat_waiting(rows: &Option<Value>, model: &str) -> Option<String> 
 /// level still downloading by its stand-in), else Arc Heavy, by its stand-in while it downloads
 /// ([`chat_stand_in`]). `said`: the answer already opened with the stand-in's line.
 pub(crate) fn job_model(picked: bool, model: &str, rows: &Option<Value>, said: bool) -> (String, Option<String>) {
-    if picked && crate::chat_agent::CHAT_MODELS.contains(&model) {
+    if (picked && crate::chat_agent::CHAT_MODELS.contains(&model)) || auto_stand_in(rows) == Some(model) {
         return (model.to_string(), None);
     }
     // Heavy skipped for this Mac's memory never arrives: Auto's project runs on the answer's model.
@@ -455,6 +479,11 @@ pub struct EngineEmbedder;
 pub const EMBED_TIMEOUT_S: f64 = 120.0;
 
 impl earendel_chat::documents::Embedder for EngineEmbedder {
+    // Whole files and tables already have a direct path to the working model.
+    fn defer_until_search(&self) -> bool {
+        true
+    }
+
     fn model(&self) -> String {
         crate::lessons::EMBED_MODEL.into()
     }
@@ -704,6 +733,7 @@ pub fn import_open_webui_once(svc: &ChatService, chat_dir: &std::path::Path, ope
 pub fn start() {
     let Some(svc) = service() else { return };
     earendel_chat::documents::start_indexer(svc);
+    recovery::start(svc.clone());
     // A 0.5 install's chats, once, off the start's path (§9): each appears as it is imported.
     let importing = svc.clone();
     tokio::task::spawn_blocking(move || {
@@ -995,6 +1025,41 @@ mod tests {
         let list = super::model_list(&tags, &rows, &table);
         let heavy = list.models.iter().find(|m| m.id == "qwen3.6:35b-coding").map(shown).expect("listed");
         assert_eq!(heavy, (Some("Arc Heavy"), "Gemma 4 E4B", Some("Q8_0"), levels_of("gemma4")));
+    }
+
+    #[test]
+    fn native_auto_honors_only_an_admitted_local_resident_and_keeps_explicit_picks() {
+        let heavy = "qwen3.6:35b-coding";
+        let medium = "qwen3.8:27b";
+        let light = "qwen3.5:9b";
+        let mut rows = serde_json::json!({
+            "working":heavy,
+            "models":[{"name":heavy,"state":"downloaded","usable":true},
+                      {"name":medium,"state":"loaded","usable":true}],
+            "auto_stand_in":{"asked":heavy,"model":medium,"reason":"memory"}
+        });
+        let pressure = Some(rows.clone());
+        assert_eq!(super::auto_model_in(&pressure), medium);
+        assert_eq!(super::job_model(false, medium, &pressure, false), (medium.into(), None));
+        for explicit in [heavy, light, medium] {
+            assert_eq!(super::job_model(true, explicit, &pressure, false), (explicit.into(), None));
+        }
+        for (field, invalid) in [
+            ("asked", light), ("model", heavy), ("model", "cloud/demo"),
+            ("model", "qwen3-embedding:4b"), ("model", light),
+        ] {
+            let mut bad = rows.clone();
+            bad["auto_stand_in"][field] = serde_json::json!(invalid);
+            assert_eq!(super::auto_model_in(&Some(bad)), heavy);
+        }
+        rows["models"][1]["state"] = serde_json::json!("downloaded");
+        assert_eq!(super::auto_model_in(&Some(rows.clone())), heavy);
+        rows["models"][1]["state"] = serde_json::json!("loaded");
+        rows["models"][0]["state"] = serde_json::json!("loaded");
+        assert_eq!(super::auto_model_in(&Some(rows.clone())), heavy);
+        rows["models"][0]["state"] = serde_json::json!("downloaded");
+        rows["auto_stand_in"] = serde_json::Value::Null;
+        assert_eq!(super::auto_model_in(&Some(rows)), heavy, "loaded is not a recommendation");
     }
 
     /// Auto is the engine's working level (`GET /earendel/downloads` «working»), as 0.5.0's chat had it for

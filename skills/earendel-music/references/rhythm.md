@@ -1,0 +1,2 @@
+Count time in quarter beats. Note lengths are whole (semibreve) = 4, half (minima) = 2, quarter (semiminima) = 1, eighth (croma) = 0.5. A duration given as N quarters (quarti) is N beats. In 4/4 a full bar lasts 4 beats. Check note ends (start + duration) and intended rests before export.
+Name tracks by instrument. General MIDI programs are zero-based. Subtract one from a 1–128 chart, never from an explicit 0–127 value. Twelve semitones make one octave.

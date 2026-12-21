@@ -213,13 +213,17 @@ impl Workspace {
 
     /// `package_app(name)`: seal a verified Mach-O using fixed host tooling; never execute its code.
     pub fn package_app(&mut self, name: &str) -> Result<Packaged> {
+        self.package_executable(name, "build/app", None)
+    }
+
+    pub(crate) fn package_executable(&mut self, name: &str, executable: &str, cancel: Option<&crate::exec::Event>) -> Result<Packaged> {
         if !valid_app_name(name) {
             return Err(WorkspaceError::InvalidAppName.into());
         }
         if self.busy() {
             return Err(WorkspaceError::WorkspaceBusy.into());
         }
-        let payload = self.check_artifact("build/app", false)?;
+        let payload = self.check_artifact(executable, false)?;
         if self.read_seal_receipt()? != self.seal_receipt {
             return Err(WorkspaceError::AppReceiptChanged.into());
         }
@@ -234,10 +238,11 @@ impl Workspace {
         if app_root.exists() || is_symlink(&app_root) {
             self.check_app(&relative, true)?;
         }
-        let identifier = digest(&compact_sorted(&json!([self.root_text, name])));
+        let display = if cancel.is_some() { name.strip_suffix(" - Earendel").unwrap_or(name) } else { name };
+        let identifier = digest(&compact_sorted(&json!([self.root_text, display])));
         let plist = plist_xml(&[
-            ("CFBundleName", Plist::Text(name)),
-            ("CFBundleDisplayName", Plist::Text(name)),
+            ("CFBundleName", Plist::Text(display)),
+            ("CFBundleDisplayName", Plist::Text(display)),
             ("CFBundleExecutable", Plist::Text(name)),
             (
                 "CFBundleIdentifier",
@@ -335,7 +340,7 @@ impl Workspace {
                     mode: Some(mode),
                 });
             }
-            if self.check_artifact("build/app", false)? != payload {
+            if self.check_artifact(executable, false)? != payload {
                 return Err(WorkspaceError::ArtifactChanged.into());
             }
             let packaged = Marker {
@@ -364,6 +369,9 @@ impl Workspace {
                 &json!({"version": 1, "root": self.root_text, "files": files, "packaged": packaged.to_json()}),
             );
             self.validate_seal_receipt(&receipt)?;
+            if cancel.is_some_and(crate::exec::Event::is_set) {
+                return Err(Error::Aborted);
+            }
             // Persist before replacing old bytes. Interrupted promotion fails closed.
             self.atomic_checked(".earendel/app-seals.json", &receipt, true, 0o600)?;
             receipt_written = true;

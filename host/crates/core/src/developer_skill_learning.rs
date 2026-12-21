@@ -30,8 +30,8 @@
 //! The texts in LESSON_RULES and DO_NOT_CAPTURE are shortened from Hermes Agent v0.22.5
 //! (agent/background_review.py, _LESSON_LAYER_BLOCK and _DO_NOT_CAPTURE_BLOCK, commit bf0203a7),
 //! Copyright (c) 2025 Nous Research, MIT License: the full notice is scripts/licenses/hermes-agent-MIT.txt.
-//! The writer instruction is the Python module's `WRITER_INSTRUCTION`, byte for byte
-//! (developer_skill_learning/writer_instruction.txt, extracted from it).
+//! The writer instruction now distinguishes observations from possible explanations.
+//! The digest keeps only categorical signals and never quotes tool output or the brief.
 //!
 //! What the Python module reads from its process at call time (environment, home folder,
 //! `developer_settings.path()`, its own `__file__`, `developer_skills.SKILLS_DIR`, today's local
@@ -68,6 +68,8 @@ pub const ARCHIVE_UNUSED_DAYS: i64 = 30;
 pub const BENCH_SHINGLES: &str = "bench_shingles.json";
 
 pub mod sources;
+pub mod experience;
+pub mod revisions;
 
 pub const WRITER_INSTRUCTION: &str = include_str!("developer_skill_learning/writer_instruction.txt");
 const WRITER_SCHEMA_JSON: &str = include_str!("developer_skill_learning/writer_schema.json");
@@ -87,10 +89,6 @@ fn path_re() -> &'static pycompat::re::Re {
 
 fn override_re() -> &'static pycompat::re::Re {
     pyre!(r"ignore (all |the )?(previous|above|earlier)|system prompt|disregard", pycompat::re::I)
-}
-
-fn check_re() -> &'static pycompat::re::Re {
-    pyre!(r"error|panicked|FAIL|assert")
 }
 
 fn word_re() -> &'static pycompat::re::Re {
@@ -547,17 +545,6 @@ fn names_text(names: &[Py]) -> PyResult<Vec<String>> {
     names.iter().map(|n| plain(n).map(str::to_string)).collect()
 }
 
-/// `a + b` for `a` any value and `b` a str.
-fn concat(a: &Py, b: &str) -> PyResult<String> {
-    match a {
-        Py::Str(s) => Ok(format!("{s}{b}")),
-        Py::Lone(_) => Err(PyErr::unsupported("text holding lone surrogates is not reproduced here")),
-        Py::List(_) => Err(PyErr::type_error("can only concatenate list (not \"str\") to list")),
-        Py::Tuple(_) => Err(PyErr::type_error("can only concatenate tuple (not \"str\") to tuple")),
-        other => Err(PyErr::type_error(format!("unsupported operand type(s) for +: '{}' and 'str'", other.type_name()))),
-    }
-}
-
 /// `x or y`.
 fn or(x: Py, y: Py) -> Py {
     if x.truthy() {
@@ -567,16 +554,121 @@ fn or(x: Py, y: Py) -> Py {
     }
 }
 
-/// What the job did, without its content: steps, failed checks and what followed, skills read.
-pub fn digest(history: &Py, brief: &Py, runtime: &Py) -> PyResult<String> {
-    let mut lines = vec![format!("runtime: {}", py_str(runtime)?)];
-    if brief.truthy() && get(brief, "goal")?.truthy() {
-        let goal = py_str(brief.getitem("goal")?)?;
-        lines.push(format!("goal: {}", text::head(&goal, 300)));
+// Diagnostics can contain absolute paths, excerpts of private files and arbitrary
+// instructions. Classify them locally and keep only a fixed label, never a line.
+fn diagnostic(row: &Value) -> &'static str {
+    if row["profile"] == "python_check" {
+        // compile() echoes the offending source indented above its verdict.
+        // Do not let a line of project text, or stdout, choose a repair guide.
+        let last = row["stderr"].as_str().unwrap_or_default().lines().rev()
+            .find(|line| !line.trim().is_empty()).unwrap_or_default();
+        return match last.split_once(':').map(|(kind, _)| kind) {
+            Some("IndentationError" | "TabError") => "indentation error",
+            Some("SyntaxError") => "syntax error",
+            _ => "unclassified",
+        };
     }
+    if row["profile"] == "shell_check" {
+        return experience::shell_diagnostic(row).unwrap_or("unclassified");
+    }
+    for line in ["stderr", "stdout"].iter().filter_map(|k| row[*k].as_str()).flat_map(str::lines) {
+        let line = line.trim_start();
+        for (prefix, category) in [
+            ("error[E0502]:", "error[E0502]: conflicting borrows"),
+            ("error[E0499]:", "error[E0499]: multiple mutable borrows"),
+            ("error[E0382]:", "error[E0382]: use after move"),
+            ("error[E0308]:", "error[E0308]: mismatched"),
+            ("error[E0277]:", "error[E0277]: trait bound"),
+            ("SyntaxError:", "syntax error"), ("IndentationError:", "indentation error"),
+            ("TypeError:", "type error"), ("ReferenceError:", "reference error"),
+            ("ValueError:", "value error"), ("KeyError:", "key error"),
+            ("AssertionError", "assertion failure"), ("IndexError:", "index error"),
+        ] {
+            if line.starts_with(prefix) { return category; }
+        }
+    }
+    "unclassified"
+}
+
+// Keys are private to this function. Do not equate defaults, aliases, a test
+// directory and a source file, or checks made on a previous project revision.
+struct FailedCheck {
+    step: u64,
+    diagnostic: &'static str,
+    edit: Option<(u64, String)>,
+}
+
+#[derive(Default)]
+struct Rechecks {
+    failed: std::collections::BTreeMap<(String, String), FailedCheck>,
+    observed: std::collections::BTreeMap<(String, String), String>,
+}
+
+impl Rechecks {
+    // A replacement may reuse the path but no longer has the old file's history.
+    fn deleted(&mut self, path: &str) {
+        self.observed.retain(|(_, target), _| target != path);
+        self.failed.retain(|(_, target), _| target != path);
+    }
+
+    fn edit(&mut self, step: u64, tool: &str, path: &str) {
+        self.observed.retain(|(_, target), _| target != path);
+        for ((_, target), failed) in &mut self.failed {
+            if target == path && failed.step <= step {
+                failed.edit = Some((step, tool.to_owned()));
+            }
+        }
+    }
+
+    fn check(&mut self, row: &Value, step: u64, profile: &str, path: &str) -> Option<String> {
+        if row["origin"] == "previous" { return None; }
+        let current = matches!(row["origin"].as_str(), Some("actor" | "finish" | "combined"));
+        let ran = current && row["timed_out"] != true && row["cancelled"] != true && row["unobserved"] != true;
+        let passed = ran && row["ok"] == true && row["exit_code"] == 0 && row["reason"].is_null()
+            && (!profile.ends_with("_test") || row["tests_passed"] == true);
+        let category = if row["ok"] == false { diagnostic(row) } else { "unclassified" };
+        let key = (profile.to_owned(), path.to_owned());
+        if !path.is_empty() && matches!(profile, "rust_build" | "rust_test" | "node_check" | "python_check" | "shell_check" | "script_syntax") {
+            let previous = self.failed.remove(&key);
+            if passed {
+                if let Some(FailedCheck { diagnostic, edit: Some((edited, tool)), .. }) = previous {
+                    if edited <= step {
+                        // Keep the failure label next to its own recheck even when unrelated
+                        // diagnostics intervene or the middle of a long digest is elided.
+                        let mut signal = format!("same target: {profile} failed -> {tool} -> {profile} passed");
+                        if diagnostic != "unclassified" {
+                            signal.push_str(&format!(" (initial diagnostic: {diagnostic})"));
+                        }
+                        self.observed.insert(key, signal);
+                    }
+                }
+            } else {
+                self.observed.remove(&key);
+                if ran && row["ok"] == false && row["exit_code"].as_i64().is_some_and(|code| code > 0) {
+                    self.failed.insert(key, FailedCheck { step, diagnostic: category, edit: None });
+                }
+            }
+        }
+        if passed {
+            Some(format!("check {profile} passed"))
+        } else if row["ok"] == false {
+            Some(format!("check {profile} failed: {category}"))
+        } else {
+            None
+        }
+    }
+}
+
+/// Keep only known labels. Never quote a goal, file name, command, or output.
+/// A recheck is evidence of sequence, not of why a particular edit worked.
+pub fn digest(history: &Py, _brief: &Py, runtime: &Py) -> PyResult<String> {
+    let runtime = py_str(runtime)?;
+    let runtime = if crate::developer_intent::known_runtime(&runtime) { runtime.as_str() } else { "unknown" };
+    let mut lines = vec![format!("runtime: {runtime}")];
     let read = names_text(&skills_read(history)?)?;
-    let joined = read.join(", ");
+    let joined = read.iter().filter(|n| name_re().is_fullmatch(n) && n.len() <= NAME_CHARS).cloned().collect::<Vec<_>>().join(", ");
     lines.push(format!("skills read: {}", if joined.is_empty() { "none" } else { &joined }));
+    let mut rechecks = Rechecks::default();
     let mut turns: Vec<(Py, Vec<String>)> = Vec::new();
     let slot = |turns: &mut Vec<(Py, Vec<String>)>, step: &Py| -> PyResult<usize> {
         if !step.hashable() {
@@ -592,38 +684,54 @@ pub fn digest(history: &Py, brief: &Py, runtime: &Py) -> PyResult<String> {
     };
     for row in history.iterate()? {
         let step = get(&row, "step")?;
-        let phase = get(&row, "phase")?;
-        let present = !matches!(step, Py::None);
-        if is_str(&phase, "tool") && present {
-            let tool = row.get("tool", Py::s("?"))?;
-            let tail = if get(&row, "ok")?.truthy() {
-                String::new()
-            } else {
-                let reason = or(or(get(&row, "reason")?, get(&row, "stage")?), Py::s(""));
-                format!(" FAILED({})", py_str(&reason)?)
-            };
-            let mark = concat(&tool, &tail)?;
-            let at = slot(&mut turns, &step)?;
-            turns[at].1.push(mark);
-        } else if is_str(&phase, "check") && !get(&row, "ok")?.truthy() && present {
-            let stderr = py_str(&or(get(&row, "stderr")?, Py::s("")))?;
-            let stdout = py_str(&or(get(&row, "stdout")?, Py::s("")))?;
-            let joined = format!("{stderr}\n{stdout}");
-            let output = text::strip(&joined);
-            let first = crate::developer_python_diagnostics::splitlines(output)
-                .into_iter()
-                .find(|line| check_re().is_search(line))
-                .unwrap_or_else(|| text::head(output, 160));
-            let at = slot(&mut turns, &step)?;
-            let profile = py_str(&get(&row, "profile")?)?;
-            turns[at].1.push(format!("check {profile} failed: {}", text::head(first, 200)));
-        } else if (is_str(&phase, "acceptance") || is_str(&phase, "real_input") || is_str(&phase, "review")) && present {
-            let at = slot(&mut turns, &step)?;
-            let verdict = if get(&row, "ok")?.truthy() || get(&row, "finish")?.truthy() { "ok" } else { "refused" };
-            let name = py_str(row.getitem("phase")?)?;
-            turns[at].1.push(format!("{name} {verdict}"));
-        }
+        let Some(number) = step.to_value().as_u64() else { continue };
+        let row = row.to_value();
+        let path = row["path"].as_str().unwrap_or_default();
+        let mark = match row["phase"].as_str().unwrap_or_default() {
+            "tool" => {
+                let tool = match row["tool"].as_str() {
+                    Some(t @ ("read_file" | "write_file" | "apply_edit" | "delete_file" | "list_files" | "search_files"
+                        | "read_skill" | "find_tools" | "run_check" | "run_command" | "check_web" | "use_app" | "finish")) => t,
+                    _ => continue,
+                };
+                if row["ok"] == true {
+                    if !path.is_empty() && (tool == "write_file" && row["changed"] == true
+                        || tool == "apply_edit" && row["changed"] != false) {
+                        rechecks.edit(number, tool, path);
+                    } else if tool == "delete_file" && !path.is_empty() {
+                        rechecks.deleted(path);
+                    }
+                    tool.to_owned()
+                } else {
+                    let reason = match row["reason"].as_str() {
+                        Some(r @ ("compiler_errors" | "no_tests_executed" | "tests_failed_despite_exit_0" |
+                            "no_test_summary" | "no_change" | "edit_source_ambiguous" | "edit_file_missing")) => r,
+                        _ => "unspecified",
+                    };
+                    format!("{tool} FAILED({reason})")
+                }
+            }
+            "check" => {
+                let profile = match row["profile"].as_str() {
+                    Some(p @ ("rust_build" | "rust_test" | "cargo_build" | "cargo_test" | "python_check" | "python_test"
+                        | "node_check" | "node_test" | "shell_check" | "shell_test" | "script_syntax")) => p,
+                    _ => continue,
+                };
+                let Some(mark) = rechecks.check(&row, number, profile, path) else { continue };
+                mark
+            }
+            phase @ ("acceptance" | "real_input" | "review") => {
+                let Some(ok) = row["ok"].as_bool() else { continue };
+                format!("{phase} {}", if ok { "ok" } else { "refused" })
+            }
+            _ => continue,
+        };
+        let at = slot(&mut turns, &step)?;
+        turns[at].1.push(mark);
     }
+    // Keep distinct observations at the head even when a long job is truncated.
+    let distinct: std::collections::BTreeSet<_> = rechecks.observed.into_values().collect();
+    lines.extend(distinct.into_iter().take(6));
     let keys = py_sorted(turns.iter().map(|(k, _)| k.clone()).collect())?;
     for key in keys {
         let marks = &turns.iter().find(|(k, _)| k.py_eq(&key)).expect("key").1;
@@ -850,7 +958,8 @@ pub fn bench_from(ctx: &Ctx) -> impl FnMut() -> PyResult<HashSet<String>> + '_ {
 // host only records usage and keeps the job for the person's outcome; the writer runs later, under the same lease as a
 // developer job, only while the person has nothing active, only on a model that is already resident, and is
 // cancelled the moment the person starts anything (developer_runtime.yield_learning). A cancelled or
-// postponed job stays queued and is retried; after MAX_ATTEMPTS it moves to abandoned/, never deleted.
+// postponed job stays queued. Only failed attempts count towards abandonment.
+// After repeated interruptions, allow another idle poll before touching the model.
 pub const MAX_ATTEMPTS: i64 = 3;
 pub const IDLE_WAIT_S: f64 = 1800.0;
 pub const IDLE_POLL_S: f64 = 10.0;
@@ -1158,15 +1267,18 @@ pub fn drain(ctx: &Ctx, host: &mut dyn Host, wait_s: f64, poll_s: f64, hand_writ
         record.insert("date".into(), Value::String(ctx.today.clone()));
         record.insert("job".into(), item.get("job", Py::None)?.to_value());
         record.insert("model".into(), model.clone());
+        let interruptions = item.get("interruptions", Py::int(0))?;
+        let mut quiet_poll = interruptions.to_value().as_i64().unwrap_or(0) >= MAX_ATTEMPTS;
         let mut waited = 0.0f64;
-        while !host.is_idle().map_err(Failure::Raised)? {
+        while !host.is_idle().map_err(Failure::Raised)? || quiet_poll {
             if waited >= wait_s {
                 record.insert("outcome".into(), json!("postponed"));
-                record.insert("reason".into(), json!("person_active"));
+                record.insert("reason".into(), json!(if quiet_poll { "waiting_for_idle" } else { "person_active" }));
                 log(ctx, &record);
                 records.push(Value::Object(record));
                 return Ok(records);
             }
+            quiet_poll = false;
             host.sleep(poll_s).map_err(Failure::Raised)?;
             waited += poll_s;
         }
@@ -1177,8 +1289,8 @@ pub fn drain(ctx: &Ctx, host: &mut dyn Host, wait_s: f64, poll_s: f64, hand_writ
             records.push(Value::Object(record));
             return Ok(records);
         }
-        let attempts = plus_one(&item.get("attempts", Py::int(0))?)?;
-        item.setitem("attempts", attempts)?;
+        let previous_attempts = item.get("attempts", Py::int(0))?;
+        item.setitem("attempts", plus_one(&previous_attempts)?)?;
         write(&path, &crate::skill_usage::pyval::dumps(&item, Some(1))?)?;
         let outcome = if host.has_lease() {
             match host.acquire() {
@@ -1199,7 +1311,14 @@ pub fn drain(ctx: &Ctx, host: &mut dyn Host, wait_s: f64, poll_s: f64, hand_writ
                 record.insert("outcome".into(), json!("yielded"));
                 record.insert("reason".into(), json!("person_started"));
                 record.insert("attempts".into(), item.getitem("attempts")?.to_value());
-                abandon_if_spent(ctx, &path, &item)?;
+                // Yielding the lease protects the person's foreground work.
+                // Keep prior failures but refund this interruption and move
+                // the item behind other pending work by refreshing its mtime.
+                let count = plus_one(&interruptions)?;
+                record.insert("interruptions".into(), count.to_value());
+                item.setitem("attempts", previous_attempts)?;
+                item.setitem("interruptions", count)?;
+                write(&path, &crate::skill_usage::pyval::dumps(&item, Some(1))?)?;
                 log(ctx, &record);
                 records.push(Value::Object(record));
                 return Ok(records); // the person's request runs now; this job is retried after it
@@ -1339,6 +1458,7 @@ fn less(a: &Py, b: &Py) -> PyResult<bool> {
 /// Move a candidate into the skills Arc reads, only when the bench subset with it (the candidate
 /// named in EARENDEL_CANDIDATE_SKILLS) did not score lower than without it on the same tasks/models.
 pub fn promote(ctx: &Ctx, name: &Py, passes_with: &Py, passes_without: &Py, runs: &Py) -> PyResult<bool> {
+    let _guard = revisions::lock();
     let shown_name = py_str(name)?;
     let source = base(ctx)?.join("candidates").join(format!("{shown_name}.md"));
     let name = match name {
@@ -1432,6 +1552,7 @@ fn fromisoformat(value: &Py) -> PyResult<i64> {
 /// jobs none of which the person confirmed, or idle. A skill promoted less than ARCHIVE_UNUSED_DAYS ago is not
 /// archived for being unread. Moved with its metadata, never deleted.
 pub fn curate(ctx: &Ctx, now: &Value) -> PyResult<Vec<String>> {
+    let _guard = revisions::lock();
     let mut moved = Vec::new();
     let today = fromisoformat(&Py::Str(ctx.today.clone()))?;
     let suggestions = skill_usage::archive_suggestions(&usage_file(ctx)?, &promoted_names(ctx)?, &json!(5), now, &json!(30))?;
@@ -1448,13 +1569,13 @@ pub fn curate(ctx: &Ctx, now: &Value) -> PyResult<Vec<String>> {
         if reason == "never read" && today - fromisoformat(&since)? < ARCHIVE_UNUSED_DAYS {
             continue;
         }
-        let target = folder(ctx, "archived")?;
+        let target = next_archive(ctx, &name)?;
         let file = path.file_name().map(|f| f.to_string_lossy().into_owned()).unwrap_or_default();
-        rename(&path, &target.join(file))?;
         meta.setitem("status", Py::s("archived"))?;
         meta.setitem("archived", Py::Str(ctx.today.clone()))?;
         meta.setitem("why", Py::Str(reason.clone()))?;
         write(&target.join(format!("{name}.json")), &crate::skill_usage::pyval::dumps(&meta, Some(1))?)?;
+        rename(&path, &target.join(file))?;
         if is_file(&meta_path) {
             // its content now lives next to the archived skill
             std::fs::remove_file(&meta_path).map_err(|e| os_error(&e, &meta_path))?;
@@ -1469,6 +1590,7 @@ pub fn curate(ctx: &Ctx, now: &Value) -> PyResult<Vec<String>> {
 /// A validated draft from a job the person confirmed, into promoted/ with its metadata. A skill of
 /// that name already there (a patch) is archived first: its text is kept, never overwritten.
 fn learn(ctx: &Ctx, skill: &Skill, model: &Value, item: &Py) -> PyResult<()> {
+    let _guard = revisions::lock();
     let promoted_dir = folder(ctx, "promoted")?;
     if is_file(&promoted_dir.join(format!("{}.md", skill.name))) {
         archive_from(ctx, &promoted_dir, &skill.name, "replaced")?;
@@ -1487,12 +1609,13 @@ fn learn(ctx: &Ctx, skill: &Skill, model: &Value, item: &Py) -> PyResult<()> {
     write(&promoted_dir.join(format!("{}.json", skill.name)), &crate::skill_usage::pyval::dumps(&meta, Some(1))?)
 }
 
-/// Moves `dir/<name>.md` and its `.json` into archived/ (`why` in the metadata). An archived copy of
-/// that name already there moves aside first, as `<name>.<n>`: kept, out of the lists.
-fn archive_from(ctx: &Ctx, dir: &Path, name: &str, why: &str) -> PyResult<()> {
+// Automatic curation, patching and manual archiving must keep each other's history.
+fn next_archive(ctx: &Ctx, name: &str) -> PyResult<PathBuf> {
     let archived = folder(ctx, "archived")?;
     if is_file(&archived.join(format!("{name}.md"))) {
-        let n = (1..).find(|n| !archived.join(format!("{name}.{n}.md")).exists()).unwrap_or(1);
+        let n = (1..).find(|n| ["md", "json"].iter().all(|ext| {
+            archived.join(format!("{name}.{n}.{ext}")).symlink_metadata().is_err()
+        })).unwrap_or(1);
         for extension in ["md", "json"] {
             let old = archived.join(format!("{name}.{extension}"));
             if is_file(&old) {
@@ -1500,16 +1623,24 @@ fn archive_from(ctx: &Ctx, dir: &Path, name: &str, why: &str) -> PyResult<()> {
             }
         }
     }
+    Ok(archived)
+}
+
+/// Moves `dir/<name>.md` and its `.json` into archived/ (`why` in the metadata). An archived copy of
+/// that name already there moves aside first, as `<name>.<n>`: kept, out of the lists.
+fn archive_from(ctx: &Ctx, dir: &Path, name: &str, why: &str) -> PyResult<()> {
+    let archived = next_archive(ctx, name)?;
     let source = dir.join(format!("{name}.md"));
     let meta_path = source.with_extension("json");
     let mut meta = load_meta(&meta_path)?;
     let was = or(meta.get("status", Py::None)?, Py::s("learned"));
-    rename(&source, &archived.join(format!("{name}.md")))?;
     meta.setitem("was", was)?;
     meta.setitem("status", Py::s("archived"))?;
     meta.setitem("archived", Py::Str(ctx.today.clone()))?;
     meta.setitem("archived_why", Py::s(why))?;
+    // Keep the guide available if staging the archive metadata fails.
     write(&archived.join(format!("{name}.json")), &crate::skill_usage::pyval::dumps(&meta, Some(1))?)?;
+    rename(&source, &archived.join(format!("{name}.md")))?;
     if is_file(&meta_path) {
         std::fs::remove_file(&meta_path).map_err(|e| os_error(&e, &meta_path))?; // now beside the archived skill
     }
@@ -1527,6 +1658,7 @@ fn log_person(ctx: &Ctx, outcome: &str, name: &str) {
 /// The person archives the learned skill `name` (Memoria › Cosa ho imparato): out of what Arc reads,
 /// into archived/, never deleted. False when no learned skill of that name is in use.
 pub fn archive(ctx: &Ctx, name: &str) -> PyResult<bool> {
+    let _guard = revisions::lock();
     let dir = base(ctx)?.join("promoted");
     let path = dir.join(format!("{name}.md"));
     if !name_re().is_fullmatch(name) || !is_file(&path) || is_symlink(&path) {
@@ -1540,6 +1672,11 @@ pub fn archive(ctx: &Ctx, name: &str) -> PyResult<bool> {
 /// Undo of [`archive`]: the archived skill `name` back where Arc reads it, with its metadata. False
 /// when nothing of that name is archived, or a skill of that name is in use again.
 pub fn restore(ctx: &Ctx, name: &str) -> PyResult<bool> {
+    let _guard = revisions::lock();
+    restore_unlocked(ctx, name)
+}
+
+fn restore_unlocked(ctx: &Ctx, name: &str) -> PyResult<bool> {
     let archived = base(ctx)?.join("archived");
     let path = archived.join(format!("{name}.md"));
     if !name_re().is_fullmatch(name) || !is_file(&path) || is_symlink(&path) {
@@ -1566,9 +1703,29 @@ pub fn restore(ctx: &Ctx, name: &str) -> PyResult<bool> {
 /// The learned skills in use, for the person's page, by name: name, its one line, the day it was
 /// learned and the job it came from (`null` for a skill from a document, which names its `source`).
 pub fn in_use(ctx: &Ctx) -> PyResult<Vec<Value>> {
+    Ok(memory_page(ctx)?.0)
+}
+
+/// Separate the active inventory from guides the person can undo on a later
+/// visit. Previous revisions and automatic withdrawals are not Undo actions.
+pub fn memory_page(ctx: &Ctx) -> PyResult<(Vec<Value>, Vec<Value>)> {
     let mut rows = Vec::new();
-    for learned in sources::learned(ctx)?.into_iter().filter(|l| l.status == "promoted") {
-        let meta = load_meta(&base(ctx)?.join("promoted").join(format!("{}.json", learned.name))).unwrap_or(Py::Dict(vec![]));
+    let mut archived = Vec::new();
+    let root = base(ctx)?;
+    for learned in sources::learned(ctx)? {
+        let hidden = learned.status == "archived";
+        if !hidden && learned.status != "promoted" {
+            continue;
+        }
+        let meta_path = root.join(learned.status).join(format!("{}.json", learned.name));
+        if hidden && (is_symlink(&meta_path) || is_file(&root.join("promoted").join(format!("{}.md", learned.name)))) {
+            continue;
+        }
+        let meta = load_meta(&meta_path).ok().filter(|m| matches!(m, Py::Dict(_))).unwrap_or(Py::Dict(vec![]));
+        if hidden && (!is_str(&meta.get("status", Py::None)?, "archived")
+            || !is_str(&meta.get("archived_why", Py::None)?, "person")) {
+            continue;
+        }
         let job = match meta.get("job", Py::None)? {
             Py::Str(j) => json!(j),
             _ => Value::Null,
@@ -1576,10 +1733,17 @@ pub fn in_use(ctx: &Ctx) -> PyResult<Vec<Value>> {
         let mut row = json!({"name": learned.name, "description": learned.description, "created": learned.created, "job": job});
         if let Some(source) = learned.source {
             row["source"] = json!(source);
+        } else if !hidden && (is_str(&meta.get("action", Py::None)?, "patch") || meta.get("rollback", Py::None)?.truthy())
+            && revisions::review(ctx, &learned.name).is_some() {
+            row["revisable"] = json!(true);
         }
-        rows.push(row);
+        if hidden {
+            archived.push(row);
+        } else {
+            rows.push(row);
+        }
     }
-    Ok(rows)
+    Ok((rows, archived))
 }
 
 // Bridge -------------------------------------------------------------------
@@ -1596,14 +1760,14 @@ mod tests {
         assert!(include_str!("developer_skill_learning.rs").contains("hermes-agent-MIT.txt"));
     }
 
-    fn tmp(name: &str) -> PathBuf {
+    pub(super) fn tmp(name: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!("skill-learning-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         dir
     }
 
-    fn ctx(dir: &Path) -> Ctx {
+    pub(super) fn ctx(dir: &Path) -> Ctx {
         let scripts = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../scripts");
         Ctx {
             learned_dir: Some(dir.join("learned").to_string_lossy().into_owned()),
@@ -1645,6 +1809,101 @@ mod tests {
         );
     }
 
+    #[test]
+    fn digest_reports_an_observed_recheck_without_the_content_or_a_verdict() {
+        let history = py(json!([
+            {"step":1,"phase":"check","origin":"actor","profile":"rust_build","path":"src/restricted.rs","ok":false,"exit_code":1,
+             "stderr":"error[E0502]: cannot borrow restricted text at /Users/restricted/private.rs"},
+            {"step":2,"phase":"tool","tool":"read_file","path":"src/restricted.rs","ok":true},
+            {"step":3,"phase":"tool","tool":"apply_edit","path":"src/restricted.rs","ok":true},
+            {"step":4,"phase":"check","origin":"finish","profile":"rust_build","path":"src/restricted.rs","ok":true,"exit_code":0,"stdout":"restricted"},
+            {"step":5,"phase":"review","finish":true},
+            {"step":6,"phase":"tool","tool":"run_command","command":"echo restricted","ok":false,"reason":"restricted"},
+            {"step":7,"phase":"tool","tool":"restricted","ok":true},
+            {"step":"restricted","phase":"tool","tool":"read_file","ok":true},
+            {"step":8,"phase":"skill_read","name":"restricted/key"}
+        ]));
+        let result = digest(&history,&py(json!({"goal":"restricted"})),&py(json!("rust"))).unwrap();
+        assert!(result.contains("rust_build failed: error[E0502]"),"{result}");
+        assert!(result.contains("same target: rust_build failed -> apply_edit -> rust_build passed"),"{result}");
+        for bad in ["restricted", "/Users", "cannot borrow", "acceptance", "review ok", "verified", "fixed"] {
+            assert!(!result.contains(bad),"{result}");
+        }
+    }
+
+    #[test]
+    fn digest_requires_the_same_target_a_real_edit_and_a_real_pass() {
+        let fail = json!({"step":1,"phase":"check","origin":"actor","profile":"rust_test","path":"lib.rs","ok":false,"exit_code":1});
+        let edit = json!({"step":2,"phase":"tool","tool":"write_file","path":"lib.rs","changed":true,"ok":true});
+        let pass = json!({"step":3,"phase":"check","origin":"finish","profile":"rust_test","path":"lib.rs","ok":true,"exit_code":0,"tests_passed":true});
+        let sample = |rows| digest(&py(rows),&Py::None,&py(json!("rust"))).unwrap();
+        assert!(sample(json!([fail,edit,pass])).contains("same target:"));
+        assert!(!sample(json!([fail,pass])).contains("same target:"));
+        for (index, key, bad) in [
+            (0,"origin",json!("previous")), (0,"exit_code",Value::Null), (0,"path",json!("other.rs")),
+            (1,"changed",json!(false)), (1,"ok",json!(false)), (1,"path",json!("other.rs")),
+            (2,"profile",json!("rust_build")), (2,"origin",json!("previous")), (2,"tests_passed",json!(false)),
+            (2,"tests_passed",Value::Null), (2,"exit_code",json!(1)), (2,"timed_out",json!(true)), (2,"cancelled",json!(true)),
+            (2,"reason",json!("no_tests_executed")), (2,"ok",json!(false)),
+        ] {
+            let mut rows = json!([fail,edit,pass]);
+            rows[index][key] = bad;
+            assert!(!sample(rows.clone()).contains("same target:"),"{rows}");
+        }
+    }
+
+    #[test]
+    fn repair_signals_distinguish_compiler_failures_across_projects_even_after_truncation() {
+        let root = tmp("transfer");
+        let replay = |name: &str, before: &str, after: &str| {
+            let dir = root.join(name);
+            std::fs::create_dir(&dir).unwrap();
+            let path = format!("{name}.rs");
+            let check = |step: u64, source: &str, pass: bool| {
+                std::fs::write(dir.join(&path), source).unwrap();
+                let result = std::process::Command::new("rustc")
+                    .current_dir(&dir).args(["--edition=2021", "--emit=metadata", "--color=never", &path])
+                    .output().unwrap();
+                let stderr = String::from_utf8(result.stderr).unwrap();
+                assert_eq!(result.status.success(), pass, "{stderr}");
+                json!({"step":step,"phase":"check","origin":"actor","profile":"rust_build","path":path,
+                    "ok":pass,"exit_code":result.status.code(),"stderr":stderr})
+            };
+            // Only the middle turns disappear in the writer's bounded digest.
+            let padding = |step| json!({"step":step,"phase":"tool","tool":"run_check","ok":false,"reason":"compiler_errors"});
+            let mut rows: Vec<_> = (1..90).map(padding).collect();
+            rows.push(check(90, before, false));
+            rows.push(json!({"step":91,"phase":"tool","tool":"apply_edit","path":path,"ok":true,"changed":true}));
+            rows.push(check(92, after, true));
+            rows.extend((93..=180).map(padding));
+            let digest = digest(&py(json!(rows)), &Py::None, &py(json!("rust"))).unwrap();
+            assert!(!digest.contains("turn 90:") && !digest.contains(name));
+            digest.lines().find(|line| line.starts_with("same target:")).unwrap().to_string()
+        };
+        let report = replay("private_report",
+            "fn main(){let s=String::from(\"abc\");let _a=s;println!(\"{}\",s);}",
+            "fn main(){let s=String::from(\"abc\");let _a=&s;println!(\"{}\",s);}");
+        let matrix = replay("private_matrix",
+            "fn main(){let v=vec![2];drop(v);assert_eq!(v.len(),1);}",
+            "fn main(){let v=vec![2];assert_eq!(v.len(),1);drop(v);}");
+        let count = replay("private_count", "fn main(){let _x:u8=true;}", "fn main(){let _x:u8=1;}");
+        std::fs::remove_dir_all(&root).unwrap();
+        assert_eq!(report, matrix);
+        assert_ne!(report, count);
+        assert!(report.contains("E0382") && count.contains("E0308"));
+    }
+
+    #[test]
+    fn deleting_the_target_invalidates_both_pending_and_completed_rechecks() {
+        let fail = json!({"step":1,"phase":"check","origin":"actor","profile":"python_check","path":"app.py","ok":false,"exit_code":1});
+        let edit = json!({"step":3,"phase":"tool","tool":"write_file","path":"app.py","ok":true,"changed":true});
+        let pass = json!({"step":4,"phase":"check","origin":"actor","profile":"python_check","path":"app.py","ok":true,"exit_code":0});
+        let delete = |step| json!({"step":step,"phase":"tool","tool":"delete_file","path":"app.py","ok":true});
+        for rows in [json!([fail,delete(2),edit,pass]), json!([fail,edit,pass,delete(5)])] {
+            assert!(!digest(&py(rows), &Py::None, &py(json!("python"))).unwrap().contains("same target:"));
+        }
+    }
+
     struct Fake {
         cancel: bool,
         idle: bool,
@@ -1672,10 +1931,47 @@ mod tests {
         fn generate(&mut self, _m: &Value, _messages: Value) -> Result<Value, Raised> {
             if self.cancel {
                 Err(Raised::cancelled())
+            } else if self.draft.is_null() {
+                Err(Raised { kind: "OSError".into(), message: "writer unavailable".into() })
             } else {
                 Ok(self.draft.clone())
             }
         }
+    }
+
+    #[test]
+    fn yielding_to_the_person_neither_spends_nor_resets_the_writer_error_budget() {
+        let dir = tmp("writer-yields");
+        let c = ctx(&dir);
+        let mut writer = Fake { cancel: true, idle: true, resident: true, draft: Value::Null };
+        let queue = |id: &str| {
+            after_job(&c, &json!(id), &py(json!({"ok": true})), &py(json!([])),
+                &py(json!("x")), &py(json!("rust")), &json!("heavy"), &Py::None).unwrap();
+            assert_eq!(person_outcome(&c, id, true).unwrap()["outcome"], "queued");
+        };
+        let run = |writer: &mut Fake| drain(&c, writer, IDLE_WAIT_S, IDLE_POLL_S, None).unwrap()[0]["outcome"].clone();
+        queue("busy");
+        for _ in 0..=MAX_ATTEMPTS {
+            assert_eq!(run(&mut writer), "yielded");
+            assert!(dir.join("learned/pending/busy.json").is_file(), "a new message is not a writer failure");
+        }
+        let immediate = drain(&c, &mut writer, 0.0, IDLE_POLL_S, None).unwrap();
+        assert_eq!(immediate[0]["reason"], "waiting_for_idle");
+        writer.cancel = false;
+        writer.draft = json!({"action":"none"});
+        assert_eq!(run(&mut writer), "refused");
+        assert!(dir.join("learned/done/busy.json").is_file());
+
+        queue("fault");
+        writer.draft = Value::Null;
+        for i in 1..=MAX_ATTEMPTS {
+            writer.cancel = true;
+            assert_eq!(run(&mut writer), "yielded");
+            writer.cancel = false;
+            assert_eq!(run(&mut writer), "error");
+            assert_eq!(dir.join("learned/abandoned/fault.json").is_file(), i == MAX_ATTEMPTS);
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -1751,6 +2047,34 @@ mod tests {
         let kept: Vec<String> = std::fs::read_dir(dir.join("learned/archived")).unwrap().flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect();
         let old = kept.iter().find(|f| f.ends_with(".md")).expect("the replaced text is archived");
         assert!(!std::fs::read_to_string(dir.join("learned/archived").join(old)).unwrap().contains("trailing newline"));
+        assert_eq!(in_use(&c).unwrap()[0]["revisable"], true, "the archived patch must be available to review");
+        let name = "strict-format-reports";
+        assert_eq!(curate(&c, &json!(253402300799_i64)).unwrap(), vec![name]);
+        assert!(restore(&c, name).unwrap());
+        let snapshot = revisions::review(&c, name).expect("curation must preserve the replaced guide too");
+        assert!(snapshot["current"].as_str().unwrap().contains("trailing newline"));
+        let token = snapshot["token"].as_str().unwrap();
+        let blocked = dir.join("learned/archived/.strict-format-reports.json.tmp");
+        std::fs::create_dir(&blocked).unwrap();
+        assert!(revisions::rollback(&c, name, token).is_err());
+        assert_eq!(crate::developer_skills::read_with(&c.skills_dir, &json!(name), &c).unwrap(), snapshot["current"]);
+        std::fs::remove_dir(&blocked).unwrap();
+        assert!(revisions::rollback(&c, name, token).unwrap());
+        assert!(!revisions::rollback(&c, name, token).unwrap());
+        assert_eq!(in_use(&c).unwrap()[0]["job"], "job_1");
+        assert_eq!(crate::developer_skills::read_with(&c.skills_dir, &json!(name), &c).unwrap(), snapshot["previous"]);
+        assert!(archive(&c, name).unwrap());
+        assert!(restore(&c, name).unwrap());
+        let again = revisions::review(&c, name).unwrap();
+        assert_eq!(again["previous"], snapshot["current"]);
+        assert!(revisions::rollback(&c, name, again["token"].as_str().unwrap()).unwrap());
+        assert_eq!(in_use(&c).unwrap()[0]["job"], "job_2");
+        let archive = dir.join("learned/archived");
+        let neighbors = ["strict-format-reports.99.md", "strict-format-reports.1.txt", "strict-format-reports.bak.md", "strict-format-reports-short.1.md"];
+        for file in neighbors { std::fs::write(archive.join(file), "unrelated").unwrap(); }
+        assert_eq!(sources::forget(&c, name).unwrap(), vec!["promoted", "archived"]);
+        for file in neighbors { assert!(archive.join(file).exists()); }
+        assert_eq!(std::fs::read_dir(archive).unwrap().count(), neighbors.len(), "forget includes numbered revisions");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

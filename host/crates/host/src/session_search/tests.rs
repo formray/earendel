@@ -131,6 +131,28 @@ fn the_sqlite_build_has_fts5_with_bm25_and_diacritics_folding() {
 }
 
 #[test]
+fn a_shared_index_keeps_the_same_bm25_order_and_snippets_even_at_a_tie_across_the_limit() {
+    let dir = scratch("ranking");
+    let index = Index::open(&dir.0.join("index.sqlite3")).unwrap();
+    // More equally ranked parts than the scan limit, plus stronger matches and an excluded chat.
+    index.db.execute_batch(
+        "WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i < 600)
+         INSERT INTO docs(id,key,kind,owner,ref,chat_id,title,at,stamp)
+         SELECT i,i,'chat','user-anna',i,i,'title',i,'stamp' FROM n;
+         INSERT INTO parts(doc,seq,role,body)
+         SELECT id,1,'user', CASE WHEN id%17=0 THEN 'caffè caffè' ELSE 'caffè latte' END FROM docs ORDER BY id;"
+    ).unwrap();
+    let search = || index.search(ANNA, "caffe", 500, false, Some("17")).unwrap();
+    let single = search();
+    assert_eq!(single.len(), SCAN_ROWS as usize);
+    assert_eq!(single[0].id, "34");
+    assert_eq!(single[0].snippets, ["[caffè] [caffè]"]);
+    // A second owner changes the query plan without changing the FTS corpus or eligible rows.
+    index.db.execute("UPDATE docs SET owner = ?1 WHERE chat_id = '17'", [BRUNO]).unwrap();
+    assert_eq!(single, search());
+}
+
+#[test]
 fn known_text_is_found_in_chats_and_jobs_and_only_for_their_owner() {
     let dir = scratch("known");
     let chats = webui(&dir.0);

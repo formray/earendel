@@ -4380,6 +4380,59 @@ fn a_level_switch_whose_unload_is_refused_does_not_load_beside_the_model_that_st
 }
 
 #[test]
+fn setup_probe_refusal_identifies_the_actual_actor_after_light_yields() {
+    let w = world_one(Arc::new(Mutex::new(1.0)), Arc::new(Mutex::new(2.0)));
+    let generate = |body| request(w.port, "POST", "/api/generate", Some(body));
+    for model in ["qwen3.6:35b-coding", "qwen3.5:9b"] {
+        assert_eq!(generate(json!({"model":model, "keep_alive":-1})).0, 200);
+    }
+    let (status, bytes) = generate(json!({"model":"qwen3.5:9b", "prompt":"1 + 1", "stream":false,
+        "options":{"earendel_internal":true}}));
+    assert_eq!(status, 503, "{}", String::from_utf8_lossy(&bytes));
+    let refusal = serde_json::from_slice::<Value>(&bytes).unwrap();
+    assert!(refusal["error"].as_str().unwrap().starts_with("Arc Heavy"), "{refusal}");
+    assert_eq!(refusal["memory_refusal"]["actor"], "heavy", "{refusal}");
+}
+
+#[test]
+fn native_auto_uses_the_admitted_resident_only_while_memory_is_tight() {
+    let heavy = "qwen3.6:35b-coding";
+    let light = "qwen3.5:9b";
+    let strict = Arc::new(Mutex::new(1.0));
+    let macos = Arc::new(Mutex::new(5.0));
+    let w = world_one_loaded(strict.clone(), macos.clone(), vec!["qwen3.5-9b"]);
+    let snapshot = || {
+        let (status, bytes) = request(w.port, "GET", "/earendel/downloads", None);
+        assert_eq!(status, 200);
+        serde_json::from_slice::<Value>(&bytes).unwrap()
+    };
+    let ask = |model: &str, auto: bool| request(w.port, "POST", "/api/chat", Some(json!({
+        "model":model, "earendel_job":true, "stream":false, "messages":[{"role":"user","content":"Hello"}],
+        "options":{"earendel_person":true, "earendel_auto_stand_in":auto}
+    })));
+    let rows = snapshot();
+    assert_eq!(rows["working"], heavy);
+    assert_eq!(rows["auto_stand_in"]["asked"], heavy, "{rows}");
+    assert_eq!(rows["auto_stand_in"]["model"], light);
+    let (status, bytes) = ask(heavy, false);
+    assert_eq!(status, 503);
+    let refusal = serde_json::from_slice::<Value>(&bytes).unwrap();
+    assert!(refusal["error"].as_str().unwrap().starts_with("earendel_memory_refusal: "), "{refusal}");
+    let (status, bytes) = ask(light, true);
+    assert_eq!(status, 200, "{}", String::from_utf8_lossy(&bytes));
+    assert_eq!(serde_json::from_slice::<Value>(&bytes).unwrap()["model"], light);
+    assert!(!w.seen.lock().unwrap().iter().any(|(_, path, _)| path == "/models/unload" || path == "/models/load"));
+    *strict.lock().unwrap() = 50.0;
+    *macos.lock().unwrap() = 50.0;
+    let rows = snapshot();
+    assert_eq!(rows["working"], heavy);
+    assert!(rows.get("auto_stand_in").is_none(), "{rows}");
+    assert_eq!(ask(heavy, false).0, 200);
+    assert_eq!(ask(light, true).0, 503, "an old Auto snapshot must not evict Heavy");
+    assert_eq!(ask(light, false).0, 200, "an explicit choice can still switch models");
+}
+
+#[test]
 fn a_project_adopts_the_memory_stand_in_before_opening_its_stream() {
     use earendel_core::ollama_stream::{ChatStream, NoSink};
     let heavy = "qwen3.6:35b-coding";

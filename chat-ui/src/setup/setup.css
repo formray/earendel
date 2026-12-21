@@ -1,0 +1,111 @@
+/* The frame follows the actual webview, including interface zoom. Never use
+   the monitor resolution to position the header or the controls. */
+.setup-frame {
+  container: setup / size;
+}
+
+.setup-layout {
+  --rail: clamp(150px, 26cqw, 255px);
+  display: flex;
+  flex-direction: column;
+  height: 100%;
+  padding: clamp(36px, 7cqh, 72px) clamp(20px, 5.3cqw, 60px) clamp(16px, 4cqh, 36px);
+}
+
+.setup-brand {
+  flex: none;
+  padding-bottom: clamp(24px, 6cqh, 60px);
+}
+
+.setup-work {
+  flex: 1 1 0;
+  display: grid;
+  min-height: 0;
+  grid-template-columns: var(--rail) minmax(0, 1fr);
+  grid-template-rows: minmax(0, 1fr);
+}
+
+.setup-steps {
+  gap: clamp(10px, 4cqh, 29px);
+  overflow: auto;
+}
+
+.setup-frame h1 { text-wrap: balance; }
+.setup-frame .intro-word {
+  max-width: 100%;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.setup-log {
+  flex: none;
+  height: clamp(70px, 16cqh, 150px);
+  margin-top: 8px;
+}
+
+.setup-footer {
+  flex: none;
+  display: grid;
+  grid-template-columns: var(--rail) auto 1fr;
+  align-items: center;
+  margin-top: clamp(10px, 3cqh, 22px);
+  padding-top: clamp(10px, 2.8cqh, 20px);
+}
+.setup-toggle { justify-self: start; }
+
+@container setup (height < 610px) or (width < 700px) {
+  .setup-layout { --rail: 174px; padding: 34px 26px 16px; }
+  .setup-brand { padding-bottom: 22px; }
+  .setup-brand p { display: none; }
+  .setup-steps { gap: 12px; }
+  .setup-log { height: 16cqh; }
+  .setup-footer { margin-top: 10px; padding-top: 10px; }
+  .setup-frame [data-setup-row="progress"] { min-height: 84px; }
+  .setup-frame [data-setup-row="hint"] { margin-top: 8px; }
+}
+@container setup (width < 615px) or (height < 470px) {
+  .setup-layout { padding: 32px 18px 12px; }
+  .setup-brand { padding-bottom: 14px; }
+  .setup-brand svg { width: 30px; height: 30px; }
+  .setup-brand span { font-size: 23px; }
+  .setup-work { grid-template-columns: 30px minmax(0, 1fr); }
+  /* Keep all five markers in view beside an expanded diagnostic report. */
+  .setup-steps {
+    container-type: size;
+    display: flex;
+    flex-direction: column;
+    justify-content: space-between;
+    height: min(100%, 111px);
+    gap: 0;
+  }
+  .setup-steps li { height: min(17%, 15px); }
+  .setup-steps li > span:first-child {
+    width: auto;
+    height: 100%;
+    aspect-ratio: 1;
+    font-size: min(11px, 10cqh);
+  }
+  .setup-steps li > span:last-child { display: none; }
+  .setup-footer { grid-template-columns: auto 1fr auto; column-gap: 10px; }
+  .setup-footer fieldset label span { padding-inline: 8px; }
+  .setup-toggle { font-size: 12px; }
+  .setup-log { height: 16cqh; }
+}
+@container setup (width < 520px) {
+  .setup-footer { grid-template-columns: auto 1fr; row-gap: 8px; }
+  .setup-actions { grid-column: 1 / -1; grid-row: 1; }
+  .setup-toggle { justify-self: end; }
+}
+/* A second action must grow upwards, leaving the sky selector anchored. */
+@container setup (520px <= width < 700px) {
+  .setup-footer:has(.setup-actions button + button) { grid-template-columns: auto 1fr; row-gap: 8px; }
+  .setup-actions:has(button + button) { grid-column: 1 / -1; grid-row: 1; }
+  .setup-footer:has(.setup-actions button + button) .setup-toggle { justify-self: end; }
+}
+@container setup (height < 470px) {
+  .setup-layout { padding-top: 12px; }
+  .setup-brand { padding-left: 80px; padding-bottom: 8px; }
+  .setup-footer { padding-top: 5px; margin-top: 5px; }
+  .setup-frame .setup-log { margin-top: 4px; height: 36px; padding-block: 6px; }
+  .setup-frame [data-setup-body] > p:first-child { margin-bottom: 4px; }
+}

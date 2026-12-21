@@ -1,3 +1,4 @@
+import { displayModel } from "@/modelSlots";
 import type { ModelChoice, ReasoningLevel } from "@/contract";
 
 /** Slot names: the same words in every language (they name the slots, ROADMAP «Founder decisions»). */
@@ -15,10 +16,11 @@ export const shortQuant = (quant: string | null | undefined) => String(quant ?? 
 /** The level and the model, the two lines of a row in today's menu: «Arc Heavy» over «Inkling 2 Mini · Q8». */
 export function modelParts(m: NamedModel): { level: string | null; model: string } {
   const q = shortQuant(m.quant);
-  const level = m.label || (m.slot && SLOT[m.slot] ? `Arc ${SLOT[m.slot]}` : null);
+  const level = (m.label && displayModel(m.label)) || (m.slot && SLOT[m.slot] ? `Arc ${SLOT[m.slot]}` : null);
   // With the engine down the host names a level by its own words (name «Arc Light», no label): said once.
   const same = (a: string, b: string) => a.replace(/\s+/g, " ").trim().toLowerCase() === b.replace(/\s+/g, " ").trim().toLowerCase();
-  return { level: level && !same(level, m.name) ? level : null, model: m.name + (q ? ` · ${q}` : "") };
+  const name = displayModel(m.name);
+  return { level: level && !same(level, name) ? level : null, model: name + (q ? ` · ${q}` : "") };
 }
 
 /**
@@ -28,8 +30,7 @@ export function modelParts(m: NamedModel): { level: string | null; model: string
  */
 export function modelName(m: NamedModel): string {
   const { level } = modelParts(m);
-  const q = shortQuant(m.quant);
-  const model = m.name + (q ? ` ${q}` : "");
+  const model = modelShort(m);
   return level ? `${level} · ${model}` : model;
 }
 
@@ -37,13 +38,13 @@ export function modelName(m: NamedModel): string {
  * slot's words left to the button's accessible name and tooltip (coordinator on rc.3, 4.14). */
 export function modelShort(m: NamedModel): string {
   const q = shortQuant(m.quant);
-  return m.name + (q ? ` ${q}` : "");
+  return displayModel(m.name) + (q ? ` ${q}` : "");
 }
 
 /** The model an answer names. A model the list does not carry (removed since, or a cloud one) shows as it was stored. */
 export function answerModel(id: string, models: ModelChoice[] | undefined): string {
   const m = models?.find((x) => x.id === id);
-  return m ? modelName(m) : id;
+  return m ? modelName(m) : displayModel(id);
 }
 
 const OFF = "spento";

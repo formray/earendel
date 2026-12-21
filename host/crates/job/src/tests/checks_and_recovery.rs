@@ -598,3 +598,177 @@ fn a_window_app_that_saves_into_its_working_directory_is_delivered_with_a_note()
     let notes = result["acceptance"]["notes"].as_array().cloned().unwrap_or_default();
     assert!(notes.iter().any(|n| n.as_str().unwrap_or("").contains("spese.dat")), "{result}");
 }
+
+#[test]
+fn equivalent_checks_share_only_unchanged_current_inputs() {
+    let ws = MemWs::with(&[("main.rs", "fn main() {}\n")]);
+    let cancel = Flag::default();
+    let h = host(&ws, &cancel, None, None, None);
+    let job = tool_job(contract("rust"));
+    block(job.init(&h, Value::Null)).unwrap();
+    job.init_tool_loop(80);
+    let check = |args, turn| guarded(&job, &h, "run_check", args, turn);
+    let base = json!({"profile":"rust_build"});
+    let explicit = json!({"profile":"rust_build", "on":"current", "path":""});
+    let _ = check(base.clone(), 1);
+    let again = check(explicit.clone(), 2);
+    let third = check(json!({"profile":"rust_build","path":""}), 3);
+    let fourth = check(json!({"profile":"rust_build","on":"Current"}), 4);
+    assert_eq!(ws.runs.lock().unwrap().len(), 1);
+    for result in [again, third, fourth] {
+        assert_eq!(result["reason"], "repeated_call", "{result}");
+    }
+    ws.files.lock().unwrap().insert("main.rs".into(), "fn main() {} ".into());
+    let _ = check(explicit, 5);
+    let _ = check(json!({"profile":"rust_build", "path":"main.rs"}), 6);
+    assert_eq!(ws.runs.lock().unwrap().len(), 3);
+    assert_eq!(check(json!({"profile":"rust_build","on":"previous"}), 7)["reason"], "previous_only_for_tests_and_commands");
+}
+
+#[test]
+fn equivalent_edit_after_whitespace_matching_skips_writes_and_diagnostics() {
+    let ws = MemWs::with(&[("main.py", "print(42)")]);
+    ws.diagnose.store(true, Ordering::SeqCst);
+    let cancel = Flag::default();
+    let h = host(&ws, &cancel, None, None, None);
+    let job = tool_job(contract("python"));
+    block(job.init(&h, Value::Null)).unwrap();
+    job.init_tool_loop(80);
+    let edit = |old: &str, new: &str, turn| guarded(&job, &h, "apply_edit", json!({"path":"main.py", "old":old, "new":new}), turn);
+    let first = edit("print(42) ", "print(42)", 1);
+    let second = edit("print(42)\n", "print(42)", 2);
+    assert!(ws.log.lock().unwrap().is_empty(), "{first} {second}");
+    assert!(ws.runs.lock().unwrap().is_empty(), "{first} {second}");
+    for result in [first, second] {
+        assert_eq!(result["reason"], "no_change", "{result}");
+        assert_eq!(result["final_newline"], "none");
+        assert_eq!(result["bytes"], 9);
+    }
+    let changed = edit("print(42)", "print(42)\n", 3);
+    assert_eq!(changed["ok"], true, "{changed}");
+    assert_eq!(changed["final_newline"], "LF");
+    assert_eq!(ws.log.lock().unwrap().len(), 1);
+    assert_eq!(ws.runs.lock().unwrap().len(), 1);
+    assert_eq!(ws.files.lock().unwrap()["main.py"], "print(42)\n");
+}
+
+#[test]
+fn equivalent_checks_do_not_cache_an_external_edit_as_checked() {
+    // Change the file after the first command returns but before the guard stores its result.
+    struct EditOnReceipt<'a>(&'a MemWs);
+    impl Callable for EditOnReceipt<'_> {
+        fn identity(&self) -> u64 { self as *const Self as u64 }
+        fn call<'a>(&'a self, args: Vec<Value>, kwargs: Map<String, Value>, _scope: Scope) -> Fut<'a, JR<Value>> {
+            Box::pin(async move { self.call_sync(args, kwargs) })
+        }
+        fn call_sync(&self, args: Vec<Value>, _kwargs: Map<String, Value>) -> JR<Value> {
+            if args.first().and_then(Value::as_str) == Some("call") {
+                self.0.files.lock().unwrap().insert("main.rs".into(), "fn main() {} ".into());
+            }
+            Ok(Value::Null)
+        }
+    }
+    let ws = MemWs::with(&[("main.rs", "fn main() {}\n")]);
+    let cancel = Flag::default();
+    let sink = EditOnReceipt(&ws);
+    let mut h = host(&ws, &cancel, None, None, None);
+    h.live_sink = Some(&sink);
+    let job = tool_job(contract("rust"));
+    block(job.init(&h, Value::Null)).unwrap();
+    job.init_tool_loop(80);
+    for turn in 1..=3 {
+        let _ = guarded(&job, &h, "run_check", json!({"profile":"rust_build"}), turn);
+    }
+    assert_eq!(ws.runs.lock().unwrap().len(), 2);
+}
+
+#[test]
+fn equivalent_writes_show_the_actual_unchanged_bytes_in_the_loop() {
+    let ws = MemWs::with(&[("a.txt", "è\r\n")]);
+    let cancel = Flag::default();
+    let h = host(&ws, &cancel, None, None, None);
+    let job = tool_job(contract("python"));
+    block(job.init(&h, Value::Null)).unwrap();
+    job.init_tool_loop(80);
+    let duplicate = guarded(&job, &h, "write_file", json!({"path":"a.txt","content":"è\r\n"}), 1);
+    assert_eq!(duplicate["reason"], "no_change");
+    assert_eq!(duplicate["bytes"], 4);
+    assert_eq!(duplicate["final_newline"], "CRLF");
+    ws.files.lock().unwrap().insert("a.txt".into(), "è!".into());
+    let edit = guarded(&job, &h, "apply_edit", json!({"path":"a.txt","old":"è","new":"è"}), 2);
+    assert_eq!(edit["reason"], "no_change");
+    assert_eq!(edit["bytes"], 3);
+    assert_eq!(edit["final_newline"], "none");
+    assert!(ws.log.lock().unwrap().is_empty());
+}
+
+#[test]
+fn equivalent_writes_keep_byte_evidence_when_the_guard_stops_a_repeat() {
+    let ws = MemWs::with(&[]);
+    let cancel = Flag::default();
+    let h = host(&ws, &cancel, None, None, None);
+    let job = tool_job(contract("python"));
+    block(job.init(&h, Value::Null)).unwrap();
+    job.init_tool_loop(80);
+    let write = json!({"path":"a.txt","content":"hello"});
+    let unchanged = json!({"path":"a.txt","old":"hello","new":"hello"});
+    for (name, args, turn) in [("write_file", write, 1), ("apply_edit", unchanged, 3)] {
+        let _ = guarded(&job, &h, name, args.clone(), turn);
+        let repeated = guarded(&job, &h, name, args, turn + 1);
+        assert_eq!(repeated["reason"], "repeated_call", "{repeated}");
+        assert_eq!(repeated["earlier"]["bytes"], 5, "{repeated}");
+        assert_eq!(repeated["earlier"]["final_newline"], "none");
+    }
+    assert_eq!(ws.log.lock().unwrap().len(), 1);
+    assert_eq!(ws.files.lock().unwrap()["a.txt"], "hello");
+}
+
+#[test]
+fn equivalent_checks_preserve_the_timeout_retry_and_prior_output() {
+    let ws = MemWs::with(&[("main.rs", "fn main() {}\n")]);
+    ws.results.lock().unwrap().insert("rust_build".into(), json!({"ok":false, "timed_out":true, "stderr":"build interrupted"}));
+    let cancel = Flag::default();
+    let h = host(&ws, &cancel, None, None, None);
+    let job = tool_job(contract("rust"));
+    block(job.init(&h, Value::Null)).unwrap();
+    job.init_tool_loop(80);
+    let check = |args, turn| guarded(&job, &h, "run_check", args, turn);
+    let first = check(json!({"profile":"rust_build"}), 1);
+    let second = check(json!({"profile":"rust_build","path":""}), 2);
+    let third = check(json!({"profile":"rust_build","on":"current"}), 3);
+    assert_eq!(first["timed_out"], true, "{first}");
+    assert_eq!(second["timed_out"], true, "{second}");
+    assert_eq!(third["reason"], "repeated_call", "{third}");
+    assert_eq!(third["earlier"]["stderr"], "build interrupted");
+    assert_eq!(ws.runs.lock().unwrap().len(), 2);
+}
+
+#[test]
+fn equivalent_checks_on_disk_observe_an_external_same_length_syntax_error() {
+    let root = std::env::temp_dir().join(format!("earendel-recheck-{}", crate::journal::new_job_id()));
+    std::fs::create_dir(&root).unwrap();
+    let config = earendel_sandbox::HostConfig { python: "python3".into(), support_dir: None };
+    let ws = crate::job_runner::RustWs::open(&root, &config, None, earendel_sandbox::exec::Event::new()).unwrap();
+    let cancel = Flag::default();
+    let h = host(&ws, &cancel, None, None, None);
+    let job = tool_job(contract("shell"));
+    block(job.init(&h, Value::Null)).unwrap();
+    job.init_tool_loop(20);
+    let source = "#!/bin/bash\necho ok\n";
+    let broken = "#!/bin/bash\necho 'k\n";
+    assert_eq!(source.len(), broken.len());
+    let file = root.join("run.sh");
+    let write = guarded(&job, &h, "write_file", json!({"path":"run.sh","content":source}), 1);
+    assert_eq!(write["ok"], true, "{write}");
+    let check = |args, turn| guarded(&job, &h, "run_check", args, turn);
+    let first = check(json!({"profile":"shell_check"}), 2);
+    assert_eq!(first["ok"], true, "{first}");
+    let repeat = check(json!({"profile":"shell_check","on":"current","path":""}), 3);
+    assert_eq!(repeat["reason"], "repeated_call", "{repeat}");
+    std::fs::write(&file, broken).unwrap();
+    let second = check(json!({"profile":"shell_check","path":""}), 4);
+    assert_eq!(second["exit_code"], 1, "{second}");
+    assert_eq!(job.history().iter().filter(|row| row["phase"] == "check").count(), 2);
+    assert_eq!(std::fs::read(&file).unwrap(), broken.as_bytes());
+    std::fs::remove_dir_all(root).unwrap();
+}

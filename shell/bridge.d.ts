@@ -99,6 +99,8 @@ export interface EarendelShell {
   pickFiles(options?: PickOptions): Promise<string[]>;
   /** «built» The native save panel; resolves with the path written, or null when cancelled (N12.6). */
   saveFile(options: SaveOptions): Promise<string | null>;
+  /** «built» Save As for an attachment. Only the native panel picks a path. Cancelling returns null. */
+  saveAttachment(id: string): Promise<"saved" | "exists" | null>;
   /** «built» Shows the file or folder in Finder; rejects when it does not exist (N5.3, N6.9). */
   revealInFinder(path: string): Promise<void>;
   /** «built» Opens the file with its default app (N5.3, N6.9). */
@@ -323,8 +325,10 @@ declare global {
   interface WindowEventMap {
     /** A menu item or its shortcut, when the page has no `earendel.command`. */
     "earendel:menu": CustomEvent<{ id: MenuCommand; arg?: string }>;
-    /** File → Attach Files… (⌘O): paths chosen in the native panel. */
-    "earendel:files": CustomEvent<{ paths: string[] }>;
+    /** File → Attach Files… (⌘O) asks the composer to open its own file picker. */
+    "earendel:pick-files": CustomEvent<null>;
+    /** A drop inside the conversation supplies the actual files to the composer. */
+    "earendel:files": CustomEvent<File[]>;
     /** The interface scale changed through the shell (View › Zoom or `setZoom`), after the host stored it;
      * `preferences.updated` carries it too. */
     "earendel:zoom": CustomEvent<{ percent: number }>;

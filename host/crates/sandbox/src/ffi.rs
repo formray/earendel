@@ -8,6 +8,21 @@ use std::ffi::{c_char, c_int, c_void, CStr, CString};
 use std::io;
 use std::os::fd::{AsRawFd, BorrowedFd, OwnedFd, RawFd};
 
+/// Darwin's per-user temporary directory, independent of the launcher's TMPDIR.
+#[cfg(target_os = "macos")]
+pub(crate) fn user_temp_dir() -> Option<std::path::PathBuf> {
+    use std::os::unix::ffi::OsStrExt;
+    let mut buf = [0u8; libc::PATH_MAX as usize];
+    // SAFETY: confstr writes at most buf.len() bytes to the supplied buffer.
+    // Its result includes the NUL and may exceed the capacity if truncated.
+    let n = unsafe {
+        libc::confstr(libc::_CS_DARWIN_USER_TEMP_DIR, buf.as_mut_ptr().cast(), buf.len())
+    };
+    let path = CStr::from_bytes_with_nul(buf.get(..n)?).ok()?;
+    let dir = std::path::PathBuf::from(std::ffi::OsStr::from_bytes(path.to_bytes()));
+    (dir.is_absolute() && dir.is_dir()).then_some(dir)
+}
+
 /// One `struct ifaddrs` entry with an address: its `sa_family` and the first `sa_len` bytes of
 /// its `sockaddr` (macOS embeds a link-local IPv6 scope in bytes 2-3 of the address, KAME).
 #[derive(Debug, Clone, PartialEq, Eq)]

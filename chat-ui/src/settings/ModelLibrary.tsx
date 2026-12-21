@@ -17,21 +17,34 @@ import { useModelLibrary } from "./useModelLibrary";
 
 const LEVELS = ["Light", "Medium", "Heavy"];
 
-export function ModelLibrary({ afterLevels }: { afterLevels?: ReactNode } = {}) {
+export function ModelLibrary({ afterLevels, discover }: { afterLevels?: ReactNode; discover?: boolean } = {}) {
+  const t = useT();
+  const lib = useModelLibrary();
+  if (lib.missing) return <HostMissing what={t("The model library")} />;
+  // Keep the host reads, transfer polling and file inspection queue alive while
+  // switching between the two views. The Mac filters belong to the library alone.
+  return (
+    <div className="space-y-4">
+      {!discover && <LocalModels lib={lib} afterLevels={afterLevels} />}
+      <FindModels discover={discover} catalog={discover ? lib.models : undefined} machine={lib.machine} onChanged={lib.reload} />
+      {lib.ask && <ConfirmDialog title={lib.ask.title} text={lib.ask.text} action={lib.ask.action} danger={lib.ask.danger} onConfirm={lib.ask.then} onClose={lib.closeAsk} />}
+    </div>
+  );
+}
+
+function LocalModels({ lib, afterLevels }: { lib: ReturnType<typeof useModelLibrary>; afterLevels?: ReactNode }) {
   const t = useT();
   const lang = useLang();
-  const lib = useModelLibrary();
   const [role, setRole] = useState<string>();
   const [filter, setFilter] = useState<Filter>("all");
   const [order, setOrder] = useState<Order>("recommended");
   const [query, setQuery] = useState("");
-  if (lib.missing) return <HostMissing what={t("The model library")} />;
   const state: RowState = { selected: selected(lib.models, lib.levels, lib.machine), onDisk: installed(lib.models), inMemory: loaded(lib.models, lib.levels) };
   const ofRole = lib.models.filter((m) => !role || m.role === role);
   const shown = sortLibrary(filterLibrary(lib.models, { role, query, filter, onDisk: state.onDisk }), order, lang);
   const transfers = lib.models.filter((m) => downloading(m.offer));
   return (
-    <div className="space-y-4">
+    <>
       <LevelCards levels={lib.levels} models={lib.models} selected={state.selected} machine={lib.machine} active={role} onActive={setRole} actions={lib.actions} />
       {afterLevels}
       {lib.say && <p className={cx("text-[12.5px]", lib.say.problem ? "text-warn" : "text-ok")}>{lib.say.text}</p>}
@@ -114,8 +127,6 @@ export function ModelLibrary({ afterLevels }: { afterLevels?: ReactNode } = {}) 
           return members.length ? <LibraryGroup key={level} role={level} models={members} titled={!role} state={state} actions={lib.actions} external={!!lib.external?.connected} /> : null;
         })
       )}
-      <FindModels machine={lib.machine} onChanged={lib.reload} />
-      {lib.ask && <ConfirmDialog title={lib.ask.title} text={lib.ask.text} action={lib.ask.action} danger={lib.ask.danger} onConfirm={lib.ask.then} onClose={lib.closeAsk} />}
-    </div>
+    </>
   );
 }

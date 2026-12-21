@@ -285,6 +285,7 @@ fn xlsx(sheets: &[(&str, Vec<Vec<Cell>>, &[&str])]) -> Vec<u8> {
                 let at = format!("{}{}", (b'A' + c as u8) as char, r + 1);
                 match cell {
                     Cell::Empty => {}
+                    Cell::Text(t) if t.starts_with(' ') => data.push_str(&format!("<c r=\"{at}\" t=\"inlineStr\"><is><t xml:space=\"preserve\">{t}</t></is></c>")),
                     Cell::Text(t) => data.push_str(&format!("<c r=\"{at}\" t=\"inlineStr\"><is><t>{t}</t></is></c>")),
                     Cell::Number(n) => data.push_str(&format!("<c r=\"{at}\"><v>{n}</v></c>")),
                 }
@@ -578,4 +579,58 @@ fn a_parquet_file_is_a_table() {
     assert_eq!(column(&card, 0, "giorno")["type"], "date");
     assert_eq!(rows(&tables.query(&file, "SELECT sum(valore), max(giorno) FROM t", None)), vec![vec!["249750.0".to_string(), "2028-09-26".to_string()]]);
     assert!(earendel_tables::is_table("x.PARQUET") && earendel_tables::is_table("x.ndjson") && earendel_tables::is_table("x.sqlite3"));
+}
+
+#[test]
+fn workbook_outline_warns_before_summing_subtotals_and_details() {
+    let d = dir("outline");
+    let file = d.0.join("distribution.xlsx");
+    let row = |label: &str, value: &str| vec![Cell::Text(label.into()), Cell::Number(value.into())];
+    let header = || vec![Cell::Text("Zone".into()), Cell::Text("Units".into())];
+    let grouped = vec![
+        header(), row("  Coast","18"), row("     Bay","15"), row("        East","10"), row("        West","5"),
+        row("     Port","3"), row("  Hills","5"), row("     Red","8"), row("     Blue","-3"),
+    ];
+    let flat = vec![header(),row("One","11"),row("   Two","4"),row("   Three","9"),row("Four","4")];
+    write(&file,&xlsx(&[("Zones",grouped,&[]),("Plain",flat,&[])]));
+    let tables = Tables::new(d.0.join("cache"));
+    let card = tables.card(&file);
+    assert_eq!(card["tables"][0]["outline"]["subtotals"], 3, "{card}");
+    assert_eq!(card["tables"][0]["outline"]["roots"], serde_json::json!(["Coast","Hills"]));
+    assert!(earendel_tables::card_text(&card).contains("double-count"));
+    assert_eq!(card["tables"][0]["summary_rows"], serde_json::json!([["Coast","18"],["Hills","5"]]));
+    assert!(card["tables"][1].get("outline").is_none());
+    let sum = tables.query(&file,"SELECT SUM (Units) FROM \"zones\"",None);
+    assert_eq!(rows(&sum)[0][0], "61");
+    assert!(sum["outline_warning"].as_str().unwrap().contains("double-count"));
+    let filtered = tables.query(&file,"SELECT sum(Units) FROM zones WHERE Zone IN ('Coast','Hills')",None);
+    assert_eq!(rows(&filtered)[0][0],"23");
+    assert!(filtered.get("outline_warning").is_none());
+    for sql in ["SELECT count(*) FROM zones", "SELECT sum(Units) FROM plain", "SELECT Zone, Units FROM zones"] {
+        assert!(tables.query(&file,sql,None).get("outline_warning").is_none(),"{sql}");
+    }
+}
+
+#[test]
+fn workbook_inline_total_with_trailing_notes_and_a_repeated_amount() {
+    let d = dir("inline-total");
+    let file = d.0.join("harvest.xlsx");
+    let text = |s: &str| Cell::Text(s.into());
+    let row = |label: &str, a: &str, b: &str| vec![text(label), Cell::Number(a.into()), Cell::Number(b.into())];
+    let grouped = vec![
+        vec![text("Place"), text("Kg"), text("Cases")],
+        row("West", "7.1", "3"), row("East", "12.2", "6"), row("North", "-1.0", "2"),
+        row("TOTALI", "18.3", "11"), vec![text("Notes")], row("Budget", "22.1", "21"),
+    ];
+    let flat = vec![vec![text("Item"), text("Kg"), text("Pieces")],
+        row("First", "1", "2"), row("Second", "2", "3"), row("Total eclipse", "3", "5"), row("Total", "10", "9")];
+    write(&file, &xlsx(&[("Stock",grouped,&[]), ("Other",flat,&[])]));
+    let tables = Tables::new(d.0.join("cache"));
+    let card = tables.card(&file);
+    assert_eq!(card["tables"][0]["total_row"]["label"], "TOTALI");
+    assert!(earendel_tables::card_text(&card).contains("TOTALI"));
+    assert!(card["tables"][1].get("total_row").is_none());
+    let sum = tables.query(&file,"SELECT sum(Kg) FROM stock",None);
+    assert!(sum["outline_warning"].as_str().unwrap().contains("double-count"));
+    assert!(tables.query(&file,"SELECT * FROM stock WHERE Place = 'TOTALI'",None).get("outline_warning").is_none());
 }

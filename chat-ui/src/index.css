@@ -1,5 +1,6 @@
 @import "tailwindcss";
 @import "katex/dist/katex.min.css";
+@import "./palette-art.css";
 
 @custom-variant dark (&:where([data-theme="dark"], [data-theme="dark"] *));
 

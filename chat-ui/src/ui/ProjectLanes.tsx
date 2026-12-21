@@ -2,7 +2,7 @@
 // apps/desktop/src/app/chat/sidebar/projects/workspace-group.tsx and workspace-header.tsx.
 import { useEffect, useState } from "react";
 import { DropdownMenu } from "radix-ui";
-import { EyeOff, FolderSearch, GitBranch, GitBranchPlus, GitMerge, GitPullRequestArrow, MoreHorizontal, Plus, SquarePen, Trash2 } from "lucide-react";
+import { EyeOff, FolderSearch, GitBranch, GitBranchPlus, GitFork, GitMerge, GitPullRequestArrow, MoreHorizontal, Plus, SquarePen, Trash2 } from "lucide-react";
 import type { Conversation, GitStatus, GitWorktree } from "@/contract";
 import { shell } from "@/frame/shell";
 import { useT } from "@/i18n/i18n";
@@ -175,6 +175,12 @@ export function ProjectGitItems({ project, onMerge }: { project: ProjectId; onMe
         <GitBranchPlus size={14} />
         {t("New worktree…")}
       </MenuItem>
+      {status?.repo && !status.lane && (
+        <MenuItem onSelect={() => openWorktreeDialog(project, { pair: true })}>
+          <GitFork size={14} />
+          {t("Coordinate two agents…")}
+        </MenuItem>
+      )}
       {status?.repo && (
         <MenuItem onSelect={() => openWorktreeDialog(project, { convert: true })}>
           <GitPullRequestArrow size={14} />

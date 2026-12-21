@@ -272,6 +272,21 @@ impl Git {
         !same(&self.home(dir), dir)
     }
 
+    /// A pair assignment names its own chat, message and registered Git branch.
+    /// A stale queue must never fall back to the home checkout or a sibling lane.
+    pub(crate) fn paired_lane(&self, dir: &Path, chat: &str, message: &str) -> bool {
+        let Some((role, id)) = message.strip_prefix("pair_").and_then(|s| s.split_once('_')) else { return false };
+        if !matches!(role, "a" | "b") || id.len() != 32 || !id.bytes().all(|b| b.is_ascii_hexdigit())
+            || chat != format!("agent_{role}_{id}") || !self.is_lane(dir) || !self.inside(dir) {
+            return false;
+        }
+        let branch = format!("earendel/agent-{role}-{}", &id[..12]);
+        self.worktrees(dir).is_ok_and(|list| list.worktrees.iter().any(|w| {
+            !w.is_main && !w.detached && w.branch.as_deref() == Some(&branch)
+                && !w.project.is_empty() && same(Path::new(&w.path), dir)
+        }))
+    }
+
     /// The main checkout of `dir`'s repository.
     pub fn main_root(&self, dir: &Path) -> Result<PathBuf, GitRefused> {
         let list = self.worktrees(dir)?;

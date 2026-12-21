@@ -1642,6 +1642,6 @@ pyodide/typing_extensions-4.15.0-py3-none-any.whl	213fc049fb8bbea5f8369b06c7270c
 pyodide/typing_inspection-0.4.2-py3-none-any.whl	b9719c895b2b6123042043573cbd110c8712d508201dcb3126c378a6face49cb
 pyodide/urllib3-2.6.3-py3-none-any.whl	890b138aa020e1f17842d735901a8869585894b994a3d6a8636f704551de29b3
 sql.js/sql-wasm.wasm	438c88f666dc054ce4e9395f80fe9db4218b1a3c379960454880f048a7898aed
-static/loader.js	e1f030d96fc580df4e58ede5463d9258027155bb353c566b7bf85e8deff08082
+static/loader.js	05bb0a9bda9281ab309adbc6a4f34dd22854ace1926c7a26f65972849f8048af
 wasm/ort-wasm-simd-threaded.jsep.mjs	08fb86ec433c78bfb032c5d84a68b8e8e5a8d81268fa39e24314179a5767a5b9
 wasm/ort-wasm-simd-threaded.jsep.wasm	c46655e8a94afc45338d4cb2b840475f88e5012d524509916e505079c00bfa39

@@ -65,34 +65,43 @@ pub fn xlsx_number(text: &str) -> Option<(f64, String)> {
             let (day, month) = if month_first { (second, first) } else { (first, second) };
             (year, month, day, if month_first { "mm/dd/yyyy" } else { "dd/mm/yyyy" })
         };
-        if !valid_date(year, month, day) {
+        if year < 1900 || !valid_date(year, month, day) {
             return None;
         }
-        return Some(((days_from_civil(year, month, day) - days_from_civil(1899, 12, 30)) as f64, shape.into()));
+        // In the 1900 workbook system day 60 is the fictitious February 29.
+        let epoch_day = if year == 1900 && month < 3 { 31 } else { 30 };
+        return Some(((days_from_civil(year, month, day) - days_from_civil(1899, 12, epoch_day)) as f64, shape.into()));
     }
     let amount = pyre!(
-        r"(?P<neg>-|\()?\s*(?P<pre>€|\$|£|EUR|USD|GBP|CHF)?\s*(?P<sign>[-+])?(?P<num>\d[\d.,'  ]*)\s*(?P<post>%|€|\$|£|EUR|USD|GBP|CHF)?\s*\)?",
+        r"(?P<neg>[-−]|\()?\s*(?P<pre>€|\$|£|EUR|USD|GBP|CHF)?\s*(?P<sign>[-−+])?\s*(?P<num>\d[\d.,'   ]*)\s*(?P<post>%|€|\$|£|EUR|USD|GBP|CHF)?\s*(?P<close>\))?",
         I
     )
     .fullmatch(text)?;
     let pre = amount.name("pre");
     let post = amount.name("post");
-    if pre.is_some() && post.is_some() && post != Some("%") {
+    if (pre.is_some() && post.is_some())
+        || ((amount.name("neg") == Some("(")) != amount.name("close").is_some())
+        || (amount.name("neg").is_some() && amount.name("sign").is_some()) {
         return None;
     }
     let digits = amount.name("num").unwrap_or("").trim();
     if pyre!(r"0\d+").is_fullmatch(digits) || digits.chars().filter(|c| c.is_ascii_digit()).count() > 15 {
         return None;
     }
-    let separators = |s: &str| s.chars().filter(|c| ".,' \u{a0}".contains(*c)).count();
-    let decimal: Option<char> = if pyre!(r"\d{1,3}(?:[.,'  ]\d{3})+(?:[.,]\d+)?").is_fullmatch(digits) && separators(digits) > 1 {
-        pyre!(r"([.,])\d{1,2}$").search(digits).and_then(|m| m.group(1)).and_then(|g| g.chars().next())
-    } else if pyre!(r"\d{1,3}[.,'  ]\d{3}").is_fullmatch(digits) {
+    // A single separator and three digits keep the historical thousands interpretation
+    // (1,500). A leading zero or a distinct grouping character disambiguates a fraction.
+    let grouped = |s: &str| pyre!(r"[1-9]\d{0,2}([.,'   ])\d{3}(?:\1\d{3})*").is_fullmatch(s);
+    let decimal = if grouped(digits) || digits.bytes().all(|b| b.is_ascii_digit()) {
         None
-    } else if pyre!(r"\d+(?:[.,]\d+)?").is_fullmatch(digits) {
-        digits.chars().find(|c| *c == '.' || *c == ',')
     } else {
-        return None;
+        let i = digits.rfind(['.', ','])?;
+        let sep = digits.as_bytes()[i] as char;
+        let (whole, fraction) = (&digits[..i], &digits[i + 1..]);
+        if fraction.is_empty() || !fraction.bytes().all(|b| b.is_ascii_digit())
+            || whole.contains(sep) || !(whole.bytes().all(|b| b.is_ascii_digit()) || grouped(whole)) {
+            return None;
+        }
+        Some(sep)
     };
     let (whole, fraction) = match decimal {
         Some(d) => {
@@ -103,20 +112,26 @@ pub fn xlsx_number(text: &str) -> Option<(f64, String)> {
     };
     let whole: String = whole.chars().filter(|c| c.is_ascii_digit()).collect();
     let mut value: f64 = if decimal.is_some() { format!("{whole}.{fraction}").parse().ok()? } else { whole.parse::<i64>().ok()? as f64 };
-    if amount.name("neg").is_some() || amount.name("sign") == Some("-") {
+    if amount.name("neg").is_some() || matches!(amount.name("sign"), Some("-" | "−")) {
         value = -value;
     }
     let places = fraction.chars().count();
     if post == Some("%") {
-        return Some((value / 100.0, if places > 0 { "percent2" } else { "percent" }.into()));
+        let shape = match places {
+            0 => "percent".into(),
+            1 | 2 => "percent2".into(),
+            _ => format!("0.{}%", "0".repeat(places)),
+        };
+        return Some((value / 100.0, shape));
     }
     if let Some(sign) = currency(pre.or(post).unwrap_or("")) {
-        return Some((value, if pre.is_some() { format!("\"{sign}\" #,##0.00") } else { format!("#,##0.00 \"{sign}\"") }));
+        let amount = format!("#,##0.{}", "0".repeat(places.max(2)));
+        return Some((value, if pre.is_some() { format!("\"{sign}\" {amount}") } else { format!("{amount} \"{sign}\"") }));
     }
     if places == 2 {
         return Some((value, "decimal2".into()));
     }
-    if decimal.is_none() && separators(digits) > 0 {
+    if decimal.is_none() && digits.len() != whole.len() {
         return Some((value, "thousands".into()));
     }
     Some((value, "int".into()))
@@ -124,11 +139,38 @@ pub fn xlsx_number(text: &str) -> Option<(f64, String)> {
 
 /// A formula as Excel stores it: no «=», English function names and «,» between arguments.
 pub fn xlsx_formula(text: &str) -> String {
-    let mut body = text.trim()[1..].trim().to_string();
-    for (local, name) in [("SOMMA", "SUM"), ("MEDIA", "AVERAGE"), ("ARROTONDA", "ROUND"), ("SE", "IF")] {
-        body = pycompat::re::Re::compile(&format!(r"\b{local}\s*\("), I).sub(&format!("{name}("), &body, 0);
+    let body = text.trim().strip_prefix('=').unwrap_or(text).trim();
+    // Translate syntax only. A quoted label or sheet name may contain a function
+    // name, a semicolon, or doubled quotes. An explicit argument separator is
+    // evidence for decimal commas; SUM(1,2) alone keeps its two arguments.
+    let tokens = pyre!(r#"\{[^{}]*\}|"(?:""|[^"])*"|'(?:''|[^'])*'|\b(?:SOMMA|MEDIA|ARROTONDA|SE)\s*\(|;|−|\b[0-9]+,[0-9]+\b"#, I).finditer(body);
+    let local = tokens.iter().any(|m| m.as_str() == ";");
+    let mut result = String::new();
+    let mut at = 0;
+    for token in tokens {
+        result.push_str(&body[at..token.start()]);
+        let part = token.as_str();
+        if part == ";" {
+            result.push(',');
+        } else if part == "−" {
+            result.push('-');
+        } else if part.ends_with('(') {
+            result.push_str(match part.trim_end_matches('(').trim().to_ascii_uppercase().as_str() {
+                "SOMMA" => "SUM(",
+                "MEDIA" => "AVERAGE(",
+                "ARROTONDA" => "ROUND(",
+                "SE" => "IF(",
+                _ => part,
+            });
+        } else if local && part.as_bytes()[0].is_ascii_digit() {
+            result.push_str(&part.replace(',', "."));
+        } else {
+            result.push_str(part);
+        }
+        at = token.end();
     }
-    pyre!(r#";(?=(?:[^"]*"[^"]*")*[^"]*$)"#).sub(",", &body, 0)
+    result.push_str(&body[at..]);
+    result
 }
 
 pub fn xlsx_reference(name: &str) -> Option<(usize, usize)> {
@@ -176,6 +218,12 @@ impl Eval<'_> {
     fn cells(&mut self, token: &str) -> Result<Vec<V>, ()> {
         if let Some((a, b)) = token.split_once(':') {
             let ((r1, c1), (r2, c2)) = (xlsx_reference(a).ok_or(())?, xlsx_reference(b).ok_or(())?);
+            // The cache is optional. Do not materialize an entire Excel sheet
+            // for a short reference; leave the formula to fullCalcOnLoad.
+            let cells = (r1.abs_diff(r2) + 1).checked_mul(c1.abs_diff(c2) + 1).ok_or(())?;
+            if cells > 100_000 {
+                return Err(());
+            }
             let mut out = Vec::new();
             for r in r1.min(r2)..=r1.max(r2) {
                 for c in c1.min(c2)..=c1.max(c2) {
@@ -265,9 +313,13 @@ pub fn xlsx_evaluate(formula: &str, value_of: &mut dyn FnMut(usize, usize) -> Re
         .iter()
         .map(|m| m.as_str().to_string())
         .collect();
+    if tokens.len() > 256 {
+        return None;
+    }
     let mut e = Eval { tokens, at: 0, value_of };
     let v = e.expr().ok()?;
-    (e.at == e.tokens.len()).then(|| (v * 1e10).round() / 1e10)
+    // g15 rounds at serialization; fixed decimal rounding here lost small values.
+    (e.at == e.tokens.len() && v.is_finite()).then_some(v)
 }
 
 #[derive(Clone, Debug, Default)]
@@ -292,14 +344,24 @@ fn same(a: Option<f64>, b: Option<f64>) -> bool {
 
 /// Each cell typed; typed totals become sums.
 pub fn xlsx_cells(rows: &[Vec<String>]) -> Vec<Vec<Cell>> {
+    typed_cells(rows, true)
+}
+
+fn typed_cells(rows: &[Vec<String>], markdown: bool) -> Vec<Vec<Cell>> {
     let mut grid: Vec<Vec<Cell>> = rows
         .iter()
         .map(|row| {
             row.iter()
                 .map(|raw| {
-                    let runs = md_runs(raw);
-                    let text = plain(&runs).trim().to_string();
-                    let bold = !runs.is_empty() && runs.iter().filter(|r| !r.text.trim().is_empty()).all(|r| r.bold);
+                    // Markdown emphasis may wrap a formula in a table. In CSV the marks
+                    // are data and must never turn a literal into an executable cell.
+                    let (text, bold) = if markdown && !raw.starts_with('=') {
+                        let runs = md_runs(raw);
+                        let bold = !runs.is_empty() && runs.iter().filter(|r| !r.text.trim().is_empty()).all(|r| r.bold);
+                        (plain(&runs).trim().to_string(), bold)
+                    } else {
+                        (raw.clone(), false)
+                    };
                     let mut cell = Cell { text: text.clone(), bold, ..Cell::default() };
                     if text.chars().count() > 1 && text.starts_with('=') {
                         cell.formula = Some(xlsx_formula(&text));
@@ -398,7 +460,7 @@ fn value_of(grid: &[Vec<Cell>], done: &mut HashMap<(usize, usize), Option<f64>>,
             (None, true) => V::Empty,
         });
     };
-    if busy.contains(&(r, c)) {
+    if busy.len() >= 64 || busy.contains(&(r, c)) {
         return Err(());
     }
     if !done.contains_key(&(r, c)) {
@@ -410,7 +472,8 @@ fn value_of(grid: &[Vec<Cell>], done: &mut HashMap<(usize, usize), Option<f64>>,
         busy.remove(&(r, c));
         done.insert((r, c), v);
     }
-    Ok(done[&(r, c)].map_or(V::Empty, V::Num))
+    // A formula Excel must calculate is not a blank input to another formula.
+    done[&(r, c)].map(V::Num).ok_or(())
 }
 
 /// A valid, unique Excel sheet name (31 characters, no []:*?/\) cut at a word.
@@ -438,10 +501,43 @@ pub fn sheet_name(text: &str, taken: &mut HashSet<String>) -> String {
     name
 }
 
+/// Detect a delimited table before looking for Markdown inside quoted records.
+/// Count logical records so an embedded newline does not change the dialect.
+pub(crate) fn delimited_table(source: &str) -> Option<Vec<Vec<String>>> {
+    let source = source.trim_start_matches('\u{feff}');
+    let header = source.lines().next()?.trim();
+    if header.starts_with('|') || header.starts_with("# ") {
+        return None;
+    }
+    for sep in [';', '\t', ',', '|'] {
+        if !header.contains(sep) {
+            continue;
+        }
+        let dialect = pycompat::csv::Dialect::with_delimiter(sep);
+        let Ok(rows) = pycompat::csv::read_all(source, &dialect) else { continue };
+        let Some(first) = rows.first().filter(|r| r.len() > 1) else { continue };
+        let sample = rows.iter().skip(1).filter(|r| !r.is_empty()).take(50);
+        let count = sample.clone().count();
+        if count > 0 && sample.filter(|r| r.len() == first.len()).count() * 5 >= count * 4 {
+            return Some(rows);
+        }
+    }
+    None
+}
+
+type Sheet = (Option<String>, Vec<Vec<String>>, Vec<String>);
+
 /// One sheet per Markdown table, named by the heading above it; the section's other lines are kept
 /// under the table. Content with no Markdown table is CSV rows.
-pub fn xlsx_sheets(text: &str) -> Vec<(Option<String>, Vec<Vec<String>>, Vec<String>)> {
-    let mut sheets: Vec<(Option<String>, Vec<Vec<String>>, Vec<String>)> = Vec::new();
+pub fn xlsx_sheets(text: &str) -> Vec<Sheet> {
+    sheets_from_text(text).0
+}
+
+fn sheets_from_text(text: &str) -> (Vec<Sheet>, bool) {
+    if let Some(rows) = delimited_table(text) {
+        return (vec![(None, rows, Vec::new())], false);
+    }
+    let mut sheets: Vec<Sheet> = Vec::new();
     let mut heading: Option<String> = None;
     for block in md_document(text) {
         match block {
@@ -461,14 +557,14 @@ pub fn xlsx_sheets(text: &str) -> Vec<(Option<String>, Vec<Vec<String>>, Vec<Str
         }
     }
     if !sheets.is_empty() {
-        return sheets;
+        return (sheets, true);
     }
     let source = if text.trim().is_empty() { "" } else { text };
     let mut rows = pycompat::csv::read_all(source, &pycompat::csv::Dialect::default()).unwrap_or_default();
     if rows.is_empty() {
         rows = vec![vec![String::new()]];
     }
-    vec![(None, rows, Vec::new())]
+    (vec![(None, rows, Vec::new())], false)
 }
 
 /// Python's `format(value, ".15g")`.
@@ -534,9 +630,10 @@ pub fn xlsx_bytes(text: &str, title: &str) -> Vec<u8> {
     let mut taken = HashSet::new();
     let mut sheets: Vec<(String, String)> = Vec::new();
     let default = if earendel_i18n::english() { "Sheet" } else { "Foglio" };
-    for (index, (heading, rows, notes)) in xlsx_sheets(text).into_iter().enumerate() {
+    let (tables, markdown) = sheets_from_text(text);
+    for (index, (heading, rows, notes)) in tables.into_iter().enumerate() {
         let index = index + 1;
-        let grid = xlsx_cells(&rows);
+        let grid = typed_cells(&rows, markdown);
         // Prefer the workbook title, then a descriptive column header for anonymous workbooks.
         let header = rows.first().and_then(|r| r.first()).cloned().unwrap_or_default();
         let label = [title, header.as_str()].into_iter().find(|s| pyre!(r"[^\W\d_]{2}").is_search(s)).unwrap_or("");

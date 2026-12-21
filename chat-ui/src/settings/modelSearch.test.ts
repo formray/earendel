@@ -106,3 +106,14 @@ describe("Models › On the Mac › Your models", () => {
     expect(levelUseFailure({ reason: "engine_unavailable", status: 502 }, "en")).toBe("Not chosen: engine_unavailable");
   });
 });
+
+it("keeps complete variants and verified projectors, excluding split files and separate draft weights", () => {
+  const part = (file: string) => ({ file, size_bytes: 300, sha256: sha });
+  const result = parseFiles("org/x", { revision, files: [
+    ...["main-MTP-Q8.gguf", "MTP/draft.gguf", "x-DFlash2-Q8.gguf", "draft-x.gguf", "m-00001-of-00002.gguf", "mmproj.gguf"].map(part),
+    { ...part("empty.gguf"), size_bytes: 0 }, { ...part("bad.gguf"), sha256: "!" },
+  ], projectors: [part("mmproj-F16.gguf"), part("unrelated.gguf")] });
+  expect(result?.files.map(f => f.file)).toEqual(["main-MTP-Q8.gguf"]);
+  expect(result?.projectors).toEqual([part("mmproj-F16.gguf")]);
+  expect(parseFiles("org/x", { revision, repo: "other/x", files: [part("x.gguf")] })).toBeNull();
+});

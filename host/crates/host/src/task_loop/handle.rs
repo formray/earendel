@@ -1105,7 +1105,9 @@ impl RoutedRequest<'_> {
     async fn learned_skills(self) -> Res<()> {
         let Self { host, writer, method, route, headers, .. } = self;
         // Memoria › Cosa ho imparato: the skills Arc learned on this Mac (learned_skills.rs).
-        if who(host, &headers, writer).await?.is_none() {
+        let Some(person) = who(host, &headers, writer).await? else { return Ok(()) };
+        if !person.chat && crate::learned_skills::requires_chat(&route) {
+            writer.write(&reply_json(403, "{}")).await?;
             return Ok(());
         }
         let (method, route, scripts) = (method.to_string(), route.to_string(), host.scripts.clone());

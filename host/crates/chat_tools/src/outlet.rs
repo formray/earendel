@@ -553,6 +553,38 @@ impl Chat {
         Some((self.results, wrong))
     }
 
+    /// The numeric receipt for a delivered document. An amount may be a valid
+    /// derivation; only report that it was absent in the table evidence. Do not
+    /// apply the prose-only nearest-label rule to unrelated cells of a table.
+    pub fn file_note(&self, content: &str) -> Option<String> {
+        if !self.on {
+            return None;
+        }
+        let normalized = content.replace('−', "-");
+        let mut missing = Vec::new();
+        for m in number().finditer(&normalized) {
+            let token = token_of(&m);
+            if token.len() > 48 || not_a_figure().is_match(token) || missing.contains(&token) {
+                continue;
+            }
+            let values = readings(token);
+            if values.iter().any(|v| v.is_figure()) && !values.iter().any(|v| matches(*v, &self.figures)) {
+                missing.push(token);
+                if missing.len() == 8 {
+                    break;
+                }
+            }
+        }
+        if missing.is_empty() {
+            return None;
+        }
+        let intro = earendel_i18n::pick(
+            "Alcune cifre nel file non compaiono nei dati letti. Potrebbero essere calcoli derivati. Controlla in particolare",
+            "Some figures in the file do not appear in the data read. They may be derived calculations. In particular, check",
+        );
+        Some(format!("_{intro} {}._", missing.join(", ")))
+    }
+
     /// The answer as it may reach the person: unchanged when every figure is verified; else with a
     /// note naming the figures no query gave, saying so when no query answered at all (and the
     /// mixed-currency warning the answer forgot). The answer itself is never replaced: a figure may
@@ -704,6 +736,13 @@ pub fn outlet(o: &Outlet) -> String {
     // An answer about an attached table quotes only figures a query, the card or the exact figures
     // gave. Live final28h: invented client totals.
     text = Chat::of(o.table, o.queries).guarded_answer(&text);
+    if o.queries.iter().any(|q| q.this_turn && q.answer["outline_warning"].is_string()) {
+        let notice = earendel_i18n::pick(
+            "Una delle query aggrega subtotali e righe di dettaglio. Controlla se gli importi sono stati conteggiati due volte.",
+            "One query aggregates subtotals and detail rows. Check whether amounts were counted twice.",
+        );
+        text = if text.trim().is_empty() { format!("_{notice}_") } else { format!("{text}\n\n_{notice}_") };
+    }
     if let Some(note) = weekday_note(&text, o.today) {
         if !text.contains(&note) {
             text = format!("{text}\n\n{note}");

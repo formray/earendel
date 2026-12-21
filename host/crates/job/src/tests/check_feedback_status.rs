@@ -1,6 +1,74 @@
 use super::*;
 
 #[test]
+fn failed_project_compile_still_allows_one_independent_inspection_per_source() {
+    use earendel_core::developer_skill_learning::{experience, Ctx};
+    let root = std::env::temp_dir().join(format!("earendel-recheck-{}", crate::journal::new_job_id()));
+    std::fs::create_dir(&root).unwrap();
+    std::fs::write(root.join("ok.py"), "x = 1\n").unwrap();
+    std::fs::write(root.join("item.py"), "def item():\nreturn 1\n").unwrap();
+    let config = earendel_sandbox::HostConfig { python: "python3".into(), support_dir: None };
+    let ws = crate::job_runner::RustWs::open(&root, &config, None, earendel_sandbox::exec::Event::new()).unwrap();
+    let cancel = Flag::default();
+    let chat = Script::new(vec![
+        turn(vec![call("run_check", json!({"profile":"python_check"}))]),
+        turn(vec![call("read_file", json!({"path":"ok.py"}))]),
+        turn(vec![call("read_file", json!({"path":"item.py"}))]),
+        turn(vec![call("read_file", json!({"path":"item.py"}))]),
+        turn(vec![call("apply_edit", json!({"path":"item.py","old":"return 1","new":"    return 1"}))]),
+        turn(vec![call("run_check", json!({"profile":"python_check","path":"item.py"}))]),
+        turn(vec![call("finish", json!({"summary":"Repaired item.py."}))]),
+    ]);
+    let h = host(&ws, &cancel, Some(&chat), None, None);
+    let mut job = tool_job(contract("python"));
+    job.experience = Some(Ctx { learned_dir: Some(root.join("guides").display().to_string()), ..Ctx::default() });
+    block(job.init(&h, Value::Null)).unwrap();
+    job.init_tool_loop(7);
+    let result = block(job.run_tool_loop(&h));
+    let history = job.with_state(|st| st.history.clone());
+    std::fs::remove_dir_all(&root).unwrap();
+
+    result.unwrap();
+    assert!(history.iter().any(|r| r["phase"] == "check" && r["profile"] == "python_check"
+        && r["path"] == "" && r["ok"] == false && r["exit_code"] == 1), "{history:?}");
+    let checks: Vec<_> = history.iter().filter(|r| r["origin"] == "inspection").collect();
+    assert_eq!(checks.len(), 1, "{history:?}");
+    assert_eq!(checks[0]["path"], "item.py");
+    assert!(history.iter().any(|r| r["phase"] == "check" && r["path"] == "item.py" && r["ok"] == true), "{history:?}");
+    let read = history.iter().position(|r| r["step"] == 3 && r["tool"] == "read_file").unwrap();
+    let hint = experience::matching_check(&history[..=read], 3).unwrap();
+    assert_eq!(hint.name(), "repair-python-indentation");
+}
+
+#[test]
+fn original_read_skips_redundant_and_interrupted_python_checks() {
+    for (path, result, expected_runs) in [
+        ("", json!({"ok":false,"exit_code":1}), 1),
+        ("main.py", json!({"ok":false,"exit_code":1}), 0),
+        ("", json!({"ok":true,"exit_code":0}), 0),
+        ("", json!({"ok":false,"exit_code":1,"cancelled":true}), 0),
+        ("", json!({"ok":false,"exit_code":1,"timed_out":true}), 0),
+        ("", json!({"ok":false,"exit_code":1,"unobserved":true}), 0),
+        ("", json!({"ok":false,"reason":"denied"}), 0),
+    ] {
+        let ws = MemWs::with(&[("main.py", "print(1)\n")]);
+        let cancel = Flag::default();
+        let h = host(&ws, &cancel, None, None, None);
+        let mut job = tool_job(contract("python"));
+        job.experience = Some(Default::default());
+        block(job.init(&h, Value::Null)).unwrap();
+        job.init_tool_loop(4);
+        job.note_start_files(&h).unwrap();
+        job.history_push(py::merge(&json!({"phase":"check","profile":"python_check","path":path}), &result));
+        for step in [2, 3] {
+            let read = guarded(&job, &h, "read_file", json!({"path":"main.py"}), step);
+            assert_eq!(read["ok"], true, "{read}");
+        }
+        assert_eq!(ws.runs.lock().unwrap().len(), expected_runs, "{path} {result}");
+    }
+}
+
+#[test]
 fn feedback_preserves_legacy_status_and_field_order() {
     let ws = MemWs::with(&[]);
     let cancel = Flag::default();

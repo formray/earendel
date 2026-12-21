@@ -14,6 +14,7 @@ fn main() {
         "open_external",
         "notify",
         "save_file",
+        "save_attachment",
         "open_path",
         "quick_look",
         "keep_awake",

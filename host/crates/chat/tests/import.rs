@@ -39,9 +39,10 @@ fn source(dir: &std::path::Path) -> (std::path::PathBuf, std::path::PathBuf) {
     // missing one, an answer only in chat_message, and a system message.
     let a = json!({"models": ["qwen3.5:9b"], "tags": ["kept"], "history": {"currentId": "a5", "messages": {
         "a1": {"id": "a1", "parentId": null, "role": "user", "content": "First question", "timestamp": 1700000100},
-        "a2": {"id": "a2", "parentId": "a1", "role": "assistant", "content": "First answer", "model": "qwen3.5:9b", "done": true},
+        "a2": {"id": "a2", "parentId": "a1", "role": "assistant", "content": "First answer", "model": "qwen3.5:9b", "done": true,
+               "usage": {"prompt_eval_count": 2, "prompt_cached_count": 8}},
         "a3": {"id": "a3", "parentId": "a1", "role": "assistant", "content": "Second answer", "model": "qwen3.5:9b", "done": true,
-               "usage": {"prompt_tokens": 10, "completion_tokens": 4}},
+               "usage": {"prompt_tokens": 10, "prompt_cached_count": 8, "completion_tokens": 4}},
         "a4": {"id": "a4", "parentId": "a3", "role": "user", "content": "Read this", "timestamp": 1700000200,
                "files": [{"type": "file", "id": "f1", "name": "notes.txt"}, {"type": "file", "id": "gone", "name": "lost.pdf"}]},
         "s1": {"id": "s1", "parentId": null, "role": "system", "content": "You are helpful"}
@@ -195,6 +196,11 @@ async fn open_webui_chats_come_over_whole_once() {
         snap["conversation"]["current_message_id"], said["id"],
         "the current branch is the one shown"
     );
+    // A native count excludes the cached prefix. An imported aggregate may already include it.
+    assert_eq!(first["usage"]["prompt_tokens"], 2);
+    assert_eq!(first["usage"]["cached_tokens"], 8);
+    assert_eq!(second["usage"]["prompt_tokens"], 10);
+    assert!(second["usage"]["cached_tokens"].is_null());
     assert_eq!(second["usage"]["completion_tokens"], 4);
     assert_eq!(
         first["created_at"],

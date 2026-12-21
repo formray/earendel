@@ -186,6 +186,9 @@ fn usage(v: &Value) -> Option<Usage> {
     let int = |keys: &[&str]| keys.iter().find_map(|k| v[*k].as_f64()).map(|x| x as i64);
     let u = Usage {
         prompt_tokens: int(&["prompt_tokens", "prompt_eval_count"]),
+        // OpenAI-style prompt_tokens can already include the cached prefix.
+        cached_tokens: if v["prompt_tokens"].is_number() { None } else { int(&["prompt_cached_count"]).filter(|n| *n >= 0) },
+        first_token_ms: None,
         completion_tokens: int(&["completion_tokens", "eval_count"]),
         duration_ms: v["total_duration"]
             .as_f64()

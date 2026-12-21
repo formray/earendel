@@ -13,8 +13,8 @@
 //!   registry proxy's port (pip, npm and cargo reach the official registries through it while the
 //!   Mac is online, [`crate::registry_proxy`]; the offline mirror otherwise), nothing read or
 //!   written outside the project and the tool folders.
-//! - `Open` (the default, [`DEFAULT_LEVEL`]): the command runs without the sandbox, with the
-//!   person's own shell environment, PATH and tools, as their Terminal would run it.
+//! - `Open` (the default, [`DEFAULT_LEVEL`]): the person's shell environment, PATH and tools
+//!   with private temporary storage and protection for existing shared temporary files.
 //!
 //! «Ask» is `Protected` here; the job asks the person and runs the one command in `Open`.
 //!
@@ -42,6 +42,28 @@ pub enum Terminal {
 /// bench runner and every test that names no level run here (guarded by
 /// `job_tests::the_default_terminal_is_the_open_one`).
 pub const DEFAULT_LEVEL: &str = "open";
+
+/// Open still permits ordinary writes outside the project. Programs can create
+/// new temporary files, but may not overwrite or unlink existing entries in
+/// either shared macOS temp tree. Enforce at the filesystem operation, including
+/// relative paths, symlinks and child interpreters. Only exempt a project rooted
+/// strictly below a shared tree, never the tree itself or an ancestor.
+pub(crate) fn open_scratch_policy(project: &std::path::Path) -> String {
+    let mut profile = String::from("(version 1)\n(allow default)\n");
+    for shared in ["/private/tmp", "/private/var/tmp"] {
+        let filter = format!("(subpath {})", quote(shared));
+        let filter = match project.strip_prefix(shared) {
+            Ok(relative) if !relative.as_os_str().is_empty() => {
+                format!("(require-all {filter} (require-not (subpath {})))", quote(&project.to_string_lossy()))
+            }
+            _ => filter,
+        };
+        profile.push_str(&format!(
+            "(deny file-write-unlink file-write-data file-write-mode file-write-owner file-write-flags file-write-xattr {filter})\n"
+        ));
+    }
+    profile
+}
 
 impl Terminal {
     /// The setting's value (`terminal_level` in arc-settings.json): "protected", "ask" (protected

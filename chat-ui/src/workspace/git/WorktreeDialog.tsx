@@ -6,6 +6,7 @@ import { useT } from "@/i18n/i18n";
 import { Button, Dialog, Input, Notice } from "@/kit";
 import { git } from "./api";
 import { BaseBranchPicker } from "./BaseBranchPicker";
+import { PairDialog } from "./PairDialog";
 import { gitErrorText, gitRef, sanitizeBranch } from "./branch";
 import { closeWorktreeDialog, laneOpened, openBranch, startWork, useGit, type WorktreeIntent } from "./store";
 
@@ -29,6 +30,7 @@ export function branchAction(b: Branch): "open" | "track remote" | "switch home"
 export function WorktreeDialog() {
   const intent = useGit((s) => s.dialog);
   if (!intent) return null;
+  if (intent.pair) return <PairDialog key={intent.project} project={intent.project} />;
   return <WorktreeDialogBody key={`${intent.project}\n${intent.base ?? ""}\n${intent.convert ? 1 : 0}`} intent={intent} />;
 }
 

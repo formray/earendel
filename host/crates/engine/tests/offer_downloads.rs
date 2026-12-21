@@ -116,9 +116,74 @@ fn a_found_model_is_downloaded_checked_and_listed() {
     assert_eq!(found.len(), 1, "{found:?}");
     assert_eq!((found[0]["repo"].clone(), found[0]["file"].clone()), (serde_json::json!("org/Some-GGUF"), serde_json::json!("some-Q4_K_M.gguf")));
     assert!(found[0]["mmproj_path"].as_str().unwrap().ends_with("mmproj-some.gguf"));
+    assert_eq!(downloads.found_transfers(), vec![serde_json::json!({
+        "key":"org/Some-GGUF/Q4/some-Q4_K_M.gguf", "state":"installed",
+        "done":2 * data.len(), "total":2 * data.len(), "error":null
+    })]);
     let bad = serde_json::json!({"repo": "../x", "revision": "a".repeat(40), "file": "m.gguf", "size_bytes": 1, "sha256": "0".repeat(64)});
     assert!(downloads.start_found(&bad, &models, &base).is_err(), "a bad repository name never reaches a URL");
     let _ = std::fs::remove_dir_all(&models);
+}
+
+#[test]
+fn projector_choice_belongs_to_one_file_in_one_repository() {
+    use earendel_engine::offer_downloads::{found, remove, OfferDownloads};
+    use serde_json::json;
+    let models = scratch("projector-choice");
+    let dir = models.join("offers/org--Some-GGUF");
+    let data = b"fixture";
+    let (base, _) = serve(data.to_vec());
+    let downloads = Arc::new(OfferDownloads::default());
+    let install = |name: &str, projector: Option<&str>| {
+        let part = |file: &str| json!({"file":file, "size_bytes":data.len(), "sha256":sha(data)});
+        let mut spec = part(name);
+        spec["repo"] = json!("org/Some-GGUF");
+        spec["revision"] = json!("a".repeat(40));
+        spec["mmproj"] = json!(projector.map(part));
+        downloads.start_found(&spec, &models, &base).unwrap();
+        let key = format!("org/Some-GGUF/{name}");
+        for _ in 0..250 {
+            if downloads.progress(&key).is_some_and(|p| p.state == "installed") { return; }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        panic!("{key}: {:?}", downloads.progress(&key));
+    };
+    let same_name = earendel_engine::offers::OFFERS[0].file;
+    install("one.gguf", Some("mmproj-a.gguf"));
+    install("two.gguf", Some("mmproj-b.gguf"));
+    install(same_name, None);
+    let rows = found(&models);
+    assert_eq!(rows.len(), 3, "{rows:?}");
+    let row = |file: &str| rows.iter().find(|r| r["file"] == file).unwrap();
+    assert_eq!(row("one.gguf")["mmproj_path"], json!(dir.join("mmproj-a.gguf")));
+    assert_eq!(row("two.gguf")["mmproj_path"], json!(dir.join("mmproj-b.gguf")));
+    assert!(row(same_name)["mmproj_path"].is_null());
+    install("two.gguf", None);
+    assert!(found(&models).iter().find(|r| r["file"] == "two.gguf").unwrap()["mmproj_path"].is_null());
+    std::fs::write(dir.join("mmproj-a.gguf.sha256"), "0".repeat(64)).unwrap();
+    assert_eq!(found(&models).len(), 2, "a different projector cannot silently replace the chosen one");
+    for file in ["two.gguf", same_name, "one.gguf"] {
+        remove(&models, &dir.join(file), &Default::default()).unwrap();
+    }
+    assert!(!dir.exists(), "selection receipts are removed too");
+    std::fs::remove_dir_all(models).unwrap();
+}
+
+#[test]
+fn old_downloads_keep_an_unambiguous_projector_only() {
+    let models = scratch("legacy-projectors");
+    let dir = models.join("offers/org--Old-GGUF");
+    std::fs::create_dir_all(&dir).unwrap();
+    let add = |name: &str| {
+        std::fs::write(dir.join(name), b"fixture").unwrap();
+        std::fs::write(dir.join(name).with_extension("gguf.sha256"), sha(b"fixture")).unwrap();
+    };
+    add("old.gguf");
+    add("mmproj-a.gguf");
+    assert_eq!(earendel_engine::offer_downloads::found(&models)[0]["mmproj_path"], serde_json::json!(dir.join("mmproj-a.gguf")));
+    add("mmproj-b.gguf");
+    assert!(earendel_engine::offer_downloads::found(&models)[0]["mmproj_path"].is_null());
+    std::fs::remove_dir_all(models).unwrap();
 }
 
 /// A GGUF v3 header with an architecture, its block count, its MTP layers and these tensors.
@@ -237,6 +302,7 @@ fn ranked_qwen_download_requests_the_registry_blob_and_refuses_a_truncated_reply
         std::thread::sleep(std::time::Duration::from_millis(20));
     }
     assert_eq!(downloads.progress(offer.file).unwrap().state, "failed");
+    assert!(downloads.found_transfers().is_empty(), "catalog downloads have their own progress");
     assert!(installed(&models, offer).is_none());
     std::fs::remove_dir_all(models).unwrap();
 }
@@ -289,6 +355,10 @@ fn retry_after_a_projector_failure_reuses_only_verified_model_bytes() {
             panic!("{case}: expected {expected}, got {:?}", downloads.progress(key));
         };
         start("failed");
+        assert!(earendel_engine::offer_downloads::found(&models).is_empty(), "a missing requested projector keeps the model pending");
+        let transfers = downloads.found_transfers();
+        assert_eq!(transfers[0]["state"], "failed");
+        assert!(transfers[0]["error"].is_string());
         let file = models.join("offers/test--Qwen/model.gguf");
         assert_eq!(std::fs::read(&file).unwrap(), model);
         match case {
@@ -298,6 +368,7 @@ fn retry_after_a_projector_failure_reuses_only_verified_model_bytes() {
             _ => {}
         }
         start("installed");
+        assert_eq!(earendel_engine::offer_downloads::found(&models).len(), 1);
         server.join().unwrap();
         let mut expected = vec!["model.gguf", "mmproj-test.gguf"];
         if case != "valid" { expected.push("model.gguf"); }

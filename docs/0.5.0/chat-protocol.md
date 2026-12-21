@@ -1,6 +1,6 @@
 # Earendel chat protocol, version 1
 
-Status: **1.61.0**, 2026-12-10. The contract between the Rust host and every chat client (the 0.5.0 web
+Status: **1.66.0**, 2026-12-21. The contract between the Rust host and every chat client (the 0.5.0 web
 chat, the Tauri shell, `curl`, tests). The host is the single source of truth: a client keeps no state
 the host cannot give back. TypeScript types are generated from the Rust types and committed under
 [`contract/chat/v1/`](../../contract/chat/v1/); where this text and the generated types disagree, the
@@ -18,7 +18,7 @@ Implementation: crate `earendel-chat` ([`host/crates/chat`](../../host/crates/ch
   clients have moved.
 - Clients must ignore unknown fields and unknown event types, and must treat an unknown `status` or
   `kind` value as "other" rather than fail.
-- `GET /system` and the stream's `hello` event carry `protocol` (`"1.61.0"`).
+- `GET /system` and the stream's `hello` event carry `protocol` (`"1.66.0"`).
 
 ## 1. Transport
 
@@ -293,17 +293,19 @@ Job {
   status: "running" | "stopping" | "delivered" | "stopped" | "failed",
   started_at, finished_at?,
   progress?: JobProgress,
+  updates?: JobUpdate[],       // explicit chat replies, independent of the last 60 steps
   steps: JobStep[],            // the last 60 (LIVE_ROWS), oldest first
   changes: FileChange[],       // per file, bounded as today
   delivery?: Delivery, error?: string,
   undone?: true                // undone in its folder (§4.8), until its redo (1.56.0)
 }
 JobProgress {                  // the runner's bounded snapshot, same keys
-  phase: "preparing"|"brief"|"checking_brief"|"first_action"|"generation"|"generating_content"|"check"|"review"|"export",
+  phase: "preparing"|"brief"|"checking_brief"|"first_action"|"preparing_file"|"preparing_edit"|"generation"|"generating_content"|"check"|"review"|"export",
   round?, round_limit?, output_bytes?, thinking_bytes?,
   checks_started?, checks_completed?, checks_passed?, checks_failed?,
   phase_elapsed_ms?, last_event_age_ms?, last_fragment_age_ms?
 }
+JobUpdate { at, after_message_id: string, text: string }
 JobStep { seq, at, kind: "tool"|"command"|"check"|"note"|"plan"|"thinking", title, detail?, status: "running"|"ok"|"error", exit_code? }
 FileChange { path, change: "added"|"modified"|"deleted", diff?: string, diff_truncated: bool, plus?: int, minus?: int }
 Delivery {
@@ -817,7 +819,7 @@ on request, never in the stream. `Job.steps` stays what the conversation draws (
 
 | Method and path | Body | Answer |
 |---|---|---|
-| `GET /jobs/{id}/commands` | — | `JobCommands {job_id, commands: JobCommand[]}`, oldest first, those still running last. `JobCommand {call_id, command, cwd?, profile?, path?, started_at?, ended_at?, exit_code?, timed_out, cancelled, running, output_id?}`: `command` as run (empty for a host check, which `profile` and `path` name); `output_id` once its output is saved. A journal already pruned gives none. A host that does not read journals is `503 unavailable` |
+| `GET /jobs/{id}/commands` | — | `JobCommands {job_id, commands: JobCommand[]}`, oldest first, those still running last. `JobCommand {call_id, command, check_passed?, cwd?, profile?, path?, started_at?, ended_at?, exit_code?, timed_out, cancelled, running, output_id?}`: `command` as run (empty for a host check, which `profile` and `path` name); `output_id` once its output is saved. A journal already pruned gives none. A host that does not read journals is `503 unavailable` |
 | `GET /jobs/{id}/commands/{output_id}/output?tail=` | — | `JobCommandOutput {output_id, text, size, truncated}`: the last `tail` bytes (default 16384, 1–262144) of the saved output, from a whole character, invalid UTF-8 replaced. The saved output is what the journal keeps: `$ <command>`, its output (the first 64 KB and the last 192 KB), `[stderr]` and its error output, `[exit N]`. An `output_id` that is not one of this job's is `404` |
 
 ### 4.6 The shell's key (N12.31, 1.15.0)
@@ -996,15 +998,17 @@ data: {"seq":<seq>,"type":"<type>","conversation_id":"…","at":<ms>,"data":{…
 |---|---|---|
 | `conversation.updated` | `Conversation` | title, pin, archive, folder, project, model, current branch changed |
 | `message.created` | `Message` | a user message, or an assistant message (status `queued` or `running`) |
-| `message.updated` | `Message` | status or attachments changed, and once when it reaches a final status (complete content) |
+| `message.updated` | `Message` | status, resolved model or attachments changed, and once when it reaches a final status (complete content) |
 | `part.added` | `{message_id, index, part}` | a new part (a tool call starts, a file, a job card, an approval card, a notice) |
 | `part.updated` | `{message_id, index, part}` | a part changed (tool call finished with its output, thinking duration set) |
 | `text.delta` | `{message_id, index, text}` | text appended to the text part `index` |
 | `thinking.delta` | `{message_id, index, text}` | text appended to the thinking part `index` |
 | `turn.started` | `{message_id, model, path?}` | Arc starts on an assistant message; `path` is informative only (`"chat"`, `"project"`, `"file"`, `"command"`) and clients must not depend on it |
+| `turn.activity` | `{message_id, preparing_file: boolean}` | A transient hint for a direct attachment. No arguments. Clear on false or when the turn ends. |
 | `turn.finished` | `{message_id, status, error?, usage?}` | always exactly once per started turn, also after Stop (`status: "stopped"`) |
 | `job.started` | `Job` | a project job began |
-| `job.progress` | `{job_id, progress: JobProgress}` | at most once a second, only when it changed |
+| `job.progress` | `{job_id, progress: JobProgress}` | Changed counters at most once per second. Transitions into or out of file preparation arrive immediately. |
+| `job.update` | `{job_id, update: JobUpdate}` | append an interim reply in the current project chat |
 | `job.step` | `{job_id, step: JobStep}` | a journal row (tool call, command, check, note) began or ended |
 | `job.file_changed` | `{job_id, change: FileChange}` | a project file changed |
 | `job.correction_received` | `{job_id, message_id}` | a message sent while the job ran was given to the job |
@@ -1031,7 +1035,12 @@ source's chats are counted, after each chat and when the import ends, on the app
 1. **One turn at a time per conversation.** A send while a turn runs makes the user message and a
    `queued` assistant message; it starts when the earlier turn finishes. Exception: when the running
    turn is a project job, the message goes to the job as a correction (`job.correction_received`),
-   as today's host does (LEARNINGS 2026-11-26: `finish` is sent back with the person's words).
+   and successive follow-ups remain on one branch. The model may call `send_message_to_user`
+   between operations. The host anchors public text to the last message the model received
+   or to the original assistant card before any follow-ups. A later question can arrive during
+   generation. A reply leaves both the turn and the job running. Clients display it as plain
+   text after `after_message_id` and restore the list from a snapshot. Only an explicit call
+   writes an update. Reasoning, tool output and journal notes stay in their own channels.
 2. **Stop always ends in an event.** `POST …/stop` answers `202` at once. Every running and queued
    turn of the conversation then gets `turn.finished{status:"stopped"}` (queued ones without having
    started), every running job `job.finished{status:"stopped"}`. Text written before the Stop stays.
@@ -1135,6 +1144,29 @@ at a time with `POST /voice/speak` and stops reading when the person speaks over
 (`settings.voice.interruption`).
 
 ## 12. Changes
+
+- 1.66.0 (2026-12-21) adds the optional `Job.updates` and `job.update` for replies during
+  native project jobs. The event and snapshot represent the same ordered list.
+
+- 1.65.0 (2026-12-15) adds `helix` and `caldera` to `EarendelTheme` and `custom` to
+  `EarendelAccent`. `Preferences` and `PatchPreferences` include `EarendelCustomAccent`
+  (six sRGB hex digits preceded by `#`, default `#7C5CFC`) and `EarendelHighContrast`
+  (boolean, default `false`). The client adjusts the visible shade and keeps the original value.
+  An opening answer can replace its provisional title through the existing
+  `conversation.updated` event. An explicit title takes precedence.
+- 1.64.0 (2026-12-15) adds optional `Usage.cached_tokens` (the prefix reused in addition
+  to newly evaluated `prompt_tokens`) and `Usage.first_token_ms` (elapsed from the first
+  model request to the first streamed reasoning, text or tool chunk). Counts reflect
+  the last model call, including after tool use. The timer belongs to the first output
+  of the turn. It excludes later project execution and client rendering.
+- 1.63.0 (2026-12-14) adds optional `check_passed` to job commands. It is true only
+  for a current-file `run_check` with a successful command and a matching successful
+  tool result. Older hosts and incomplete checks omit it. Exit zero alone is insufficient.
+- 1.62.0 (2026-12-14) introduces the conversation-only `turn.activity` event during a streamed
+  file call, and `preparing_file` and `preparing_edit` phases for jobs. These are transient hints
+  that an actor is preparing arguments. Execution, files and changes remain separate observations.
+  A fresh snapshot can omit an in-progress chat hint. A client must clear it on completion, failure,
+  cancellation or a conversation change. A model that supplies only completed calls can omit it.
 
 - 1.0.0 (2026-12-03): first version.
 - 1.0.1 (2026-12-04): CORS for the allowed origins (§2); `405`, `416` and the reused

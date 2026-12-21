@@ -11,12 +11,26 @@ export type ConvState = {
   corrections: Record<string, string>;
   /** assistant message id → when its turn started (\`turn.started\`'s time): a queued answer waited before. */
   started: Record<string, number>;
+  /** One active answer per conversation. A hint never adds a transcript part. */
+  preparingFile?: string;
   seq: number;
 };
 
 export type Applied = { state: ConvState } | { reload: string };
 
 const byId = <T extends { id: string }>(items: T[]) => Object.fromEntries(items.map((i) => [i.id, i]));
+
+// A snapshot can outlive job.correction_received. Index the anchors once so a
+// user message can find its replies without searching every job on every token.
+function answeredCorrections(jobs: Job[]) {
+  const index: ConvState["corrections"] = {};
+  for (const job of jobs) {
+    for (const { after_message_id } of job.updates ?? []) {
+      if (after_message_id !== job.message_id) index[after_message_id] = job.id;
+    }
+  }
+  return index;
+}
 
 export function fromSnapshot(s: Snapshot): ConvState {
   return {
@@ -25,7 +39,7 @@ export function fromSnapshot(s: Snapshot): ConvState {
     jobs: byId(s.jobs),
     approvals: byId(s.approvals),
     attachments: {},
-    corrections: {},
+    corrections: answeredCorrections(s.jobs),
     started: {},
     seq: s.seq,
   };
@@ -88,11 +102,21 @@ export function applyEvent(state: ConvState, e: ChatEvent): Applied {
       if (!m) return { state: next };
       next.messages = { ...state.messages, [m.id]: { ...m, status: "running", model: e.data.model ?? m.model } };
       next.started = { ...state.started, [m.id]: e.at };
+      delete next.preparingFile;
+      return { state: next };
+    }
+    case "turn.activity": {
+      const m = state.messages[e.data.message_id];
+      if (m?.role === "assistant" && m.status === "running") {
+        if (e.data.preparing_file) next.preparingFile = m.id;
+        else if (state.preparingFile === m.id) delete next.preparingFile;
+      }
       return { state: next };
     }
     case "turn.finished": {
       const m = state.messages[e.data.message_id];
       if (!m) return { state: next };
+      if (state.preparingFile === m.id) delete next.preparingFile;
       next.messages = {
         ...state.messages,
         [m.id]: { ...m, status: e.data.status, error: e.data.error ?? m.error, usage: e.data.usage ?? m.usage },
@@ -102,9 +126,19 @@ export function applyEvent(state: ConvState, e: ChatEvent): Applied {
     case "job.started":
     case "job.finished":
       next.jobs = { ...state.jobs, [e.data.id]: e.data };
+      if (e.data.updates?.length) next.corrections = { ...state.corrections, ...answeredCorrections([e.data]) };
       return { state: next };
     case "job.progress":
       return withJob(state, next, e.data.job_id, (j) => ({ ...j, progress: e.data.progress }));
+    case "job.update": {
+      const { job_id, update } = e.data;
+      return withJob(state, next, job_id, (j) => {
+        if (update.after_message_id !== j.message_id) {
+          next.corrections = { ...state.corrections, [update.after_message_id]: job_id };
+        }
+        return { ...j, updates: [...(j.updates ?? []), update] };
+      });
+    }
     case "job.step":
       return withJob(state, next, e.data.job_id, (j) => {
         const step = e.data.step;

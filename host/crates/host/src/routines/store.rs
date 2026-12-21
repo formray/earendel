@@ -24,7 +24,11 @@ pub fn save(project: &Path, routines: &[Routine]) -> Result<(), String> {
     let path = project.join(FILE);
     let dir = path.parent().ok_or("routines: no folder")?;
     std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
-    let body = json!({"format": 1, "routines": routines.iter().map(Routine::to_json).collect::<Vec<_>>()});
+    let body = json!({"format": 1, "routines": routines.iter().map(|r| {
+        let mut data = r.to_json();
+        if !r.recent_events.is_empty() { data["recent_events"] = json!(r.recent_events); }
+        data
+    }).collect::<Vec<_>>()});
     let text = serde_json::to_string_pretty(&body).map_err(|e| e.to_string())? + "\n";
     let temp = dir.join(format!(".routines.{}.tmp", std::process::id()));
     std::fs::write(&temp, text).map_err(|e| e.to_string())?;

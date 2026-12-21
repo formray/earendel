@@ -2767,6 +2767,19 @@ fn job_request(body: &Value) -> bool {
     body[earendel_job::ollama::JOB_MARK] == json!(true)
 }
 
+fn native_chat(body: &Value) -> bool {
+    job_request(body) && body["options"][earendel_job::ollama::PERSON_MARK] == true && body["earendel_job_id"].is_null()
+}
+
+/// Keep other Ollama clients' errors unchanged. The native stream reader
+/// carries only the error string through a 503, so mark policy refusals here.
+fn memory_refusal(body: &Value, message: &str) -> Response {
+    if native_chat(body) {
+        return Response::error(503, &format!("{}{message}", earendel_host::chat_v1::MEMORY_REFUSAL));
+    }
+    Response::error(503, message)
+}
+
 /// A job's streamed turn on a local model sent to `/v1/chat/completions` (the job's direct wire,
 /// `earendel_job::ollama::Wire::Direct`). Every other OpenAI caller keeps llama-server's own path
 /// ([`passthrough`]); a cloud model keeps `/api/chat`, which its providers' bridge reads.
@@ -3107,13 +3120,19 @@ fn run_local(inner: &Arc<Inner>, body: Value, mode: Mode, peer: Option<Arc<std::
     // is explicit, and so is a chat that names a chat model outside the plan (Medium: only the person
     // picks it, in the chat's selector or Verifica): idle residents but Light may leave for it (final27o).
     let explicit = r.entry.role.chat() && plan(inner).is_some_and(|p| !p.is_resident(&id));
+    let auto_stand_in = native_chat(&body) && body["options"][earendel_host::chat_v1::AUTO_STAND_IN] == true;
     let unloading = empty && matches!(keep_alive(&body["keep_alive"]), Some(Some(d)) if d.is_zero());
     let mut deferred = false;
     if let (Some(p), false) = (plan(inner), unloading) {
         let _one = inner.room.lock().unwrap_or_else(|e| e.into_inner());
         let models = router_models(inner).unwrap_or_default();
         let mut v = view(inner, &models);
-        let chosen = inner.cfg.one_model && !empty && (!internal_call(&body) || selected_router(&body));
+        // A temporary Auto assignment never becomes the person's pinned
+        // level. A stale snapshot cannot evict a newer choice to load it.
+        if auto_stand_in && !loaded_now(inner, &models, &id) {
+            return memory_refusal(&body, earendel_i18n::pick("Il modello temporaneo non è più in memoria. Riprova con Auto.", "The temporary model is no longer in memory. Try Auto again."));
+        }
+        let chosen = inner.cfg.one_model && !empty && !auto_stand_in && (!internal_call(&body) || selected_router(&body));
         // Only the first live host job may lift its own hold to select its actor. A chat,
         // classifier or later job cannot evict this job's working level between two turns.
         let lease = body["earendel_job_id"].as_str().filter(|_| chosen && job_request(&body) && r.entry.role.chat());
@@ -3142,7 +3161,7 @@ fn run_local(inner: &Arc<Inner>, body: Value, mode: Mode, peer: Option<Arc<std::
                 // Memory can change after the host selected the actor. Never stream a
                 // different identity to its reader, or unload anything for a refused turn.
                 if let Some(reason) = why.as_ref().filter(|_| job_request(&body) && by != id) {
-                    return Response::error(503, &reason.refusal(p.budget_gb));
+                    return memory_refusal(&body, &reason.refusal(p.budget_gb));
                 }
                 if registered && by != id && why.is_none() {
                     return Response::error(503, earendel_i18n::pick("Il modello scelto per questo progetto non è disponibile. Riprova tra poco.", "The selected model is unavailable for this project. Try again shortly."));
@@ -3207,7 +3226,15 @@ fn run_local(inner: &Arc<Inner>, body: Value, mode: Mode, peer: Option<Arc<std::
             }
             crate::policy::Decision::Refuse(n) => {
                 eprintln!("[earendel-engine] {id} not loaded: {}", n.log_line(p.budget_gb));
-                return Response::error(503, &n.refusal(p.budget_gb));
+                // The internal readiness probe can ask for Light after it
+                // yielded. Carry the actor the policy actually evaluated,
+                // independent of the localized wording of its memory numbers.
+                if mode == Mode::Generate && internal_call(&body) && !job_request(&body) {
+                    return Response::json(503, &json!({
+                        "error": n.refusal(p.budget_gb), "memory_refusal": {"actor": n.asked.as_str()}
+                    }));
+                }
+                return memory_refusal(&body, &n.refusal(p.budget_gb));
             }
             crate::policy::Decision::Defer(n) => {
                 keep_forever(inner, &id);
@@ -3266,8 +3293,10 @@ fn run_local(inner: &Arc<Inner>, body: Value, mode: Mode, peer: Option<Arc<std::
     // What this model's template reads to think more or less (earendel_core::thinking), from its file.
     let family = earendel_core::thinking::family_of(metadata(inner, &r).as_ref());
     tell_thinking_off(inner, &id, family.control);
-    // Earendel's thinking budget, an option off by default (thinking_budget.rs).
-    if let Some(why) = crate::thinking_budget::apply(&mut body, crate::thinking_budget::current(&inner.cfg.pieces_support), family.id) {
+    // Apply the actor's fallback only in the absence of an explicit setting or request budget.
+    let fallback = crate::thinking_budget::actor_default(&body, family.id);
+    let budget = crate::thinking_budget::current_or(&inner.cfg.pieces_support, fallback);
+    if let Some(why) = crate::thinking_budget::apply(&mut body, budget, family.id) {
         eprintln!("[earendel-engine] {why}");
     }
     let request = match mode {
@@ -3292,14 +3321,13 @@ fn run_local(inner: &Arc<Inner>, body: Value, mode: Mode, peer: Option<Arc<std::
         return prewarm_local(inner, &name, &id, &body, request, peer);
     }
     // A prewarm of this request's start is waited for; one of another start stops.
-    if mode == Mode::Chat {
-        let marks = slots::Shape::of(&id, &request).marks;
+    if let Some(warming) = inner.warming.running_start(&id).filter(|_| mode == Mode::Chat) {
+        let marks = crate::prewarm::prefix(&id, &request);
         let waited = Instant::now();
-        let warming = inner.warming.running_start(&id);
         match inner.warming.make_way(&id, &marks, PREWARM_WAIT) {
             crate::prewarm::Yield::Wait => eprintln!("[earendel-engine] {id}: waited {:.1} s for the prewarm of this request's start", waited.elapsed().as_secs_f64()),
             crate::prewarm::Yield::Cancel => eprintln!("[earendel-engine] {id}: a request of another start stopped the prewarm: {}",
-                warming.map(|w| crate::prewarm::parting(&w, &marks)).unwrap_or_default()),
+                if warming.first() != marks.first() { "tools or template variables changed".into() } else { crate::prewarm::parting(&warming, &marks) }),
             crate::prewarm::Yield::Ahead => eprintln!("[earendel-engine] {id}: the prewarm of this request's start had not started reading: stopped, the request reads it now"),
             crate::prewarm::Yield::Go => {}
         }
@@ -3328,7 +3356,7 @@ fn run_local(inner: &Arc<Inner>, body: Value, mode: Mode, peer: Option<Arc<std::
     // may carry no job id (a plan job, a planning call, the bench), so the id does not tell them apart.
     // With no memory plan (an engine run without one, as Ollama) a request's own keep_alive decides.
     let person = !job_request(&body) || body["options"][earendel_job::ollama::PERSON_MARK] == json!(true);
-    if plan(inner).is_some() && r.entry.role.chat() && !internal_call(&body) && person && id == r.entry.router_id() {
+    if plan(inner).is_some() && r.entry.role.chat() && !internal_call(&body) && person && !auto_stand_in && id == r.entry.router_id() {
         choose(inner, &id);
     }
     // The chat this request continues; its saved slot is restored if the model holds another one.
@@ -3345,7 +3373,7 @@ fn run_local(inner: &Arc<Inner>, body: Value, mode: Mode, peer: Option<Arc<std::
             if let Some(what) = &lease.note {
                 eprintln!("[earendel-engine] {what}");
             }
-            let warm_other = lease.held.as_ref().filter(|h| h.warm).is_some_and(|h| h.marks.first() != lease.shape.marks.first());
+            let warm_other = lease.held.as_ref().filter(|h| h.warm).is_some_and(|h| h.tools != lease.shape.tools);
             if warm_other {
                 eprintln!("[earendel-engine] {id}: the slot held a prewarm with other tools; this request's tools: {}", crate::prewarm::tool_names(&request));
             }
@@ -3824,9 +3852,15 @@ fn engine_busy(inner: &Inner) -> bool {
 /// once the engine is idle, and the slot keeps the start for the question. Answers an empty turn.
 fn prewarm_local(inner: &Arc<Inner>, name: &str, id: &str, body: &Value, request: Value, peer: Option<Arc<std::net::TcpStream>>) -> Response {
     let mut request = crate::prewarm::request(&request);
-    let shape = slots::Shape::of(id, &request);
-    let start = shape.marks[..=shape.stable.min(shape.marks.len().saturating_sub(1))].to_vec();
-    let ticket = inner.warming.begin(id, start);
+    let start = crate::prewarm::prefix(id, &request);
+    let ticket = if internal_call(body) {
+        let Some(ticket) = inner.warming.begin_if_free(id, start) else {
+            return text_answer(name, Mode::Chat, body, "");
+        };
+        ticket
+    } else {
+        inner.warming.begin(id, start)
+    };
     let _end = WarmEnd(inner, ticket);
     let done = |why: &str| {
         eprintln!("[earendel-engine] prewarm {id}: {why}");
@@ -3834,6 +3868,9 @@ fn prewarm_local(inner: &Arc<Inner>, name: &str, id: &str, body: &Value, request
     };
     let asked = Instant::now();
     while engine_busy(inner) {
+        if internal_call(body) && body["format"].is_null() {
+            return done("chat startup skipped while busy");
+        }
         if inner.warming.cancelled(ticket) || peer.as_deref().is_some_and(http::gone) {
             return done("cancelled while waiting for the engine");
         }
@@ -4929,8 +4966,8 @@ fn entry_quantization(e: &crate::catalog::Entry) -> String {
     }
 }
 
-/// A project resolves its actor before it sizes its context or creates its strict stream reader.
-fn memory_stand_in_for_job(inner: &Inner, cat: &Catalog, router: &[(String, String)], name: &str) -> Option<Value> {
+/// Projects and native chat resolve the actor before creating a strict stream reader.
+fn memory_stand_in(inner: &Inner, cat: &Catalog, router: &[(String, String)], name: &str) -> Option<Value> {
     let asked = cat.find(name).filter(|e| e.role.chat())?;
     let id = asked.router_id();
     if loaded_now(inner, router, &id) {
@@ -5033,8 +5070,20 @@ fn downloads_status(inner: &Inner, job_model: Option<&str>) -> Response {
     // The level the plan keeps for work (Heavy, or Medium on 64 GB, Light on smaller Macs): the
     // setup warms that one.
     let working = plan(inner).and_then(|p| p.working_level()).and_then(|r| catalog_now(inner).entries.iter().find(|e| e.role == r).map(|e| e.name.clone()));
+    let job = job_model.and_then(|name| memory_stand_in(inner, &cat, &router, name));
+    // Keep the plan used by setup intact. Only advertise a temporary Auto
+    // actor that the same admission policy would serve and is already loaded.
+    let auto = working.as_deref().filter(|name| {
+        models.iter().any(|m| m["name"] == *name && m["state"] == "downloaded")
+            && cat.entries.iter().any(|e| e.role.chat() && loaded.contains(&e.router_id().as_str()))
+    }).and_then(|name| {
+        if job_model == Some(name) { job.clone() } else { memory_stand_in(inner, &cat, &router, name) }
+    }).filter(|advice| models.iter().any(|m| m["name"] == advice["model"] && m["state"] == "loaded"));
     let mut status = json!({"working": working, "downloads_on": on, "paused": inner.cfg.downloads.paused(), "updated_at": now, "active": inner.cfg.downloads.active(), "models": models});
-    if let Some(stand_in) = job_model.and_then(|name| memory_stand_in_for_job(inner, &cat, &router, name)) {
+    if let Some(actor) = auto {
+        status["auto_stand_in"] = actor;
+    }
+    if let Some(stand_in) = job {
         status["job_stand_in"] = stand_in;
     }
     Response::json(200, &status)
@@ -5535,7 +5584,9 @@ fn handle(inner: &Arc<Inner>, req: Request) -> Response {
         ("GET", "/earendel/models/search") | ("GET", "/earendel/models/files") => {
             let query: std::collections::HashMap<String, String> = req.target.split_once('?').map(|(_, q)| q).unwrap_or("").split('&')
                 .filter_map(|kv| kv.split_once('=')).map(|(k, v)| (k.to_string(), v.replace('+', " ").replace("%20", " ").replace("%2F", "/"))).collect();
-            let answer = if req.path().ends_with("/search") {
+            let answer = if req.path().ends_with("/search") && query.get("ranking").is_some_and(|s| s == "downloads") {
+                crate::model_search::popular(&inner.cfg.offers_base)
+            } else if req.path().ends_with("/search") {
                 crate::model_search::search(&inner.cfg.offers_base, query.get("q").map(String::as_str).unwrap_or(""))
             } else {
                 crate::model_search::files(&inner.cfg.offers_base, query.get("repo").map(String::as_str).unwrap_or(""))
@@ -5554,7 +5605,12 @@ fn handle(inner: &Arc<Inner>, req: Request) -> Response {
                 Err(e) => Response::error(400, &e),
             }
         }
-        ("GET", "/earendel/models/found") => Response::json(200, &json!({"found": crate::offer_downloads::found(&inner.cfg.store.own)})),
+        ("GET", "/earendel/models/found") => {
+            // Read progress before walking the store. A download finishing between the two
+            // reads may cause one extra poll, but cannot leave a finished file undiscovered.
+            let transfers = inner.offer_downloads.found_transfers();
+            Response::json(200, &json!({"found": crate::offer_downloads::found(&inner.cfg.store.own), "transfers": transfers}))
+        }
         ("POST", "/earendel/models/unload-idle") => Response::json(200, &unload_idle(inner)),
         ("POST", "/earendel/models/inspect") => {
             if !inner.cfg.cloud.as_ref().is_some_and(|c| c.admin(req.header(crate::cloud::ADMIN_HEADER))) {

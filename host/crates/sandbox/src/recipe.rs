@@ -1170,15 +1170,35 @@ fn cargo_cached(name: &str) -> bool {
 }
 
 impl Workspace {
+    /// npm runs all three hooks in the package directory. The profile and
+    /// the inferred recipe must examine the same commands before starting npm.
+    fn npm_test_outside_project(&self, path: &str) -> Result<bool> {
+        let manifest: Value = serde_json::from_str(&self.read_file(path)?).unwrap_or_default();
+        let depth = path.matches('/').count();
+        Ok(["pretest", "test", "posttest"].iter().any(|name| {
+            manifest["scripts"][*name].as_str().is_some_and(|script|
+                crate::command_risk::outside_project_at(script, self.root(), depth))
+        }))
+    }
+
+    /// Keep discovery independent of whether running this script is allowed.
+    fn default_npm_test_manifest(&self) -> Result<Option<String>> {
+        let read = |p: &str| self.read_file(p).ok();
+        if declares_node_test(read("package.json")) {
+            return Ok(Some("package.json".into()));
+        }
+        let rows = self.sources()?;
+        Ok(nested_test_manifest(rows.iter().map(|r| r.path.as_str()), read)?.map(str::to_owned))
+    }
+
     /// npm's argv is shared with the recipe writer; --prefix makes npm run the script
     /// in that package, including scripts using relative imports and local binaries.
     pub(crate) fn default_npm_test_args(&self) -> Result<Option<Vec<String>>> {
-        let read = |p: &str| self.read_file(p).ok();
-        if declares_node_test(read("package.json")) {
-            return Ok(Some(npm_test_args("package.json")));
+        let Some(path) = self.default_npm_test_manifest()? else { return Ok(None) };
+        if self.npm_test_outside_project(&path)? {
+            return Err(crate::WorkspaceError::CommandPathOutsideProject.into());
         }
-        let rows = self.sources()?;
-        Ok(nested_test_manifest(rows.iter().map(|r| r.path.as_str()), read)?.map(npm_test_args))
+        Ok(Some(npm_test_args(&path)))
     }
 
     /// The installed program a recipe line names, or None.
@@ -1239,7 +1259,7 @@ impl Workspace {
                     let docs = strings(&recipe["documented"]);
                     let competing = old["source"] == "package.json" && old["line"] == "npm test"
                         && !docs.is_empty() && !docs.iter().any(|line| line == "npm test");
-                    let missing = old.is_null() && self.default_npm_test_args().ok().flatten().is_some_and(|args| args.len() > 1);
+                    let missing = old.is_null() && self.default_npm_test_manifest().ok().flatten().is_some_and(|path| path.contains('/'));
                     if competing || missing {
                         let current = detected_commands(&Sources(self));
                         let test = &current["commands"]["test"];
@@ -1295,6 +1315,16 @@ impl Workspace {
         else {
             return Ok(base.with_reason("recipe_step_missing"));
         };
+        // Keep the person's own recipe commands under the existing policy.
+        if recipe["edited"] == false {
+            let package = recipe["commands"][step]["source"].as_str()
+                .filter(|p| step == "test" && file_name(p) == "package.json");
+            if crate::command_risk::outside_project(&line, self.root())
+                || package.map(|p| self.npm_test_outside_project(p)).transpose()?.unwrap_or(false)
+            {
+                return Ok(base.with_reason(crate::WorkspaceError::CommandPathOutsideProject.code()));
+            }
+        }
         let tools = tools_of(&line);
         let project = Sources(self);
         let absent: Vec<String> = tools

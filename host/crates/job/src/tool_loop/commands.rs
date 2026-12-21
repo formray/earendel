@@ -2,6 +2,14 @@ use super::*;
 use super::project_files::workspace_text;
 use std::borrow::Cow;
 
+// A check piped into an output filter can fail while the shell reports success.
+// Preserve the observed status. The host cannot know the individual exit codes.
+fn note_pipeline_status(command: &str, feedback: &mut Value) {
+    if feedback["exit_code"].as_i64() == Some(0) && dt::pipeline_may_hide_status(command) {
+        feedback["pipeline_note"] = s("A pipeline can exit 0 even if an earlier stage failed. For a check, run it directly to see its exit code. Output is already shortened.");
+    }
+}
+
 /// The characters of a command's output a history row keeps for the job card (`stdout_long`).
 pub const STDOUT_LONG: usize = 4000;
 /// The last lines (and at most this many characters) of a command's stderr a history row keeps (`stderr_tail`).
@@ -117,9 +125,20 @@ pub(crate) fn printed_ports(output: &str) -> BTreeSet<u16> {
 use earendel_sandbox::ports::own_listener;
 
 impl Job {
+    /// Generated lines only, before any approval or process launch. Open
+    /// keeps the person's tools, PATH and network. Ask still handles allowed
+    /// operations that need the person's consent to leave the project.
+    fn outside_project(&self, h: &Host<'_>, command: &str) -> JR<bool> {
+        let root = self.root_prefix(h)?;
+        Ok(earendel_sandbox::command_risk::outside_project(command, std::path::Path::new(&root)))
+    }
+
     /// A recorded run: ['/bin/sh', '-c', line] goes through the shell, anything else is one
     /// program.
     pub async fn run_argv(&self, h: &Host<'_>, argv: &[Value], timeout: Value, stdin: Value) -> JR<Value> {
+        if self.outside_project(h, &dt::shown(argv))? {
+            return Ok(dt::project_path_refusal());
+        }
         if argv.len() == 3 && argv[0].as_str() == Some(dt::SHELL_ARGV[0]) && argv[1].as_str() == Some(dt::SHELL_ARGV[1]) {
             return h.workspace.run_shell(argv[2].clone(), h.cancel.as_value(), timeout, stdin).await;
         }
@@ -162,6 +181,9 @@ impl Job {
         }
         let strict = h.workspace.terminal() == "strict";
         if let Some((verb, rest)) = cargo_verb(command).filter(|_| strict) {
+            if self.outside_project(h, command)? {
+                return Ok(dt::project_path_refusal());
+            }
             let profile = if verb == "test" { CheckProfile::CargoTest } else { CheckProfile::CargoBuild }.as_str();
             let check = json!({"profile": profile, "path": ""});
             self.progress_event(h, Some("check"), true, vec![("checks_started", self.bump("checks_started"))]);
@@ -364,6 +386,9 @@ impl Job {
         if text::strip(command).is_empty() || command.contains('\0') {
             return Ok(Reason::InvalidCommand.with_detail("The command line could not be read: give one command line with balanced quotes, such as python3 main.py \"a b\"."));
         }
+        if self.outside_project(h, command)? {
+            return Ok(dt::project_path_refusal());
+        }
         let Some(input) = CommandInput::parse(stdin) else {
             return Ok(Reason::InvalidCommandInput.with_detail("stdin is the text the program reads, as one string."));
         };
@@ -500,6 +525,9 @@ impl Job {
                 if !report.field(key).is_null() {
                     out[key] = report.field(key).clone();
                 }
+            }
+            if report.flag("ok") {
+                note_pipeline_status(&run.command, &mut out);
             }
             // A run moved to the background that the sandbox stopped: why, from all it printed.
             if report.flag("timed_out") && !report.flag("cancelled") {
@@ -703,6 +731,9 @@ impl Job {
     /// `run_command(command, turn, stdin, rebuild)`; `handover`: Arc's own command, which may move to
     /// the background ([`Self::run_or_hand_over`]).
     pub async fn run_command_with(&self, h: &Host<'_>, command: &str, turn: i64, stdin: &Value, rebuild: bool, handover: bool) -> JR<Value> {
+        if self.outside_project(h, command)? {
+            return Ok(dt::project_path_refusal());
+        }
         let argv = match self.command_words(command) {
             Ok(argv) => argv,
             Err(e) if e.is("ValueError") => return Ok(Reason::InvalidCommand.with_detail("The command line could not be read: give one command line with balanced quotes, such as python3 main.py \"a b\".")),
@@ -840,6 +871,7 @@ impl Job {
         if h.cancel.is_set() || report.flag("cancelled") {
             return Err(JobError::cancelled());
         }
+        let mut filename_hint = None;
         let blocked = ["command_not_allowed", "invalid_command", "command_too_long", "missing_built_program", "command_path_outside_project", "workspace_busy"];
         if !argv.is_empty() && !report.field("reason").as_str().is_some_and(|r| blocked.contains(&r)) {
             let recorded: Vec<Value> = argv.iter().cloned().map(Value::String).collect();
@@ -849,6 +881,8 @@ impl Job {
                 if snapshot.contains_key(&argv[1]) {
                     let run = Value::from_iter([("argv", Value::Array(recorded)), ("stdin", stdin.clone())]);
                     self.tl(|t| t.program_run = Some(run));
+                } else if !report.flag("ok") && !report.flag("timed_out") && !dt::shell_syntax(command) {
+                    filename_hint = python_name_hint(&argv, report.field("exit_code").as_i64(), &report.text("stderr"), &root, &snapshot);
                 }
             }
         }
@@ -859,6 +893,9 @@ impl Job {
             ("exit_code", report.field("exit_code").clone()),
             ("timed_out", json!(report.flag("timed_out"))),
         ]);
+        if ok && is_shell {
+            note_pipeline_status(command, &mut feedback);
+        }
         if let Some(rebuilt) = &rebuilt {
             feedback["rebuilt_first"] = s(rebuilt);
         }
@@ -870,6 +907,8 @@ impl Job {
             wall_sign_in(&output, &self.root_prefix(h)?)
         };
         if let Some(note) = self.stray_note(h)? {
+            feedback["host_note"] = s(&note);
+        } else if let Some(note) = filename_hint {
             feedback["host_note"] = s(&note);
         } else if let Some(note) = (opened && !ok).then(|| self.offline_copy_note(h, command, &output)).flatten() {
             feedback["host_note"] = s(&note);
@@ -932,6 +971,9 @@ impl Job {
     /// model sees a concrete wrong output instead of having to imagine the variation.
     pub async fn try_input_variants(&self, h: &Host<'_>, command: &str, path: &Value, how: &str, turn: i64) -> JR<Value> {
         use earendel_core::developer_variants as variants;
+        if self.outside_project(h, command)? {
+            return Ok(dt::project_path_refusal());
+        }
         if how != "file" && how != "stdin" {
             return Ok(Value::from_iter([("ok", json!(false)), ("reason", Reason::InvalidHow.value()), ("allowed", json!(["file", "stdin"]))]));
         }
@@ -1147,5 +1189,66 @@ mod workspace_reply_tests {
         let report = WorkspaceReply::read(&tagged);
         assert!(!report.flag("ok"));
         assert_eq!(report.text("stdout"), "");
+    }
+}
+
+// Suggest only a simple project basename differing by one character. No retry.
+fn python_name_hint(argv: &[String], code: Option<i64>, stderr: &str, root: &str, files: &Map<String, Value>) -> Option<String> {
+    let [python, target, ..] = argv else { return None };
+    let simple = |name: &str| name.ends_with(".py") && !name.starts_with(['-', '.']) && !name.contains("..")
+        && name.bytes().all(|c| c.is_ascii_alphanumeric() || b"._-".contains(&c));
+    if code != Some(2) || !matches!(python.as_str(), "python" | "python3") || !simple(target) || files.contains_key(target) {
+        return None;
+    }
+    let (program, rest) = stderr.trim_end().split_once(": can't open file '")?;
+    let executable = program.rsplit('/').next()?.to_ascii_lowercase();
+    let version = executable.strip_prefix("python")?;
+    let missing = rest.strip_suffix("': [Errno 2] No such file or directory")?;
+    if program.contains('\n') || !version.bytes().all(|c| c.is_ascii_digit() || c == b'.')
+        || !(missing == target || (root != "/" && missing.strip_prefix(root) == Some(target.as_str())))
+    {
+        return None;
+    }
+    let mut close = files.keys().filter(|name| {
+        if !simple(name) || name.len().abs_diff(target.len()) > 1 {
+            return false;
+        }
+        let same = name.bytes().zip(target.bytes()).take_while(|(a, b)| a == b).count();
+        let (a, b) = (&name[same..], &target[same..]);
+        a[usize::from(a.len() >= b.len())..] == b[usize::from(b.len() >= a.len())..]
+    });
+    let candidate = close.next()?;
+    close.next().is_none().then(|| format!("Python could not open {target}. The project contains {candidate}. Check the filename before retrying."))
+}
+
+#[cfg(test)]
+mod python_name_tests {
+    use super::*;
+
+    #[test]
+    fn one_missing_letter_in_a_real_python_open_error() {
+        let files = json!({"palette.py": "sha", "tools/palette.py": "sha"});
+        let argv = ["python3".into(), "palete.py".into(), "12".into()];
+        let stderr = "/usr/bin/python3: can't open file '/project/palete.py': [Errno 2] No such file or directory\n";
+        let hint = python_name_hint(&argv, Some(2), stderr, "/project/", files.as_object().unwrap());
+        assert!(hint.as_deref().is_some_and(|s| s.contains("palette.py")), "{hint:?}");
+    }
+
+    #[test]
+    fn no_guess_for_ambiguous_real_or_unsafe_paths_or_other_errors() {
+        let files = json!({"palette.py": "sha"});
+        let error = "python3: can't open file 'palete.py': [Errno 2] No such file or directory";
+        let absent = |cmd: &str, name: &str, code: i64, stderr: &str, sources: &Value| {
+            assert!(python_name_hint(&[cmd.into(), name.into()], Some(code), stderr, "/project/", sources.as_object().unwrap()).is_none());
+        };
+        absent("python", "palete.py", 2, error, &json!({"palette.py": "sha", "palate.py":"sha"}));
+        absent("python", "palete.py", 2, error, &json!({"palette.py":"sha", "palete.py":"sha"}));
+        absent("python3", "palete.py", 1, error, &files);
+        absent("sh", "palete.py", 2, error, &files);
+        absent("python3", "palete.py", 2, "usage: program", &files);
+        absent("python3", "palete.py", 2, &error.replace("palete.py", "/other/palete.py"), &files);
+        for name in ["/palete.py", "../palete.py", "-x.py", "pal.et.py"] {
+            absent("python3", name, 2, &error.replace("palete.py", name), &files);
+        }
     }
 }

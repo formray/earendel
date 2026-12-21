@@ -1,7 +1,55 @@
-import { cleanup, fireEvent, render, screen } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { onCommand } from "@/frame/shell";
 import { Markdown } from "./Markdown";
+
+describe("Markdown while the answer arrives", () => {
+  afterEach(() => {
+    cleanup();
+    vi.useRealTimers();
+  });
+
+  it("shows the first text in an initially empty part in the same render", () => {
+    vi.useFakeTimers();
+    const { container, rerender } = render(<Markdown text="" streaming />);
+    rerender(<Markdown text="Hello" streaming />);
+    expect(container.textContent).toBe("Hello");
+  });
+
+  it("never repeats a finished paragraph in the next block, even with a pending update", () => {
+    vi.useFakeTimers();
+    const { container, rerender } = render(<Markdown text="First" streaming />);
+    rerender(<Markdown text="First." streaming />);
+    rerender(<Markdown text={"First.\n\nSecond"} streaming />);
+    const paragraphs = () => Array.from(container.querySelectorAll("p"), (p) => p.textContent);
+    expect(paragraphs()).toEqual(["First.", "Second"]);
+    act(() => vi.advanceTimersByTime(300));
+    expect(paragraphs()).toEqual(["First.", "Second"]);
+  });
+
+  it("counts time spent waiting for the next chunk toward the drawing interval", () => {
+    vi.useFakeTimers();
+    const { container, rerender } = render(<Markdown text="A" streaming />);
+    act(() => vi.advanceTimersByTime(300));
+    rerender(<Markdown text="A new word" streaming />);
+    act(() => vi.advanceTimersByTime(1));
+    expect(container.textContent).toBe("A new word");
+  });
+
+  it("coalesces a burst and immediately shows the definitive text when the turn ends", () => {
+    vi.useFakeTimers();
+    const { container, rerender } = render(<Markdown text="One" streaming />);
+    rerender(<Markdown text="One two" streaming />);
+    rerender(<Markdown text="One two three" streaming />);
+    expect(container.textContent).toBe("One");
+    act(() => vi.advanceTimersByTime(300));
+    expect(container.textContent).toBe("One two three");
+    rerender(<Markdown text="One two three four" streaming />);
+    rerender(<Markdown text="Complete." />);
+    act(() => vi.advanceTimersByTime(300));
+    expect(container.textContent).toBe("Complete.");
+  });
+});
 
 describe("links in Arc's answer", () => {
   afterEach(cleanup);

@@ -5,6 +5,7 @@
 // serde_json's `json!` for the preferences' larger test tables.
 #![recursion_limit = "256"]
 
+pub mod attachment;
 pub mod backup;
 pub mod clients;
 pub mod diagnostics;

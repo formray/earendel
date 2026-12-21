@@ -1,3 +1,4 @@
+import { displayModel } from "@/modelSlots";
 import { translate, type Lang } from "@/i18n/i18n";
 import { setupText } from "./text";
 
@@ -145,7 +146,7 @@ function measure(s: Setup, event: SetupEvent, message: string, now: number): Set
   if (pair) [done, total] = pair;
   if (text(event.phase) !== "downloading" || (done === undefined && percentField === undefined)) return { ...s, download: null, samples: [] };
   const label = typeof event.label === "string" ? setupText(s.lang, event.label) : undefined;
-  const name = label ?? (typeof event.model === "string" ? event.model : undefined) ?? (!message && s.download ? s.download.name : undefined) ?? modelName(s.lang, text(event.message));
+  const name = displayModel(label ?? (typeof event.model === "string" ? event.model : undefined) ?? (!message && s.download ? s.download.name : undefined) ?? modelName(s.lang, text(event.message)));
   const progress: Download = { name, done, total };
   if (done !== undefined && total !== undefined && total > 0) progress.percent = Math.min(100, Math.max(0, (100 * done) / total));
   else if (percentField !== undefined) progress.percent = Math.min(100, Math.max(0, percentField));

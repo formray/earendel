@@ -1,0 +1,7 @@
+;; Local test processes only. LaunchServices and independently launched apps can
+;; sit outside this process tree. This policy does not take the whole Mac offline.
+(version 1)
+(allow default)
+(deny network-outbound)
+(allow network-outbound (remote ip "localhost:*"))
+(allow network-outbound (remote unix-socket))

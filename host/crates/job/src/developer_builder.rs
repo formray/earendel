@@ -18,7 +18,7 @@
 use crate::refusals::{refusal, Reason};
 use earendel_sandbox::check_profile::CheckProfile;
 use crate::developer_job::{Host, Job};
-use crate::developer_subagent::Subagent;
+use crate::developer_subagent::{stopped as user_stopped, BuilderCut, Subagent};
 use crate::jobs_host::{JobError, Workspace, JR};
 use crate::jobs_py::{self as py, dict, get, s};
 use pycompat::text;
@@ -391,7 +391,8 @@ fn excerpt(result: &Value) -> String {
 /// valid codes).
 pub async fn build(job: &Job, h: &Host<'_>, task: String, part: Part, turn: i64) -> JR<Value> {
     let first = build_once(job, h, task.clone(), part.clone(), turn, false).await?;
-    if first.get("reason").and_then(Value::as_str) != Some(BUDGET_REASON) {
+    if first.get("reason").and_then(Value::as_str) != Some(BUDGET_REASON)
+        || job.with_state(|st| !st.tl.combined_checks.is_empty()) {
         return Ok(first);
     }
     let Some((smaller, left)) = part.smaller() else { return Ok(first) };
@@ -452,7 +453,9 @@ async fn build_once(job: &Job, h: &Host<'_>, task: String, part: Part, turn: i64
     let Some(root) = h.workspace.root()? else { return Ok(Reason::BuilderUnavailable.without_detail()) };
     let model = job.with_state(|st| py::str_of(&st.model));
     let agent = job.board().open("build", &task, &model);
-    let copy_root = PathBuf::from(&root).join(PARTS_DIR).join(&agent.id);
+    // Agent IDs include a process ID, which can repeat after a crash. Never
+    // adopt an orphaned draft or clean it up as part of this new assignment.
+    let copy_root = PathBuf::from(&root).join(PARTS_DIR).join(format!("{}-{}", agent.id, crate::journal::new_job_id()));
     let started_at = crate::journal::now_s();
     job.live(h, "step", &earendel_i18n::trf!("Affido una parte ({}): {}", part.files.join(", "), text::head(&task, 100)));
     let outcome = build_in_copy(job, h, &task, &part, turn, &agent, &copy_root).await;
@@ -525,9 +528,86 @@ async fn build_in_copy(
     }
     let how = cloned.as_ref().map_or_else(|| s("written"), |c| get(c, "how").clone());
     let base = digests(copy.as_ref())?;
+    // A later serial unit may have waited while another tool or the person
+    // edited its targets. Its own new copy would hide those conflicts.
+    let coordinated = job.with_state(|st| !st.tl.combined_checks.is_empty());
+    if coordinated {
+        let conflicts = job.with_state(|st| part.files.iter().filter(|path| {
+            let current = base.get(*path).map(py::str_of);
+            current.as_ref() != st.tl.start_hashes.get(*path)
+                || base.keys().any(|other| other != *path && other.eq_ignore_ascii_case(path))
+        }).cloned().collect::<Vec<_>>());
+        if !conflicts.is_empty() {
+            let result = Reason::MergeConflict.with_fields([
+                ("conflicts", json!(conflicts)),
+                ("detail", s("Files changed while queued. No builder ran. Read the current versions and reconcile in the parent.")),
+            ]);
+            return Ok((with_copy(result, &how), 0));
+        }
+    }
+    if coordinated {
+        if let Some(journal) = job.journal() {
+            if let Some(copy) = copy_root.file_name().and_then(|n| n.to_str()) {
+                agent.checkpoint(&journal, copy);
+            }
+        }
+    }
     let child = on(h, copy.as_ref());
-    let mut run = Subagent::new(job, &child, task.to_string(), "build", turn, agent.clone()).with_part(part.clone());
-    let report = run.work().await?;
+    let worker = || Subagent::new(job, &child, task.to_string(), "build", turn, agent.clone()).with_part(part.clone());
+    let mut run = worker();
+    let mut report = run.work().await?;
+    let cut = run.cut.filter(|_| coordinated);
+    if let Some(cut) = cut {
+        // Keep a single private copy, Stop handle, journal checkpoint and turn
+        // allowance. Only the worker and its conversation are replaced, once.
+        let project = digests(h.workspace)?;
+        let changes = sorted_changes(part, &base, &digests(copy.as_ref())?, &project);
+        if cut == BuilderCut::CanHandoff && project == base && !changes.clean.is_empty()
+            && changes.outside.is_empty() && changes.conflicts.is_empty() && changes.deleted.is_empty() {
+            let poll = job.with_state(|st| st.tl.cfg.model_wait_poll_s).min(job.remaining(h)?);
+            let back = tokio::select! {
+                biased;
+                _ = agent.stopped() => return Ok((with_copy(user_stopped(job, h), &how), run.turns)),
+                _ = crate::job_runner::on_cancel(Some(h.cancel)) => return Err(JobError::cancelled()),
+                ready = job.wait_for_engine(h, py::float(poll)) => ready?,
+            };
+            if back && !agent.stop_asked() && !h.cancel.is_set() && digests(h.workspace)? == base {
+                let spent = run.turns;
+                job.history_push(json!({"phase":"builder_handoff", "step":turn, "files":part.files,
+                    "reason":report["reason"], "turns":spent}));
+                job.live(h, "step", earendel_i18n::pick("Riassegno la parte interrotta. Il nuovo agente riparte dalla bozza locale.", "Reassigning the interrupted part. The new worker will continue from its private draft."));
+                run = worker();
+                run.turns = spent;
+                report = run.work().await?;
+            }
+        }
+        if h.cancel.is_set() {
+            return Err(JobError::cancelled());
+        }
+        if agent.stop_asked() {
+            if report["reason"] != crate::agent_board::STOPPED_REASON {
+                report = user_stopped(job, h);
+            }
+            return Ok((with_copy(report, &how), run.turns));
+        }
+        // A replacement may decline the task in plain text. Only an explicit
+        // report can ask the host to run code inherited from another worker.
+        if report["ok"] == true && run.checked.is_none() {
+            report = Reason::SubagentNoReport.with_fields([("result", report["result"].clone())]);
+        }
+        if report["ok"] != true {
+            // Never execute an abandoned draft or promote it to the project.
+            // Give Arc the same bounded previews as for ordinary conflicts.
+            let changes = sorted_changes(part, &base, &digests(copy.as_ref())?, &digests(h.workspace)?);
+            if changes.is_empty() {
+                return Ok((with_copy(report, &how), run.turns));
+            }
+            let drafts = contents(copy.as_ref(), changes.clean.iter().chain(&changes.conflicts))?;
+            withheld_drafts(&mut report, &drafts, &changes.clean, &changes.conflicts);
+            report["detail"] = s("The interrupted part was not merged. Inspect the private drafts and reconcile with the current project.");
+            return Ok((with_copy(report, &how), run.turns));
+        }
+    }
     let turns = run.turns;
     let reported = report.get("ok") == Some(&json!(true));
     let changes = sorted_changes(part, &base, &digests(copy.as_ref())?, &digests(h.workspace)?);
@@ -548,15 +628,24 @@ async fn build_in_copy(
             job.call_tool_for_helper(&child, name, &arguments, turn).await?.0.unwrap_or(Value::Null)
         }
     };
+    // Both paths through the check already seal the checkpoint in dispatch.
+    // Keep promotion protected even if a future profile skips its tool call.
+    if coordinated {
+        if let Some(journal) = job.journal() {
+            journal.before_builder_effect()?;
+        }
+    }
     // Taken again after the check, which may have waited on a run while another part merged: from
     // here to the writes nothing awaits, so no part's merged file is written over unseen.
-    let changes = sorted_changes(part, &base, &digests(copy.as_ref())?, &digests(h.workspace)?);
+    let final_files = digests(copy.as_ref())?;
+    let mut changes = sorted_changes(part, &base, &final_files, &digests(h.workspace)?);
     let now = contents(copy.as_ref(), changes.clean.iter().chain(&changes.conflicts))?;
+    let missing: Vec<_> = part.files.iter().filter(|path| coordinated && !final_files.contains_key(*path)).collect();
     let check_ok = checked.get("ok") == Some(&json!(true));
     let check = json!({"call": name, "arguments": arguments, "ok": check_ok, "exit_code": get(&checked, "exit_code")});
     // Merge: a reported part whose check passed, with nothing outside it and only files nobody changed
     // in the project since the copy was taken.
-    if reported && check_ok && changes.outside.is_empty() && changes.conflicts.is_empty() {
+    if reported && check_ok && missing.is_empty() && changes.outside.is_empty() && changes.conflicts.is_empty() {
         for path in &changes.clean {
             h.workspace.write_file(&s(path), &now[path])?;
         }
@@ -573,6 +662,16 @@ async fn build_in_copy(
     // one failing test away): what the builder wrote inside its part goes into the project, never
     // over a file changed there meanwhile, and Arc reads that the part is unfinished and why. A file
     // the builder deleted stays in the project.
+    // Unverified drafts may create new files, never replace pre-existing
+    // sources in an automatically allocated batch. Return those edits to Arc.
+    let mut withheld = Vec::new();
+    if coordinated {
+        changes.clean.retain(|p| {
+            if cut.is_none() && !base.contains_key(p) { return true; }
+            withheld.push(p.clone());
+            false
+        });
+    }
     for path in &changes.clean {
         h.workspace.write_file(&s(path), &now[path])?;
     }
@@ -585,6 +684,8 @@ async fn build_in_copy(
         Reason::PartCheckFailed.as_str().to_string()
     } else if !changes.outside.is_empty() {
         Reason::OutsidePart.as_str().to_string()
+    } else if !missing.is_empty() {
+        Reason::SubagentFailed.as_str().to_string()
     } else {
         Reason::MergeConflict.as_str().to_string()
     };
@@ -602,18 +703,29 @@ async fn build_in_copy(
         py::set(&mut out, "path", s(outside));
         py::set(&mut out, "files", json!(part.files));
     }
-    if !changes.conflicts.is_empty() {
-        py::set(&mut out, "conflicts", json!(changes.conflicts));
-        let theirs: serde_json::Map<String, Value> =
-            changes.conflicts.iter().filter_map(|p| now.get(p).map(|c| (p.to_string(), json!(text::head(&py::str_of(c), 4000))))).collect();
-        py::set(&mut out, "part_version", Value::Object(theirs));
+    if !missing.is_empty() {
+        py::set(&mut out, "missing", json!(missing));
     }
+    withheld_drafts(&mut out, &now, &withheld, &changes.conflicts);
     for key in ["result", "budget_reached"] {
         if py::has(&report, key) {
             py::set(&mut out, key, report[key].clone());
         }
     }
     Ok((with_copy(out, &how), turns))
+}
+
+/// A bounded preview lets the parent reconcile drafts without changing the user's sources.
+fn withheld_drafts(out: &mut Value, now: &BTreeMap<String, Value>, withheld: &[String], conflicts: &[String]) {
+    if !withheld.is_empty() {
+        py::set(out, "not_applied", json!(withheld));
+    }
+    if !conflicts.is_empty() || !withheld.is_empty() {
+        py::set(out, "conflicts", json!(conflicts));
+        let theirs: serde_json::Map<String, Value> =
+            conflicts.iter().chain(withheld).filter_map(|p| now.get(p).map(|c| (p.to_string(), json!(text::head(&py::str_of(c), 4000))))).collect();
+        py::set(out, "part_version", Value::Object(theirs));
+    }
 }
 
 /// The result with how the builder's copy was made (`copy`: cloned, copied or written), which

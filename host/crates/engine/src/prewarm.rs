@@ -44,6 +44,14 @@ pub fn request(translated: &Value) -> Value {
     out
 }
 
+/// A live request waits only for an identical prefix, including the reasoning
+/// variables. Once a prewarm has finished the cache can use its model-specific
+/// template probe to recognize more matches. No probe on the cancellation path.
+pub fn prefix(model: &str, request: &Value) -> Vec<String> {
+    let count = request["messages"].as_array().into_iter().flatten().take_while(|m| m["role"] != "user").count();
+    crate::slots::marks_through(model, request, true, count)
+}
+
 /// What a request does about a running prewarm of `warming` (its model and start marks).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Yield {
@@ -98,6 +106,19 @@ impl Warming {
         while st.1.is_some() {
             st = self.changed.wait_timeout(st, Duration::from_millis(200)).map(|(g, _)| g).unwrap_or_else(|e| e.into_inner().0);
         }
+        Self::reserve(&mut st, model, start)
+    }
+
+    /// A background primer may never evict a person's document prewarm.
+    pub fn begin_if_free(&self, model: &str, start: Vec<String>) -> Option<u64> {
+        let mut st = self.state();
+        if st.1.is_some() {
+            return None;
+        }
+        Some(Self::reserve(&mut st, model, start))
+    }
+
+    fn reserve(st: &mut (u64, Option<Running>), model: &str, start: Vec<String>) -> u64 {
         st.0 += 1;
         let ticket = st.0;
         st.1 = Some(Running { ticket, model: model.into(), start, cancelled: false, upstream: None });

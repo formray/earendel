@@ -100,6 +100,45 @@ fn working_button_and_field_show_their_result() {
 }
 
 #[test]
+fn uncaptured_webgpu_validation_reaches_the_report_without_changing_success() {
+    let temp = Temp::new();
+    let page = r#"<!doctype html><body>starting<script>
+    (async () => {
+        const adapter = await navigator.gpu?.requestAdapter();
+        if (!adapter) { document.body.innerText = 'no adapter'; return; }
+        const device = await adapter.requestDevice();
+        const layout = device.createBindGroupLayout({entries: [
+            {binding: 0, visibility: GPUShaderStage.COMPUTE, buffer: {type: 'uniform', minBindingSize: 64}}
+        ]});
+        const invalid = size => {
+            const buffer = device.createBuffer({size, usage: GPUBufferUsage.UNIFORM});
+            device.createBindGroup({layout, entries: [{binding: 0, resource: {buffer}}]});
+        };
+        device.pushErrorScope('validation');
+        invalid(32);
+        if (!(await device.popErrorScope())) throw Error('expected a scoped validation error');
+        device.addEventListener('uncapturederror', e => {
+            document.body.innerText = e.error.constructor.name + ': ' + e.error.message;
+        });
+        invalid(16);
+        invalid(16);
+    })();
+    </script>"#;
+    std::fs::write(temp.0.join("index.html"), page).unwrap();
+    let Some(mut ws) = open(&temp.0) else { return };
+    let result = ws.check_web("", &json!([]), None).unwrap();
+    assert_eq!(result["ok"], true, "{result}");
+    assert_eq!(result["console"], json!([]));
+    let message = page_text(&result);
+    if message == "no adapter" {
+        eprintln!("SKIPPED: WebKit has no WebGPU adapter");
+        return;
+    }
+    assert!(message.starts_with("GPUValidationError:"), "{result}");
+    assert_eq!(result["webgpu"], json!([message]), "{result}");
+}
+
+#[test]
 fn broken_button_is_a_page_error_and_changes_nothing() {
     let temp = Temp::new();
     fixture(&temp.0);
@@ -138,6 +177,48 @@ fn a_missing_script_file_is_reported() {
     let result = ws.check_web("", &json!([]), None).unwrap();
     assert_eq!(result["reason"], json!("page_errors"), "{result}");
     assert_eq!(result["missing"], json!(["/app.js"]));
+}
+
+#[test]
+fn blob_export_records_bytes_separately_from_an_error_after_the_click() {
+    let dir = Temp::new();
+    let Some(mut ws) = open(&dir.0) else { return };
+    ws.write_file("index.html", r#"<!doctype html><body>
+        <button onclick="save()">Export</button>
+        <script>function save() {
+          const a = document.createElement('a');
+          a.download = 'lab.csv';
+          a.href = URL.createObjectURL(new Blob(['item,qty\nAcqua,12\n'], {type:'text/csv'}));
+          a.click();
+          throw new Error('receipt failed');
+        }</script></body>"#).unwrap();
+    let result = ws.check_web("index.html", &json!([step("click", "Export", "")]), None).unwrap();
+    assert_eq!(result["reason"], "page_errors", "{result}");
+    assert!(result["console"].to_string().contains("receipt failed"), "{result}");
+    assert_eq!(result["blocked"], json!([]), "{result}");
+    assert_eq!(result["downloads"], json!([{"name":"lab.csv", "state":"received", "bytes":18,
+        "sha256":"5aff4e8687481d7808f39e710f1ff340752c1bb852f529d2274183563223b0ec"}]), "{result}");
+    assert!(!dir.0.join("lab.csv").exists());
+}
+
+#[test]
+fn blob_exports_refuse_oversize_files_and_keep_foreign_downloads_blocked() {
+    let dir = Temp::new();
+    let Some(mut ws) = open(&dir.0) else { return };
+    let trap = TcpListener::bind("127.0.0.1:0").unwrap();
+    trap.set_nonblocking(true).unwrap();
+    let page = r#"<!doctype html><body>
+        <a download="big.bin" id="big">Big</a>
+        <script>big.href=URL.createObjectURL(new Blob([new Uint8Array(4194305)]))</script>
+        <a download="other.csv" href="http://TRAP/foreign.csv">External</a></body>"#;
+    ws.write_file("index.html", &page.replace("TRAP", &trap.local_addr().unwrap().to_string())).unwrap();
+    let result = ws.check_web("index.html", &json!([step("click", "Big", ""), step("click", "External", "")]), None).unwrap();
+    assert_eq!(result["downloads"][0]["state"], "too_large", "{result}");
+    assert!(result["downloads"][0].get("sha256").is_none());
+    assert_eq!(result["downloads"].as_array().unwrap().len(), 1);
+    assert!(result["blocked"].to_string().contains("/foreign.csv"), "{result}");
+    assert_eq!(trap.accept().unwrap_err().kind(), std::io::ErrorKind::WouldBlock);
+    assert!(!dir.0.join("big.bin").exists());
 }
 
 #[test]
@@ -182,6 +263,25 @@ fn nothing_leaves_the_page_origin() {
     assert_eq!(hits.load(Ordering::SeqCst), 0, "a request reached the trap: {result}");
     assert!(page_text(&result).contains("fermato"), "{result}");
     assert!(!result["blocked"].as_array().unwrap().is_empty(), "{result}");
+}
+
+#[test]
+fn local_web_checks_keep_the_query_and_fragment_out_of_the_file_name() {
+    let temp = Temp::new();
+    let dir = temp.0.join("pages");
+    std::fs::create_dir(&dir).unwrap();
+    std::fs::write(dir.join("report.htm"), r#"<!doctype html><body><script>
+        document.body.textContent = new URLSearchParams(location.search).get("unit") + location.hash;
+    </script></body>"#).unwrap();
+    std::fs::write(dir.join("data.txt"), "plain text").unwrap();
+    let Some(mut ws) = open(&temp.0) else { return };
+    let path = "pages/report.htm?unit=metres%20per%20second#details";
+    let page = ws.check_web(path, &json!([]), None).unwrap();
+    assert_eq!(page["ok"], true, "{page}");
+    assert_eq!(page["text"], "metres per second#details", "{page}");
+    for bad in ["missing.html?unit=m", "pages/data.txt?name=report.html", "pages/../pages/report.htm#x"] {
+        assert_eq!(ws.check_web(bad, &json!([]), None).unwrap()["reason"], "no_page", "{bad}");
+    }
 }
 
 #[test]
@@ -307,6 +407,26 @@ fn a_drag_on_the_canvas_reaches_pointer_and_mouse_handlers() {
     assert!((number_in(&text, "zoom") - 200.0).abs() < 20.0, "{result}");
 }
 
+#[test]
+fn a_drag_observes_the_caption_deferred_until_after_release() {
+    let temp = Temp::new();
+    let page = r#"<!doctype html><p id="caption">idle</p><canvas width="600" height="400"></canvas>
+        <script>
+        const label = document.querySelector('#caption');
+        let start;
+        addEventListener('pointerdown', e => start = e.clientX);
+        addEventListener('pointerup', e => {
+          label.textContent = 'up ' + (e.clientX - start);
+          setTimeout(() => label.textContent += ' committed', 900);
+        });
+        </script>"#;
+    std::fs::write(temp.0.join("index.html"), page).unwrap();
+    let Some(mut ws) = open(&temp.0) else { return };
+    let result = ws.check_web("", &json!([step("drag", "", "160,0")]), None).unwrap();
+    assert_eq!(result["ok"], json!(true), "{result}");
+    assert!(result["steps"][0]["page_text"].as_str().unwrap().contains("up 160 committed"), "{result}");
+}
+
 // Defect 2 (lavori-veloci, 2026-11-24): a page meant to work offline that takes a library from a
 // CDN. Tested with libraries Earendel does not supply (only Three.js r128 is pinned), with every
 // request outside the page blocked as always.
@@ -417,6 +537,23 @@ fn hidden<T>(f: impl FnOnce() -> T) -> T {
 }
 
 #[test]
+fn a_hidden_drag_reaches_the_last_move_and_releases_the_pointer() {
+    let temp = Temp::new();
+    let Some(mut ws) = open(&temp.0) else { return };
+    ws.write_file("index.html", r#"<!doctype html><body><canvas width=600 height=400></canvas><p id=out>Waiting</p>
+        <script>
+        let x, moves = 0;
+        addEventListener('pointerdown', e => x=e.clientX);
+        addEventListener('pointermove', e => { if(e.buttons===1) moves++; });
+        addEventListener('pointerup', e => out.textContent='Moved '+(e.clientX-x)+' in '+moves+' steps');
+        </script></body>"#).unwrap();
+    let result = hidden(|| ws.check_web("index.html", &json!([step("drag", "", "120,0")]), None).unwrap());
+    assert_eq!(result["frames_source"], "timers", "{result}");
+    assert_eq!(result["ok"], true, "{result}");
+    assert!(page_text(&result).contains("Moved 120 in 12 steps"), "{result}");
+}
+
+#[test]
 fn with_the_window_hidden_the_page_still_runs_its_frames_and_errors_are_caught() {
     let temp = Temp::new();
     let Some(mut ws) = open(&temp.0) else { return };
@@ -449,6 +586,41 @@ fn the_step_names_models_write_are_accepted() {
     assert_eq!(shape, vec![("press".into(), "".into(), "Space".into()), ("press".into(), "".into(), "ArrowLeft".into()), ("wait".into(), "".into(), "".into()),
                            ("click".into(), "GIOCA".into(), "".into()), ("hold".into(), "".into(), "ArrowUp".into()), ("type".into(), "Nome".into(), "Ada".into())]);
     assert_eq!(valid[2]["seconds"], json!(2.0));
+}
+
+#[test]
+fn wait_for_visible_text_keeps_distinct_conditions_within_the_existing_time_budget() {
+    let rows = json!([{"action":"wait_for", "text":"First stage", "seconds":20},
+                      {"action":"wait_for", "text":"Second stage", "seconds":30}]);
+    let steps = valid_steps_for_test(&rows).expect("two distinct observations");
+    assert_eq!(steps.len(), 2);
+    assert_eq!(steps[1]["seconds"], 30.0);
+    assert!(refusal_for_test(&json!([{"action":"wait_for","text":"  "}])).contains("text"));
+    assert!(refusal_for_test(&json!([{"action":"wait_for","text":"Done","seconds":49},
+                                    {"action":"hold","text":"Enter","seconds":2}])).contains("50"));
+    assert!(refusal_for_test(&json!([{"action":"wait_for","text":"Done","seconds":-1}])).contains("seconds"));
+}
+
+#[test]
+fn wait_for_visible_text_observes_a_delayed_result_and_fails_on_hidden_text() {
+    let dir = Temp::new();
+    let Some(mut ws) = open(&dir.0) else { return };
+    ws.write_file("index.html", r#"<!doctype html><body>
+        <button onclick="setTimeout(()=>document.getElementById('out').textContent='Saved 4 records', 650)">Start</button>
+        <p id="out">Ready</p><p hidden>Never visible</p></body>"#).unwrap();
+    let observed = ws.check_web("index.html", &json!([
+        {"action":"click","target":"Start"},
+        {"action":"wait_for","text":"saved   4 RECORDS","seconds":8}
+    ]), None).unwrap();
+    assert_eq!(observed["ok"], true, "{observed}");
+    let row = &observed["steps"][1];
+    assert!(row["page_text"].as_str().unwrap().contains("Saved 4 records"));
+    assert!(row["waited_ms"].as_u64().unwrap() < 8000, "{row}");
+    let missed = ws.check_web("index.html", &json!([
+        {"action":"wait_for","text":"Never visible","seconds":0.25}
+    ]), None).unwrap();
+    assert_eq!(missed["reason"], "step_failed", "{missed}");
+    assert_eq!(missed["steps"][0]["error"], "text_not_seen", "{missed}");
 }
 
 /// final2 (progetto-465069ed0c5c, 2026-11-25): «wait 90» and «press + ten waits of 5» were refused
@@ -661,4 +833,19 @@ const n_ = document.getElementById('n'); d.onclick = () => { localStorage.setIte
     let after = rows[2]["page_text"].as_str().unwrap();
     assert!(after.contains("Theme: dark"), "the stored choice survives the reload: {result}");
     assert!(after.contains("Clicks: 0"), "what was only in memory is gone, so it really reloaded: {result}");
+}
+
+#[test]
+fn modern_three_exposes_orbit_controls_and_the_chosen_renderer_offline() {
+    let temp = Temp::new();
+    let Some(mut ws) = open(&temp.0) else { return };
+    for (script, api) in [("three.min.js", "THREE.WebGLRenderer"), ("three.webgpu.min.js", "(THREE.TSL.vec3 && THREE.WebGPURenderer)")] {
+        let page = format!(r#"<!doctype html><title>loading</title><script src="vendor/three-r187/{script}"></script><script>document.title = THREE.REVISION + typeof THREE.OrbitControls + typeof {api}</script>"#);
+        ws.write_file("index.html", &page).unwrap();
+        for round in ["before", "after"] {
+            let result = ws.check_web("", &json!([]), None).unwrap();
+            assert_eq!((result["ok"].clone(), result["title"].clone()), (json!(true), json!("187functionfunction")), "{script} {round}: {result}");
+            ws.bring_libraries().unwrap();
+        }
+    }
 }

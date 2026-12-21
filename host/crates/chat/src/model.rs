@@ -6,7 +6,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 /// `PROTOCOL_VERSION` of the TypeScript contract and of `GET /system` and `hello`.
-pub const PROTOCOL: &str = "1.61.0";
+pub const PROTOCOL: &str = "1.66.0";
 /// The characters of a job's request ([`Job::request`]).
 pub const REQUEST_CHARS: usize = 500;
 /// The presentation's answer-language lines, exactly as it writes them in either language: a memory
@@ -319,6 +319,12 @@ pub enum SourceKind {
 pub struct Usage {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub prompt_tokens: Option<i64>,
+    // Prefix already in the local model slot, separate from newly evaluated tokens.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cached_tokens: Option<i64>,
+    // From the first chat request to the first nonempty reasoning, text or tool chunk.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub first_token_ms: Option<i64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub completion_tokens: Option<i64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -534,6 +540,13 @@ pub struct Delivery {
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+pub struct JobUpdate {
+    pub at: i64,
+    pub after_message_id: String,
+    pub text: String,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 pub struct Job {
     pub id: String,
     pub conversation_id: String,
@@ -561,6 +574,10 @@ pub struct Job {
     /// says, an undone job's files are back as they were before it (0.5's Activity: «Undone» wins).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub undone: Option<bool>,
+    // Public replies belong to the conversation, independent of the rolling activity log.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[cfg_attr(feature = "ts", ts(as = "Option<Vec<JobUpdate>>", optional))]
+    pub updates: Vec<JobUpdate>,
 }
 
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
@@ -851,10 +868,10 @@ pub struct Preferences {
     /// The introduction's backdrop: `nebulosa` or `polvere` (stardust).
     #[serde(rename = "EarendelSetupSky")]
     pub setup_sky: String,
-    /// earendel, notte, carta, ardesia, catppuccin, solarized, everforest, nord, rosepine, tokyonight or one.
+    /// earendel, notte, carta, ardesia, catppuccin, solarized, everforest, nord, rosepine, tokyonight, one, helix or caldera.
     #[serde(rename = "EarendelTheme")]
     pub theme: String,
-    /// earendel, indigo, sage, plum, graphite, orange, coral, raspberry or gold.
+    /// earendel, indigo, sage, plum, graphite, orange, coral, raspberry, gold or custom.
     #[serde(rename = "EarendelAccent")]
     pub accent: String,
     /// system, rounded, serif, avenir or charter.
@@ -966,6 +983,11 @@ pub struct Preferences {
     /// Every project in the sidebar lists all its chats (else its first few), 1.60.0.
     #[serde(rename = "EarendelProjectsShowAll")]
     pub projects_show_all: bool,
+    // Appearance (1.65.0). Keep the chosen sRGB color even while a preset is selected.
+    #[serde(rename = "EarendelCustomAccent")]
+    pub custom_accent: String,
+    #[serde(rename = "EarendelHighContrast")]
+    pub high_contrast: bool,
 }
 
 // ------------------------------------------------------------------------------------------------
@@ -1345,6 +1367,10 @@ pub struct PatchPreferences {
     pub theme: Option<String>,
     #[serde(rename = "EarendelAccent", default, skip_serializing_if = "Option::is_none")]
     pub accent: Option<String>,
+    #[serde(rename = "EarendelCustomAccent", default, skip_serializing_if = "Option::is_none")]
+    pub custom_accent: Option<String>,
+    #[serde(rename = "EarendelHighContrast", default, skip_serializing_if = "Option::is_none")]
+    pub high_contrast: Option<bool>,
     #[serde(rename = "EarendelInterfaceFont", default, skip_serializing_if = "Option::is_none")]
     pub interface_font: Option<String>,
     #[serde(rename = "EarendelInterfaceScale", default, skip_serializing_if = "Option::is_none")]
@@ -1818,6 +1844,9 @@ pub struct JobCommand {
     /// Its saved output: `GET /jobs/{id}/commands/{output_id}/output`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub output_id: Option<String>,
+    // True only for a successful run_check against the current files.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub check_passed: Option<bool>,
 }
 
 /// `GET /jobs/{id}/commands`.
@@ -2286,6 +2315,13 @@ pub struct TurnStarted {
     pub path: Option<String>,
 }
 
+/// Transient hint for direct chat attachments. No partial arguments or proposed file paths.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+pub struct TurnActivity {
+    pub message_id: String,
+    pub preparing_file: bool,
+}
+
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 pub struct TurnFinished {
     pub message_id: String,
@@ -2300,6 +2336,12 @@ pub struct TurnFinished {
 pub struct JobProgressEvent {
     pub job_id: String,
     pub progress: JobProgress,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+pub struct JobUpdateEvent {
+    pub job_id: String,
+    pub update: JobUpdate,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
@@ -2418,12 +2460,16 @@ pub enum EventBody {
     ThinkingDelta(Delta),
     #[serde(rename = "turn.started")]
     TurnStarted(TurnStarted),
+    #[serde(rename = "turn.activity")]
+    TurnActivity(TurnActivity),
     #[serde(rename = "turn.finished")]
     TurnFinished(TurnFinished),
     #[serde(rename = "job.started")]
     JobStarted(Job),
     #[serde(rename = "job.progress")]
     JobProgress(JobProgressEvent),
+    #[serde(rename = "job.update")]
+    JobUpdate(JobUpdateEvent),
     #[serde(rename = "job.step")]
     JobStep(JobStepEvent),
     #[serde(rename = "job.file_changed")]
@@ -2485,9 +2531,11 @@ impl EventBody {
             EventBody::TextDelta(_) => "text.delta",
             EventBody::ThinkingDelta(_) => "thinking.delta",
             EventBody::TurnStarted(_) => "turn.started",
+            EventBody::TurnActivity(_) => "turn.activity",
             EventBody::TurnFinished(_) => "turn.finished",
             EventBody::JobStarted(_) => "job.started",
             EventBody::JobProgress(_) => "job.progress",
+            EventBody::JobUpdate(_) => "job.update",
             EventBody::JobStep(_) => "job.step",
             EventBody::JobFileChanged(_) => "job.file_changed",
             EventBody::JobCorrectionReceived(_) => "job.correction_received",
@@ -2589,6 +2637,8 @@ impl Default for Preferences {
             setup_sky: "nebulosa".into(),
             theme: "earendel".into(),
             accent: "earendel".into(),
+            custom_accent: "#7C5CFC".into(),
+            high_contrast: false,
             interface_font: "system".into(),
             // 110% unless the person chose a scale (founder, 2026-12-04).
             interface_scale: 110,

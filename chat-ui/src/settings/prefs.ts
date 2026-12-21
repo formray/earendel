@@ -2,6 +2,7 @@ import { create } from "zustand";
 import { ApiError } from "@/api/client";
 import type { ChatEvent } from "@/contract";
 import { api, errorText, followAppEvents, toast, useStore } from "@/state/store";
+import { DEFAULT_CUSTOM_ACCENT, isHexColor } from "./look";
 
 // The person's own choices under today's UserDefaults keys (same names, so a file exported by today's app
 // imports here). Settings the chat API keeps (language, light or dark, tool calls, avatar picture, voice) live
@@ -44,8 +45,10 @@ export const PREFS = {
   notifyWhenArcFinishes: flag(true),
   keepMacAwakeWhileArcWorks: flag(true),
   // Appearance
-  EarendelTheme: choice("string", "earendel", ["earendel", "notte", "carta", "ardesia", "catppuccin", "solarized", "everforest", "nord", "rosepine", "tokyonight", "one"] as const),
-  EarendelAccent: choice("string", "earendel", ["earendel", "indigo", "sage", "plum", "graphite", "orange", "coral", "raspberry", "gold"] as const),
+  EarendelTheme: choice("string", "earendel", ["earendel", "helix", "caldera", "notte", "carta", "ardesia", "catppuccin", "solarized", "everforest", "nord", "rosepine", "tokyonight", "one"] as const),
+  EarendelHighContrast: flag(false),
+  EarendelAccent: choice("string", "earendel", ["earendel", "indigo", "sage", "plum", "graphite", "orange", "coral", "raspberry", "gold", "custom"] as const),
+  EarendelCustomAccent: text(DEFAULT_CUSTOM_ACCENT),
   EarendelInterfaceFont: choice("string", "system", ["system", "rounded", "serif", "avenir", "charter"] as const),
   // 110 % unless chosen (Giuseppe, 2026-12-04: «100 è tutto piccolissimo»); a chosen 100 stays, as any choice.
   EarendelInterfaceScale: choice("number", 110, [90, 100, 110, 125, 150, 175] as const),
@@ -164,6 +167,7 @@ const PATH = 4096;
 /** The value when it has the key's type and is one of its choices; otherwise undefined. A value the host keeps
  *  is never cut here: these limits are at least the host's. */
 export function checked(key: PrefKey, raw: unknown): Value | undefined {
+  if (key === "EarendelCustomAccent") return isHexColor(raw) ? raw.toUpperCase() : undefined;
   const spec: Spec = PREFS[key];
   const ok =
     (spec.kind === "string" && typeof raw === "string" && raw.length <= (spec.max ?? 1000)) ||
@@ -326,6 +330,18 @@ export function setPref<K extends PrefKey>(key: K, value: PrefValue<K>): boolean
   save(only({ ...usePrefs.getState().values, [key]: value }));
   if (host === "waiting" && followsHost(key)) early.add(key);
   return true;
+}
+
+/** Choosing a color also selects Custom. Keep them together through the host's whole-state reply. */
+export function setCustomAccent(color: string) {
+  if (!isHexColor(color)) return;
+  const patch = { EarendelAccent: "custom", EarendelCustomAccent: color.toUpperCase() } as const;
+  if (hostKeeps("EarendelCustomAccent") && hostKeeps("EarendelAccent")) {
+    void writeHostPrefs(patch).then((r) => r.ok || toast(r.reason));
+  } else {
+    setPref("EarendelCustomAccent", patch.EarendelCustomAccent);
+    setPref("EarendelAccent", patch.EarendelAccent);
+  }
 }
 
 /** Back to the first choices (Reset to defaults): what the settings file carries, and the last section.

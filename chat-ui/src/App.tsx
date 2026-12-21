@@ -195,7 +195,7 @@ export function App() {
           main={page ? <PageView name={page} /> : <ConversationView id={route} />}
           panel={<WorkspacePanel away={!!page} />}
           bottom={!page && <BottomTerminal />}
-          status={<StatusBar />}
+          status={<StatusBar activityInChat={!page} />}
         />
       </FrameContext>
       {search && <SearchDialog onClose={() => setSearch(false)} />}

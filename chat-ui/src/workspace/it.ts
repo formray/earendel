@@ -1,5 +1,34 @@
 // Italian for the workspace panels' strings (merged into the UI's dictionary by src/i18n/it.ts).
 export const workspaceIt: Record<string, string> = {
+  // Two independent worktree assignments
+  "Coordinate two agents…": "Coordina due agenti…",
+  "Coordinate two agents": "Coordina due agenti",
+  "Each agent gets a chat and a worktree from the latest commit in {name}. A runs first, then B. Web search is off. You decide what to merge.":
+    "Ogni agente avrà una chat e un worktree dall’ultimo commit di {name}. Prima lavora A, poi B. La ricerca web è disattivata. Decidi tu cosa unire.",
+  "Open a Git project to coordinate two agents.": "Apri un progetto Git per coordinare due agenti.",
+  "Check out a branch with a commit before starting the queue.": "Seleziona un ramo con almeno un commit prima di avviare la coda.",
+  "Wait for the other turn in this queue to finish.": "Attendi la fine dell’altro turno in questa coda.",
+  "The worktree, branch or chat has changed. Check both assignments before continuing.":
+    "Il worktree, il ramo o la chat sono cambiati. Controlla entrambi gli incarichi prima di continuare.",
+  "This queue has changed. Open it again.": "Questa coda è cambiata. Riaprila.",
+  "Choose a local model installed on this Mac.": "Scegli un modello locale installato su questo Mac.",
+  "Local model": "Modello locale",
+  "Agent A": "Agente A",
+  "Agent B": "Agente B",
+  "Open the chat to review the current changes.": "Apri la chat per controllare le modifiche attuali.",
+  "Review this check again in the current chat.": "Ricontrolla la verifica nella chat attuale.",
+  "Start queue": "Avvia coda",
+  "Continue queue": "Continua coda",
+  "Start B only": "Avvia solo B",
+  "Clear queue": "Svuota coda",
+  "Clear queue?": "Svuotare la coda?",
+  "Unsent assignments will be discarded. Chats, worktrees and running jobs stay as they are.":
+    "Gli incarichi non inviati verranno eliminati. Chat, worktree e lavori in corso rimarranno invariati.",
+  "Waiting in queue": "In coda",
+  "Status unavailable": "Stato non disponibile",
+  "Reply without a project job": "Risposta senza lavoro sul progetto",
+  "Unsent work stays on this Mac. After restarting, return here to continue the queue.":
+    "Gli incarichi non inviati restano su questo Mac. Dopo il riavvio, torna qui per continuare la coda.",
   // Undo and review
   "{list} and one more": "{list} e un altro",
   "{list} and {n} more": "{list} e altri {n}",
@@ -434,4 +463,48 @@ export const workspaceIt: Record<string, string> = {
   "Open an existing branch…": "Apri un branch esistente…",
   "Project added: {name}. Arc works in your repository on its own branch {branch}; your branches and your uncommitted changes stay as they are.":
     "Progetto aggiunto: {name}. Arc lavora nel tuo repository su un suo branch, {branch}; i tuoi branch e le modifiche senza commit restano come sono.",
+  "Suggested test suite": "Suite di test suggerita",
+  "Automatic test suite · Revision {n}": "Suite di test automatica · Revisione {n}",
+  "Passed once. Repeat in another job before enabling.": "Superata una volta. Ripetila in un altro lavoro prima di attivarla.",
+  "Passed in two separate jobs.": "Superata in due lavori distinti.",
+  "Passed in job {job}": "Superata nel lavoro {job}",
+  "Last run passed · {job}": "Ultima esecuzione superata · {job}",
+  "Last run did not pass · {job}": "Ultima esecuzione non superata · {job}",
+  "Prepare verification…": "Prepara verifica…",
+  "Review and enable…": "Rivedi e attiva…",
+  "Enable automatic checks": "Attiva controlli automatici",
+  "Dismiss suggestion…": "Scarta suggerimento…",
+  "Dismiss suggestion": "Scarta suggerimento",
+  "Forget suite…": "Dimentica suite…",
+  "Forget suite": "Dimentica suite",
+  "Reopen Arc’s commands to review the latest test results.": "Riapri i comandi di Arc per vedere gli ultimi risultati dei test.",
+  "After changes in this project, Earendel will automatically run this suite at the end of local jobs with memory on. Tests can execute project code under your terminal settings. No test starts now.":
+    "Se il progetto cambia, Earendel eseguirà automaticamente questa suite alla fine dei lavori locali con la memoria attiva. I test possono eseguire il codice del progetto con le tue impostazioni del terminale. Nessun test parte ora.",
+  // Saved project checks in Arc's terminal history
+  "Job {job} · Step {call} · {date}": "Lavoro {job} · Passaggio {call} · {date}",
+  "Run only this run_check on the current project files. Report the result without editing files. Arguments: {args}":
+    "Esegui solo questo run_check sui file attuali del progetto. Riporta il risultato senza modificare i file. Parametri: {args}",
+  "Could not read or save this project’s checks on this Mac.": "Non riesco a leggere o salvare i controlli di questo progetto sul Mac.",
+  "The saved check changed. Close this window and review it again.": "Il controllo salvato è cambiato. Chiudi questa finestra e rivedilo.",
+  "Keep your current draft. Send or clear it before inserting the check.": "C’è già una bozza. Inviala o cancellala prima di inserire il controllo.",
+  "Project check · Revision {n}": "Controllo del progetto · Revisione {n}",
+  "Prepare a retry…": "Prepara una nuova prova…",
+  "Revisions": "Revisioni",
+  "Save as project check…": "Salva come controllo del progetto…",
+  "Check the current files": "Controlla i file attuali",
+  "Forget this project check?": "Dimenticare il controllo del progetto?",
+  "Review the project check": "Rivedi il controllo del progetto",
+  "Insert draft": "Inserisci bozza",
+  "Forget check": "Dimentica controllo",
+  "Save revision {n}": "Salva revisione {n}",
+  "Revision {n}": "Revisione {n}",
+  "Restore revision {n}…": "Ripristina revisione {n}…",
+  "Forget check…": "Dimentica controllo…",
+  "Restore revision {n} as a new revision.": "Ripristina la revisione {n} come nuova revisione.",
+  "Save this check on this Mac for this project. Nothing runs automatically.":
+    "Salva il controllo su questo Mac per questo progetto. Nessuna esecuzione automatica.",
+  "Send the draft unchanged to request a local project job with web search off. Editing the draft or reopening the chat makes it a regular message.":
+    "Invia la bozza così com’è per chiedere un controllo locale sul progetto con la ricerca web disattivata. Se modifichi la bozza o riapri la chat, diventa un messaggio normale.",
+  "This removes all saved revisions of this check from this Mac. Project files stay as they are.":
+    "Rimuove dal Mac tutte le revisioni salvate del controllo. I file del progetto restano invariati.",
 };

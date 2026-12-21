@@ -389,6 +389,16 @@ fn view_image_asks_the_model_while_the_ocr_runs() {
     let seen = block(job.call_tool(&h, "view_image", &arguments, 1)).unwrap().0.unwrap();
     assert_eq!(*see.finished_first.lock().unwrap(), Some(false), "the model was asked only after the OCR ended");
     assert_eq!(seen["text"], json!("Label 7"), "{seen}");
+    assert_eq!(seen["saw"], json!("A label."), "{seen}");
+}
+
+#[test]
+fn view_image_reserves_saw_for_visual_evidence() {
+    // With a 400-character saw field, asking for transcription too produced only HUD text.
+    let prompt = crate::developer_tools::VIEW_IMAGE_PROMPT;
+    assert!(prompt.contains("visual details"), "{prompt}");
+    assert!(prompt.contains("Text is read separately"), "{prompt}");
+    assert!(!prompt.contains("copy the text"), "{prompt}");
 }
 
 #[test]
@@ -662,6 +672,27 @@ fn recipe_without_build_or_test_keeps_the_default_checks_and_unknown_steps_are_r
 
 fn tool_names(tools: &Value) -> Vec<String> {
     py::list(tools).iter().filter_map(|t| t["function"]["name"].as_str().map(String::from)).collect()
+}
+
+#[test]
+fn webgpu_diagnostics_reach_the_actor_once_even_when_the_page_opened() {
+    let ws = MemWs::with(&[("index.html", "<canvas></canvas>")]);
+    *ws.web.lock().unwrap() = Some(json!({
+        "ok": true, "frames": 60, "console": [], "text": "Ready",
+        "webgpu": ["GPUValidationError: sample count mismatch"]
+    }));
+    let cancel = Flag::default();
+    let h = host(&ws, &cancel, None, None, None);
+    let mut frontend = contract("node");
+    frontend["role"] = json!("frontend");
+    let job = tool_job(frontend);
+    block(job.init(&h, Value::Null)).unwrap();
+    job.init_tool_loop(3);
+    let page = block(job.check_web(&h, &json!([]), &s("index.html"))).unwrap();
+    assert_eq!(page["ok"], true, "{page}");
+    assert!(page.get("console").is_none(), "{page}");
+    assert!(page["observations"].to_string().contains("GPUValidationError"), "{page}");
+    assert_eq!(page.to_string().matches("sample count mismatch").count(), 1);
 }
 
 /// A web job gets check_web after the usual tools and reads what the page showed; any other job's

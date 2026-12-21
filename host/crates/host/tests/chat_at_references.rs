@@ -195,13 +195,37 @@ async fn the_files_picked_with_at_reach_the_answer_and_a_cloud_model_only_with_c
     assert!(!withheld.contains("main-body-7731") && !withheld.contains("notes-body-4410"), "no project text leaves the Mac: {withheld}");
     assert!(withheld.contains("@src/main.rs") && withheld.contains("@notes data.txt"), "both named with the reason: {withheld}");
 
+    // The local project tool can inspect a file without asking for a second
+    // copy. Naming it in ordinary prose still does not inline its contents.
+    let access = "start_project can read the listed files";
+    assert!(!system.contains(access), "{system}");
+    let (plain, system) = asked(&svc, &seen, None, "l2", "Repair the parser in src/main.rs", json!([])).await;
+    assert!(system.contains(access), "{system}");
+    assert!(!plain.contains("main-body-7731") && !plain.contains("notes-body-4410"));
+    // Narrow the local chat's first choice only on a repair of an actual
+    // source in the selected project. The model may still answer in prose.
+    let tools = || {
+        let calls = seen.lock().unwrap();
+        calls.last().unwrap().body["tools"].as_array().unwrap().iter()
+            .map(|t| t["function"]["name"].as_str().unwrap().to_owned()).collect::<Vec<_>>()
+    };
+    assert_eq!(tools(), ["start_project"]);
+    for (id, question) in [
+        ("l3", "How could I fix src/main.rs?"),
+        ("l4", "Please fix missing.rs"),
+        ("l5", "Describe the error in src/main.rs. Do not fix it."),
+        ("l6", "Explain the note: «fix src/main.rs»."),
+    ] {
+        let _ = asked(&svc, &seen, None, id, question, json!([])).await;
+        assert!(tools().len() > 1, "{question}");
+    }
     // With the project's consent the cloud model reads them.
     earendel_host::cloud_projects::set_consent(&project, true, 1_796_000_000).unwrap();
     let (shared, system) = asked(&svc, &seen, Some(CLOUD), "c2", "Explain @src/main.rs", json!([{"path": "notes data.txt"}])).await;
     assert!(system.contains("Its files: notes data.txt, src/main.rs."), "{system}");
     // A conversation with no project and no job: no project is named.
     let (_, system) = asked_in(&svc, &seen, None, None, "n1", "Hello", json!([])).await;
-    assert!(!system.contains("works in the project"), "{system}");
+    assert!(!system.contains("works in the project") && !system.contains(access), "{system}");
     assert!(shared.contains("main-body-7731") && shared.contains("notes-body-4410"), "{shared}");
     let _ = std::fs::remove_dir_all(&dir);
 }

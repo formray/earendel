@@ -13,9 +13,17 @@ pub struct Seen {
     pub snapshot: i64,
     /// The next click is refused as stale once (the window was read again in between).
     pub stale_once: bool,
+    pub delayed_reads: usize,
+    pub unreadable_once: bool,
+    pub lost_ack: bool,
+    pub wrong_window: bool,
+    pub empty_after_click: bool,
+    pub duplicate: bool,
     /// The app's window lists with no title, as macOS shows it without Screen Recording.
     pub untitled: bool,
     pub typed: String,
+    pub append_input: bool,
+    pub drop_input: bool,
 }
 
 /// What cua-driver 0.73.7 answers (shapes recorded live 2026-12-10), for a window «Counter» owned by
@@ -43,6 +51,9 @@ impl Driver for FakeDriver {
                 {"pid": self.stranger, "app_name": "Dock", "window_id": 10, "title": "", "layer": 20, "is_on_screen": true, "bounds": {"width": 2056.0, "height": 80.0}}]}}),
             "get_window_state" => {
                 seen.snapshot += 1;
+                if std::mem::take(&mut seen.unreadable_once) {
+                    return Err("AXErrorCannotComplete".into());
+                }
                 let snap = format!("s{:08}", seen.snapshot);
                 let (count, typed) = (seen.count, seen.typed.clone());
                 let rows = if arguments["window_id"] == json!(9) {
@@ -50,12 +61,20 @@ impl Driver for FakeDriver {
                 } else {
                     format!("- [0] AXWindow \"Counter\" [actions=[raise]]\n  - AXStaticText = \"Count: {count}\"\n  - [1] AXButton \"Add one\" [actions=[press]]\n  - [2] AXTextField = \"{typed}\" [actions=[confirm]]\n  - [3] AXButton [enabled=false actions=[press]]\n- [4] AXMenuBar [actions=[cancel]] (menus collapsed: closed menus are not read; run an item with invoke_menu path, which lists a level's items when a segment is not found)\n  - [5] AXMenuBarItem \"Apple\" [actions=[cancel,press,pick]]\n  - [6] AXMenuBarItem \"Edit\" [actions=[cancel,press,pick]]")
                 };
+                let rows = if seen.duplicate {
+                    format!("{rows}\n  - [7] AXButton \"Add one\" [actions=[press]]")
+                } else if seen.delayed_reads > 0 {
+                    seen.delayed_reads -= 1;
+                    rows.replace("Add one", "Add one later")
+                } else { rows };
                 let tree = format!("window_id=7 pid={pid} size=640x384 elements=7 snapshot_id={snap} ui_tree_revision=1\nelement_token for row [N] = {snap}:N (row [1] is \"{snap}:1\")\n\n{rows}\n");
+                let tree = if seen.empty_after_click && count > 0 { String::new() } else { tree };
                 let mut content = vec![json!({"type": "text", "text": tree})];
                 if arguments["include_screenshot"] == json!(true) {
                     content.insert(0, json!({"type": "image", "mimeType": "image/png", "data": PIXEL}));
                 }
-                json!({"content": content, "structuredContent": {"snapshot_id": snap, "tree_markdown": tree, "window_id": arguments["window_id"], "pid": pid}})
+                let id = if seen.wrong_window { json!(9) } else { arguments["window_id"].clone() };
+                json!({"content": content, "structuredContent": {"snapshot_id": snap, "tree_markdown": tree, "window_id": id, "pid": pid}})
             }
             "zoom" => json!({"content": [{"type": "image", "mimeType": "image/jpeg", "data": PIXEL}]}),
             "get_desktop_state" => json!({"content": [{"type": "text", "text": "desktop screenshot 1366x883 px"}, {"type": "image", "mimeType": "image/png", "data": PIXEL}]}),
@@ -71,13 +90,17 @@ impl Driver for FakeDriver {
                 if current(&seen, 1) {
                     seen.count += 1;
                 }
+                if seen.lost_ack {
+                    return Err("stale connection after send".into());
+                }
                 json!({"content": [{"type": "text", "text": "Sent, effect not verified: Performed AXPress"}]})
             }
             "type_text" => {
                 if !current(&seen, 2) {
                     return Ok(stale(&seen));
                 }
-                seen.typed = arguments["text"].as_str().unwrap_or("").to_string();
+                if !seen.append_input { seen.typed.clear(); }
+                if !seen.drop_input { seen.typed.push_str(arguments["text"].as_str().unwrap_or("")); }
                 json!({"content": [{"type": "text", "text": "Inserted"}]})
             }
             "invoke_menu" => json!({"content": [{"type": "text", "text": "Invoked Edit > Select All through accessibility with the app in the background (not activated)"}]}),

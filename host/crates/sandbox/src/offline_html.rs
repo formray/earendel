@@ -10,15 +10,18 @@ use crate::WorkspaceError;
 
 /// Shown while writing a page and when an actor looks for a bundled library on disk.
 pub const DELIVERY_NOTE: &str = "Write classic script references relative to the page. These bundled files may be absent from the source tree: check_web resolves them offline, finish materializes them for writable projects, and the standalone HTML download embeds the scripts.";
-pub const AUTHOR_NOTE: &str = "Bundled classic Three.js r128: <script src=\"vendor/three-r128/three.min.js\"></script>, then optionally vendor/three-r128/OrbitControls.js (THREE.OrbitControls). Paths are relative to the project root; adjust them from nested pages.";
+pub const AUTHOR_NOTE: &str = r#"For new Three.js pages use one bundled r187 script: <script src="vendor/three-r187/three.min.js"></script> (WebGL 2) or vendor/three-r187/three.webgpu.min.js (THREE.WebGPURenderer, await renderer.init(), THREE.TSL). Both expose THREE.OrbitControls. Adjust relative paths from nested pages. Keep vendor/three-r128/three.min.js only for legacy pages."#;
 
-/// Where a project keeps the library files its pages name, beside them on disk: a page opened from
-/// the file system in any browser loads them by a relative path (live 2026-11-29: `earendel:three/…`
-/// left in a delivered page made it black outside Earendel).
+/// Existing pages retain their exact r128 bytes, separate controls and integrity checks.
 pub const LIBRARY_DIR: &str = "vendor/three-r128";
 const LICENSE: &str = include_str!("../assets/three-r128/LICENSE");
 const THREE: &[u8] = include_bytes!("../assets/three-r128/three.min.js");
 const CONTROLS: &[u8] = include_bytes!("../assets/three-r128/OrbitControls.js");
+
+const CURRENT_DIR: &str = "vendor/three-r187";
+const CURRENT_LICENSE: &str = include_str!("../assets/three-r187/LICENSE");
+const WEBGL: &[u8] = include_bytes!("../assets/three-r187/three.min.js");
+const WEBGPU: &[u8] = include_bytes!("../assets/three-r187/three.webgpu.min.js");
 
 struct Script {
     url: String,
@@ -37,15 +40,21 @@ impl Script {
         }
     }
 
-    /// The pinned script `url` names in the page at `path`: an Earendel or pinned CDN address, or
-    /// the project's own copy in [`LIBRARY_DIR`] by a relative path.
-    fn lookup(url: &str, path: &str) -> Option<&'static Self> {
-        let local = resolve(path, url).and_then(|p| library(&p)).map(|(name, _)| name);
-        local.or_else(|| pinned_file(url)).and_then(Self::named)
+    /// Match the full project path. Both revisions use the filename three.min.js.
+    fn lookup(url: &str, path: &str) -> Option<(&'static Self, &'static str)> {
+        let local = resolve(path, url).and_then(|p| library(&p));
+        let (dir, name) = local.or_else(|| pinned_file(url).map(|name| (LIBRARY_DIR, name)))?;
+        static GL: OnceLock<Script> = OnceLock::new();
+        static GPU: OnceLock<Script> = OnceLock::new();
+        match (dir, name) {
+            (CURRENT_DIR, "three.min.js") => Some((GL.get_or_init(|| Self::new(WEBGL)), CURRENT_LICENSE)),
+            (CURRENT_DIR, "three.webgpu.min.js") => Some((GPU.get_or_init(|| Self::new(WEBGPU)), CURRENT_LICENSE)),
+            (LIBRARY_DIR, name) => Self::legacy(name).map(|s| (s, LICENSE)),
+            _ => None,
+        }
     }
 
-    /// The pinned script of a library file name.
-    fn named(name: &str) -> Option<&'static Self> {
+    fn legacy(name: &str) -> Option<&'static Self> {
         static CORE: OnceLock<Script> = OnceLock::new();
         static ORBIT: OnceLock<Script> = OnceLock::new();
         match name {
@@ -96,16 +105,33 @@ fn classic(el: &lol_html::html_content::Element) -> bool {
         && matches!(el.get_attribute("type").unwrap_or_default().trim().to_ascii_lowercase().as_str(), "" | "text/javascript" | "application/javascript")
 }
 
-/// The library files a project keeps in [`LIBRARY_DIR`]: the scripts and their MIT notice.
-pub fn library_files() -> [(&'static str, &'static [u8]); 3] {
+type LibraryFiles = [(&'static str, &'static [u8]); 3];
+
+/// The legacy scripts and their MIT notice.
+pub fn library_files() -> LibraryFiles {
     [("three.min.js", THREE), ("OrbitControls.js", CONTROLS), ("LICENSE", LICENSE.as_bytes())]
 }
 
-/// The library file at the project path `path`, if it is one.
-fn library(path: &str) -> Option<(&'static str, &'static [u8])> {
-    let name = path.strip_prefix(LIBRARY_DIR)?.strip_prefix('/')?;
-    library_files().into_iter().find(|(n, _)| *n == name)
+fn current_files() -> LibraryFiles {
+    [("three.min.js", WEBGL), ("three.webgpu.min.js", WEBGPU), ("LICENSE", CURRENT_LICENSE.as_bytes())]
 }
+
+/// The same allowlist drives discovery, source exclusion, embedding and delivery.
+fn releases() -> [(&'static str, LibraryFiles); 2] {
+    [(CURRENT_DIR, current_files()), (LIBRARY_DIR, library_files())]
+}
+
+pub fn managed_paths() -> Vec<String> {
+    releases().into_iter().flat_map(|(dir, files)| files.map(|(name, _)| format!("{dir}/{name}"))).collect()
+}
+
+fn library(path: &str) -> Option<(&'static str, &'static str)> {
+    let (parent, file) = path.rsplit_once('/')?;
+    releases().into_iter().find(|(dir, _)| *dir == parent)
+        .and_then(|(dir, files)| files.into_iter().find(|(n, _)| *n == file).map(|(name, _)| (dir, name)))
+}
+
+type Dependencies = std::collections::BTreeSet<(&'static str, &'static str)>;
 
 /// Whether the project path is one of the library files: held apart from the sources, as the host
 /// places them and the model does not read or count them.
@@ -140,66 +166,75 @@ fn is_html(path: &str) -> bool {
 
 /// The page at `page` with each `earendel:three/r128/…` script address, and each CDN address of the
 /// same pinned files ([`pinned_file`]), replaced by the relative path of the project's copy (None when
-/// nothing changed), and whether the page uses the library. A CDN address is replaced only on a
+/// nothing changed), and the dependencies it uses. A CDN address is replaced only on a
 /// classic script whose `integrity`, if any, matches the pinned bytes (as [`package`] inlines it); its
 /// `integrity` and `crossorigin` go with it, since a page opened from disk loads its own file without
 /// CORS, which those attributes would require.
-pub fn localize(page: &str, source: &[u8]) -> (Option<Vec<u8>>, bool) {
+fn localize(page: &str, source: &[u8]) -> (Option<Vec<u8>>, Dependencies) {
     if !is_html(page) || !source.windows(5).any(|s| s == b"three") {
-        return (None, false);
+        return (None, Dependencies::new());
     }
     let up = "../".repeat(page.matches('/').count());
-    let (mut changed, mut uses) = (false, false);
+    let (mut changed, mut uses) = (false, Dependencies::new());
     let mut output = Vec::new();
     let settings = Settings::new().append_element_content_handler(element!("script[src]", |el| {
         let src = el.get_attribute("src").unwrap_or_default();
         if let Some(name) = src.trim().strip_prefix("earendel:three/r128/") {
-            if library(&format!("{LIBRARY_DIR}/{name}")).is_some() {
+            if let Some(file) = library(&format!("{LIBRARY_DIR}/{name}")) {
                 el.set_attribute("src", &format!("{up}{LIBRARY_DIR}/{name}"))?;
-                (changed, uses) = (true, true);
+                changed = true;
+                uses.insert(file);
             }
         } else if let Some(name) = pinned_file(&src).filter(|_| classic(el)) {
-            let script = Script::named(name).expect("a pinned file has its script");
+            let script = Script::legacy(name).expect("a pinned file has its script");
             if el.get_attribute("integrity").is_none_or(|v| script.matches_integrity(&v)) {
                 el.set_attribute("src", &format!("{up}{LIBRARY_DIR}/{name}"))?;
                 el.remove_attribute("integrity");
                 el.remove_attribute("crossorigin");
-                (changed, uses) = (true, true);
+                changed = true;
+                uses.insert((LIBRARY_DIR, name));
             }
-        } else if resolve(page, &src).is_some_and(|p| is_library_file(&p)) {
-            uses = true;
+        } else if let Some(file) = resolve(page, &src).and_then(|p| library(&p)) {
+            uses.insert(file);
         }
         Ok(())
     }));
     let mut rewriter = HtmlRewriter::new(settings, |chunk: &[u8]| output.extend_from_slice(chunk));
     if rewriter.write(source).and_then(|()| rewriter.end()).is_err() {
-        return (None, false);
+        return (None, Dependencies::new());
     }
     (changed.then_some(output), uses)
 }
 
 impl crate::workspace::Workspace {
     /// Before a delivery: every page's `earendel:three/…` address, and a pinned CDN address of the
-    /// same files, becomes the relative path of the project's copy, and the library files are placed in [`LIBRARY_DIR`] when a page uses them, so
+    /// same files, becomes the relative path of the project's copy, and the library files are placed in their versioned directories, so
     /// the delivered page works when its file is opened in any browser. The paths it wrote.
     pub fn bring_libraries(&mut self) -> crate::workspace::Result<Vec<String>> {
         let mut written = Vec::new();
-        let mut used = false;
+        let mut used = Dependencies::new();
         for row in self.sources()? {
             if !is_html(&row.path) {
                 continue;
             }
             let source = self.source_bytes(&row.path)?;
             let (rewritten, uses) = localize(&row.path, &source);
-            used |= uses;
+            used.extend(uses);
             if let Some(text) = rewritten.and_then(|bytes| String::from_utf8(bytes).ok()) {
                 self.write_file(&row.path, &text)?;
                 written.push(row.path);
             }
         }
-        if used {
-            for (name, bytes) in library_files() {
-                let path = format!("{LIBRARY_DIR}/{name}");
+        for (dir, files) in releases() {
+            if !used.iter().any(|(d, _)| *d == dir) {
+                continue;
+            }
+            for (name, bytes) in files {
+                // Keep the r128 pair together. The modern renderers are alternatives.
+                if dir == CURRENT_DIR && name != "LICENSE" && !used.contains(&(dir, name)) {
+                    continue;
+                }
+                let path = format!("{dir}/{name}");
                 if self.bytes(&path, false, bytes.len() + 1).ok().as_deref() != Some(bytes) {
                     self.atomic(&path, bytes, false, 0o644)?;
                     written.push(path);
@@ -219,7 +254,7 @@ pub fn package(path: &str, source: Vec<u8>, limit: usize) -> Result<Vec<u8>, Wor
         return Ok(source);
     }
     let mut size = source.len();
-    let mut changed = false;
+    let mut notices = std::collections::BTreeSet::new();
     let mut over_limit = false;
     let mut output = Vec::new();
     let settings = Settings::new().append_element_content_handler(element!("script[src]", |el| {
@@ -227,7 +262,7 @@ pub fn package(path: &str, source: Vec<u8>, limit: usize) -> Result<Vec<u8>, Wor
             return Ok(());
         }
         let src = el.get_attribute("src").unwrap_or_default();
-        let Some(script) = Script::lookup(&src, path) else {
+        let Some((script, notice)) = Script::lookup(&src, path) else {
             return Ok(());
         };
         if el
@@ -236,18 +271,18 @@ pub fn package(path: &str, source: Vec<u8>, limit: usize) -> Result<Vec<u8>, Wor
         {
             return Ok(());
         }
-        size = size.saturating_add(script.url.len() - src.trim().len());
-        if !changed {
-            size = size.saturating_add(LICENSE.len() + 9);
+        size = size.saturating_add(script.url.len().saturating_sub(src.trim().len()));
+        let first = notices.insert(notice);
+        if first {
+            size = size.saturating_add(notice.len() + 9);
         }
         if size > limit {
             over_limit = true;
             return Err("packaged HTML exceeds the delivery limit".into());
         }
-        if !changed {
-            el.before(&format!("<!-- {LICENSE} -->"), ContentType::Html);
+        if first {
+            el.before(&format!("<!-- {notice} -->"), ContentType::Html);
         }
-        changed = true;
         // A data URL retains the actual JS bytes (including for SRI), async/defer order,
         // nonce, and browser CSP enforcement. JS cannot escape into the enclosing markup.
         el.set_attribute("src", &script.url)?;
@@ -265,7 +300,7 @@ pub fn package(path: &str, source: Vec<u8>, limit: usize) -> Result<Vec<u8>, Wor
     if over_limit || sink_overflow {
         return Err(WorkspaceError::FileTooLarge);
     }
-    if result.is_err() || !changed {
+    if result.is_err() || notices.is_empty() {
         return Ok(source);
     }
     Ok(output)
@@ -341,6 +376,24 @@ mod tests {
     }
 
     const PIN: &str = "https://unpkg.com/three@0.128.0/build/three.min.js";
+
+    #[test]
+    fn modern_three_does_not_replace_modules_unknown_paths_or_mismatched_integrity() {
+        let legacy = STANDARD.encode(Sha256::digest(THREE));
+        for attrs in [
+            "type=module src='vendor/three-r187/three.webgpu.min.js'".to_string(),
+            "src='vendor/three-r187/OrbitControls.js'".to_string(),
+            "src='https://unpkg.com/three@0.187.0/build/three.module.js'".to_string(),
+            format!("integrity='sha256-{legacy}' src='vendor/three-r187/three.min.js'"),
+        ] {
+            let html = format!("<script {attrs}></script>");
+            assert_eq!(package("index.html", html.as_bytes().to_vec(), 2_000_000).unwrap(), html.as_bytes());
+        }
+        let html = b"<script src='vendor/three-r128/three.min.js'></script><script src='vendor/three-r187/three.min.js'></script>";
+        let mixed = String::from_utf8(package("index.html", html.to_vec(), crate::MAX_ARCHIVE_BYTES).unwrap()).unwrap();
+        assert!(mixed.contains(CURRENT_LICENSE) && mixed.contains(LICENSE));
+        assert_eq!(mixed.matches("data:text/javascript;base64,").count(), 2);
+    }
 
     /// The project's own copy is inlined only where the relative path names it from that page.
     #[test]

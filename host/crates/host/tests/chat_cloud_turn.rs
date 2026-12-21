@@ -80,6 +80,9 @@ fn engine() -> (u16, Arc<Mutex<Vec<Seen>>>) {
             let message = match (cloud, answered) {
                 (true, false) => json!({"role": "assistant", "content": "", "tool_calls": [{"function": {"name": "write_file", "arguments": {"path": "note.txt", "content": "hello"}}}]}),
                 (true, true) => json!({"role": "assistant", "content": "Done."}),
+                (false, false) if request["messages"].to_string().contains("Make a local note") => {
+                    json!({"role":"assistant", "content":"", "tool_calls":[{"function":{"name":"write_file","arguments":{"path":"local.txt","content":"private-example\n"}}}]})
+                }
                 (false, _) => json!({"role": "assistant", "content": "It is sunny."}),
             };
             let mut lines = String::new();
@@ -170,6 +173,12 @@ async fn a_listed_cloud_model_answers_through_the_apps_engine_with_the_same_rule
     assert_eq!((done["status"].as_str(), done["model"].as_str()), (Some("complete"), Some(CLOUD)), "{done}");
     let requests: Vec<Seen> = seen.lock().unwrap().iter().filter(|s| s.body["model"] == CLOUD).cloned().collect();
     assert_eq!(requests.len(), 2, "two model calls: {requests:?}");
+    let tool = requests[1].body["messages"].as_array().unwrap().iter().find(|m| m["role"] == "tool").unwrap();
+    let receipt: Value = serde_json::from_str(tool["content"].as_str().unwrap()).unwrap();
+    assert_eq!(receipt["ok"], true);
+    assert_eq!(receipt["file"]["size"], 5);
+    assert!(receipt.get("readback").is_none(), "local readback stays off the cloud wire");
+    assert!(!tool.to_string().contains("hello"));
     for r in &requests {
         assert_eq!(r.pass.as_deref(), Some(PASS), "the engine's cloud pass goes with every cloud call");
         let system = r.body["messages"][0]["content"].as_str().unwrap_or_default();
@@ -190,6 +199,26 @@ async fn a_listed_cloud_model_answers_through_the_apps_engine_with_the_same_rule
     let answer = texts(&done);
     assert_eq!(answer.matches("la conversazione è uscita dal Mac").count(), 1, "the notice shows once: {answer:?}");
     assert!(answer.starts_with(NOTICE) && answer.ends_with("Done."), "{answer:?}");
+
+    // A later cloud turn in the same conversation cannot replay a local receipt.
+    let (_, conv) = call(&svc, "POST", "/conversations", json!({})).await;
+    let conv = conv["id"].as_str().unwrap();
+    let path = format!("/conversations/{conv}/messages");
+    let (_, local) = call(&svc, "POST", &path, json!({"client_message_id":"note", "text":"Make a local note"})).await;
+    let stored = ended(&svc, conv, local["assistant"]["id"].as_str().unwrap()).await;
+    assert!(!stored.to_string().contains("exact_utf8"));
+    let before = seen.lock().unwrap().len();
+    assert!(seen.lock().unwrap()[before - 1].body.to_string().contains("exact_utf8"));
+    let (_, switched) = call(&svc, "POST", &path, json!({"client_message_id":"switch", "text":"Hello", "model":CLOUD})).await;
+    let reply = ended(&svc, conv, switched["assistant"]["id"].as_str().unwrap()).await;
+    assert_eq!(reply["model"], CLOUD);
+    let later = seen.lock().unwrap()[before..].to_vec();
+    assert!(!later.is_empty());
+    for r in later {
+        assert_eq!(r.body["model"], CLOUD);
+        assert!(!r.body.to_string().contains("exact_utf8"));
+        assert!(!r.body.to_string().contains("private-example"));
+    }
 
     // A conversation's chosen local model answers its turns (§3: «the chosen model id»).
     let chosen = send(&svc, Some("qwen3.8:27b"), "l2", "Hi").await;

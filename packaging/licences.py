@@ -200,6 +200,8 @@ def main():
     frontend = args.resources / "open-webui/site-packages/open_webui/frontend"
     expected = {row["path"]: row["sha256"] for row in read_table(RELEASE / "browser-payload.tsv")}
     errors.extend(changed_frontend(frontend, expected))
+    chat = {row["path"]: row["sha256"] for row in read_table(RELEASE / "chat-ui-payload.tsv")}
+    errors.extend(changed_frontend(args.resources / "chat-ui", chat))
     if not args.planned_notices:
         errors.extend(missing_packaged_notices(args.resources, RELEASE))
     for error in errors:

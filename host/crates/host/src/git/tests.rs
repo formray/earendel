@@ -478,3 +478,30 @@ fn a_failed_in_place_import_takes_back_its_worktree_and_branch_only() {
     assert_eq!(sh(&g, &theirs, &["worktree", "list", "--porcelain"]).matches("worktree ").count(), 1);
     assert_eq!(std::fs::read_to_string(theirs.join("main.py")).unwrap(), "print('unsaved work')\n");
 }
+
+#[test]
+fn paired_work_matches_registered_worktree_and_branch_even_after_restart() {
+    let (projects, project) = scratch("pair");
+    let g = git(&projects);
+    person_repo(&g, &project);
+    let id = "fe2134567890abcde1234567890abcde";
+    let lanes = ["a","b"].map(|role| {
+        g.add_worktree(&project, Some(&format!("earendel/agent-{role}-{}", &id[..12])), Some("main"), None).unwrap()
+    });
+    for (role,lane) in ["a","b"].into_iter().zip(&lanes) {
+        let fresh = git(&projects);
+        let c = format!("agent_{role}_{id}");
+        let m = format!("pair_{role}_{id}");
+        assert!(fresh.paired_lane(Path::new(&lane.path), &c, &m));
+        assert!(!fresh.paired_lane(&project, &c, &m));
+        assert!(!fresh.paired_lane(Path::new(&lane.path), "other", &m));
+        std::fs::write(Path::new(&lane.path).join("main.py"), role).unwrap();
+    }
+    assert!(!g.paired_lane(Path::new(&lanes[0].path), &format!("agent_b_{id}"), &format!("pair_b_{id}")));
+    for (role,lane) in ["a","b"].into_iter().zip(&lanes) {
+        assert_eq!(std::fs::read_to_string(Path::new(&lane.path).join("main.py")).unwrap(),role);
+        assert!(sh(&g, Path::new(&lane.path), &["diff"]).contains(&format!("+{role}")));
+    }
+    assert_eq!(std::fs::read_to_string(project.join("main.py")).unwrap(), "print('hi')\n");
+    std::fs::remove_dir_all(projects.parent().unwrap()).unwrap();
+}

@@ -35,7 +35,9 @@ fn the_selected_model_decides_software_delivery_even_when_the_inputs_name_docume
     let request = &stream.requests[0];
     assert_eq!(request["model"], "qwen3.8:27b");
     assert_eq!(request["options"]["earendel_selected_router"], true);
-    assert_eq!(request["format"]["properties"]["delivery"]["enum"], json!(["auto","project_zip"]));
+    let develop = request["format"]["oneOf"].as_array().unwrap().iter()
+        .find(|b| b["properties"]["route"]["enum"] == json!(["develop"])).unwrap();
+    assert_eq!(develop["properties"]["delivery"]["enum"], json!(["auto","project_zip"]));
     assert_eq!(route["source"], "model");
     assert_eq!(route["route"], "develop");
     assert_eq!(route["delivery"], "project_zip");

@@ -1,4 +1,5 @@
 import type { DeliveredCommand, JobStep } from "@/contract";
+import { commandStatus } from "@/state/commandStatus";
 import { translate, type Lang } from "@/i18n/i18n";
 
 /** One step of a job in plain words, its raw command kept for who asks (WorkspaceLocal.swift `ActivityStep`). */
@@ -51,14 +52,22 @@ const TESTS = "Ran the tests";
 export function commandStep(lang: Lang, command: DeliveredCommand): Step {
   const verb = verbOf(command.command.toLowerCase());
   const counts = verb === TESTS ? testCounts(command.output_tail ?? "") : null;
-  const said = (text: string, ok: boolean | null): Step => ({ text, ok, command, times: 1 });
+  const code = command.exit_code;
+  const said = (text: string, ok: boolean | null): Step => {
+    // A printed test total describes the tests, not the exit of a compound command or a stopped runner.
+    if (code != null && (code < 0 || (code > 0 && ok === true))) {
+      text += ` · ${commandStatus(lang, code)}`;
+      ok = code > 0 || ok === false ? false : null;
+    }
+    return { text, ok, command, times: 1 };
+  };
   if (counts) {
     const { passed, failed } = counts;
     if (!failed) return said(translate(lang, passed === 1 ? "Ran the tests: 1 passed" : "Ran the tests: {n} passed", { n: passed }), true);
     return said(translate(lang, failed === 1 ? "Ran the tests: 1 failed of {total}" : "Ran the tests: {n} failed of {total}", { n: failed, total: passed + failed }), false);
   }
-  if (command.exit_code == null) return said(translate(lang, verb), null);
-  return command.exit_code === 0 ? said(translate(lang, verb), true) : said(translate(lang, "{verb}: did not succeed", { verb: translate(lang, verb) }), false);
+  if (code == null || code < 0) return said(translate(lang, verb), null);
+  return code === 0 ? said(translate(lang, verb), true) : said(translate(lang, "{verb}: did not succeed", { verb: translate(lang, verb) }), false);
 }
 
 /** The job's commands in plain words, the same words in a row folded into one step (`activitySteps`). */

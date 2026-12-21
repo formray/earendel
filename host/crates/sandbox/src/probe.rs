@@ -121,16 +121,29 @@ pub fn verified(
         && !target.exists()
 }
 
-/// An owned temporary directory (`tempfile.TemporaryDirectory(prefix=...)`), removed on drop.
-struct TemporaryDirectory(PathBuf);
+/// A GUI app can outlive the launcher that owned TMPDIR. Never rebuild a missing
+/// parent from the inherited string or switch locations after a failed security check.
+pub(crate) fn host_temp_dir() -> std::io::Result<PathBuf> {
+    let inherited = std::env::temp_dir();
+    if inherited.is_absolute() && inherited.is_dir() {
+        return Ok(inherited);
+    }
+    #[cfg(target_os = "macos")]
+    if let Some(dir) = crate::ffi::user_temp_dir() {
+        return Ok(dir);
+    }
+    Err(std::io::ErrorKind::NotFound.into())
+}
+
+/// One private, short-lived directory shared by the two probe implementations.
+pub(crate) struct TemporaryDirectory(pub(crate) PathBuf);
 
 impl TemporaryDirectory {
-    fn new(prefix: &str) -> std::io::Result<TemporaryDirectory> {
+    pub(crate) fn canary() -> std::io::Result<TemporaryDirectory> {
         use std::os::unix::fs::DirBuilderExt;
-        let base = std::env::temp_dir();
-        let base = crate::policy::PyPath::new(&base.to_string_lossy()).as_string();
+        let base = host_temp_dir()?;
         loop {
-            let path = PathBuf::from(format!("{base}/{prefix}{}", &uuid4_hex()[..8]));
+            let path = base.join(format!("earendel-sandbox-canary-{}", uuid4_hex()));
             match std::fs::DirBuilder::new().mode(0o700).create(&path) {
                 Ok(()) => return Ok(TemporaryDirectory(path)),
                 Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
@@ -158,7 +171,7 @@ pub fn probe(
     cancel: &[Event],
 ) -> Result<bool, ExecError> {
     // Owned canaries only; never inspect personal files to demonstrate denial.
-    let Ok(outer) = TemporaryDirectory::new("earendel-sandbox-canary-") else {
+    let Ok(outer) = TemporaryDirectory::canary() else {
         return Ok(false);
     };
     let outside = outer.0.join("private.txt");

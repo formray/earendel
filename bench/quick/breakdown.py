@@ -124,22 +124,39 @@ def role_totals(chats, roles):
 
 
 def cache(chats, roles):
-    """Hit rate over calls that reported reuse, and the actor turns that re-read most of their prompt."""
-    reported = [c for c in chats if _num(c.get('prompt_cached_count')) is not None and _num(c.get('prompt_eval_count')) is not None]
+    """Compare adjacent actor calls. A gap bounds possible repeated work. Inputs may change."""
+    def counts(c):
+        return all(_num(c.get(k)) is not None and c[k] >= 0 for k in ('prompt_cached_count', 'prompt_eval_count'))
+
+    reported = [c for c in chats if counts(c)]
     cached = sum(c['prompt_cached_count'] for c in reported)
     evaluated = sum(c['prompt_eval_count'] for c in reported)
-    actors = sorted((c for c in reported if roles.get(c['seq']) == 'actor'), key=lambda c: c['t_open'])
+    actors = sorted((c for c in chats if roles.get(c['seq']) == 'actor'), key=lambda c: c['t_open'])
     misses, miss_s = 0, 0.0
+    largest = None
     for previous, current in zip(actors, actors[1:]):
-        # The previous turn's whole prompt was in the slot; re-reading more than half of it again is a miss.
+        if not (counts(previous) and counts(current)):
+            continue
+        # Keep the historical prompt-only threshold, without bridging unreported calls.
         before = previous['prompt_eval_count'] + previous['prompt_cached_count']
         if before and current['prompt_cached_count'] < 0.5 * before:
             misses += 1
             miss_s += _num(current.get('prompt_eval_s')) or 0
+        # A long answer may be evaluated again even when its entire prompt was reused.
+        # Compare only the overlap in lengths. Prefill time covers ALL evaluated tokens.
+        output = _num(previous.get('eval_count'))
+        if output is None or output < 0:
+            continue
+        reused, fresh = current['prompt_cached_count'], current['prompt_eval_count']
+        gap = min(before + output, reused + fresh) - reused
+        if gap > (largest['gap'] if largest else 0):
+            largest = {'previous_seq': previous['seq'], 'seq': current['seq'],
+                       'previous_input': before, 'previous_output': output, 'cached': reused,
+                       'evaluated': fresh, 'gap': gap, 'prefill_s': _num(current.get('prompt_eval_s'))}
     return {'reported_calls': len(reported), 'unreported_calls': len(chats) - len(reported),
             'cached_tokens': cached, 'evaluated_tokens': evaluated,
             'hit_rate': round(cached / (cached + evaluated), 3) if cached + evaluated else None,
-            'actor_misses': misses, 'actor_miss_prefill_s': round(miss_s, 1)}
+            'actor_misses': misses, 'actor_miss_prefill_s': round(miss_s, 1), 'largest_actor_gap': largest}
 
 
 def journal_tools(journal):
@@ -160,9 +177,31 @@ def journal_tools(journal):
 
 
 def first_write(journal, start):
-    """Seconds from the job's start to the first file-changing tool call (None: it wrote nothing)."""
+    """Seconds to the first edit intent, including refusals. Kept for historical comparisons."""
     times = [epoch(r['t']) for r in journal if r.get('kind') == 'intent' and r.get('tool') in WRITE_TOOLS]
     return round(min(times) - start, 1) if times else None
+
+
+def first_saved_edit(journal, start):
+    """Time to a recorded create/modify from an edit tool, with completed actor work up to that point."""
+    tools, actors = {}, []
+    for row in journal:
+        kind, call = row.get('kind'), row.get('call_id')
+        if kind == 'intent' and call:
+            tools[call] = row.get('tool')
+        elif kind == 'model' and row.get('role') == 'actor':
+            actors.append(row)
+        elif kind == 'file' and row.get('op') in ('create', 'modify') and tools.get(call) in WRITE_TOOLS:
+            def total(key):
+                counts = [_num(r.get(key)) for r in actors]
+                if not counts or any(n is None or n < 0 for n in counts):
+                    return None
+                return round(sum(counts), 2)
+
+            return {'wall_s': round(epoch(row['t']) - start, 2), 'tool': tools[call],
+                    'actor_calls': len(actors), 'prefill_s': total('prompt_s'),
+                    'decode_s': total('output_s'), 'output_tokens': total('output_tokens')}
+    return None
 
 
 def refusals(transcript):
@@ -219,6 +258,7 @@ def breakdown(calls, journal, transcript, started=None, ended=None):
             'after_last_actor_s': round(ended - actor_close, 1) if actor_close else None,
         },
         'first_write_s': first_write(journal, started),
+        'first_saved_edit': first_saved_edit(journal, started),
         'model': {
             'calls': len(chats), 'wall_s': round(model_s, 1),
             'prefill_s': round(sum(_num(c.get('prompt_eval_s')) or 0 for c in chats), 1),

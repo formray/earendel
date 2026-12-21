@@ -288,6 +288,9 @@ pub trait Workspace {
     }
     fn install_package(&self, name: &Value, ecosystem: &Value) -> JR<Value>;
     fn package_app(&self) -> JR<()>;
+    fn package_swift_app(&self, _files: Vec<(String, String)>) -> Fut<'_, JR<Value>> {
+        Box::pin(async { Ok(Value::Bool(false)) })
+    }
     fn export_zip(&self) -> JR<Value>;
     fn export_declared_archive(&self, _name: &str, _digest: &str) -> JR<(Value, bool)> {
         self.export_zip().map(|bytes| (bytes, false))

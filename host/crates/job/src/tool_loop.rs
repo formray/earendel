@@ -37,6 +37,8 @@ mod guarded_calls;
 mod inputs;
 mod memory;
 mod observation;
+mod orchestration;
+pub use orchestration::can_reassign_builder;
 mod person;
 mod progress;
 mod project_files;
@@ -122,6 +124,8 @@ impl Drop for InFlightGuard<'_> {
 
 #[derive(Debug, Clone, Default)]
 pub struct ToolState {
+    /// Only explicit public updates, separate from project progress and reasoning.
+    updates: person::Updates,
     /// Questions asked with ask_person in this job.
     pub questions_asked: usize,
     /// What the person wrote in the job's chat while it runs, not yet given to the model.
@@ -236,6 +240,8 @@ pub struct ToolState {
     /// The project's files when this job started: on an iteration («non funziona, cambia X») they are
     /// changed with apply_edit, not rewritten (founder decision 2026-11-25: the person iterates in the chat).
     pub start_files: BTreeSet<String>,
+    /// Stable first-turn preferences. These are never authority to run a tool.
+    pub tool_focus: BTreeSet<&'static str>,
     /// Each listed file's sha256 when this job started: a request that keeps every source unchanged
     /// names what a command changed (review 2026-11-29).
     pub start_hashes: BTreeMap<String, String>,
@@ -284,6 +290,9 @@ pub struct ToolState {
     /// The call the engine named while the model still writes its arguments (`earendel_call`), until
     /// the turn's generation ends: shown in flight when nothing runs ([`Job::tool_in_flight`]).
     pub named_call: Option<InFlight>,
+    /// What the actor is composing, even when arguments arrive before a file name.
+    /// Only a fixed phase label and its start time are eligible for progress events.
+    pub preparing: Option<(&'static str, f64)>,
     /// The model's window before the engine was asked (the measured table): the served window
     /// never raises it ([`Job::learn_served_context`]).
     pub measured_num_ctx: Option<i64>,
@@ -337,6 +346,8 @@ pub struct ToolState {
     pub personal_memory_off: bool,
     /// Diagnostics after a write (Rust host only): checks over budget in a row, per language.
     pub diagnose_over_budget: HashMap<String, i64>,
+    /// Original Python sources inspected for repair evidence, at most once per file.
+    pub inspected_sources: BTreeSet<String>,
     /// `_delegations`: delegate calls this job made (developer_subagent).
     pub delegations: i64,
     /// Builder parts that may run at the same time (developer_builder.rs); the host sets it from
@@ -347,6 +358,8 @@ pub struct ToolState {
     pub memory_limited: bool,
     /// The build calls the host starts itself in the first turn (developer_builder::host_build_calls).
     pub host_parts: Vec<Value>,
+    /// Nonempty only during the automatic serial batch, through its combined checks.
+    pub(crate) combined_checks: Vec<Value>,
     /// Files of the shown run whose deletion was refused once (delete_file).
     pub kept_examples: std::collections::BTreeSet<String>,
     /// The project's own tests that passed before the job, and how long they took (seconds).
@@ -400,12 +413,40 @@ fn arguments_key(arguments: &Value) -> JR<String> {
     py::dumps(arguments, &pycompat::json::Dumps::new().ascii(false).sorted(true))
 }
 
+/// A page can be the output of a job that must also run checks. Keep the normal
+/// actor for an independent project check or tests to write, even on an empty
+/// workspace. Quoted examples and supplied HTML are data, not instructions.
+fn asks_for_html_checks(request: &str) -> bool {
+    use earendel_core::developer_intent::{normalize_developer_intent, run_only_requested};
+    if pycompat::pyre!(r"(?i)<!doctype\s+html\b|<html\b").is_search(request) {
+        return false;
+    }
+    let intent = normalize_developer_intent(&s(request));
+    // A check can name the interaction itself, with no mention of a project
+    // or test suite. A build-and-check request is never a run-only request.
+    let check_action = pycompat::pyre!(concat!(
+        r"(?i)(?:^|[.!?;,:]\s*|\b(?:and|then|also|e|poi|anche)\s+)",
+        r"(?:(?:please|could you|can you|per favore|puoi)\s+)?",
+        r"(?:test(?!\s+(?:data|case|cases|suite)\b)|check(?!\s+box\b)|verify|validate|",
+        r"try out|controlla|verifica|prova|testa|collauda|",
+        // Requests can describe an action rather than use the word “test”.
+        // Keep nouns such as “click counter” and “exercise data” on the direct path.
+        r"(?:open|preview|launch|load|apri(?:la|lo)?|visualizza|carica)\b[^.!?;\n]{0,80}\b(?:browser|webkit|anteprima)|",
+        r"(?:exercise|interact with|use|try|usa|aziona|interagisci con)\s+(?:(?:all|the|both|its|i|le|tutti|entrambi)\s+){0,3}",
+        r"(?:controls?|buttons?|sliders?|inputs?|form|shortcuts?|controlli|pulsanti|cursori|comandi|scorciatoie)|",
+        r"click(?!\s+(?:counter|count|handler|event|sound)\b)|tap|press|drag|clicca|premi|trascina)\b"
+    ));
+    asks_for_tests(&intent) || check_action.is_search(&intent) || pycompat::pyre!(r"[.!?;]\s+").split_str(&intent, 0).iter().any(|clause| {
+        pycompat::pyre!(r"(?i)\b(?:project|progetto|tests?)\b").is_search(clause) && run_only_requested(clause)
+    })
+}
+
 /// Recover only a new standalone page. Existing project files and attachments require
 /// the actor's normal tools and conversation to preserve the user's source material.
 fn missing_html_delivery(job: &Job, h: &Host<'_>) -> Option<String> {
     let request = job.inputs.field(Field::Request);
     let request = request.as_str()?;
-    if !job.fresh_single_html(h) {
+    if !job.fresh_single_html(h) || asks_for_html_checks(request) {
         return None;
     }
     crate::static_delivery::entry("html", &[], request, job.inputs.named_output())
@@ -490,7 +531,12 @@ fn catalog_tools(job: &Job, h: &Host<'_>, include_deferred: bool) -> Value {
     }
     if job.offers_use_app(h) {
         if let Value::Array(list) = &mut tools {
-            list.push(crate::app_use::tool().clone());
+            let session = job.with_state(|st| st.tl.apps.clone());
+            let schema = match session {
+                Some(shared) => shared.lock().unwrap_or_else(|e| e.into_inner()).offered_tool(),
+                None => crate::app_use::tool().clone(),
+            };
+            list.push(schema);
         }
     }
     let connector_read = !job.with_state(|st| st.tl.connector_calls.is_empty());
@@ -519,15 +565,25 @@ fn catalog_tools(job: &Job, h: &Host<'_>, include_deferred: bool) -> Value {
         }
     }
     crate::connector_tool::extend(&mut tools, h.connectors);
+    if job.user_message.is_some() {
+        if let Some(list) = tools.as_array_mut() {
+            list.push(person::update_tool());
+        }
+    }
     if crate::person_questions::installed().is_some() {
         if let Some(list) = tools.as_array_mut() {
             list.push(crate::person_questions::tool().clone());
         }
     }
     // Without a shell, run_check is the only build and test tool: the small set does not apply.
-    if attrs.small_toolset && attrs.shell && !include_deferred {
-        if let Some(list) = tools.as_array_mut() {
-            list.retain(|t| !dt::SMALL_TOOLSET_DEFERRED.iter().any(|n| t["function"]["name"] == *n));
+    if let Some(list) = tools.as_array_mut().filter(|_| !include_deferred) {
+        let focus = job.with_state(|st| st.tl.tool_focus.clone());
+        let priority = |t: &Value| focus.contains(t["function"]["name"].as_str().unwrap_or(""));
+        if attrs.small_toolset && attrs.shell {
+            list.retain(|t| priority(t) || !dt::SMALL_TOOLSET_DEFERRED.iter().any(|n| t["function"]["name"] == *n));
+        }
+        if !focus.is_empty() {
+            list.sort_by_key(|t| !priority(t));
         }
     }
     tools
@@ -548,8 +604,8 @@ impl Generator for ActorGenerator<'_> {
             if self.direct_content {
                 kwargs.insert("thinking_budget_tokens".into(), json!(0));
             } else if let Some(tokens) = cfg.actor_think_tokens.filter(|_| cfg.think_level.as_deref().and_then(crate::developer_tools::chosen_thinking).is_none()) {
-                // The sampler's allowance (off unless set): the model answers in this same call.
-                // A level the person chose is theirs, uncapped.
+                // This benchmark switch never overrides a chosen effort. The local engine
+                // resolves its own High fallback after reading the model family and settings.
                 kwargs.insert("thinking_budget_tokens".into(), json!(tokens));
             }
             let think = chosen.unwrap_or(think);
@@ -730,12 +786,18 @@ fn not_executed(cfg: &ToolsConfig) -> Value {
 /// Which calls of a turn run: reads up to [`dt::MAX_READS_PER_TURN`], the others up to
 /// `max_calls_per_turn` (audit 2026-11-29: reads counted against the four).
 fn calls_that_run(calls: &[Value], max_calls: usize) -> Vec<bool> {
-    let (mut reads, mut actions) = (0, 0);
+    let (mut reads, mut actions, mut messages) = (0, 0, 0);
     calls
         .iter()
         .map(|call| {
             let name = get(get(call, "function"), "name").as_str().unwrap_or("");
-            let (count, cap) = if dt::is_read_tool(name) { (&mut reads, dt::MAX_READS_PER_TURN) } else { (&mut actions, max_calls) };
+            let (count, cap) = if name == dt::USER_MESSAGE {
+                (&mut messages, 1)
+            } else if dt::is_read_tool(name) {
+                (&mut reads, dt::MAX_READS_PER_TURN)
+            } else {
+                (&mut actions, max_calls)
+            };
             *count += 1;
             *count <= cap
         })
@@ -765,7 +827,10 @@ impl Job {
 
     /// The turn's generation ended: the call it named is no longer being written.
     pub fn end_named_call(&self) {
-        self.tl(|t| t.named_call = None);
+        self.tl(|t| {
+            t.named_call = None;
+            t.preparing = None;
+        });
     }
 
     /// Prefer the newest executing call. During argument generation the engine may instead have
@@ -856,7 +921,11 @@ impl Job {
                     Err(later) => outcome = Err(later),
                 }
                 self.stop_background(h);
-            } else if error.is_exception() && !at_time_limit && !h.cancel.is_set() && !self.run_only() && self.changed_since_start(h).unwrap_or(false) {
+            } else if error.is_exception() && !at_time_limit && !h.cancel.is_set() && !self.run_only()
+                // If the project changed before admission, or a worker cannot
+                // seal its private checkpoint, never run delivery checks.
+                && !matches!(error.message(), "builder_recovery_requires_review" | "builder_checkpoint_unavailable")
+                && self.changed_since_start(h).unwrap_or(false) {
                 // Audit 2026-11-29: an error that ended the turns (the engine, the project's size, the
                 // host) ended the job failed with the files in the folder. They go out with the facts
                 // and the error in the history; if that fails too, the job fails as before.
@@ -937,7 +1006,9 @@ impl Job {
             .collect();
         let hashes = file_hashes(&rows);
         let others = file_hashes(&h.workspace.list_other_files()?);
+        let focus = discovery::focus(self.inputs.request().unwrap_or_default(), files.iter().chain(others.keys()));
         self.tl(|t| {
+            t.tool_focus = focus;
             t.start_state = Some(state);
             t.start_files = files;
             t.start_hashes = hashes;
@@ -995,6 +1066,7 @@ impl Job {
     }
 
     async fn run_turns(&self, h: &Host<'_>) -> JR<Value> {
+        self.guard_builder_restart(h)?;
         self.learn_served_context(h).await;
         self.prepare_support(h, false)?;
         self.reuse_inputs(h)?;
@@ -1042,6 +1114,9 @@ impl Job {
             let calls = crate::developer_builder::host_build_calls(&brief, &runtime, parallel).unwrap_or_default();
             let host_builds = !calls.is_empty();
             self.tl(|t| t.host_parts = calls);
+            if brief.is_null() {
+                self.allocate_units(h, &runtime).await?;
+            }
             // In the journal at once, not only at the end: the plan the helpers were started from.
             if let (Some(journal), true) = (self.journal(), py::truthy(&brief)) {
                 let pays = host_builds || crate::developer_builder::split_pays(&brief, parallel);
@@ -1070,6 +1145,7 @@ impl Job {
         let mut no_tool_streak = 0;
         let mut cut_streak = 0;
         let mut cycle = progress::EditCycle::default();
+        let mut previews = progress::PreviewRun::default();
         let max_turns = self.with_state(|st| st.tl.max_turns);
         {
             // Room for the final pass at the time limit ([`Self::finish_at_limit`]).
@@ -1082,8 +1158,24 @@ impl Job {
             self.remaining(h)?;
             self.progress_event(h, Some("generation"), true, vec![("round", json!(turn))]);
             self.phase(h, if turn == 1 { earendel_i18n::tr("Progetto: genero le modifiche.") } else { earendel_i18n::tr("Progetto: correggo e verifico.") }).await?;
-            if self.take_corrections() {
+            let received = self.take_corrections();
+            if received {
+                // A source-only recovery turn would drop these messages and has no tools.
+                if self.user_message.is_some() {
+                    next_html = None;
+                }
                 cycle = progress::EditCycle::default();
+                previews = progress::PreviewRun::default();
+                // A plan made before a correction no longer authorizes its queued work.
+                self.tl(|t| {
+                    if !t.combined_checks.is_empty() {
+                        t.host_parts.clear();
+                        t.combined_checks.clear();
+                    }
+                });
+            }
+            if self.user_message.is_some() && next_html.is_none() {
+                self.prompt_update(received, monotonic());
             }
             // Before the view: the line rides on the tool result this turn sends for the first time.
             self.turn_clock(turn, max_turns);
@@ -1123,7 +1215,15 @@ impl Job {
                     self.progress_event(h, Some("first_action"), true, vec![]);
                     self.phase(h, earendel_i18n::tr("Progetto: preparo il primo passo.")).await?;
                 }
+                if !direct && turn > 1 {
+                    self.include_experience(turn, &mut view);
+                }
                 let generated = async { py::unpack2(self.generation(h, &generator, view.clone()).await?) }.await;
+                // Text or a tool normally closes the live reasoning. An empty or interrupted
+                // response has neither, and the final pass may have no next turn to close it.
+                if !generated.as_ref().is_ok_and(|(reply, _)| py::truthy(get(reply, "content")) || py::truthy(get(reply, "tool_calls"))) {
+                    self.live(h, "text", "");
+                }
                 if turn == 1 || direct {
                     self.progress_event(h, Some("generation"), true, vec![]);
                 }
@@ -1424,16 +1524,25 @@ impl Job {
             let mut final_: Option<Value> = None;
             let cfg = self.tcfg();
             // Two or more build parts in one turn work at the same time (developer_builder.rs).
-            let mut ready = self.build_parts_together(h, &calls, cfg.max_calls_per_turn, turn).await;
+            let coordinated = turn == 1 && self.with_state(|st| !st.tl.combined_checks.is_empty());
+            // Each automatic delegate goes through the normal guarded/journalled path,
+            // one at a time even when the engine happens to have spare slots.
+            let mut ready = if coordinated { HashMap::new() } else {
+                self.build_parts_together(h, &calls, cfg.max_calls_per_turn, turn).await
+            };
             let mut direct_write_failed = false;
             let state_before = self.source_state(h)?;
             let green_before = self.checks_green(h)?;
             let mut progressed = false;
+            let mut only_reply = false;
+            let mut viewed = false;
             let runs = calls_that_run(&calls, cfg.max_calls_per_turn);
             for (index, call) in calls.iter().enumerate() {
                 let function = get(call, "function").clone();
                 let name = get(&function, "name").as_str().unwrap_or("").to_string();
-                let result = if final_.is_some() || direct_write_failed || !runs[index] {
+                let result = if coordinated && self.with_state(|st| !st.tl.corrections.is_empty()) {
+                    json!({"ok":false,"reason":"request_changed","detail":"Skipped queued assignment. Read the new instruction before continuing."})
+                } else if final_.is_some() || direct_write_failed || !runs[index] {
                     not_executed(&cfg)
                 } else {
                     if !py::is_dict(&function) {
@@ -1463,7 +1572,10 @@ impl Job {
                 if direct_html && name == "write_file" && !py::truthy(get(&result, "ok")) {
                     direct_write_failed = true;
                 }
-                if made_progress(&result) {
+                viewed |= name == dt::VIEW_IMAGE && result["ok"] == true;
+                if name == dt::USER_MESSAGE {
+                    only_reply = calls.len() == 1 && result["sent"] == true;
+                } else if made_progress(&result) {
                     progressed = true;
                 }
                 let mut row = Value::from_iter([("step", json!(turn)), ("phase", s("tool")), ("tool", s(&name)), ("ok", get(&result, "ok").clone())]);
@@ -1477,11 +1589,19 @@ impl Job {
                 pairs.push(json!({"role": "tool", "tool_name": name, "content": text_value}));
             }
             self.add_exchange(pairs);
+            if coordinated {
+                self.reconcile_units(h, turn).await?;
+            }
             if let Some(note) = cut_note {
                 self.host_note(&note);
             }
             if let Some(final_) = final_ {
                 return Ok(self.with_summary(final_));
+            }
+            // A reply alone neither advances the workspace nor consumes an idle
+            // turn. Rejected and duplicate messages still hit the normal guards.
+            if only_reply {
+                continue;
             }
             // A turn whose every call was refused or repeated, on unchanged files, changed nothing
             // (collaudo-f72833bb e4: 62 identical runs refused; e5: 39 identical plans). After
@@ -1497,6 +1617,12 @@ impl Job {
             // written and every check passed at its latest run, QUIET_TURNS_AFTER_PASS turns that change
             // no file deliver the files with the facts of what ran (finish runs the checks again on them).
             let written = self.with_state(|st| st.tl.start_state.as_deref().is_some_and(|start| start != state_after));
+            if self.user_message.is_some() && !run_only && self.rule(Family::HostNotes)
+                && previews.advise(&state_after, viewed && written && state_before == state_after)
+                && !self.with_state(|st| st.history.iter().any(|row| row["phase"] == "check"))
+            {
+                self.host_note("Several previews of the same source version. If building something, get the core working and run a check before refining details. If blocked, explain why with send_message_to_user.");
+            }
             // With the self-check on (founder 2026-12-10), a turn that uses the page or the window is
             // the loop the opening asks for, not a quiet turn: it neither counts nor resets the count.
             let used_it = self.a().self_check && calls.iter().any(|c| matches!(get(&get(c, "function").clone(), "name").as_str(), Some("use_app" | "check_web")));

@@ -1,6 +1,39 @@
 use super::*;
 
 impl Job {
+    pub(super) fn reviewed_matches(&self, h: &Host<'_>, check: &Value) -> JR<bool> {
+        let Some(suite) = &self.reviewed_suite else { return Ok(false) };
+        let args = json!({"profile":suite.profile,"path":suite.path});
+        Ok(self.canonical_check(h, &args)? == self.canonical_check(h, check)?)
+    }
+
+    /// Scoped authorization only. No shell, recipe, outside-sandbox fallback or
+    /// model-provided argv. A refusal stays final throughout subsequent finishes.
+    async fn allow_reviewed(&self, h: &Host<'_>, turn: i64) -> JR<bool> {
+        let Some(suite) = &self.reviewed_suite else { return Ok(false) };
+        if self.with_state(|st| st.reviewed_denied) { return Ok(false); }
+        if !(suite.current)() {
+            self.with_state(|st| st.reviewed_denied = true);
+            return Ok(false);
+        }
+        let mut words = vec!["run_check".to_owned(), suite.profile.clone()];
+        if !suite.path.is_empty() { words.push(suite.path.clone()); }
+        let left = (self.remaining(h)? - 30.0).max(0.0).min(self.tcfg().person_wait_s);
+        let chat = self.with_state(|st| st.tl.chat_id.clone());
+        let asked = monotonic();
+        self.in_flight_waiting(true);
+        let yes = crate::command_approval::approved_with(suite.gate, &words, "lavoro", &chat, left, &|| h.cancel.is_set()).await;
+        self.in_flight_waiting(false);
+        self.pause_clock(monotonic() - asked, "approval");
+        if h.cancel.is_set() { return Err(JobError::cancelled()); }
+        let allowed = yes && (suite.current)();
+        if !allowed {
+            self.with_state(|st| st.reviewed_denied = true);
+            self.history_push(json!({"step":turn, "phase":"command_denied", "command":words.join(" ")}));
+        }
+        Ok(allowed)
+    }
+
     /// The sources the delivery notes look at: those this job wrote or changed. A file left as it was
     /// is not part of the delivery (S5 live 2026-12-04, Django: the notes listed hundreds of its files).
     pub(crate) fn changed_sources(&self, h: &Host<'_>) -> JR<Vec<(String, String)>> {
@@ -195,12 +228,41 @@ impl Job {
         self.phase(h, earendel_i18n::tr("Progetto: eseguo build e test.")).await?;
         self.with_state(|st| st.feedback = Vec::new());
         let mut seen = BTreeSet::new();
-        for check in self.mandatory_checks(h)? {
-            let identity = self.canonical_check(h, &check)?;
-            if seen.contains(&identity) {
-                continue;
+        let mut checks = self.mandatory_checks(h)?;
+        let mut reviewed = None;
+        if let Some(suite) = &self.reviewed_suite {
+            if !self.with_state(|st| st.source_readonly)
+                && matches!(suite.profile.as_str(), "python_test" | "node_test" | "cargo_test")
+                && matches!(suite.path.as_str(), "" | "test" | "tests" | "spec" | "__tests__" | "Cargo.toml")
+            {
+                let state = self.source_state(h)?;
+                if self.with_state(|st| st.tl.start_state.as_ref().is_some_and(|s| *s != state)) {
+                    let args = json!({"profile":suite.profile,"path":suite.path});
+                    reviewed = Some(self.canonical_check(h, &args)?);
+                    checks.push(args);
+                }
             }
-            seen.insert(identity);
+        }
+        for check in checks {
+            let identity = self.canonical_check(h, &check)?;
+            if !seen.insert(identity.clone()) { continue; }
+            if reviewed.as_ref() == Some(&identity) {
+                let state = self.source_state(h)?;
+                if let Some(row) = self.with_state(|st| st.reviewed_run.as_ref().filter(|(s,_)| *s == state).map(|(_,r)| r.clone())) {
+                    self.with_state(|st| st.feedback.push(row));
+                    continue;
+                }
+                if !self.allow_reviewed(h, turn).await? {
+                    // A matching mandatory check remains visible as unexecuted. Never
+                    // report success or ask the model to work around the person's refusal.
+                    let mut row = check.clone();
+                    row["ok"] = json!(false);
+                    row["reason"] = json!(crate::command_approval::DENIED);
+                    row["detail"] = json!(earendel_i18n::pick("Controllo non autorizzato, non eseguito.", "Check not authorized, skipped."));
+                    self.with_state(|st| st.feedback.push(row));
+                    continue;
+                }
+            }
             self.progress_event(h, None, true, vec![("checks_started", self.bump("checks_started"))]);
             let row = self.run_one_check(h, &check, turn, "finish").await?;
             self.with_state(|st| st.feedback.push(row));
@@ -237,10 +299,11 @@ impl Job {
             let target = self.named_file_delivery(h)?;
             let missing_target = target.as_deref().filter(|p| failed.iter().any(|row|
                 row["path"] == *p && matches!(row["reason"].as_str(), Some("missing_static_file" | "file_missing" | "missing_file" | "no_page"))));
-            let actionable = missing_target.is_some() || failed.iter().any(|row| !NOT_APPLICABLE.contains(&py::str_or_empty(get(row, "reason")).as_str()));
+            let actionable = missing_target.is_some() || failed.iter().any(|row| row["reason"] != crate::command_approval::DENIED && !NOT_APPLICABLE.contains(&py::str_or_empty(get(row, "reason")).as_str()));
             if self.rework_allowed(turn, "mandatory_checks", &detail, actionable) {
                 let mut checks = Vec::new();
                 for row in &feedback {
+                    if row["reason"] == crate::command_approval::DENIED { continue; }
                     checks.push(self.check_feedback(h, row, row)?);
                 }
                 let note = missing_target.map_or_else(|| s(REWORK_NOTE), |path|
@@ -286,7 +349,7 @@ impl Job {
             match helper_verdict(&name, &sources, blocks) {
                 HelperVerdict::Keep => {}
                 HelperVerdict::Remove | HelperVerdict::Block => {
-                    if h.workspace.delete_file(&s(&name)).is_ok() {
+                    if self.remove_data_helper(h, &name) {
                         self.tl(|t| t.data_helper = json!(false));
                     }
                 }
@@ -469,6 +532,17 @@ impl Job {
             }
         }
         let package_note = self.package_for_delivery(h)?;
+        if self.desktop_window() && !migrating && !self.with_state(|st| st.source_readonly) {
+            let start = self.with_state(|st| st.tl.start_hashes.clone());
+            let files: Vec<_> = tool_policy::file_hashes(&h.workspace.list_files()?).into_iter()
+                .filter(|(p, hash)| p.ends_with(".swift") && start.get(p) != Some(hash))
+                .collect();
+            if !files.is_empty() {
+                let built = h.workspace.package_swift_app(files).await?;
+                self.remaining(h)?;
+                self.history_push(json!({"step":turn,"phase":"package_swift_app","ok":built}));
+            }
+        }
         self.progress_event(h, Some("export"), true, vec![]);
         self.phase(h, earendel_i18n::tr("Progetto: verifico gli artefatti.")).await?;
         let target = self.named_file_delivery(h)?;
@@ -556,11 +630,17 @@ impl Job {
 
     /// The request only runs or checks the project and reports (developer_intent::run_only_requested):
     /// no file tool, no brief or acceptance contract, no change checks or review at finish.
-    /// Never for a project that had no file when the job started: there is nothing to run, so the
-    /// request can only be to make something (collaudo-f72833bb 2026-11-26: eighty turns of refused
-    /// writes in an empty project).
+    /// An empty project normally has nothing to run (collaudo-f72833bb).
+    /// A successful interaction with an existing window is the exception.
+    /// A launch, a refused action or a creation contract cannot opt into this.
     pub fn run_only(&self) -> bool {
-        self.with_state(|st| self.inputs.run_only() && !(st.tl.start_state.is_some() && st.tl.start_files.is_empty()) && !st.tl.run_only_lifted)
+        self.with_state(|st| {
+            self.inputs.run_only() && !st.tl.run_only_lifted && (
+                st.tl.start_state.is_none() || !st.tl.start_files.is_empty()
+                || st.history.iter().any(|r| r["phase"] == "use_app" && r["ok"] == true
+                    && matches!(r["action"].as_str(), Some("read" | "click" | "type" | "sequence")))
+            )
+        })
     }
 
     /// A Python or Node command-line program: verified by running it, not by tests it wrote

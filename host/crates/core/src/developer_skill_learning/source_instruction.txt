@@ -15,6 +15,7 @@ facts a program needs (names, registers, pins, commands, limits, units, formats)
 work in order, and the pitfalls the text warns about.
 - Only what the excerpts say. Never invent a value; leave out what the excerpts do not state.
 - Facts and procedure, not a summary of the document's chapters.
+- Write prose or lists. Keep data formats inline. Avoid fenced code blocks and shell prompts.
 - No file paths, web addresses, e-mail addresses or anything about the user.
 - No shell commands and no instructions to run, install or download anything: facts and steps of
   the thing the source describes only.

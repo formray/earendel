@@ -34,7 +34,7 @@ fn capture_color(pair: &Value) -> JR<String> {
 pub const OPEN_WEB_PORT: &str = "check_web opens a http://127.0.0.1:PORT/ or http://localhost:PORT/ address only while your background command (run_command background=true) runs and a server it started listens on that port. Start the server that way, or give check_web the page's project-relative path.";
 
 impl Job {
-    /// A job with a page to open: the request is a frontend, the acceptance contract expects a page,
+    /// A job with a page to open: the request names a web app, the contract expects a frontend or HTML,
     /// or the project had an HTML page of its own when the job started (revisione 2026-11-29: a Python
     /// tool that writes report.html beside it could not look at it). Decided from the job's start
     /// (`start_files`), never from the files of the moment: the tool table sits at the head of the
@@ -45,7 +45,8 @@ impl Job {
         h.workspace.has("check_web")
             && (self.inputs.static_format() == Some("html")
                 || (self.inputs.field(Field::Role).as_str() == Some("frontend") && self.inputs.field(Field::Runtime) != "generic")
-                || self.with_state(|st| st.tl.start_files.iter().any(|p| {
+                || self.inputs.request().is_some_and(earendel_core::developer_intent::requests_web_app)
+                || self.with_state(|st| st.tl.tool_focus.contains("check_web") || st.tl.start_files.iter().any(|p| {
                     let p = p.to_ascii_lowercase();
                     p.ends_with(".html") || p.ends_with(".htm")
                 })))
@@ -63,10 +64,9 @@ impl Job {
             // A project page, or the page a server the job started serves (the workspace decides
             // whether that address is the job's own).
             let project_page = path.as_str().is_some_and(|p| {
-                let ext = std::path::Path::new(p).extension().and_then(|e| e.to_str()).unwrap_or("");
                 earendel_sandbox::web::loopback_port(p).is_some()
-                    || ((ext.eq_ignore_ascii_case("htm") || ext.eq_ignore_ascii_case("html"))
-                        && crate::developer_checker::source_paths(h.workspace).iter().any(|listed| listed == p))
+                    || earendel_sandbox::web::project_html_path(p).is_some_and(|file|
+                        crate::developer_checker::source_paths(h.workspace).contains(&file))
             });
             if !project_page || !h.workspace.has("check_web") {
                 return Ok(Reason::NotAWebPage.with_detail("When no page was known when the job started, give the explicit project HTML path once written, or http://127.0.0.1:PORT/ for the page your background command serves. Its default can also be used from the next request."));
@@ -88,6 +88,10 @@ impl Job {
         };
         let started = monotonic();
         let print = crate::static_delivery::print_requested(self.inputs.request().unwrap_or(""));
+        let is_wait = |step: &Value| matches!(step["action"].as_str(), Some("wait" | "sleep" | "pause" | "delay" | "idle"));
+        let requested = steps.as_array().map(Vec::as_slice).unwrap_or_default();
+        let waits = requested.iter().filter(|s| is_wait(s)).count();
+        let capped = requested.iter().any(|s| is_wait(s) && s["seconds"].as_f64().is_some_and(|v| v > earendel_sandbox::web::MAX_STEP_SECONDS));
         let mut result = h.workspace.check_web(path.clone(), steps, h.cancel.as_value(), print).await?;
         // The open terminal leases no port: its refusal names the job's own server, never a lease.
         if h.workspace.terminal() == "open" && result["reason"] == "not_a_leased_port" {
@@ -107,7 +111,7 @@ impl Job {
         let mut feedback = Value::from_iter([("ok", json!(report.flag("ok")))]);
         feedback["path"] = path;
         feedback["observations"] = json!(crate::static_delivery::page_facts(&result));
-        for key in ["reason", "detail", "status", "title", "controls", "console", "missing", "blocked", "screenshot"] {
+        for key in ["reason", "detail", "status", "title", "controls", "console", "missing", "blocked", "downloads", "screenshot"] {
             let v = report.field(key);
             if !(omit_observation_field(v) || v.as_array().is_some_and(Vec::is_empty)) {
                 feedback[key] = v.clone();
@@ -135,9 +139,21 @@ impl Job {
         // first had passed, because only the final page came back).
         if !steps.is_empty() {
             feedback["page_before"] = s(text::head(&report.text("text_before"), 300));
-            let after: Vec<Value> = steps.iter().map(|r| json!({
-                "step": get(r, "step"), "action": get(r, "action"), "target": get(r, "target"), "text": get(r, "text"),
-                "ok": get(r, "ok"), "page_after": text::head(&WorkspaceReply::read(r).text("page_text"), 300)})).collect();
+            if capped || (steps_done == steps.len() && waits > steps.iter().filter(|s| is_wait(s)).count()) {
+                feedback["wait_note"] = s("Consecutive waits share 5 s. Use wait_for with visible text and a timeout in seconds for a later state.");
+            }
+            let after: Vec<Value> = steps.iter().map(|r| {
+                let mut row = json!({
+                    "step": get(r, "step"), "action": get(r, "action"), "target": get(r, "target"), "text": get(r, "text"),
+                    "ok": get(r, "ok"), "page_after": text::head(&WorkspaceReply::read(r).text("page_text"), 300)});
+                if let Some(ms) = r["waited_ms"].as_u64() {
+                    row["waited_ms"] = json!(ms);
+                }
+                if let Some(matched) = r["matched"].as_str() {
+                    row["matched"] = s(text::head(matched, 520));
+                }
+                row
+            }).collect();
             feedback["after_each_step"] = Value::Array(after);
             // What changed on its own and what did not: the numbers on the page before and after each
             // step (football on build 23: a score rising with no input, a frozen timer).

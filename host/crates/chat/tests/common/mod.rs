@@ -120,6 +120,22 @@ impl Runner for Scripted {
                 }
                 return TurnEnd::complete();
             }
+            if question.contains("[updates]") {
+                let (job, mut corrections) = sink.start_job("demo", "/tmp/demo").unwrap();
+                job.update("Parsed the input.", 0).unwrap();
+                corrections.recv().await.unwrap();
+                corrections.recv().await.unwrap();
+                job.update("Building.", 1).unwrap();
+                job.update("Running the checks.", 2).unwrap();
+                for seq in 1..=64 {
+                    job.step(JobStep { seq, at: seq, kind: JobStepKind::Note, title: "progress".into(),
+                        detail: None, status: ToolStatus::Ok, exit_code: None }).unwrap();
+                }
+                job.finish(JobStatus::Delivered, Some(Delivery::default()), None).unwrap();
+                assert!(job.update("Too late.", 2).is_err());
+                sink.text("Ready.").unwrap();
+                return TurnEnd::complete();
+            }
             if question.contains("[job]") {
                 let (job, mut corrections) = sink.start_job("demo", "/tmp/demo").unwrap();
                 job.progress(JobProgress {
@@ -128,6 +144,15 @@ impl Runner for Scripted {
                     ..JobProgress::default()
                 })
                 .unwrap();
+                if question.contains("[prepare]") {
+                    for phase in ["preparing_file", "preparing_file", "preparing_edit", "generation"] {
+                        job.progress(JobProgress {
+                            phase: phase.into(),
+                            round: Some(1),
+                            ..JobProgress::default()
+                        }).unwrap();
+                    }
+                }
                 job.step(JobStep {
                     seq: 1,
                     at: 1,

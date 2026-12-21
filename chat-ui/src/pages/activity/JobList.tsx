@@ -1,7 +1,8 @@
-import { useEffect, useState } from "react";
+import { useEffect, useState, type ReactNode } from "react";
 import { Check, ChevronRight, CircleCheck, CircleDashed, CircleStop, CircleX, Dot, OctagonX, Square, Undo2, X } from "lucide-react";
 import type { Job, JobCommand, JobCommandOutput, JobCommands, JobStep } from "@/contract";
 import { useLang, useT } from "@/i18n/i18n";
+import { commandStatus } from "@/state/commandStatus";
 import { api } from "@/state/store";
 import { Button, cx, Spinner, Tip } from "@/kit";
 import { when } from "../routines/model";
@@ -39,6 +40,7 @@ export type JobCardProps = {
   now: number;
   density?: Density;
   commands?: CommandsView;
+  commandAction?: (job: Job, command: JobCommand) => ReactNode;
   /** The helpers working under the job (agent tree), each with its own Stop. */
   helpers?: AgentRow[];
   /** Conversation and helper ids whose Stop was sent and not yet seen. */
@@ -82,7 +84,7 @@ export function JobList({
   );
 }
 
-export function JobCard({ job, heading: title, now, density = "regular", commands = "delivery", helpers = [], halting = new Set(), onOpen, onStop, onStopHelper }: JobCardProps) {
+export function JobCard({ job, heading: title, now, density = "regular", commands = "delivery", commandAction, helpers = [], halting = new Set(), onOpen, onStop, onStopHelper }: JobCardProps) {
   const t = useT();
   const lang = useLang();
   const compact = density === "compact";
@@ -134,7 +136,7 @@ export function JobCard({ job, heading: title, now, density = "regular", command
               {t("Thinking…")}
             </li>
           )}
-          {commands === "all" ? <AllCommands job={job} fallback={delivered} /> : delivered.map((step, i) => <DeliveredStep key={i} step={step} />)}
+          {commands === "all" ? <AllCommands job={job} fallback={delivered} commandAction={commandAction} /> : delivered.map((step, i) => <DeliveredStep key={i} step={step} />)}
           {checks.map((c, i) => (
             <li key={i} className="flex items-start gap-2 text-[12.5px]">
               {c.ok ? <CircleCheck size={13} aria-label={t("Passed")} className="mt-0.5 shrink-0 text-ok" /> : <CircleX size={13} aria-label={t("Did not pass")} className="mt-0.5 shrink-0 text-bad" />}
@@ -174,6 +176,7 @@ export function StopButton({ label, halting, onStop, compact }: { label: string;
 }
 
 function StepRow({ step, times }: { step: JobStep; times: number }) {
+  const lang = useLang();
   const t = useT();
   const Icon = step.status === "running" ? CircleDashed : step.status === "ok" ? CircleCheck : CircleX;
   const tint = step.status === "running" ? "text-accent arc-spin" : step.status === "ok" ? "text-ok" : "text-bad";
@@ -183,7 +186,7 @@ function StepRow({ step, times }: { step: JobStep; times: number }) {
       <Icon size={13} aria-label={label} className={cx("mt-0.5 shrink-0", tint)} />
       <span className="min-w-0">
         {times > 1 ? t("{text} ({n} times)", { text: step.title, n: times }) : step.title}
-        {step.exit_code != null && step.exit_code !== 0 && <span className="text-muted"> · {t("Exit {n}", { n: step.exit_code })}</span>}
+        {step.exit_code != null && step.exit_code !== 0 && <span className="text-muted"> · {commandStatus(lang, step.exit_code)}</span>}
         {step.detail && <span className="block truncate text-[12px] text-muted">{step.detail}</span>}
       </span>
     </li>
@@ -192,6 +195,7 @@ function StepRow({ step, times }: { step: JobStep; times: number }) {
 
 /** A command the delivery lists, in plain words, with its command line and output's end on request. */
 function DeliveredStep({ step }: { step: Step }) {
+  const lang = useLang();
   const t = useT();
   const [open, setOpen] = useState(false);
   const { command, exit_code, output_tail } = step.command;
@@ -207,7 +211,7 @@ function DeliveredStep({ step }: { step: Step }) {
       </div>
       {open && (
         <pre className="mt-1 ml-[21px] max-h-64 overflow-auto rounded-lg border border-line bg-panel px-3 py-2 font-mono text-[11.5px] whitespace-pre-wrap">
-          {`$ ${command}${exit_code != null && exit_code !== 0 ? `  (${t("Exit {n}", { n: exit_code })})` : ""}\n${output_tail?.trim() ? output_tail : t("No output.")}`}
+          {`$ ${command}${exit_code != null && exit_code !== 0 ? `  (${commandStatus(lang, exit_code)})` : ""}\n${output_tail?.trim() ? output_tail : t("No output.")}`}
         </pre>
       )}
     </li>
@@ -219,7 +223,7 @@ function DeliveredStep({ step }: { step: Step }) {
  * while the job runs. A host that does not give them (an older host, a pruned journal) leaves the
  * delivery's commands.
  */
-function AllCommands({ job, fallback }: { job: Job; fallback: Step[] }) {
+function AllCommands({ job, fallback, commandAction }: Pick<JobCardProps, "job" | "commandAction"> & { fallback: Step[] }) {
   const t = useT();
   const [commands, setCommands] = useState<JobCommand[] | null>(null);
   const live = stateOf(job) === "running";
@@ -229,7 +233,7 @@ function AllCommands({ job, fallback }: { job: Job; fallback: Step[] }) {
       api()
         .request<JobCommands>("GET", `/jobs/${encodeURIComponent(job.id)}/commands`)
         .then(
-          (r) => on && setCommands(r.commands),
+          (r) => on && setCommands(r.job_id === job.id ? r.commands : null),
           () => on && setCommands(null),
         );
     void read();
@@ -244,22 +248,24 @@ function AllCommands({ job, fallback }: { job: Job; fallback: Step[] }) {
     <li>
       <ul aria-label={t("Arc’s commands")} className="space-y-1">
         {commands.map((c) => (
-          <CommandRow key={c.call_id} job={job.id} command={c} />
+          <CommandRow key={c.call_id} job={job.id} command={c} action={commandAction?.(job, c)} />
         ))}
       </ul>
     </li>
   );
 }
 
-function CommandRow({ job, command: c }: { job: string; command: JobCommand }) {
+function CommandRow({ job, command: c, action }: { job: string; command: JobCommand; action?: ReactNode }) {
+  const lang = useLang();
   const t = useT();
   const [open, setOpen] = useState(false);
   const [output, setOutput] = useState<JobCommandOutput | "failed" | null>(null);
   const line = c.command || t("Host check: {what}", { what: [c.profile, c.path].filter(Boolean).join(" · ") });
-  const failed = c.timed_out || c.cancelled || (c.exit_code != null && c.exit_code !== 0);
-  const Icon = c.running ? CircleDashed : failed ? X : c.exit_code === 0 ? Check : Dot;
-  const tint = c.running ? "text-accent arc-spin" : failed ? "text-bad" : c.exit_code === 0 ? "text-ok" : "text-muted";
-  const note = c.running ? t("Running") : c.timed_out ? t("Timed out") : c.cancelled ? t("Stopped") : c.exit_code != null && c.exit_code !== 0 ? t("Exit {n}", { n: c.exit_code }) : "";
+  const failed = c.timed_out || (!c.cancelled && c.exit_code != null && c.exit_code > 0);
+  const stopped = c.cancelled || (c.exit_code != null && c.exit_code < 0);
+  const Icon = c.running ? CircleDashed : failed ? X : stopped ? CircleStop : c.exit_code === 0 ? Check : Dot;
+  const tint = c.running ? "text-accent arc-spin" : failed ? "text-bad" : stopped ? "text-warn" : c.exit_code === 0 ? "text-ok" : "text-muted";
+  const note = c.running ? t("Running") : c.timed_out ? t("Timed out") : c.cancelled ? t("Stopped") : c.exit_code != null && c.exit_code !== 0 ? commandStatus(lang, c.exit_code) : "";
   const toggle = () => {
     setOpen((o) => !o);
     if (output === null && c.output_id)
@@ -281,6 +287,7 @@ function CommandRow({ job, command: c }: { job: string; command: JobCommand }) {
           </button>
         )}
       </div>
+      {action}
       {open && (
         <div className="mt-1 ml-[21px]">
           {output === null ? (

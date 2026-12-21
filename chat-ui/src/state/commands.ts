@@ -66,7 +66,7 @@ export interface CountedMessage {
   text: string;
   /** Everything else the message carries (tool calls, files): counted as its JSON, as today. */
   extra?: unknown;
-  usage?: { prompt_tokens?: number | null; completion_tokens?: number | null } | null;
+  usage?: { prompt_tokens?: number | null; cached_tokens?: number | null; completion_tokens?: number | null } | null;
 }
 
 /**
@@ -78,7 +78,7 @@ export function contextUsage(branch: CountedMessage[]): number | null {
   const estimate = (ms: CountedMessage[]) => ms.reduce((n, m) => n + 4 + estimateTokens(m.text) + estimateTokens(m.extra), 0);
   for (let i = branch.length - 1; i >= 0; i--) {
     const u = branch[i]!.usage;
-    const counted = (u?.prompt_tokens ?? 0) + (u?.completion_tokens ?? 0);
+    const counted = (u?.prompt_tokens ?? 0) + (u?.cached_tokens ?? 0) + (u?.completion_tokens ?? 0);
     if (counted) return counted + estimate(branch.slice(i + 1));
   }
   return estimate(branch);

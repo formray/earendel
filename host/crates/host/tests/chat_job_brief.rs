@@ -16,7 +16,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 
-/// The chat's calls (those offering `start_project`) as they came.
+/// The chat and project requests in the order received.
 fn engine() -> (u16, Arc<Mutex<Vec<Value>>>) {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let port = listener.local_addr().unwrap().port();
@@ -54,9 +54,7 @@ fn engine() -> (u16, Arc<Mutex<Vec<Value>>>) {
                 }
                 let tools: Vec<&str> = request["tools"].as_array().map(|t| t.iter().filter_map(|t| t["function"]["name"].as_str()).collect()).unwrap_or_default();
                 let chat_turn = tools.contains(&"start_project");
-                if chat_turn {
-                    kept.lock().unwrap().push(request.clone());
-                }
+                kept.lock().unwrap().push(request.clone());
                 let answered = request["messages"].as_array().is_some_and(|m| m.iter().any(|m| m["role"] == "tool"));
                 let message = if chat_turn && !answered {
                     json!({"role": "assistant", "content": "", "tool_calls": [{"function": {"name": "start_project",
@@ -102,10 +100,10 @@ async fn ended(svc: &ChatService, conv: &str, id: &str) -> (Value, Value) {
 const REQUEST: &str = "Build an expense tracker: a Python REST API with a SQLite database, a web dashboard that charts the monthly totals, and tests for both";
 
 /// The job's steps of the conversation's only job, as the chat shows them.
-async fn steps_of_a_job(svc: &ChatService, client: &str) -> Vec<String> {
+async fn steps_of_a_job(svc: &ChatService, client: &str, web: bool) -> Vec<String> {
     let (_, conv) = call(svc, "POST", "/conversations", json!({})).await;
     let conv = conv["id"].as_str().unwrap().to_string();
-    let (status, sent) = call(svc, "POST", &format!("/conversations/{conv}/messages"), json!({"client_message_id": client, "text": REQUEST})).await;
+    let (status, sent) = call(svc, "POST", &format!("/conversations/{conv}/messages"), json!({"client_message_id": client, "text": REQUEST, "tools": {"web_search": web}})).await;
     assert_eq!(status, 202, "{sent}");
     let (_, snap) = ended(svc, &conv, sent["assistant"]["id"].as_str().unwrap()).await;
     let job = &snap["jobs"].as_array().unwrap()[0];
@@ -122,7 +120,8 @@ async fn a_chat_job_runs_without_the_separate_brief_unless_the_switch_is_on() {
     for d in [&support, &home, &projects] {
         std::fs::create_dir_all(d).unwrap();
     }
-    let (port, _) = engine();
+    let (port, seen) = engine();
+    std::env::remove_var("EARENDEL_WEB");
     std::env::remove_var("EARENDEL_BRIEF");
     std::env::set_var("EARENDEL_TEST_ISOLATION", "1");
     std::env::set_var("EARENDEL_SUPPORT_DIR", &support);
@@ -135,17 +134,40 @@ async fn a_chat_job_runs_without_the_separate_brief_unless_the_switch_is_on() {
     std::fs::create_dir_all(support.join("chat")).unwrap();
     std::fs::write(support.join("chat/person.json"), r#"{"id":"test-person","from":"local"}"#).unwrap();
 
-    let runner = ArcRunner { projects: projects.clone(), engine_port: Some(port), web: None };
+    let runner = ArcRunner { projects: projects.clone(), engine_port: Some(port), web: earendel_host::web_search::shared() };
     let svc = ChatService::open(&dir.join("chat"), Config::default(), Arc::new(runner)).unwrap();
     let brief = |steps: &[String]| steps.iter().any(|s| s.contains("brief") || s.contains("comparing the plan"));
 
-    let off = steps_of_a_job(&svc, "c1").await;
+    // A project used to acquire global web tools again, even when the chat had
+    // suppressed them. Inspect both real menus without performing a web request.
+    let check_web_choice = |enabled: bool| {
+        let requests = std::mem::take(&mut *seen.lock().unwrap());
+        let mut routes = [false; 2];
+        for request in &requests {
+            let names: Vec<_> = request["tools"].as_array().into_iter().flatten().filter_map(|t| t["function"]["name"].as_str()).collect();
+            let (index, search, read) = if names.contains(&"start_project") {
+                (0, "search_web", "fetch_url")
+            } else if names.contains(&"write_file") && names.contains(&"run_check") {
+                (1, "web_search", "read_web_page")
+            } else {
+                continue;
+            };
+            routes[index] = true;
+            for tool in [search, read] {
+                assert_eq!(names.contains(&tool), enabled, "{tool} in {names:?}");
+            }
+        }
+        assert_eq!(routes, [true, true], "need both chat and project menus");
+    };
+    let off = steps_of_a_job(&svc, "c1", false).await;
+    check_web_choice(false);
     assert!(!off.is_empty(), "the job ran");
     assert!(!brief(&off), "no brief by default (off since 0.5.0): {off:?}");
 
     // The person turns the switch on in Settings › Capacità: the next job has its brief.
     std::fs::write(support.join("developer-settings.json"), r#"{"brief": true}"#).unwrap();
-    let on = steps_of_a_job(&svc, "c2").await;
+    let on = steps_of_a_job(&svc, "c2", true).await;
+    check_web_choice(true);
     assert!(brief(&on), "the switch asks for the brief: {on:?}");
     let _ = std::fs::remove_dir_all(&dir);
 }

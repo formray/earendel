@@ -5,7 +5,7 @@
 //
 //   web_check request.json > result.json      (or the request on standard input)
 //
-// request: {"url": "http://127.0.0.1:PORT/", "steps": [{"action": "click|type|press|hold|drag|wait",
+// request: {"url": "http://127.0.0.1:PORT/", "steps": [{"action": "click|type|press|hold|drag|wait|wait_for|reload",
 //           "target": "accessible name", "text": "...", "seconds": 1}], "screenshot": "/path.png",
 //           "width": 1024, "height": 768, "timeout": 20}
 // The page runs a second after load and a moment after each step, with its animation frames;
@@ -14,6 +14,7 @@
 // same facts in words). The window is transparent, ignores the mouse and
 // keeps one pixel on screen; the app never activates: no Dock icon, no focus.
 import AppKit
+import CryptoKit
 import IOKit.pwr_mgt
 import Network
 import WebKit
@@ -70,6 +71,22 @@ let consoleHook = """
   };
   const original = console.error.bind(console);
   console.error = (...args) => { post('console', args.map(show).join(' ')); original(...args); };
+  // WebGPU reports asynchronous validation failures on the device, not on window.
+  // Listen before the page receives each device. Leave its handlers and error scopes alone.
+  const adapter = window.GPUAdapter?.prototype;
+  if (adapter?.requestDevice) {
+    const request = adapter.requestDevice, seen = new Set();
+    adapter.requestDevice = function(...args) {
+      return request.apply(this, args).then(device => {
+        device.addEventListener('uncapturederror', event => {
+          if (!event.isTrusted || !event.error || seen.size >= 3) return;
+          const text = (event.error.constructor.name + ': ' + event.error.message).slice(0, 500);
+          if (!seen.has(text)) { seen.add(text); post('webgpu', text); }
+        });
+        return device;
+      });
+    };
+  }
   window.addEventListener('error', (e) => {
     if (e.target && e.target !== window && (e.target.src || e.target.href)) { post('resource', 'failed to load ' + (e.target.src || e.target.href)); return; }
     post('exception', (e.message || 'error') + (e.lineno ? ' (line ' + e.lineno + ')' : ''));
@@ -186,15 +203,23 @@ const find = (selector, target) => {
   if (part.length > 1) return {error: 'ambiguous', detail: part.slice(0, 6).map(nameOf).join(' | ')};
   return {error: 'not_found', detail: all.slice(0, 12).map(nameOf).filter(Boolean).join(' | ')};
 };
-const settle = () => new Promise(done => {
-  let last = Date.now();
-  const watcher = new MutationObserver(() => { last = Date.now(); });
+const settle = (afterDrag = false) => new Promise(done => {
+  const started = performance.now();
+  let last = started, rendered = false;
+  const watcher = new MutationObserver(records => {
+    last = performance.now();
+    if (afterDrag && records.some(record => record.type !== 'attributes')) rendered = true;
+  });
   watcher.observe(document, {subtree: true, childList: true, attributes: true, characterData: true});
-  const started = Date.now();
   const tick = () => {
-    if (Date.now() - last >= 150 || Date.now() - started >= 2000) { watcher.disconnect(); done(); } else setTimeout(tick, 50);
+    const now = performance.now(), elapsed = now - started;
+    // A hidden WebKit page can coalesce a 50 ms interval to one second.
+    // A late first poll alone cannot establish that the caption caught up.
+    const ready = !afterDrag || rendered || elapsed >= 1050;
+    if ((ready && now - last >= 150) || elapsed >= 2000) { watcher.disconnect(); done(); return; }
+    if (afterDrag) frame().then(tick); else setTimeout(tick, 50);
   };
-  setTimeout(tick, 100);
+  if (afterDrag) frame().then(tick); else setTimeout(tick, 100);
 });
 // Pointer and mouse events at a point, as a mouse sends them: pages listen for either.
 const pointAt = (el, type, x, y, buttons) => {
@@ -211,7 +236,19 @@ const surface = () => {
     .sort((a, b) => b[1].width * b[1].height - a[1].width * a[1].height);
   return all.length ? all[0][0] : document.body;
 };
-const frame = () => new Promise(done => requestAnimationFrame(() => done()));
+// Drag runs in the isolated client world. The page's hidden-frame shim does
+// not apply here, so use the host tick if WebKit stops rendering frames.
+const frame = () => new Promise(done => {
+  const started = performance.now();
+  const finish = () => {
+    window.removeEventListener('earendel-tick', tick);
+    cancelAnimationFrame(id);
+    done();
+  };
+  const tick = () => { if (performance.now() - started >= 40) finish(); };
+  const id = requestAnimationFrame(finish);
+  window.addEventListener('earendel-tick', tick);
+});
 const sleep = (ms) => new Promise(done => setTimeout(done, ms));
 // Key names as KeyboardEvent.key, with the legacy keyCode many pages still read.
 const CODES = {Enter: 13, Tab: 9, Escape: 27, ' ': 32, ArrowLeft: 37, ArrowUp: 38, ArrowRight: 39, ArrowDown: 40, Backspace: 8,
@@ -343,7 +380,7 @@ const run = async (step) => {
     }
     const [x1, y1] = [x0 + parts[0], y0 + parts[1]];
     pointAt(at, 'pointerup', x1, y1, 0); pointAt(at, 'mouseup', x1, y1, 0);
-    await settle();
+    await settle(true);
     return {ok: true, role: at.tagName.toLowerCase()};
   }
   if (action === 'hold') {
@@ -358,9 +395,26 @@ const run = async (step) => {
     await settle();
     return {ok: true};
   }
+  if (action === 'wait_for') {
+    const wanted = low(text);
+    if (!wanted) return {ok: false, error: 'missing_text'};
+    const start = performance.now(), timeout = 1000 * Math.min(Number(step.seconds) || 5, 50);
+    for (;;) {
+      const actual = document.body && visible(document.body) ? norm(document.body.innerText) : '';
+      const elapsed = performance.now() - start;
+      const at = low(actual).indexOf(wanted);
+      if (at >= 0) {
+        // Record the observation itself. A transient status may change before the screenshot.
+        return {ok: true, waited_ms: Math.round(elapsed), matched: actual.slice(Math.max(0,at-60),at+wanted.length+60)};
+      }
+      if (elapsed >= timeout) return {ok: false, error: 'text_not_seen', waited_ms: Math.round(elapsed)};
+      await sleep(Math.min(100, timeout - elapsed));
+    }
+  }
   if (action === 'wait') {
+    const start = performance.now();
     await sleep(1000 * Math.min(Math.max(Number(step.seconds) || 1, 0.1), 5));
-    return {ok: true};
+    return {ok: true, waited_ms: Math.round(performance.now()-start)};
   }
   if (action === 'click') {
     const found = find(CLICKABLE, target);
@@ -468,13 +522,17 @@ final class Sink {
 
 let sink = Sink()
 
-final class Check: NSObject, WKNavigationDelegate, WKScriptMessageHandler, WKUIDelegate {
+final class Check: NSObject, WKNavigationDelegate, WKScriptMessageHandler, WKUIDelegate, WKDownloadDelegate {
     let request: [String: Any]
     let origin: String
     let webView: WKWebView
     let window: NSWindow
     var console: [[String: String]] = []
+    var webgpu: [String] = []
     var blocked: [String] = []
+    var downloads: [[String: Any]] = []
+    var downloadCount = 0
+    private var receiving: [WKDownload: (row: Int, url: URL)] = [:]
     var status: Int? = nil
     var loading = 0
     var loadError: String? = nil
@@ -531,14 +589,75 @@ final class Check: NSObject, WKNavigationDelegate, WKScriptMessageHandler, WKUID
             if blocked.count < MAX_CONSOLE { blocked.append((body["text"] as? String) ?? "?") }
             return
         }
+        // Page data, bounded across frames and reloads. Keep it out of the console fault count.
+        if (body["kind"] as? String) == "webgpu" {
+            if webgpu.count < 3, let text = body["text"] as? String {
+                let line = String(text.prefix(500))
+                if !line.isEmpty && !webgpu.contains(line) { webgpu.append(line) }
+            }
+            return
+        }
         guard console.count < MAX_CONSOLE else { return }
         console.append(["kind": (body["kind"] as? String) ?? "console", "text": (body["text"] as? String) ?? ""])
     }
 
     func webView(_ webView: WKWebView, decidePolicyFor action: WKNavigationAction, decisionHandler: @escaping (WKNavigationActionPolicy) -> Void) {
+        // Only a download attribute on a local Blob. Never navigate to the Blob or
+        // follow a link to another origin. Each check can inspect at most four files.
+        if action.shouldPerformDownload, action.request.url?.absoluteString.hasPrefix("blob:" + origin + "/") == true,
+           downloadCount < 4 {
+            downloadCount += 1
+            decisionHandler(.download)
+            return
+        }
         if allowed(action.request.url) { decisionHandler(.allow); return }
         if blocked.count < MAX_CONSOLE { blocked.append(action.request.url?.absoluteString ?? "?") }
         decisionHandler(.cancel)
+    }
+
+    func webView(_ webView: WKWebView, navigationAction: WKNavigationAction, didBecome download: WKDownload) {
+        let url = ruleStoreDir.appendingPathComponent(UUID().uuidString)
+        receiving[download] = (downloads.count, url)
+        downloads.append(["state": "timeout"])
+        download.delegate = self
+    }
+
+    func download(_ download: WKDownload, decideDestinationUsing response: URLResponse, suggestedFilename: String,
+                  completionHandler: @escaping (URL?) -> Void) {
+        guard let file = receiving[download] else { completionHandler(nil); return }
+        // The name is untrusted display text only. Never use it to create a path.
+        downloads[file.row]["name"] = String(suggestedFilename.unicodeScalars.prefix(120))
+        let length = response.expectedContentLength
+        guard (0...4 * 1024 * 1024).contains(length) else {
+            downloads[file.row]["state"] = length < 0 ? "size_unknown" : "too_large"
+            receiving.removeValue(forKey: download)
+            completionHandler(nil)
+            return
+        }
+        completionHandler(file.url)
+    }
+
+    func downloadDidFinish(_ download: WKDownload) {
+        guard let file = receiving.removeValue(forKey: download) else { return }
+        defer { try? FileManager.default.removeItem(at: file.url) }
+        guard let bytes = try? Data(contentsOf: file.url) else { downloads[file.row]["state"] = "unreadable"; return }
+        downloads[file.row]["state"] = "received"
+        downloads[file.row]["bytes"] = bytes.count
+        downloads[file.row]["sha256"] = SHA256.hash(data: bytes).map { String(format: "%02x", $0) }.joined()
+    }
+
+    func download(_ download: WKDownload, didFailWithError error: Error, resumeData: Data?) {
+        guard let file = receiving.removeValue(forKey: download) else { return }
+        downloads[file.row]["state"] = "failed"
+        try? FileManager.default.removeItem(at: file.url)
+    }
+
+    func finishDownloads() {
+        _ = wait(until: min(deadline, Date().addingTimeInterval(2))) {
+            self.receiving.isEmpty && self.downloads.count == self.downloadCount
+        }
+        for download in Array(receiving.keys) { download.cancel(nil) }
+        while downloads.count < downloadCount { downloads.append(["state": "timeout"]) }
     }
 
     func webView(_ webView: WKWebView, decidePolicyFor response: WKNavigationResponse, decisionHandler: @escaping (WKNavigationResponsePolicy) -> Void) {
@@ -646,9 +765,9 @@ let rulesJSON = """
  {"trigger": {"url-filter": "^blob:"}, "action": {"type": "ignore-previous-rules"}},
  {"trigger": {"url-filter": "^about:"}, "action": {"type": "ignore-previous-rules"}}]
 """
-let ruleStoreDir = FileManager.default.temporaryDirectory.appendingPathComponent("earendel-web-check-\(getpid())")
-try? FileManager.default.createDirectory(at: ruleStoreDir, withIntermediateDirectories: true)
-defer { try? FileManager.default.removeItem(at: ruleStoreDir) }
+let ruleStoreDir = FileManager.default.temporaryDirectory.appendingPathComponent("earendel-web-check-" + UUID().uuidString)
+do { try FileManager.default.createDirectory(at: ruleStoreDir, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700]) }
+catch { fail("cannot create private check directory") }
 guard let store = WKContentRuleListStore(url: ruleStoreDir) else { fail("no content rule store") }
 var compiled: WKContentRuleList? = nil
 var compileError: Error? = nil
@@ -771,9 +890,16 @@ func finish(_ reason: String?, _ stepRows: [[String: Any]]) -> Never {
     if wantsPrint && check.loaded && reason == nil {
         result["print"] = printFacts(check.webView, in: ruleStoreDir) ?? ["unavailable": true]
     }
+    if check.downloadCount > 0 {
+        check.finishDownloads()
+        result["downloads"] = check.downloads
+    }
     result["console"] = check.console
+    if !check.webgpu.isEmpty { result["webgpu"] = check.webgpu }
     result["blocked"] = check.blocked + sink.targets.map { "proxy: " + $0 }
     result["elapsed_ms"] = Int(Date().timeIntervalSince(started) * 1000)
+    // emit exits the process, so a top-level defer would not run.
+    try? FileManager.default.removeItem(at: ruleStoreDir)
     emit(result)
 }
 
@@ -819,9 +945,14 @@ for (index, step) in steps.prefix(20).enumerated() {
         let outcome = (value as? [String: Any]) ?? ["ok": false, "error": "no_answer"]
         row.merge(outcome) { $1 }
     case .failure:
-        // The page navigated away while the step ran (a link, a form submission): wait for it.
-        row["ok"] = true
-        row["navigated"] = true
+        // A navigation can finish a click. It cannot confirm that any text appeared.
+        if step["action"] as? String == "wait_for" {
+            row["ok"] = false
+            row["error"] = "observation_interrupted"
+        } else {
+            row["ok"] = true
+            row["navigated"] = true
+        }
     }
     _ = wait(until: deadline) { check.loading == 0 }
     // The page keeps running after the step; what it shows then is the step's result.

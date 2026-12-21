@@ -5,7 +5,7 @@ import { ACCENTS, contrast, lookVars, THEMES, type Accent, type Look, type Theme
 // (lookVars), each theme light and dark: body text AAA (7:1) on Earendel's own themes, AA (4.5:1) on the ported
 // palettes' own text; secondary text, captions, the accent and the text on a filled button AA everywhere;
 // dividers and the sidebar a visible step from the page.
-const OWN: Theme[] = ["earendel", "notte", "carta", "ardesia"];
+const OWN: Theme[] = ["earendel", "notte", "carta", "ardesia", "helix", "caldera"];
 const look = (theme: Theme, accent: Accent = "earendel"): Look => ({ theme, accent, font: "system", scale: 100, chatText: 100, lineSpacing: "normal", codeFont: "sfMono", codeSize: 12.5 });
 const n = (hex: string) => parseInt(hex.slice(1), 16);
 
@@ -30,6 +30,46 @@ function measure(theme: Theme, dark: boolean, accent: Accent = "earendel") {
 }
 
 describe("the design tokens' contrast, every theme light and dark", () => {
+  it("offers both Earendel palettes in light and dark", () => {
+    for (const theme of ["helix", "caldera"] as const) {
+      expect(THEMES[theme]).toBeDefined();
+      expect(THEMES[theme].light.page).not.toBe(THEMES[theme].dark.page);
+    }
+  });
+
+  const custom = ["#000000", "#FFFFFF", "#FFFF00", "#7C5CFC", "#777777", "#123456", "#00C0D2"];
+  it("adapts a custom accent for every surface without changing the saved color", () => {
+    for (const theme of Object.keys(THEMES) as Theme[]) {
+      for (const dark of [false, true]) {
+        for (const color of custom) {
+          const v = lookVars({ ...look(theme, "custom"), customAccent: color }, dark);
+          for (const bg of ["--bg", "--panel", "--raised", "--accent-soft"]) {
+            expect(contrast(n(v["--accent"]!), n(v[bg]!)), [theme, dark, color, bg].join(" ")).toBeGreaterThanOrEqual(4.5);
+          }
+          expect(contrast(n(v["--fill"]!), n(v["--on-fill"]!))).toBeGreaterThanOrEqual(4.5);
+        }
+      }
+    }
+  });
+
+  it("keeps high contrast text at 7:1 and control boundaries at 3:1, including selections", () => {
+    for (const theme of Object.keys(THEMES) as Theme[]) {
+      for (const dark of [false, true]) {
+        const presets = (Object.keys(ACCENTS) as Accent[]).map((accent) => look(theme, accent));
+        for (const choice of [...presets, ...custom.map((customAccent) => ({ ...look(theme, "custom"), customAccent }))]) {
+          const v = lookVars({ ...choice, highContrast: true }, dark);
+          const min = (fg: string) => Math.min(...["--bg", "--panel", "--raised", "--accent-soft"].map((bg) => contrast(n(v[fg]!), n(v[bg]!))));
+          for (const fg of ["--ink", "--muted", "--faint", "--accent", "--ok", "--bad", "--warn"]) {
+            expect(min(fg), [theme, dark, choice.accent, fg].join(" ")).toBeGreaterThanOrEqual(7);
+          }
+          expect(contrast(n(v["--fill"]!), n(v["--on-fill"]!))).toBeGreaterThanOrEqual(7);
+          expect(contrast(n(v["--bad"]!), n(v["--on-bad"]!))).toBeGreaterThanOrEqual(7);
+          for (const stroke of ["--line", "--edge"]) expect(min(stroke)).toBeGreaterThanOrEqual(3);
+        }
+      }
+    }
+  });
+
   const rows = (Object.keys(THEMES) as Theme[]).flatMap((t) => [false, true].map((dark) => ({ t, dark, m: measure(t, dark) })));
   it("prints the table (docs/0.6.0 contrast)", () => {
     const f = (x: number) => x.toFixed(2).padStart(6);

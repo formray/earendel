@@ -576,6 +576,8 @@ pub struct ChatStream {
     /// Whether a frame with no tool calls counts `[]` (2 bytes), as Python's `json.dumps(tool_calls or [])`
     /// did on the Ollama wire; the direct wire counts only what the model wrote.
     count_empty_calls: bool,
+    /// Compatibility bytes charged to the Ollama limit, excluded from live output.
+    empty_call_bytes: usize,
 }
 
 impl ChatStream {
@@ -605,6 +607,7 @@ impl ChatStream {
             thinking_repeats: Repeats::default(),
             check_content: true,
             count_empty_calls: true,
+            empty_call_bytes: 0,
         }
     }
 
@@ -693,15 +696,20 @@ impl ChatStream {
             self.firstcontent_ms = Some(elapsed_ms);
         }
         self.outputbytes += bytes;
-        sink.progress(self.outputbytes, self.thinkingbytes)
+        sink.progress(self.outputbytes - self.empty_call_bytes, self.thinkingbytes)
     }
 
     /// [`ChatStream::absorb`] where `counted` bytes of the calls were already counted as they arrived
     /// (the direct wire counts a tool call's argument pieces live, so a long call shows progress).
     pub(crate) fn absorb_counted(&mut self, fragment: PyStr<'_>, thinking: PyStr<'_>, received: Vec<Value>, counted: usize, elapsed_ms: f64, sink: &mut dyn Sink) -> Result<(), Fail> {
         self.calls.extend(received.iter().cloned());
-        let calls = if received.is_empty() && !self.count_empty_calls { 0 } else { utf8_len(&dumps_units(&Value::Array(received)))? };
-        let size = str_len(&fragment)? + calls.saturating_sub(counted);
+        // An empty array contributes two bytes to the legacy wire counter even on a
+        // heartbeat. It carries no output and must not start the first-content clock.
+        let empty = received.is_empty();
+        let overhead = if empty && self.count_empty_calls { 2 } else { 0 };
+        let calls = if empty { 0 } else { utf8_len(&dumps_units(&Value::Array(received)))? };
+        let payload = str_len(&fragment)? + calls.saturating_sub(counted);
+        let size = payload + overhead;
         if self.outputbytes + size > self.max_plan_bytes || self.thinkingbytes + str_len(&thinking)? > self.max_plan_bytes {
             return Err(code(TOO_LARGE));
         }
@@ -709,10 +717,11 @@ impl ChatStream {
         let (PyStr::Plain(fragment), PyStr::Plain(thinking)) = (fragment, thinking) else {
             unreachable!("encodable text is plain")
         };
-        if size > 0 && self.firstcontent_ms.is_none() {
+        if payload > 0 && self.firstcontent_ms.is_none() {
             self.firstcontent_ms = Some(elapsed_ms);
         }
         self.outputbytes += size;
+        self.empty_call_bytes += overhead;
         self.thinkingbytes += thinking.len();
         self.content.push_str(fragment);
         self.content_nonblank |= !pycompat::text::strip(fragment).is_empty();
@@ -729,8 +738,8 @@ impl ChatStream {
                 sink.live("text", fragment);
             }
         }
-        if size > 0 || !thinking.is_empty() {
-            sink.progress(self.outputbytes, self.thinkingbytes)?;
+        if payload > 0 || !thinking.is_empty() {
+            sink.progress(self.outputbytes - self.empty_call_bytes, self.thinkingbytes)?;
         }
         // A model looping on the same lines: this turn stops here (founder decision 2026-11-29).
         let repeating_content = self.check_content && self.content_repeats.push(fragment);
@@ -1015,6 +1024,31 @@ mod tests {
         let mut plan = PlanStream::new("m", MAX_PLAN_BYTES);
         let looping = same.iter().map(|l| frame("thinking", l)).collect::<String>();
         assert_eq!(plan.feed(looping.as_bytes(), 0.0, &mut NoSink), Err(code(REPEATING)), "its reasoning is watched");
+    }
+
+    #[test]
+    fn progress_ignores_empty_call_arrays_during_reasoning_and_heartbeats() {
+        #[derive(Default)]
+        struct Progress(Vec<(usize, usize)>);
+        impl Sink for Progress {
+            fn live(&mut self, _: &'static str, _: &str) {}
+            fn progress(&mut self, output: usize, thinking: usize) -> Result<(), Fail> {
+                self.0.push((output, thinking));
+                Ok(())
+            }
+        }
+        let mut s = ChatStream::new("m", None, MAX_PLAN_BYTES);
+        let mut progress = Progress::default();
+        let empty = b"{\"message\":{\"content\":\"\"},\"done\":false}\n";
+        s.feed(empty, 1.0, &mut progress).unwrap();
+        s.feed(b"{\"message\":{\"thinking\":\"abc\"},\"done\":false}\n", 2.0, &mut progress).unwrap();
+        assert_eq!(s.firstcontent_ms, None);
+        assert_eq!(progress.0, [(0, 3)]);
+        s.feed(b"{\"message\":{\"content\":\"hi\"},\"done\":false}\n", 55.0, &mut progress).unwrap();
+        s.feed(empty, 60.0, &mut progress).unwrap();
+        assert_eq!(s.firstcontent_ms, Some(55.0));
+        assert_eq!(progress.0, [(0, 3), (2, 3)]);
+        assert_eq!(s.metrics()["outputbytes"], 10, "keep the wire byte limit and diagnostic counter");
     }
 
     /// The embedded engine names a tool call when it begins (`earendel_call`): the sink hears it, and

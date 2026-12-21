@@ -1,4 +1,4 @@
-//! The start-up and quit rules against a fake host on loopback: a real socket, real HTTP, the
+//! The shell's rules against a fake host on loopback: a real socket, real HTTP, the
 //! token file on disk, as the shell meets them.
 
 use earendel_shell_core::http::Endpoint;
@@ -54,6 +54,68 @@ fn support(name: &str) -> PathBuf {
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(dir.join("chat")).unwrap();
     dir
+}
+
+#[test]
+fn attachment_export_asks_for_a_destination_and_only_saves_the_chosen_bytes() {
+    use earendel_shell_core::attachment::save;
+    use sha2::{Digest, Sha256};
+    let dir = support("export");
+    let token = "bf".repeat(32);
+    std::fs::write(dir.join("chat/session-token"), &token).unwrap();
+    let bytes = "PK\x03\x04\0test";
+    let (endpoint, seen) = fake(move |method, path, bearer| {
+        assert_eq!((method, bearer), ("GET", token.as_str()));
+        match path {
+            "/earendel/chat/v1/attachments/zip1" => (200, serde_json::json!({
+                "id": "zip1", "name": "../../ignored/Progetto 1.zip", "size": bytes.len(),
+                "sha256": format!("{:x}", Sha256::digest(bytes)),
+            }).to_string()),
+            "/earendel/chat/v1/attachments/zip1/content?download=1" => (200, bytes.into()),
+            _ => (404, "{}".into()),
+        }
+    });
+    for bad in ["", "../secrets", "x%2fother", "x?query", "x\r\n"] {
+        assert!(save(endpoint, &dir, bad, |_| panic!("invalid id")).is_err());
+    }
+    assert!(seen.lock().unwrap().is_empty());
+    assert!(!save(endpoint, &dir, "zip1", |name| {
+        assert_eq!(name, "Progetto 1.zip");
+        None
+    }).unwrap());
+    assert_eq!(seen.lock().unwrap().len(), 1, "cancel before requesting the content");
+    assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
+    let dest = dir.join("My copy.zip");
+    assert!(save(endpoint, &dir, "zip1", |_| Some(dest.clone())).unwrap());
+    assert_eq!(std::fs::read(&dest).unwrap(), bytes.as_bytes());
+    let duplicate = save(endpoint, &dir, "zip1", |_| Some(dest.clone()));
+    assert_eq!(duplicate.unwrap_err().kind(), std::io::ErrorKind::AlreadyExists);
+    assert_eq!(seen.lock().unwrap().iter().filter(|(_, path, _)| path.ends_with("?download=1")).count(), 1, "no second download for a known collision");
+    assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 2);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn attachment_export_rejects_stale_incomplete_or_refused_content() {
+    use earendel_shell_core::attachment::save;
+    use sha2::{Digest, Sha256};
+    let dir = support("stale");
+    std::fs::write(dir.join("chat/session-token"), "fa".repeat(32)).unwrap();
+    for (status, size, body) in [(200, 3, "new"), (200, 4, "old"), (403, 3, "old")] {
+        let (endpoint, _) = fake(move |_, path, _| {
+            if path.ends_with("/doc") {
+                (200, serde_json::json!({
+                    "id": "doc", "name": "draft.txt", "size": size,
+                    "sha256": format!("{:x}", Sha256::digest("old")),
+                }).to_string())
+            } else {
+                (status, body.into())
+            }
+        });
+        assert!(save(endpoint, &dir, "doc", |_| Some(dir.join("copy.txt"))).is_err());
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
+    }
+    std::fs::remove_dir_all(dir).unwrap();
 }
 
 const READY: &str = r#"{"protocol":"1.0.2","host_version":"0.4.0","ready":{"host":true,"engine":true,"models":true},"reasons":[]}"#;

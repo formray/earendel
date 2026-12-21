@@ -27,8 +27,6 @@ export function setMemory(conversation: Conversation | null, on: boolean) {
 }
 
 /** A new chat just created with the switch off: the host made it on, so it is turned off before the first turn. */
-export async function applyDraftMemory(id: string) {
-  const { on } = useDraftMemory.getState();
-  useDraftMemory.setState({ on: true });
+export async function applyDraftMemory(id: string, on: boolean) {
   if (!on) await api().patchConversation(id, { personal_memory: false });
 }

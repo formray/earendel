@@ -24,9 +24,12 @@ export const reviewRows = (review: Review): ChangeRow[] =>
     return { path: f.path, op: OPS[f.op] ?? "modified", ...c, diff: f.diff ?? null, truncated: !!f.diff_truncated };
   });
 
-/** A job's own changes, as its events carried them (shorter diffs), until the review route answers. */
+/** The host can keep the full counts even when it omits the diff from a snapshot. */
 export const jobRows = (job: Job): ChangeRow[] =>
-  job.changes.map((c) => ({ path: c.path, op: c.change, ...counted(c.diff), diff: c.diff ?? null, truncated: c.diff_truncated }));
+  job.changes.map((c) => {
+    const lines = c.plus != null && c.minus != null ? { plus: c.plus, minus: c.minus } : counted(c.diff_truncated ? null : c.diff);
+    return { path: c.path, op: c.change, ...lines, diff: c.diff ?? null, truncated: c.diff_truncated };
+  });
 
 /** «+N −M» over every file. */
 export const totals = (rows: ChangeRow[]) => rows.reduce((a, r) => ({ plus: a.plus + r.plus, minus: a.minus + r.minus }), { plus: 0, minus: 0 });

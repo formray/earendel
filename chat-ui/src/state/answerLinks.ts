@@ -1,7 +1,8 @@
 import { onCommand, runCommand, shell } from "@/frame/shell";
 import { appLang, translate } from "@/i18n/i18n";
 import { replacedLive } from "@/pages/artifacts/live";
-import { api, toast } from "./store";
+import { currentRoute, watchSelection } from "./route";
+import { api, toast, useStore } from "./store";
 
 /**
  * The links the host writes into Arc's answers, which the chat answers itself instead of loading
@@ -41,21 +42,40 @@ export function deliveredPageId(openUrl: string | null | undefined): string | nu
   return /^\/earendel\/artifacts\/([0-9a-f]{32})\/live$/.exec(openUrl ?? "")?.[1] ?? null;
 }
 
+let latestOpen = 0;
+
+/** Files must resolve the selected project's page before it can request a live preview. */
+type PageLookup = { resolve: () => Promise<string | undefined>; current: () => boolean };
+
 /**
  * The host serves the page from a snapshot on a private loopback port (`POST /earendel/artifacts/{id}/live`,
  * as EarendelWindow `openInChatBrowser`); only an http address on 127.0.0.1 with its own port is opened.
  */
-export async function openDeliveredPage(id: string, path?: string) {
+export async function openDeliveredPage(source: string | PageLookup, path?: string) {
+  // The address can change before the store switches chats. Ignore the old chat's last render.
+  const chat = currentRoute();
+  const inChat = () => {
+    const { activeId, conv } = useStore.getState();
+    return activeId === chat && (conv?.conversation.id ?? null) === chat && (typeof source === "string" || source.current());
+  };
+  if (!inChat()) return;
+  const selected = watchSelection();
+  const request = ++latestOpen;
+  const current = () => request === latestOpen && selected() && inChat();
   try {
+    const id = typeof source === "string" ? source : await source.resolve();
+    if (!current()) return;
+    if (!id || !/^[0-9a-f]{32}$/.test(id)) throw new Error("not a delivered page");
     // `server`: the page runs on the project's own server, started for it (1.54.x), with no secret segment.
     const { url, server } = await api().host().request<{ url?: string; server?: boolean }>("POST", `/artifacts/${id}/live`);
     replacedLive(); // the host's one live page is now this one, not Artifacts' preview
+    if (!current()) return;
     const page = url ? new URL(url) : null;
     if (!page || page.protocol !== "http:" || page.hostname !== "127.0.0.1" || !page.port || page.port === location.port)
       throw new Error("not a page address");
     runCommand("open-url", path ? livePath(page, path, !!server) : page.href);
   } catch {
-    toast(translate(appLang(), "The page could not be opened."));
+    if (current()) toast(translate(appLang(), "The page could not be opened."));
   }
 }
 

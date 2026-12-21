@@ -22,6 +22,17 @@ beforeEach(() => {
 });
 
 describe("the presentation's look port", () => {
+  it("shows a saved custom accent when the person reopens the presentation", () => {
+    setPref("EarendelAccent", "custom");
+    setPref("EarendelCustomAccent", "#123456");
+    const port = lookPort();
+    expect(port.accents.find((c) => c.id === "custom")?.color).toBe("#123456");
+    port.preview({ accent: "graphite", theme: "light", layout: "focus" });
+    port.restore();
+    expect(port.current().accent).toBe("custom");
+    expect(pref("EarendelCustomAccent")).toBe("#123456");
+  });
+
   it("starts from the saved colour, light or dark and layout", () => {
     setPref("EarendelAccent", "sage");
     useStore.setState({ settings: { appearance: "light", language: "en" } as Settings });

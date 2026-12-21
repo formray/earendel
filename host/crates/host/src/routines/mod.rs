@@ -120,6 +120,8 @@ pub struct Routine {
     /// The routine's notepad: what the person wants each run to remember.
     pub notes: String,
     pub monitor: Option<Monitor>,
+    /// Digests of the last 64 accepted external events, persisted with the queue.
+    recent_events: Vec<String>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -133,7 +135,7 @@ impl Routine {
     pub fn new(id: String, name: String, request: String, project: String, schedule: Schedule, created: i64, zone: &dyn Zone) -> Routine {
         let next_run = Some(schedule.next_after(created, created, zone));
         Routine { id, name, request, project, schedule, enabled: true, created, next_run, last_run: None, history: Vec::new(), pending: None,
-                  notes: String::new(), monitor: None }
+                  notes: String::new(), monitor: None, recent_events: Vec::new() }
     }
 
     pub fn pause(&mut self) {
@@ -276,6 +278,14 @@ impl Routine {
                 manual: value["pending"]["manual"].as_bool().unwrap_or(false),
                 retry: value["pending"]["retry"].as_bool().unwrap_or(false),
             }),
+            recent_events: match value.get("recent_events") {
+                None => Vec::new(),
+                Some(Value::Array(events)) if events.len() <= 64 => events.iter().map(|event| {
+                    event.as_str().filter(|v| v.len()==64 && v.bytes().all(|b| b.is_ascii_hexdigit()))
+                        .map(str::to_owned).ok_or("damaged event digest")
+                }).collect::<Result<Vec<_>, _>>()?,
+                _ => return Err("damaged event history".into()),
+            },
             notes: value["notes"].as_str().unwrap_or("").chars().take(NOTES_LIMIT).collect(),
             monitor: match &value["monitor"] {
                 Value::Null => None,

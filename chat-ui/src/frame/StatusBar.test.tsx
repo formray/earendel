@@ -60,6 +60,15 @@ describe("status bar (N4.1)", () => {
     await waitFor(() => expect(screen.getByRole("button", { name: "Engine status" }).textContent).toBe("Arc's status is not available"));
   });
 
+  it("keeps the engine control without repeating the chat's current action or timer", async () => {
+    withHost(() => Promise.resolve(ready));
+    useStore.setState({ conv: fromSnapshot({ conversation, messages: [answer("running")], jobs: [], approvals: [], seq: 1 }) });
+    render(<StatusBar activityInChat />);
+    act(() => setViewMode("advanced"));
+    await waitFor(() => expect(screen.getByRole("button", { name: "Engine status" }).textContent).toBe("Engine status"));
+    expect(screen.getByRole("contentinfo").textContent).not.toContain("Running for");
+  });
+
   it("while the shown chat's answer runs, says what Arc does; the Advanced view adds how long", async () => {
     withHost(() => Promise.resolve(ready));
     useStore.setState({ conv: fromSnapshot({ conversation, messages: [answer("running")], jobs: [], approvals: [], seq: 1 }) });
@@ -170,4 +179,23 @@ describe("host status reading", () => {
     await vi.advanceTimersByTimeAsync(0);
     expect(request).toHaveBeenCalledTimes(3);
   });
+});
+
+it("uses this status snapshot's titles even while loading and hides unresolved caller names", async () => {
+  const heavy = "qwen3.6:35b-coding";
+  const medium = "qwen3.8:27b";
+  withHost(() => Promise.resolve({
+    ...ready, tone: "loading",
+    resident: [{ role: "Heavy", model: heavy }, { role: "Medium", model: medium }, { role: "Light", model: "qwen3.5:9b" }],
+    downloads: { models: [{ name: medium, title: "Inkling 2 Mini" }, { name: heavy, title: "Qwen4 35B-A3B" }] },
+  }));
+  render(<StatusBar />, { wrapper: Tooltip.Provider });
+  await waitFor(() => expect(useHostStatus.getState().status?.tone).toBe("loading"));
+  fireEvent.click(screen.getByRole("button", { name: "Engine status" }));
+  const text = (await screen.findByRole("dialog")).textContent;
+  expect(text).toContain("Heavy (Qwen4 35B-A3B)");
+  expect(text).toContain("Medium (Inkling 2 Mini)");
+  expect(text).toContain("Light");
+  expect(text).not.toContain("qwen3");
+  cleanup();
 });

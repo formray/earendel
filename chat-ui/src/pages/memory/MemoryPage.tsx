@@ -2,9 +2,10 @@ import { useEffect, useState } from "react";
 import { Archive, Check, Pencil, Trash2 } from "lucide-react";
 import { useLang, useT } from "@/i18n/i18n";
 import { api } from "@/state/store";
-import { Button, ConfirmDialog, cx, IconButton, inputClass, List, Notice, Section, Spinner, Switch } from "@/kit";
+import { ApiError } from "@/api/client";
+import { Button, ConfirmDialog, Dialog, cx, IconButton, inputClass, List, Notice, Section, Spinner, Switch } from "@/kit";
 import { PageFrame } from "@/frame/PageFrame";
-import { memoryApi, type LearnedItem, type LearnedSkill, type LearnedSkills, type MemoryApi, type MemoryEntry, type MemoryView } from "./api";
+import { memoryApi, type GuideVersions, type LearnedItem, type LearnedSkill, type LearnedSkills, type MemoryApi, type MemoryEntry, type MemoryView, type StrategyDraft } from "./api";
 import { entryOrigin, excerpt, learnedOrigin, memoryError, skillOrigin } from "./texts";
 import { backToChat } from "../route";
 
@@ -34,6 +35,7 @@ export function MemoryPanel() {
   const [learned, setLearned] = useState<LearnedItem[] | null>(null);
   /** The skills Arc learned (`null`: a host without them). */
   const [skills, setSkills] = useState<LearnedSkills | null>(null);
+  const [strategies, setStrategies] = useState<StrategyDraft[]>([]);
   /** The last refusal, worded at draw time so it follows the language. */
   const [failure, setFailure] = useState<{ e: unknown; loading?: boolean } | null>(null);
   const [saving, setSaving] = useState(false);
@@ -45,7 +47,12 @@ export function MemoryPanel() {
       (v) => {
         setView(v);
         host.learned().then((l) => setLearned(l.items), () => setLearned(null));
-        host.skills().then(setSkills, () => setSkills(null));
+        host.skills().then((known) => {
+          setSkills(known);
+          if (known.on) host.strategyDrafts().then((page) => setStrategies(page.drafts), (e) => {
+            if (!(e instanceof ApiError && e.status === 404)) setFailure({ e });
+          });
+        }, () => setSkills(null));
       },
       (e) => setFailure({ e, loading: true }),
     );
@@ -166,9 +173,9 @@ export function MemoryPanel() {
 
           {(learned || skills) && (
             <Section title={t("What I learned")} hint={t("Notes from your corrections and confirmed deliveries. Similar jobs read at most three of them.")}>
-              {skills && <Skills host={host} known={skills} onChange={setSkills} onFailure={(e) => setFailure({ e })} />}
+              {skills && <Skills host={host} known={skills} strategies={strategies} setStrategies={setStrategies} onChange={setSkills} onFailure={(e) => setFailure({ e })} />}
               {!learned ? null : learned.length === 0 ? (
-                skills?.skills.length ? null : 
+                skills?.skills.length || strategies.length ? null :
                 <p className="rounded-xl border border-dashed border-line px-4 py-6 text-center text-[13px] text-muted">{t("Nothing yet. When you say in a chat that a delivery works, or what is wrong with it, Arc keeps a note for similar jobs.")}</p>
               ) : (
                 <List label={t("What I learned")}>
@@ -225,18 +232,71 @@ export function MemoryPanel() {
 
 /**
  * The guides Arc wrote from jobs the person let stand (learned_skills.rs). Archive takes one out of what
- * Arc reads, into the archive, never deleted; its row stays with Undo while the page is open.
+ * Arc reads. The host keeps user-archived guides available for Undo across visits.
  */
-function Skills({ host, known, onChange, onFailure }: { host: MemoryApi; known: LearnedSkills; onChange: (s: LearnedSkills) => void; onFailure: (e: unknown) => void }) {
+function Skills({ host, known, strategies, setStrategies, onChange, onFailure }: {
+  host: MemoryApi; known: LearnedSkills; strategies: StrategyDraft[]; setStrategies: (drafts: StrategyDraft[]) => void; onChange: (s: LearnedSkills) => void; onFailure: (e: unknown) => void }) {
   const t = useT();
   const lang = useLang();
-  const [archived, setArchived] = useState<LearnedSkill[]>([]);
+  const [legacyArchive, setLegacyArchive] = useState<LearnedSkill[]>([]);
+  const archived = known.archived ?? legacyArchive;
   const [busy, setBusy] = useState(false);
+  const [review, setReview] = useState<(GuideVersions & { name: string }) | null>(null);
+  const [changed, setChanged] = useState(false);
+  const [strategy, setStrategy] = useState<StrategyDraft | null>(null);
+  const [stale, setStale] = useState(false);
+  const decide = async (action: "approve" | "dismiss") => {
+    if (!strategy || busy) return;
+    setBusy(true);
+    try {
+      const page = await host.decideStrategy(strategy.token, action);
+      onChange(page);
+      setStrategies(page.drafts);
+    } catch (e) {
+      if (e instanceof ApiError && e.status === 409) {
+        setStale(true);
+        setStrategies([]);
+        try {
+          setStrategies((await host.strategyDrafts()).drafts);
+        } catch (error) { onFailure(error); }
+      } else onFailure(e);
+    } finally {
+      setStrategy(null);
+      setBusy(false);
+    }
+  };
+  const compare = async (name: string) => {
+    setBusy(true);
+    setChanged(false);
+    try {
+      setReview({ ...await host.guideVersions(name), name });
+    } catch (e) {
+      onFailure(e);
+    } finally { setBusy(false); }
+  };
+  const rollback = async () => {
+    if (!review || busy || changed) return;
+    setBusy(true);
+    try {
+      onChange(await host.rollbackGuide(review.name, review.token));
+      setReview(null);
+    } catch (e) {
+      if (e instanceof ApiError && e.status === 409) setChanged(true);
+      else {
+        setReview(null);
+        onFailure(e);
+      }
+    } finally { setBusy(false); }
+  };
   const move = async (skill: LearnedSkill, archive: boolean) => {
     setBusy(true);
     try {
-      onChange(await (archive ? host.archiveSkill(skill.name) : host.restoreSkill(skill.name)));
-      setArchived((a) => (archive ? [...a, skill] : a.filter((s) => s.name !== skill.name)));
+      const page = await (archive ? host.archiveSkill(skill.name) : host.restoreSkill(skill.name));
+      onChange(page);
+      // Older hosts omit the archive even after archiving. Keep immediate Undo for them.
+      if (!page.archived) {
+        setLegacyArchive((a) => (archive ? [...a, skill] : a.filter((s) => s.name !== skill.name)));
+      }
     } catch (e) {
       onFailure(e);
     } finally {
@@ -246,10 +306,53 @@ function Skills({ host, known, onChange, onFailure }: { host: MemoryApi; known: 
   const rows = [...known.skills.map((s) => ({ s, gone: false })), ...archived.filter((a) => !known.skills.some((s) => s.name === a.name)).map((s) => ({ s, gone: true }))];
   return (
     <div className="mb-4">
+      {stale && <p role="alert" className="text-[13px] text-bad">{t("The evidence changed. Review the available strategies again.")}</p>}
+      {known.on && strategies.length > 0 && (
+        <div className="mb-4">
+          <h3 className="mb-1.5 text-[13px] font-semibold">{t("Strategies to review")}</h3>
+          <List label={t("Strategies to review")}>
+            {strategies.map((draft) => (
+              <li key={draft.token} className="flex items-center gap-3 px-4 py-3">
+                <p className="min-w-0 flex-1 text-[13px] break-words">{draft.description}</p>
+                <Button size="sm" disabled={busy} onClick={() => { setStale(false); setStrategy(draft); }}>{t("Review strategy")}</Button>
+              </li>
+            ))}
+          </List>
+        </div>
+      )}
+      {strategy && <Dialog title={t("Review strategy")} description={strategy.name} onClose={() => { if (!busy) setStrategy(null); }} width={640} tall
+        footer={<>
+          <Button variant="quiet" disabled={busy} onClick={() => setStrategy(null)}>{t("Cancel")}</Button>
+          <Button disabled={busy} onClick={() => void decide("dismiss")}>{t("Dismiss strategy")}</Button>
+          <Button variant="primary" disabled={busy} onClick={() => void decide("approve")}>{t("Enable guide")}</Button>
+        </>}>
+        <div className="space-y-3 text-[13px]">
+          <p>{t("The same check passed after edits in {n} projects.", { n: strategy.projects })}</p>
+          {strategy.setbacks > 0 && <p>{t("Earlier results include {n} incomplete or failed attempts.", { n: strategy.setbacks })}</p>}
+          <p className="text-muted">{t("The guide combines repeated steps with general advice. Passing a check does not prove which edit helped or confirm delivery quality. Arc can read this guide only after you enable it.")}</p>
+          <h3 className="font-semibold">{strategy.description}</h3>
+          <pre className="whitespace-pre-wrap break-words rounded-lg border border-line p-3 text-[12px]">{strategy.body}</pre>
+          <p className="text-muted">{t("Dismissing this strategy stops future suggestions for this pattern.")}</p>
+        </div>
+      </Dialog>}
+      {review && <Dialog title={t("Compare versions")} description={review.name} onClose={() => { if (!busy) setReview(null); }} width={720} tall
+        footer={<>
+          <Button variant="quiet" disabled={busy} onClick={() => setReview(null)}>{t("Cancel")}</Button>
+          <Button variant="primary" disabled={busy || changed} onClick={() => void rollback()}>{t("Restore previous version")}</Button>
+        </>}>
+        <div className="space-y-4 text-[13px]">
+          {([[t("Current version"), review.current], [t("Previous version"), review.previous]] as const).map(([label, text]) =>
+            <div key={label}>
+              <h3 className="mb-1 font-semibold">{label}</h3>
+              <pre className="whitespace-pre-wrap break-words rounded-lg border border-line p-3 text-[12px]">{text}</pre>
+            </div>)}
+          {changed && <p role="alert" className="text-bad">{t("This guide changed. Compare the versions again.")}</p>}
+        </div>
+      </Dialog>}
       {!known.on && <p className="mb-2 text-[12.5px] text-muted">{t("«Learn from my use» is off: Arc writes no new guides and uses none it learned. Turn it on in Capabilities.")}</p>}
       {rows.length > 0 && (
         <>
-          {known.on && <p className="mb-1.5 text-[12.5px] text-muted">{t("Guides Arc wrote after jobs you did not correct. It reads them in similar jobs.")}</p>}
+          {known.on && known.skills.length > 0 && <p className="mb-1.5 text-[12.5px] text-muted">{t("Arc can read these guides in similar jobs.")}</p>}
           <List label={t("Guides learned")}>
             {rows.map(({ s, gone }) => (
               <li key={s.name} className={cx("flex items-start gap-3 px-4 py-3", gone && "opacity-70")}>
@@ -257,6 +360,7 @@ function Skills({ host, known, onChange, onFailure }: { host: MemoryApi; known: 
                   <p className="font-mono text-[13px] break-words">{s.name}</p>
                   <p className="text-[13px] break-words text-muted">{s.description}</p>
                   <p className="mt-0.5 text-[11.5px] text-faint">{gone ? t("Archived: Arc no longer uses it.") : skillOrigin(lang, s)}</p>
+                  {!gone && known.on && s.revisable && <Button size="sm" variant="quiet" disabled={busy} onClick={() => void compare(s.name)}>{t("Compare versions")}</Button>}
                 </div>
                 {gone ? (
                   <Button size="sm" disabled={busy} onClick={() => void move(s, false)}>

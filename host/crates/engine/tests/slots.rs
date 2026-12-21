@@ -118,6 +118,133 @@ fn a_chat_is_saved_again_only_with_enough_new_tokens() {
     assert!(worth_saving(65_000 + 6_500, Some(65_000)));
 }
 
+/// rc.20 game job (2026-12-13, engine.log): the job's view was compacted at 178K tokens (its old
+/// exchanges folded, message 2 rewritten), so the slot held a chat shorter than its file on disk
+/// (174,849 tokens). Each view_image (another chat: «tools changed») took the slot, the shorter chat was
+/// never saved (not 10 % more than the file, and the file was recent), and the job's next turn restored
+/// the pre-compaction file: 2 messages shared, 0 tokens reused, 91K-164K tokens read again four times
+/// (about 30 minutes). A substantial rewrite replaces the stale file even while it is recent.
+#[test]
+fn a_chat_rewritten_shorter_than_its_file_is_saved_before_another_chat_takes_the_slot() {
+    use earendel_engine::slots::Usage;
+    let dir = scratch("slot-rewritten");
+    let (port, calls) = fake_slots(dir.clone(), 174_849);
+    let cache = SlotCache::new(dir.clone(), 1 << 40, 4096);
+    let long = chat("Arc.", &["Build the game", "step 1", "step 2", "step 3"]);
+    let name = SlotCache::file_name("heavy", &prefix_key("heavy", &long).unwrap());
+    let look = || {
+        let mut r = chat("Look.", &["What is in the picture?"]);
+        r["tools"] = json!([]);
+        r
+    };
+    let lease = cache.acquire_request(port, "heavy", &long).unwrap();
+    cache.release_with(port, "heavy", &lease, Usage { prompt: 174_753, cached: Some(174_000) });
+    let other = cache.acquire_request(port, "heavy", &look()).unwrap();
+    cache.release_with(port, "heavy", &other, Usage { prompt: 1_157, cached: Some(0) });
+    let saves = |calls: &std::sync::Mutex<Vec<String>>| calls.lock().unwrap().iter().filter(|c| **c == format!("save {name}")).count();
+    assert_eq!(saves(&calls), 1, "the long chat is saved before the look: {:?}", calls.lock().unwrap());
+    // Compacted: the same chat, its second message rewritten, much shorter than the file.
+    let compacted = chat("Arc.", &["Build the game", "summary of steps 1-3", "step 4"]);
+    assert_eq!(prefix_key("heavy", &compacted).unwrap(), prefix_key("heavy", &long).unwrap(), "the same chat's key");
+    let lease = cache.acquire_request(port, "heavy", &compacted).unwrap();
+    cache.release_with(port, "heavy", &lease, Usage { prompt: 90_993, cached: Some(0) });
+    calls.lock().unwrap().clear();
+    let other = cache.acquire_request(port, "heavy", &look()).unwrap();
+    cache.release_with(port, "heavy", &other, Usage { prompt: 1_507, cached: Some(0) });
+    assert_eq!(saves(&calls), 1, "the compacted chat replaces the file it no longer continues: {:?} {:?}", other.note, calls.lock().unwrap());
+    // Growing the same compacted chat by a few tokens still waits for enough new ones (final25's rule).
+    let lease = cache.acquire_request(port, "heavy", &compacted).unwrap();
+    cache.release_with(port, "heavy", &lease, Usage { prompt: 91_318, cached: Some(90_000) });
+    calls.lock().unwrap().clear();
+    let other = cache.acquire_request(port, "heavy", &look()).unwrap();
+    cache.release_with(port, "heavy", &other, Usage { prompt: 1_492, cached: Some(0) });
+    assert_eq!(saves(&calls), 0, "{:?}", calls.lock().unwrap());
+}
+
+/// A saved slot also contains generated tokens. A small negative delta can be the last
+/// answer, or a short tool result omitted from the next turn, rather than a compaction.
+#[test]
+fn a_small_rewrite_does_not_replace_a_recent_file() {
+    let dir = scratch("slot-small-rewrite");
+    let (port, calls) = fake_slots(dir.clone(), 10_400);
+    let cache = SlotCache::new(dir, 1 << 40, 4096);
+    let other = chat("Other.", &["New request"]);
+    for end in ["with tool result", "next question"] {
+        let request = chat("Arc.", &["Start", end]);
+        let lease = cache.acquire_request(port, "heavy", &request).unwrap();
+        cache.release(port, "heavy", &lease, 10_000);
+        let alternate = cache.acquire_request(port, "heavy", &other).unwrap();
+        cache.release(port, "heavy", &alternate, 100);
+    }
+    assert_eq!(calls.lock().unwrap().iter().filter(|c| c.starts_with("save ")).count(), 1);
+}
+
+/// rc.21 review (2026-12-13): the rule above must not save a chat that only grows. Earendel's own chat
+/// ends the person's newest message with a tail (the language reminder, the personality line:
+/// chat_v1/context.rs) that the next turn no longer carries, so a file's last message is never the
+/// next request's. With another request taking the only slot between turns (the routing classifier on
+/// the working model), the growing chat is saved once, as before the rule, with or without that tail.
+#[test]
+fn a_chat_growing_turn_by_turn_is_saved_no_more_often_than_before() {
+    for tail in ["", "\n\n[Earendel: answer in English.]"] {
+        let dir = scratch("slot-growing");
+        let (port, calls) = fake_slots(dir.clone(), 10_000);
+        let cache = SlotCache::new(dir, 1 << 40, 4096);
+        let turn = |n: usize| {
+            let mut request = chat("Arc.", &(1..=n).map(|i| format!("question {i}")).collect::<Vec<_>>().iter().map(String::as_str).collect::<Vec<_>>());
+            let last = request["messages"].as_array_mut().unwrap().last_mut().unwrap();
+            last["content"] = json!(format!("{}{tail}", last["content"].as_str().unwrap()));
+            request
+        };
+        // From the second turn on (the first question then goes without the tail): one key.
+        let name = SlotCache::file_name("heavy", &prefix_key("heavy", &turn(2)).unwrap());
+        let other = chat("Route the message.", &["Which tool?"]);
+        for n in 1..=6 {
+            let lease = cache.acquire_request(port, "heavy", &turn(n)).unwrap();
+            cache.release(port, "heavy", &lease, 10_000 + 300 * n as i64);
+            let between = cache.acquire_request(port, "heavy", &other).unwrap();
+            cache.release(port, "heavy", &between, 5_000);
+        }
+        let saves = calls.lock().unwrap().iter().filter(|c| **c == format!("save {name}")).count();
+        assert_eq!(saves, 1, "tail {tail:?}: {:?}", calls.lock().unwrap());
+    }
+}
+
+/// rc.21 review (2026-12-13): an answer that called a tool ends its last engine call with the tool round
+/// (chat_v1/runner.rs), which the next turn, rebuilt from the chat's messages, no longer carries.
+#[test]
+fn a_chat_whose_answers_used_tools_is_saved_no_more_often_than_before() {
+    let dir = scratch("slot-tool-rounds");
+    let (port, calls) = fake_slots(dir.clone(), 10_000);
+    let cache = SlotCache::new(dir, 1 << 40, 4096);
+    let turn = |n: usize| {
+        let mut request = chat("Arc.", &(1..=n).map(|i| format!("question {i}")).collect::<Vec<_>>().iter().map(String::as_str).collect::<Vec<_>>());
+        let last = request["messages"].as_array_mut().unwrap().last_mut().unwrap();
+        last["content"] = json!(format!("{}\n\n[Earendel: answer in English.]", last["content"].as_str().unwrap()));
+        request
+    };
+    let with_round = |n: usize| {
+        let mut request = turn(n);
+        let messages = request["messages"].as_array_mut().unwrap();
+        messages.push(json!({"role": "assistant", "content": "", "tool_calls": [{"id": "1", "type": "function", "function": {"name": "web_search", "arguments": "{}"}}]}));
+        messages.push(json!({"role": "tool", "content": "results"}));
+        request
+    };
+    let name = SlotCache::file_name("heavy", &prefix_key("heavy", &turn(2)).unwrap());
+    let other = chat("Route the message.", &["Which tool?"]);
+    for n in 1..=6 {
+        // The answer's first engine call, then its last after a tool round: the slot holds the last.
+        for request in [turn(n), with_round(n)] {
+            let lease = cache.acquire_request(port, "heavy", &request).unwrap();
+            cache.release(port, "heavy", &lease, 10_000 + 300 * n as i64);
+        }
+        let between = cache.acquire_request(port, "heavy", &other).unwrap();
+        cache.release(port, "heavy", &between, 5_000);
+    }
+    let saves = calls.lock().unwrap().iter().filter(|c| **c == format!("save {name}")).count();
+    assert_eq!(saves, 1, "{:?}", calls.lock().unwrap());
+}
+
 fn chat(system: &str, turns: &[&str]) -> serde_json::Value {
     let mut messages = vec![json!({"role": "system", "content": system})];
     for (i, q) in turns.iter().enumerate() {
@@ -890,4 +1017,89 @@ fn a_miss_names_template_variables_that_changed_the_start() {
     tooled["tools"] = json!([{"type": "function", "function": {"name": "search_document"}}]);
     let line = miss_line("heavy", 0, &Shape::of_with("heavy", &tooled, true), Some(&held), Usage { prompt: 55_700, cached: Some(0) }).unwrap();
     assert!(line.contains("tools changed"), "{line}");
+}
+
+/// Repeated returns to a long, growing prefix paid for the same tail on every switch.
+/// Age the metadata instead of waiting for the real idle interval.
+#[test]
+fn returning_to_a_growing_prefix_can_refresh_once_between_idle_saves() {
+    fn saves(scenario: &str, age: u64, turns: usize, tokens: i64, max_bytes: u64, rewrite: bool) -> usize {
+        let dir = scratch(scenario);
+        let (port, calls) = fake_slots(dir.clone(), 32_000);
+        let cache = SlotCache::new(dir.clone(), max_bytes, 4096);
+        let start = chat("System", &["first", "second"]);
+        let next = chat("System", &["first", if rewrite { "changed" } else { "second" }, "third"]);
+        let other = chat("Different", &["brief"]);
+        let name = SlotCache::file_name("model", &prefix_key("model", &start).unwrap());
+        for i in 0..=turns {
+            let lease = cache.acquire_request(port, "model", if i == 0 { &start } else { &next }).unwrap();
+            cache.release(port, "model", &lease, if i == 0 { 32_000 } else { tokens });
+            if i > 0 {
+                std::fs::File::open(dir.join(&name).with_extension("marks")).unwrap()
+                    .set_modified(SystemTime::now() - Duration::from_secs(age)).unwrap();
+            }
+            let lease = cache.acquire_request(port, "model", &other).unwrap();
+            cache.release(port, "model", &lease, 20);
+        }
+        let count = calls.lock().unwrap().iter().filter(|c| **c == format!("save {name}")).count();
+        count
+    }
+    assert_eq!(saves("refresh-early", 270, 3, 43_000, 1 << 30, false), 1);
+    assert_eq!(saves("refresh-few", 330, 1, 43_000, 1 << 30, false), 1);
+    assert_eq!(saves("refresh-small", 330, 3, 34_000, 1 << 30, false), 1);
+    assert_eq!(saves("refresh-rewrite", 330, 3, 43_000, 1 << 30, true), 1);
+    assert_eq!(saves("refresh-tiny", 330, 3, 43_000, 12, false), 1);
+    assert_eq!(saves("refresh-growing", 330, 5, 43_000, 1 << 30, false), 2);
+}
+
+/// RC5: a short speculative chat prefix must not trigger a synchronous slot
+/// write when the real first request has a different tool menu or template.
+#[test]
+fn an_unused_short_chat_primer_does_not_delay_a_different_first_request() {
+    for different_tools in [true, false] {
+        let dir = scratch(if different_tools { "primer-tools" } else { "primer-effort" });
+        let (port, calls) = fake_template_router(dir.clone(), 2000, true);
+        let cache = SlotCache::new(dir.clone(), 1 << 30, 4096);
+        let mut start = with_thinking(chat("Assistant", &[earendel_engine::prewarm::MARK]), true);
+        start["tools"] = json!([{"type":"function", "function":{"name":"search"}}]);
+        let warm = cache.acquire_start(port, "heavy", &start).unwrap();
+        cache.release(port, "heavy", &warm, 2000);
+        let mut other = with_thinking(chat("Assistant", &["First question"]), different_tools);
+        if !different_tools {
+            other["tools"] = start["tools"].clone();
+        }
+        let first = cache.acquire_request(port, "heavy", &other).unwrap();
+        assert!(first.note.is_none(), "unused prefix: {:?}", first.note);
+        assert!(calls.lock().unwrap().iter().all(|op| op == "apply-template"));
+        cache.release(port, "heavy", &first, 2052);
+        assert_eq!(cache.save_all(port, "heavy").len(), 1, "keep the real request's anchor");
+    }
+}
+
+/// A classifier still needed after a job is saved on the first free maintenance
+/// tick, so a later incompatible chat does not have to wait for its first save.
+#[test]
+fn classifier_primer_saves_on_an_idle_tick_and_survives_the_next_chat() {
+    let dir = scratch("primer-idle");
+    let (port, calls) = fake_template_router(dir.clone(), 207, true);
+    let cache = SlotCache::new(dir.clone(), 1 << 30, 4096);
+    let route = |question: &str| {
+        let mut r = chat("Classify", &[question]);
+        r["format"] = json!({"type":"object"});
+        r["think"] = json!(false);
+        r["options"] = json!({"earendel_internal":true});
+        earendel_engine::translate::chat_request(&r, &serde_json::Map::new(), "heavy").unwrap()
+    };
+    let warm = cache.acquire_start(port, "heavy", &route(earendel_engine::prewarm::MARK)).unwrap();
+    assert!(cache.save_idle(port).is_empty());
+    cache.release(port, "heavy", &warm, 207);
+    assert_eq!(cache.save_idle(port).len(), 1);
+    assert!(cache.save_idle(port).is_empty());
+    let first = cache.acquire_request(port, "heavy", &chat("Assistant", &["First question"])).unwrap();
+    assert!(first.note.is_none());
+    cache.release(port, "heavy", &first, 200);
+    let next = cache.acquire_request(port, "heavy", &route("Classify this")).unwrap();
+    assert_eq!(next.held.unwrap().tokens, 207);
+    let ops: Vec<_> = calls.lock().unwrap().iter().filter(|op| *op != "apply-template").cloned().collect();
+    assert_eq!(ops, [format!("save heavy-{}.bin", warm.key), format!("restore heavy-{}.bin", warm.key)]);
 }

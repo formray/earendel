@@ -53,6 +53,41 @@ fn open(root: &Path) -> Workspace {
     .expect("workspace")
 }
 
+/// Run each environment in a fresh process. The parent test runner may itself be isolated.
+#[test]
+fn isolated_trials_can_disable_registry_access_without_changing_normal_jobs() {
+    use crate::registry_proxy::Reach;
+    use crate::terminal::Terminal;
+    const CHILD: &str = "EARENDEL_TEST_REGISTRY_CHILD";
+    if let Ok(expected) = std::env::var(CHILD) {
+        let temp = Temp::new();
+        let mut workspace = open(&temp.0);
+        workspace.set_terminal(Terminal::Protected);
+        if expected == "offline" {
+            assert_eq!(workspace.registries, Reach::Offline);
+            assert_eq!(workspace.registries.resolve(), None);
+            let report = workspace.run_shell(
+                Some(r#"printf '%s' "${HTTPS_PROXY:-}${npm_config_https_proxy:-}${CARGO_HTTP_PROXY:-}""#),
+                None, 60.0, &crate::runs::Input::None,
+            ).unwrap();
+            assert!(report.ok && report.stdout.is_empty(), "{report:?}");
+        } else {
+            assert_eq!(workspace.registries, Reach::Auto);
+        }
+        return;
+    }
+    for (isolated, offline, expected) in [("1", "1", "offline"), ("1", "0", "auto"), ("0", "1", "auto")] {
+        let child = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "workspace_tests::isolated_trials_can_disable_registry_access_without_changing_normal_jobs"])
+            .env(CHILD, expected)
+            .env("EARENDEL_TEST_ISOLATION", isolated)
+            .env("EARENDEL_TEST_OFFLINE_REGISTRIES", offline)
+            .output().unwrap();
+        let log = String::from_utf8_lossy(&child.stdout);
+        assert!(child.status.success() && log.contains("1 passed"), "{log}\n{}", String::from_utf8_lossy(&child.stderr));
+    }
+}
+
 fn code(result: crate::workspace::Result<impl std::fmt::Debug>) -> String {
     match result {
         Ok(value) => panic!("expected an error, got {value:?}"),
@@ -283,6 +318,68 @@ fn test_incomplete_source_zip_enforces_source_and_both_archive_limits() {
             "archive_limit"
         );
     }
+}
+
+#[test]
+fn desktop_swift_skips_unattributed_ambiguous_stale_or_cancelled_sources() {
+    let temp = Temp::new();
+    let mut ws = open(&temp.0.join("project"));
+    let main = "import SwiftUI\n@main struct OneApp: App {}";
+    let row = ("One.swift".to_owned(), digest(main.as_bytes()));
+    ws.write_file("One.swift", main).unwrap();
+    let event = Event::new();
+    assert!(!ws.package_swift_app(&[], &event).unwrap());
+    ws.write_file("Two.swift", main).unwrap();
+    assert!(!ws.package_swift_app(&[row.clone(), ("Two.swift".into(), row.1.clone())], &event).unwrap());
+    event.set();
+    assert!(!ws.package_swift_app(std::slice::from_ref(&row), &event).unwrap());
+    ws.write_file("One.swift", "// changed").unwrap();
+    assert_eq!(code(ws.package_swift_app(&[row], &Event::new())), "artifact_changed");
+    assert!(ws.artifacts().unwrap().iter().all(|r| !r.path.contains(".app/")));
+}
+
+#[test]
+#[cfg(target_os = "macos")]
+fn desktop_swift_cancel_at_signing_or_foreign_bundle_never_replaces_files() {
+    let temp = Temp::new();
+    let mut ws = open(&temp.0.join("project"));
+    let main = "import SwiftUI\n@main struct OneApp: App { var body: some Scene { WindowGroup { Text(\"one\") } } }";
+    let row = ("One.swift".to_owned(), digest(main.as_bytes()));
+    ws.write_file("One.swift", main).unwrap();
+    let cancel = Event::new();
+    let stop = cancel.clone();
+    ws.hooks.lock().unwrap().host = Some(Box::new(move |argv: &[&str]| {
+        if argv.contains(&"--verify") { stop.set(); }
+        None
+    }));
+    let app = ws.root().join("build/One.app");
+    assert!(matches!(ws.package_swift_app(std::slice::from_ref(&row), &cancel), Err(crate::workspace::Error::Aborted)));
+    assert!(!app.exists());
+    assert!(ws.read_seal_receipt().unwrap().is_none());
+    ws.hooks.lock().unwrap().host = None;
+    std::fs::create_dir_all(&app).unwrap();
+    std::fs::write(app.join("mine"), b"keep").unwrap();
+    assert!(!ws.package_swift_app(&[row], &Event::new()).unwrap());
+    assert_eq!(std::fs::read(app.join("mine")).unwrap(), b"keep");
+    assert!(ws.read_seal_receipt().unwrap().is_none());
+}
+
+#[test]
+#[cfg(target_os = "macos")]
+fn desktop_swift_appkit_rebuilds_main_instead_of_trusting_the_projects_binary() {
+    let temp = Temp::new();
+    let mut ws = open(&temp.0.join("project"));
+    let source = "import AppKit\nlet app = NSApplication.shared\nlet window = NSWindow()\nwindow.title = \"Fern\"\napp.run()";
+    let row = ("main.swift".to_owned(), digest(source.as_bytes()));
+    ws.write_file("main.swift", source).unwrap();
+    let existing = ws.root().join("build/Fern.app/Contents/MacOS");
+    std::fs::create_dir_all(&existing).unwrap();
+    std::fs::write(existing.join("Fern"), b"untrusted").unwrap();
+    assert!(ws.package_swift_app(&[row], &Event::new()).unwrap());
+    assert_eq!(std::fs::read(existing.join("Fern")).unwrap(), b"untrusted");
+    let sealed = ws.packaged_app().unwrap();
+    assert_ne!(sealed.path, "build/Fern.app");
+    assert!(std::process::Command::new("/usr/bin/codesign").args(["--verify", "--strict"]).arg(ws.root().join(&sealed.path)).status().unwrap().success());
 }
 
 #[test]
@@ -1846,6 +1943,28 @@ fn a_script_run_in_the_jobs_shell_finds_the_tools_every_mac_has() {
     assert_eq!(ran.stdout.lines().collect::<Vec<_>>(), vec!["2", "Darwin", "9dd4e461", "found"], "{ran:?}");
 }
 
+#[test]
+fn python_test_targets_one_named_file_without_hiding_a_failing_suite() {
+    let temp = Temp::new();
+    let mut workspace = open(&temp.0);
+    workspace.write_file("score.py", "def score(): return 42\n").unwrap();
+    workspace.write_file("spec/test_score.py", "import unittest, score\nclass Case(unittest.TestCase):\n def test_value(self): self.assertEqual(score.score(), 42)\n").unwrap();
+    workspace.write_file("spec/test_other.py", "import unittest\nclass Case(unittest.TestCase):\n def test_other(self): self.fail('sibling failed')\n").unwrap();
+    workspace.write_file("spec/nested/__init__.py", "# a second package\n").unwrap();
+    workspace.write_file("spec/nested/test_score.py", "import unittest\nclass Nested(unittest.TestCase):\n def test_other(self): self.fail('same basename in another package')\n").unwrap();
+    let target = workspace.run("python_test", "spec/test_score.py", None, 60.0).unwrap();
+    assert!(target.ok, "{target:?}");
+    assert_ne!(workspace.check_identity("python_test", "spec/test_score.py"), workspace.check_identity("python_test", "spec"));
+    for path in ["spec/test_other.py", "spec"] {
+        let other = workspace.run("python_test", path, None, 60.0).unwrap();
+        assert!(!other.ok && format!("{}{}", other.stdout, other.stderr).contains("sibling failed"), "{other:?}");
+    }
+    workspace.write_file("spec/test_empty.py", "pass\n").unwrap();
+    for path in ["spec/test_empty.py", "score.py", "spec/test_absent.py"] {
+        assert!(!workspace.run("python_test", path, None, 60.0).unwrap().ok, "{path}");
+    }
+}
+
 /// Live tests of 2026-11-25 and 26: «with pytest tests» was answered with unittest three times,
 /// because python_test knew unittest only. With pytest in the project's venv the check runs pytest
 /// (plain test functions, pytest.raises); without it, unittest as before.
@@ -1870,6 +1989,8 @@ fn python_test_runs_pytest_when_the_venv_has_it() {
     assert!(made.ok, "{made:?}");
     let tested = workspace.run("python_test", "", None, 120.0).unwrap();
     assert!(tested.ok && tested.stdout.contains("2 passed"), "{tested:?}");
+    let one = workspace.run("python_test", "tests/test_somma.py", None, 120.0).unwrap();
+    assert!(one.ok && one.stdout.contains("2 passed"), "{one:?}");
     workspace.write_file("tests/test_somma.py", "from somma import somma\n\ndef test_somma():\n    assert somma(2, 3) == 6\n").unwrap();
     let failed = workspace.run("python_test", "", None, 120.0).unwrap();
     assert!(!failed.ok && failed.stdout.contains("1 failed"), "{failed:?}");
@@ -2455,6 +2576,39 @@ fn the_runners_final_summaries_are_recognised() {
 
 #[test]
 #[cfg(target_os = "macos")]
+fn admission_survives_a_removed_launch_tmpdir() {
+    use crate::terminal::Terminal;
+    const CHILD: &str = "EARENDEL_TEST_REMOVED_LAUNCH_TMPDIR";
+    if std::env::var_os(CHILD).is_some() {
+        let gone = std::env::temp_dir();
+        assert!(!gone.exists());
+        let config = HostConfig { python: python(), support_dir: None };
+        for level in [Terminal::Open, Terminal::Protected, Terminal::Strict] {
+            let root = std::env::current_dir().unwrap().join(format!("{level:?}"));
+            let mut workspace = Workspace::new_at(&root, &config, level).unwrap();
+            let result = workspace.admission().unwrap();
+            assert_eq!(result["ok"], true, "{level:?} {result}");
+            assert_eq!(result["probes"].as_array().unwrap().len(), 4);
+            let session = root.join(".earendel-tmp/session");
+            std::fs::create_dir(&session).unwrap();
+            assert!(crate::probe::probe(&workspace.sandbox(), &session, false, false, false, false, &[]).unwrap());
+            assert!(!gone.exists(), "must not recreate an inherited path");
+        }
+        return;
+    }
+    let temp = Temp::new();
+    let child = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", "workspace_tests::admission_survives_a_removed_launch_tmpdir"])
+        .current_dir(&temp.0)
+        .env(CHILD, "1")
+        .env("TMPDIR", temp.0.join("removed").join("tmp"))
+        .output().unwrap();
+    let log = String::from_utf8_lossy(&child.stdout);
+    assert!(child.status.success() && log.contains("1 passed"), "{log}\n{}", String::from_utf8_lossy(&child.stderr));
+}
+
+#[test]
+#[cfg(target_os = "macos")]
 fn open_admission_with_apple_developer_python() {
     let temp = Temp::new();
     let mut workspace = open(&temp.0.join("project"));
@@ -2705,4 +2859,36 @@ fn arc_md_is_in_view_in_a_built_project_and_hidden_in_an_imported_one() {
     ws.write_memory(Some("# ARC.md\nmine\n")).unwrap();
     assert!(!imported.0.join("ARC.md").exists(), "the person's own folder gets no new file in view");
     assert_eq!(ws.read_memory().unwrap().as_deref(), Some("# ARC.md\nmine\n"));
+}
+
+#[test]
+fn modern_three_keeps_the_requested_renderer_and_revision_per_page() {
+    let temp = Temp::new();
+    let mut ws = open(&temp.0);
+    for (name, script) in [("webgl", "three.min.js"), ("gpu", "three.webgpu.min.js")] {
+        let path = format!("pages/{name}.html");
+        let page = format!("<script defer src='../vendor/three-r187/{script}'></script>");
+        ws.write_file(&path, &page).unwrap();
+        let packaged = crate::offline_html::package(&path, page.clone().into_bytes(), crate::MAX_ARCHIVE_BYTES).unwrap();
+        let text = std::str::from_utf8(&packaged).unwrap();
+        assert!(text.contains("data:text/javascript;base64,") && text.contains("Permission is hereby granted"));
+        assert!(text.contains("defer") && !text.contains("vendor/three"));
+        assert!(crate::offline_html::package(&path, page.clone().into_bytes(), packaged.len() - 1).is_err());
+        let writes = ws.bring_libraries().unwrap();
+        assert!(writes.contains(&format!("vendor/three-r187/{script}")));
+        assert!(temp.0.join("vendor/three-r187/LICENSE").is_file());
+        assert!(!temp.0.join("vendor/three-r128").exists());
+        if name == "webgl" {
+            assert!(!temp.0.join("vendor/three-r187/three.webgpu.min.js").exists());
+        }
+        let bytes = std::fs::read(temp.0.join(format!("vendor/three-r187/{script}"))).unwrap();
+        use base64::Engine;
+        assert!(text.contains(&base64::engine::general_purpose::STANDARD.encode(&bytes)));
+        assert_eq!(std::fs::read_to_string(temp.0.join(path)).unwrap(), page);
+        assert!(ws.bring_libraries().unwrap().is_empty());
+    }
+    ws.write_file("old.html", "<script src='earendel:three/r128/three.min.js'></script>").unwrap();
+    ws.bring_libraries().unwrap();
+    assert!(temp.0.join("vendor/three-r128/three.min.js").is_file());
+    assert_eq!(ws.sources().unwrap().len(), 3);
 }

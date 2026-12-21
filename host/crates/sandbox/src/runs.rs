@@ -88,8 +88,13 @@ fn swiftc() -> Option<String> {
 /// SwiftUI, a warm one about 1 s (measured 2026-10-29). Only compilers write it (diagnose runs
 /// no project code), and only the system SDK's modules are built into it.
 fn diagnose_module_cache() -> Option<String> {
-    let directory = std::env::temp_dir().join("earendel-diagnose-module-cache");
-    std::fs::create_dir_all(&directory).ok()?;
+    let directory = probe::host_temp_dir().ok()?.join("earendel-diagnose-module-cache");
+    match std::fs::create_dir(&directory) {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists
+            && std::fs::symlink_metadata(&directory).ok()?.is_dir() => {}
+        Err(_) => return None,
+    }
     Some(py_realpath(&directory.to_string_lossy()))
 }
 
@@ -235,36 +240,138 @@ pub(crate) struct ProtectedFence {
 /// Present while the host makes the project's venv ([`Workspace::ensure_python`]).
 const VENV_MAKING: &str = ".earendel/venv-making";
 
-/// An owned temporary directory (`tempfile.TemporaryDirectory(prefix=...)`), removed on drop.
-struct TemporaryDirectory(PathBuf);
-
-impl TemporaryDirectory {
-    fn new(prefix: &str) -> std::io::Result<TemporaryDirectory> {
-        use std::os::unix::fs::DirBuilderExt;
-        let base = crate::policy::PyPath::new(&std::env::temp_dir().to_string_lossy()).as_string();
-        loop {
-            let path = PathBuf::from(format!("{base}/{prefix}{}", &uuid4_hex()[..8]));
-            match std::fs::DirBuilder::new().mode(0o700).create(&path) {
-                Ok(()) => return Ok(TemporaryDirectory(path)),
-                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
-                Err(error) => return Err(error),
-            }
-        }
-    }
-}
-
-impl Drop for TemporaryDirectory {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
-    }
-}
-
 /// `Path.mkdir()` (mode 0o777 under the umask; fails when it exists).
 pub(crate) fn mkdir(path: &Path) -> Result<()> {
     std::fs::create_dir(path).map_err(Error::from)
 }
 
 impl Workspace {
+    /// Keep a private list of module members bound to the last seal. The paths in this hint
+    /// are never opened. Only a member still in the guarded source manifest, with its exact
+    /// previous hash, can accompany a change to that same module.
+    fn swift_module_files(&self, changes: &[(String, String)]) -> Result<BTreeMap<String, String>> {
+        let mut files: BTreeMap<_, _> = changes.iter().cloned().collect();
+        let Some(seal) = self.seal_receipt.as_deref() else { return Ok(files) };
+        let Ok(payload) = self.root.bytes(".earendel/swift-module.json", true, crate::MAX_FILE_BYTES) else { return Ok(files) };
+        let Ok((id, prior)) = serde_json::from_slice::<(String, BTreeMap<String, String>)>(&payload) else { return Ok(files) };
+        if id != digest(seal) || !files.keys().any(|name| prior.contains_key(name)) {
+            return Ok(files);
+        }
+        let current: BTreeMap<_, _> = self.source_hashes()?.into_iter().collect();
+        for (path, hash) in prior {
+            if !files.contains_key(&path) && path.ends_with(".swift") && current.get(&path) == Some(&hash) {
+                files.insert(path, hash);
+            }
+        }
+        Ok(files)
+    }
+
+    /// A one-module SwiftUI or AppKit application. Only use this job's source snapshots. Never adopt a
+    /// binary, compiler arguments, installer, plist or signature supplied by the project.
+    pub fn package_swift_app(&mut self, changes: &[(String, String)], cancel: &Event) -> Result<bool> {
+        let files = self.swift_module_files(changes)?;
+        let mut sources = Vec::new();
+        let mut entry = None;
+        let main = pycompat::pyre!(r"(?m)^\s*@main\s+(?:public\s+)?struct\s+([A-Za-z][A-Za-z0-9_]{0,63})\s*:\s*(?:SwiftUI\.)?App\b");
+        for (path, hash) in &files {
+            if !path.ends_with(".swift") || path.split('/').any(|p| matches!(p.to_ascii_lowercase().as_str(),
+                "build" | "target" | "tests" | "test" | "packages" | "vendor")) {
+                continue;
+            }
+            let source = self.read_file(path)?;
+            if digest(source.as_bytes()) != *hash {
+                return Err(WorkspaceError::ArtifactChanged.into());
+            }
+            let parent = Path::new(path).parent();
+            for found in main.finditer(&source) {
+                let Some(name) = found.group(1) else { return Ok(false) };
+                let name = name.strip_suffix("App").filter(|s| !s.is_empty()).unwrap_or(name);
+                if entry.replace((parent, name.to_owned(), None)).is_some() {
+                    return Ok(false);
+                }
+            }
+            if source.lines().any(|line| matches!(line.trim(), "import AppKit" | "import Cocoa"))
+                && source.contains("NSApplication.shared") && source.contains(".run()") && !source.contains("@main") {
+                let title = pycompat::pyre!(r#"(?m)^\s*[\w.]+\.title\s*=\s*"([a-zA-Z0-9][a-zA-Z0-9 _-]{0,47})""#);
+                let name = title.search(&source).and_then(|m| m.group(1)).unwrap_or("Progetto");
+                if entry.replace((parent, name.to_owned(), Some(path))).is_some() {
+                    return Ok(false);
+                }
+            }
+            sources.push((parent, source, path, hash));
+        }
+        let Some((parent, mut name, script)) = entry else { return Ok(false) };
+        sources.retain(|(dir, ..)| *dir == parent);
+        let app = format!("build/{name}.app");
+        let target = self.root.path().join(&app);
+        // A project may have already built its own copy. Leave that one untouched.
+        // Use a distinct sealed output and the original display name for the download.
+        if (target.exists() || crate::files::is_symlink(&target)) && self.check_app(&app, true).is_err() {
+            if crate::files::is_symlink(&target) || !target.join("Contents/MacOS").is_dir() || name.len() > 53 {
+                return Ok(false);
+            }
+            name.push_str(" - Earendel");
+            let alternate = format!("build/{name}.app");
+            let other = self.root.path().join(&alternate);
+            if (other.exists() || crate::files::is_symlink(&other)) && self.check_app(&alternate, true).is_err() {
+                return Ok(false);
+            }
+        }
+        let (Some(compiler), Some(sdk), Some(cache)) = (swiftc(), self.sdk.clone(), diagnose_module_cache()) else {
+            return Ok(false);
+        };
+        if cancel.is_set() || !self.sandbox_ready() || self.begin(true).is_none() {
+            return Ok(false);
+        }
+        let relative = format!(".earendel-tmp/swift-{}", uuid4_hex());
+        let private = PathBuf::from(self.path_of(&relative));
+        let binary = format!("{relative}/app");
+        let built = (|| -> Result<bool> {
+            self.root.mkdir(&relative)?;
+            if !self.probe(&private, false, false, true, false)? { return Ok(false); }
+            let mut command = vec![compiler, "-sdk".into(), sdk,
+                "-module-name".into(), "EarendelApplication".into(), "-module-cache-path".into(), cache.clone(),
+                "-o".into(), self.path_of(&binary)];
+            if script.is_none() { command.push("-parse-as-library".into()); }
+            for (index, (_, source, original, _)) in sources.iter().enumerate() {
+                let path = if script == Some(*original) { format!("{relative}/main.swift") } else { format!("{relative}/Source{index}.swift") };
+                self.root.atomic(&path, source.as_bytes(), true, 0o600)?;
+                command.push(self.path_of(&path));
+            }
+            let mut policy = self.policy_text(&private, &Options { compiler: true, writes: Writes::Private, ..Options::default() })?;
+            policy.push_str(&format!("\n(allow file-read* file-write* (subpath {}))", policy::quote(&cache)));
+            let mut request = Request::new(command, policy, &private, f64::INFINITY);
+            request.cancel = self.stop_events(Some(cancel));
+            request.idle_limit = Some(self.idle_stop_s);
+            request.idle_lifted = self.idle_lifted.clone();
+            request.cwd = Some(private.clone());
+            let outcome = self.execute(request)?;
+            if !outcome.ok || cancel.is_set() || self.lease_cancelled() { return Ok(false); }
+            self.record_artifact(&binary)?;
+            Ok(true)
+        })();
+        self.end();
+        let result = built.and_then(|built| {
+            if !built || cancel.is_set() { return Ok(false); }
+            let mut module = BTreeMap::new();
+            for (_, _, path, hash) in sources {
+                if digest(self.read_file(path)?.as_bytes()) != *hash {
+                    return Err(WorkspaceError::ArtifactChanged.into());
+                }
+                module.insert(path, hash);
+            }
+            self.package_executable(&name, &binary, Some(cancel))?;
+            if let Some(seal) = &self.seal_receipt {
+                let receipt = json!([digest(seal), module]).to_string();
+                self.atomic_checked(".earendel/swift-module.json", receipt.as_bytes(), true, 0o600)?;
+            }
+            Ok(true)
+        });
+        self.verified.remove(&binary);
+        let _ = std::fs::remove_dir_all(&private);
+        result
+    }
+
     /// The `_execute` stop events: `cancel_event` and `self._lease_cancel`, whichever exist.
     pub(crate) fn stop_events(&self, cancel: Option<&Event>) -> Vec<Event> {
         let mut events: Vec<Event> = cancel.cloned().into_iter().collect();
@@ -349,7 +456,7 @@ impl Workspace {
             return Ok(true);
         }
         // Owned canaries only; never inspect personal files to demonstrate denial.
-        let outer = TemporaryDirectory::new("earendel-sandbox-canary-")?;
+        let outer = probe::TemporaryDirectory::canary()?;
         let outside = outer.0.join("private.txt");
         std::fs::write(&outside, "controlled canary")?;
         let target = outer.0.join("forbidden.txt");
@@ -635,20 +742,43 @@ impl Workspace {
                 Ok((vec![command], vec![]))
             }
             CheckProfile::PythonTest => {
-                let directory = if path.is_empty() { "tests" } else { path };
-                parts(directory, false)?;
-                let full = self.root.path().join(directory);
-                if !full.is_dir() || crate::files::is_symlink(&full) {
+                let target = if path.is_empty() { "tests" } else { path };
+                parts(target, false)?;
+                let full = self.root.path().join(target);
+                // Accept an explicit test module separately from its suite.
+                // Discovery with a filename pattern would also execute matching
+                // modules from nested packages.
+                let single = full.is_file()
+                    && target.ends_with(".py")
+                    && full.file_stem().and_then(|s| s.to_str()).is_some_and(|stem| {
+                        (stem.starts_with("test") || stem.ends_with("_test"))
+                            && stem.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_')
+                    });
+                if (!full.is_dir() && !single) || crate::files::is_symlink(&full) {
                     return Err(WorkspaceError::MissingTests.into());
                 }
                 // pytest when the project's venv has it (it also runs unittest classes), else unittest:
                 // a request for pytest tests got unittest ones three times in two days of live tests
                 // (2026-11-25/26), because this check knew unittest only.
-                let code = "import sys,unittest,importlib.util; sys.path.insert(0,sys.argv[1])\n\
-if importlib.util.find_spec('pytest'): import pytest; sys.exit(int(pytest.main(['-q','-p','no:cacheprovider','--rootdir',sys.argv[1],sys.argv[2]])))\n\
-suite=unittest.defaultTestLoader.discover(sys.argv[2]); \
-count=suite.countTestCases(); result=unittest.TextTestRunner(verbosity=2).run(suite); \
-sys.exit(0 if count and result.wasSuccessful() else 1)";
+                let code = r#"import os,sys,unittest,importlib.util
+root,target=sys.argv[1:3]
+sys.path.insert(0,root)
+if importlib.util.find_spec('pytest'):
+    import pytest
+    sys.exit(int(pytest.main(['-q','-p','no:cacheprovider','--rootdir',root,target])))
+if os.path.isfile(target):
+    sys.path.insert(0,os.path.dirname(target))
+    name=os.path.splitext(os.path.basename(target))[0]
+    spec=importlib.util.spec_from_file_location(name,target)
+    module=importlib.util.module_from_spec(spec)
+    sys.modules[name]=module
+    spec.loader.exec_module(module)
+    suite=unittest.defaultTestLoader.loadTestsFromModule(module)
+else:
+    suite=unittest.defaultTestLoader.discover(target)
+count=suite.countTestCases()
+result=unittest.TextTestRunner(verbosity=2).run(suite)
+sys.exit(0 if count and result.wasSuccessful() else 1)"#;
                 let venv = if self.open() { self.open_venv_python() } else { crate::offline::venv_python(&self.root_text, &self.tools.python) };
                 let python = venv.unwrap_or_else(|| self.tools.python.clone());
                 Ok((
@@ -659,7 +789,7 @@ sys.exit(0 if count and result.wasSuccessful() else 1)";
                         "-c".into(),
                         code.into(),
                         self.root_text.clone(),
-                        self.path_of(directory),
+                        self.path_of(target),
                     ]],
                     vec![],
                 ))
@@ -1059,6 +1189,17 @@ except (SyntaxError, ValueError) as e:
         if files.is_empty() {
             let reason = if profile == CheckProfile::ShellTest { "missing_tests" } else { "missing_shell_source" };
             return Ok(Report::base(true).with_reason(reason));
+        }
+        // Validate the entire suite before its first side effect. A syntax
+        // check never runs the script and may inspect a program for use later
+        // on the person's own files.
+        if profile == CheckProfile::ShellTest {
+            for file in &files {
+                let source = self.read_file(file)?;
+                if crate::command_risk::outside_project(&source, self.root()) {
+                    return Ok(Report::base(true).with_reason(WorkspaceError::CommandPathOutsideProject.code()));
+                }
+            }
         }
         let zsh = |p: &str| p.ends_with(".zsh") || self.source_bytes(p).ok().is_some_and(|t| String::from_utf8_lossy(&t).lines().next().is_some_and(|l| l.starts_with("#!") && l.contains("zsh")));
         let quote = |p: &str| format!("'{}'", p.replace('\'', "'\\''"));
@@ -1819,6 +1960,15 @@ except (SyntaxError, ValueError) as e:
             self.ensure_python(script, cancel);
         }
         let mut argv: Vec<String> = SHELL_COMMAND.iter().map(|s| (*s).to_owned()).collect();
+        // A private TMPDIR under a volume such as "External SSD" can turn
+        // one unquoted cleanup operand into several unrelated paths. On
+        // these lines use zsh's native single-word parameter expansion.
+        // Do not change the submitted script, globs or ordinary sh commands.
+        if self.root_text.contains([' ', '\t', '\n'])
+            && pycompat::pyre!(r"\$\{?(?:TMPDIR|TMP|TEMP)\b").is_search(script)
+        {
+            argv.splice(argv.len() - 1..argv.len() - 1, ["+o".to_owned(), "shwordsplit".to_owned()]);
+        }
         argv.push(script.to_owned());
         let result = self.run_command_as(
             &Argv::Strings(argv),

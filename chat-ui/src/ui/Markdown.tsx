@@ -148,7 +148,8 @@ export const Markdown = memo(function Markdown({ text, streaming = false, source
       {stable.map((piece, i) => (
         <Block key={i} text={piece} streaming sources={sources} />
       ))}
-      <CalmBlock text={tail} sources={sources} />
+      {/* Give each new tail its own first draw. Reusing the previous one briefly repeats the finished block. */}
+      {tail.trim() && <CalmBlock key={stable.length} text={tail} sources={sources} />}
     </div>
   );
 });
@@ -163,15 +164,15 @@ const Block = memo(function Block({ text, streaming, sources, page }: { text: st
 });
 
 /**
- * The block still being written, drawn at most as often as drawing it allows: the wait before the
- * next draw is twice what the last one cost (16-250 ms), so a long block never takes every frame.
+ * The block still being written. Leave twice the last drawing cost (16-250 ms) between
+ * draws, counting time already spent waiting for text. A burst shares one pending draw.
  */
 function CalmBlock({ text, sources }: { text: string; sources: AnswerSource[] }) {
   const [shown, setShown] = useState(text);
   const latest = useRef(text);
   const timer = useRef<number | null>(null);
-  const started = useRef(0);
-  const cost = useRef(0);
+  const started = useRef<number | null>(null);
+  const nextDraw = useRef(0);
   useEffect(() => {
     latest.current = text;
     if (timer.current != null || shown === text) return;
@@ -179,10 +180,12 @@ function CalmBlock({ text, sources }: { text: string; sources: AnswerSource[] })
       timer.current = null;
       started.current = performance.now();
       setShown(latest.current);
-    }, Math.min(250, Math.max(16, cost.current * 2)));
+    }, Math.max(0, nextDraw.current - performance.now()));
   }, [text, shown]);
   useLayoutEffect(() => {
-    if (started.current) cost.current = performance.now() - started.current;
+    const now = performance.now();
+    const cost = started.current == null ? 0 : now - started.current;
+    nextDraw.current = now + Math.min(250, Math.max(16, cost * 2));
   }, [shown]);
   useEffect(
     () => () => {

@@ -43,6 +43,18 @@ fn a_pdf_reads_page_by_page_with_its_table_rows() {
 }
 
 #[test]
+fn chat_keeps_physical_pdf_numbers_across_empty_and_split_pages() {
+    let doc = Document {
+        kind: Kind::Pdf,
+        pages: paginate(vec![(None, "abcdef".into()), (None, String::new()), (None, "end".into())],
+            &Limits { page_chars: 3, ..LIMITS }),
+    };
+    assert_eq!(doc.pdf_context(), "--- PDF page 1 ---\nabc\ndef\n\n--- PDF page 3 ---\nend");
+    let scan = Document { kind: Kind::Pdf, pages: vec![Page { origin: None, text: "  ".into() }] };
+    assert!(scan.pdf_context().is_empty(), "a page label cannot turn a scan into readable text");
+}
+
+#[test]
 fn an_excerpt_names_its_pages_and_where_the_next_read_starts() {
     let doc = read(Kind::Pdf, "datasheet.pdf");
     let all = doc.excerpt(1, READ_CHARS).unwrap();
@@ -165,6 +177,7 @@ fn a_pdf_whose_streams_inflate_past_the_limit_is_refused_before_parsing() {
 fn word_includes_footnotes_and_keeps_only_the_current_revision() {
     let doc = read(Kind::Word, "amendment.docx");
     let text = doc.excerpt(1, READ_CHARS).unwrap().text;
+    assert!(doc.pages[0].text.starts_with(WORD_REVISION_NOTICE), "{text}");
     assert!(text.contains("Current terms") && !text.contains("Old terms"), "{text}");
     assert!(text.contains("Current terms[1]") && text.contains("Footnotes\n[1] Payment due in May"), "{text}");
 }
@@ -204,4 +217,148 @@ fn attachment_text_recognizes_a_utf16_bom_before_checking_for_binary_data() {
     assert_eq!(attachment_text("notes.txt", b"\xff\xfeL\0i\0s\0t\0").as_deref(), Some("List"));
     assert_eq!(attachment_text("notes.txt", b"\xfe\xff\0L\0i\0s\0t").as_deref(), Some("List"));
     assert_eq!(attachment_text("unsupported.bin", b"List\0"), None);
+}
+
+#[test]
+fn word_reads_referenced_margins_once_without_orphans_or_field_values() {
+    use std::io::Write;
+    let parts = [
+        ("word/document.xml", r#"<w:document xmlns:w="urn:word" xmlns:r="urn:rels">
+          <w:body><w:p><w:r><w:t>Body</w:t></w:r></w:p><w:sectPr>
+            <w:headerReference r:id="h1"/><w:footerReference r:id="f"/>
+            <w:headerReference r:id="h2"/><w:footerReference r:id="ext"/>
+            <w:footerReference r:id="wrong"/>
+            <w:footerReference w:type="first" r:id="inactive"/>
+            <w:headerReference w:type="even" r:id="even"/>
+            <w:sectPrChange><w:sectPr><w:headerReference r:id="stale"/></w:sectPr></w:sectPrChange>
+            <w:titlePg w:val="false"/>
+          </w:sectPr><w:sectPr>
+            <w:headerReference w:type="first" r:id="title"/><w:headerReference r:id="h1"/><w:titlePg/>
+          </w:sectPr></w:body></w:document>"#),
+        ("word/_rels/document.xml.rels", r#"<Relationships>
+          <Relationship Id="inactive" Type="urn:x/footer" Target="footer3.xml"/>
+          <Relationship Id="even" Type="urn:x/header" Target="header4.xml"/>
+          <Relationship Id="title" Type="urn:x/header" Target="header5.xml"/>
+          <Relationship Id="unused" Type="urn:x/header" Target="header2.xml"/>
+          <Relationship Id="h1" Target="header1.xml" Type="urn:x/header"/>
+          <Relationship Id="h2" Target="header1.xml" Type="urn:x/header"/>
+          <Relationship Id="f" Type="urn:x/footer" Target="/word/footer1.xml"/>
+          <Relationship Id="stale" Type="urn:x/header" Target="header3.xml"/>
+          <Relationship Id="ext" Type="urn:x/footer" TargetMode="External" Target="footer2.xml"/>
+          <Relationship Id="wrong" Type="urn:x/footer" Target="header2.xml"/>
+        </Relationships>"#),
+        ("word/header1.xml", "<w:hdr><w:p><w:r><w:t>Ref. A &amp; B</w:t></w:r></w:p></w:hdr>"),
+        ("word/footer1.xml", r#"<w:ftr><w:p><w:r><w:t>Due 18 May</w:t></w:r></w:p>
+          <w:p><w:r><w:fldChar w:fldCharType="begin"/><w:instrText>PAGE</w:instrText></w:r>
+          <w:r><w:fldChar w:fldCharType="separate"/><w:t>345</w:t><w:fldChar w:fldCharType="end"/></w:r></w:p>
+          <w:p><w:fldSimple w:instr="NUMPAGES"><w:r><w:t>678</w:t></w:r></w:fldSimple></w:p>
+        </w:ftr>"#),
+        ("word/header2.xml", "<w:hdr><w:p><w:t>Orphan</w:t></w:p></w:hdr>"),
+        ("word/header3.xml", "<w:hdr><w:p><w:t>Old section</w:t></w:p></w:hdr>"),
+        ("word/header4.xml", "<w:hdr><w:p><w:t>Even text</w:t></w:p></w:hdr>"),
+        ("word/header5.xml", "<w:hdr><w:p><w:t>Title text</w:t></w:p></w:hdr>"),
+        ("word/footer3.xml", "<w:ftr><w:p><w:t>Inactive</w:t></w:p></w:ftr>"),
+        ("word/footer2.xml", "<w:ftr><w:p><w:t>External</w:t></w:p></w:ftr>"),
+    ];
+    for even in [false, true] {
+        let mut zip = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+        for (name, data) in parts {
+            zip.start_file(name, zip::write::SimpleFileOptions::default()).unwrap();
+            zip.write_all(data.as_bytes()).unwrap();
+        }
+        if even {
+            zip.start_file("word/settings.xml", zip::write::SimpleFileOptions::default()).unwrap();
+            zip.write_all(b"<w:settings><w:evenAndOddHeaders/></w:settings>").unwrap();
+        }
+        let bytes = zip.finish().unwrap().into_inner();
+        let text = &word(&bytes, &LIMITS).unwrap()[0].1;
+        assert!(text.starts_with("Body") && text.contains("Due 18 May"), "{text}");
+        assert_eq!(text.matches("Ref. A & B").count(), 1);
+        assert!(text.contains("Title text"), "{text}");
+        assert_eq!(text.contains("Even text"), even, "{text}");
+        for unwanted in ["Inactive", "Orphan", "Old section", "External", "345", "678"] {
+            assert!(!text.contains(unwanted), "{text}");
+        }
+    }
+}
+
+fn revision_text(body: &str, notes: &str) -> String {
+    use std::io::Write;
+    let mut zip = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+    zip.start_file("word/document.xml", zip::write::SimpleFileOptions::default()).unwrap();
+    write!(zip, r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>{body}</w:body></w:document>"#).unwrap();
+    if !notes.is_empty() {
+        zip.start_file("word/footnotes.xml", zip::write::SimpleFileOptions::default()).unwrap();
+        write!(zip, "<w:footnotes>{notes}</w:footnotes>").unwrap();
+    }
+    word(&zip.finish().unwrap().into_inner(), &LIMITS).unwrap().remove(0).1
+}
+
+#[test]
+fn word_revision_keeps_only_the_live_values_and_no_editor_metadata() {
+    let text = revision_text(r#"<w:p><w:r><w:t>Start </w:t></w:r>
+        <w:del w:author="Sensitive"><w:r><w:delText>10:15</w:delText><w:tab/><w:t>removed</w:t></w:r></w:del>
+        <w:ins w:id="7"><w:r><w:t>11:30</w:t></w:r></w:ins>
+        <w:moveFrom><w:r><w:t>private</w:t></w:r></w:moveFrom>
+        <w:moveTo><w:r><w:t> Gate 4</w:t></w:r></w:moveTo></w:p>"#, "");
+    assert_eq!(text, format!("{WORD_REVISION_NOTICE}\nStart 11:30 Gate 4"));
+}
+
+#[test]
+fn word_revision_flags_individual_edits_but_not_styles_or_settings() {
+    for change in [
+        "<w:del><w:r><w:delText>old</w:delText></w:r></w:del>",
+        "<w:ins><w:r><w:t>new</w:t></w:r></w:ins>",
+        "<w:moveFrom><w:r><w:t>old</w:t></w:r></w:moveFrom>",
+        "<w:moveTo><w:r><w:t>new</w:t></w:r></w:moveTo>",
+    ] {
+        let text = revision_text(&format!("<w:p><w:r><w:t>Base</w:t></w:r>{change}</w:p>"), "");
+        assert!(text.starts_with(WORD_REVISION_NOTICE) && !text.contains("old"), "{text}");
+    }
+    let text = revision_text(r#"<w:p><w:pPr><w:pPrChange><w:pPr/></w:pPrChange></w:pPr>
+        <w:ins/><w:del/><w:ins></w:ins><w:trackRevisions/>
+        <w:r><w:t>Literal &lt;w:del&gt; in the instructions</w:t></w:r></w:p>"#, "");
+    assert_eq!(text, "Literal <w:del> in the instructions");
+}
+
+#[test]
+fn word_revision_omits_deleted_rows_and_orphan_notes() {
+    let text = revision_text(r#"<w:tbl><w:tr><w:trPr><w:del w:id="1"/></w:trPr>
+        <w:tc><w:p><w:r><w:t>Former price</w:t><w:footnoteReference w:id="7"/></w:r></w:p></w:tc></w:tr>
+        <w:tr><w:tc><w:p><w:r><w:t>Current price</w:t><w:footnoteReference w:id="8"/></w:r></w:p></w:tc>
+        </w:tr></w:tbl>"#, r#"<w:footnote w:id="7"><w:p><w:r><w:t>Previous client</w:t></w:r></w:p></w:footnote>
+        <w:footnote w:id="8"><w:p><w:moveFrom><w:r><w:t>private</w:t></w:r></w:moveFrom>
+        <w:ins><w:r><w:t>June</w:t></w:r></w:ins></w:p></w:footnote>"#);
+    assert!(text.starts_with(WORD_REVISION_NOTICE) && text.contains("Current price[8]") && text.contains("[8] June"), "{text}");
+    assert!(!text.contains("Former") && !text.contains("Previous") && !text.contains("private"), "{text}");
+}
+
+#[test]
+fn word_revision_ignores_empty_runs_but_checks_referenced_notes() {
+    let empty = "<w:p><w:r><w:t>Room</w:t></w:r><w:ins><w:r><w:t></w:t></w:r></w:ins></w:p>";
+    assert_eq!(revision_text(empty, ""), "Room");
+    let text = revision_text(r#"<w:p><w:r><w:t>Open</w:t><w:footnoteReference w:id="5"></w:footnoteReference></w:r></w:p>"#,
+        r#"<w:footnote w:id="5"><w:p><w:del><w:r><w:delText>past</w:delText></w:r></w:del>
+           <w:ins><w:r><w:t>today</w:t></w:r></w:ins></w:p></w:footnote>"#);
+    assert!(text.starts_with(WORD_REVISION_NOTICE) && text.contains("Open[5]") && text.contains("[5] today"), "{text}");
+    assert!(!text.contains("past"));
+}
+
+#[test]
+fn word_revision_reports_only_the_linked_header() {
+    use std::io::Write;
+    for linked in [false, true] {
+        let mut zip = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+        let body = if linked { r#"<w:sectPr><w:headerReference r:id="header"/></w:sectPr>"# } else { "" };
+        zip.start_file("word/document.xml", zip::write::SimpleFileOptions::default()).unwrap();
+        write!(zip, "<w:document><w:body><w:p><w:t>Main</w:t></w:p>{body}</w:body></w:document>").unwrap();
+        zip.start_file("word/_rels/document.xml.rels", zip::write::SimpleFileOptions::default()).unwrap();
+        zip.write_all(br#"<Relationships><Relationship Id="header" Type="urn:x/header" Target="header1.xml"/></Relationships>"#).unwrap();
+        zip.start_file("word/header1.xml", zip::write::SimpleFileOptions::default()).unwrap();
+        zip.write_all(b"<w:hdr><w:p><w:moveFrom><w:t>former</w:t></w:moveFrom><w:ins><w:t>valid</w:t></w:ins></w:p></w:hdr>").unwrap();
+        let text = word(&zip.finish().unwrap().into_inner(), &LIMITS).unwrap().remove(0).1;
+        assert_eq!(text.starts_with(WORD_REVISION_NOTICE), linked);
+        assert_eq!(text.contains("valid"), linked);
+        assert!(!text.contains("former"));
+    }
 }

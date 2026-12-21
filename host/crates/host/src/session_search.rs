@@ -289,8 +289,9 @@ impl Index {
             }
         }
         let mut hits = Vec::new();
+        let mut lookup = self.hit_lookup()?;
         for doc in order {
-            if let Some(mut hit) = self.hit(doc)? {
+            if let Some(mut hit) = Self::hit(&mut lookup, doc)? {
                 let shown = match listing {
                     Listing::Sessions => hit.native || hit.kind != "chat" || !self.covered.contains(&hit.id),
                     Listing::Sidebar => !hit.native,
@@ -309,14 +310,22 @@ impl Index {
     }
 
     fn matches(&self, user: &str, expression: &str, exclude: Option<&str>, order: &mut Vec<i64>, snippets: &mut HashMap<i64, Vec<String>>) -> Result<(), String> {
+        // FTS5's rank is the same unweighted BM25. Let FTS5 supply that order so the joins
+        // stop at the limit. On shared indexes the owner filter can discard most matches,
+        // so score only the eligible rows there. Both range checks use docs_owner.
+        let shared: bool = self.db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM docs WHERE owner < ?1) OR EXISTS(SELECT 1 FROM docs WHERE owner > ?1)",
+            [user], |r| r.get(0),
+        ).map_err(|e| e.to_string())?;
+        let score = if shared { "bm25(parts_fts)" } else { "parts_fts.rank" };
         let mut statement = self
             .db
-            .prepare(
+            .prepare(&format!(
                 "SELECT p.doc, snippet(parts_fts, 0, '[', ']', '…', 24) FROM parts_fts
                  JOIN parts p ON p.id = parts_fts.rowid JOIN docs d ON d.id = p.doc
                  WHERE parts_fts MATCH ?1 AND d.owner = ?2 AND (?3 IS NULL OR d.chat_id IS NOT ?3 OR d.kind != 'chat')
-                 ORDER BY bm25(parts_fts) LIMIT ?4",
-            )
+                 ORDER BY {score} LIMIT ?4",
+            ))
             .map_err(|e| e.to_string())?;
         let rows = statement
             .query_map(params![expression, user, exclude, SCAN_ROWS], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)))
@@ -335,9 +344,16 @@ impl Index {
         Ok(())
     }
 
-    fn hit(&self, doc: i64) -> Result<Option<Hit>, String> {
+    /// Prepare the metadata lookup once for the whole result set.
+    fn hit_lookup(&self) -> Result<rusqlite::Statement<'_>, String> {
         self.db
-            .query_row("SELECT kind, ref, chat_id, project, title, at, routine, archived, key FROM docs WHERE id = ?1", [doc], |r| {
+            .prepare("SELECT kind, ref, chat_id, project, title, at, routine, archived, key FROM docs WHERE id = ?1")
+            .map_err(|e| e.to_string())
+    }
+
+    fn hit(statement: &mut rusqlite::Statement<'_>, doc: i64) -> Result<Option<Hit>, String> {
+        statement
+            .query_row([doc], |r| {
                 Ok(Hit {
                     kind: r.get(0)?,
                     id: r.get(1)?,
@@ -363,7 +379,7 @@ impl Index {
             .optional()
             .map_err(|e| e.to_string())?;
         let Some(doc) = doc else { return Ok(None) };
-        let Some(hit) = self.hit(doc)? else { return Ok(None) };
+        let Some(hit) = Self::hit(&mut self.hit_lookup()?, doc)? else { return Ok(None) };
         let mut statement = self.db.prepare("SELECT role, body FROM parts WHERE doc = ?1 AND role != 'titolo' ORDER BY seq").map_err(|e| e.to_string())?;
         let rows = statement.query_map([doc], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))).map_err(|e| e.to_string())?;
         let (mut parts, mut used, mut cut_any) = (Vec::new(), 0usize, false);

@@ -1,5 +1,43 @@
 use super::*;
 
+/// Count turns, not individual images. Rendering a new preview can be a
+/// successful command even when the version to be delivered has not changed.
+#[derive(Default)]
+pub(super) struct PreviewRun {
+    version: String,
+    turns: usize,
+}
+
+impl PreviewRun {
+    pub(super) fn advise(&mut self, version: &str, viewed: bool) -> bool {
+        if self.version != version {
+            self.version = version.to_owned();
+            self.turns = 0;
+        }
+        if !viewed {
+            return false;
+        }
+        self.turns += 1;
+        self.turns == 3
+    }
+}
+
+#[test]
+fn repeated_previews_only_prompt_once_per_unchanged_version() {
+    let mut run = PreviewRun::default();
+    for version in ["first", "edited"] {
+        assert!(!run.advise(version, true));
+        assert!(!run.advise(version, false)); // An intervening command may make another preview.
+        assert!(!run.advise(version, true));
+        assert!(run.advise(version, true));
+        assert!(!run.advise(version, true));
+    }
+    assert!(!run.advise("new", true));
+    assert!(!run.advise("changed by shell", false));
+    assert!(!run.advise("changed by shell", true));
+    assert!(!run.advise("changed by shell", true));
+}
+
 /// Repeated reads do not add versions. A new pair or an out-of-turn edit starts a new episode.
 #[derive(Default)]
 pub(super) struct EditCycle {
@@ -141,6 +179,11 @@ impl Job {
         let text = text.trim();
         if text.is_empty() {
             return;
+        }
+        // Stop new assignments even when a model request is already in flight.
+        // A correction cannot grant permissions disabled for this job.
+        if crate::developer_subagent::declined(text) {
+            self.attrs.lock().unwrap_or_else(|e| e.into_inner()).delegate = false;
         }
         self.tl(|t| t.corrections.push(text.to_string()));
         self.history_push(Value::from_iter([("phase", s("person_message")), ("chars", json!(text.chars().count()))]));

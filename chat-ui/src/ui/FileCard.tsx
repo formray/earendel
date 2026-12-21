@@ -1,10 +1,10 @@
-import { useEffect, useState } from "react";
+import { useEffect, useId, useState } from "react";
 import { Dialog } from "radix-ui";
-import { Download, ExternalLink, FileArchive, FileCode, FileImage, FileText, FileVideo, Music, X } from "lucide-react";
+import { Download, ExternalLink, FileArchive, FileCode, FileImage, FileText, FileVideo, Music, Save, X } from "lucide-react";
 import type { AttachmentRef } from "@/contract";
-import { runCommand } from "@/frame/shell";
+import { runCommand, shell } from "@/frame/shell";
 import { useT } from "@/i18n/i18n";
-import { api, lookupAttachment, useStore } from "@/state/store";
+import { api, lookupAttachment, toast, useStore } from "@/state/store";
 import { bytes, Button, cx, IconButton } from "./common";
 
 type Ref = Pick<AttachmentRef, "attachment_id" | "name" | "media_type" | "size">;
@@ -32,13 +32,44 @@ function FileIcon({ media, name }: { media: string; name: string }) {
 export const previewable = (m: string) =>
   m.startsWith("image/") || m.startsWith("video/") || m.startsWith("audio/") || m === "application/pdf" || m.startsWith("text/") || /json|xml|javascript/.test(m);
 
-/** A file in the conversation: name, size, Open (inline) and Download (inventory 4.8, 4.9). */
-export function FileCard({ id, given, compact }: { id: string; given?: Ref; compact?: boolean }) {
+function SaveAs({ id, description, className }: { id: string; description?: string; className?: string }) {
+  const t = useT();
+  const [busy, setBusy] = useState(false);
+  const save = shell()?.saveAttachment;
+  if (!save) return null;
+  const choose = async () => {
+    setBusy(true);
+    try {
+      const result = await save(id);
+      if (result === "saved") toast(t("Saved."));
+      if (result === "exists") toast(t("A file with this name already exists. Choose another name."));
+    } catch {
+      toast(t("Could not save the file."));
+    } finally {
+      setBusy(false);
+    }
+  };
+  return (
+    <IconButton label={t("Save As…")} aria-describedby={description} className={className} disabled={busy} onClick={choose}>
+      <Save size={14} />
+    </IconButton>
+  );
+}
+
+/** A file in the conversation: name, size, Open (inline), Download and native Save As. */
+export function FileCard({ id, given, compact, provisional }: { id: string; given?: Ref; compact?: boolean; provisional?: boolean }) {
   const t = useT();
   const ref = useAttachmentRef(id, given);
   const [open, setOpen] = useState(false);
   const [thumbFailed, setThumbFailed] = useState(false);
+  const noticeId = useId();
   if (!ref) return <div className="my-1 h-11 w-64 animate-pulse rounded-lg bg-panel" />;
+  const description = provisional ? noticeId : undefined;
+  const notice = provisional && (
+    <p id={noticeId} role="status" className="mt-0.5 max-w-72 text-[11.5px] leading-snug text-muted">
+      {t("This file may change until Arc finishes replying.")}
+    </p>
+  );
   const download = api().contentUrl(id, true);
   // The side panel shows a document or a page when it can (6c's `open-attachment`, N7.3); else the preview here.
   const show = () => {
@@ -48,32 +79,39 @@ export function FileCard({ id, given, compact }: { id: string; given?: Ref; comp
   if (ref.media_type.startsWith("image/") && !thumbFailed)
     return (
       <div className="group/file relative my-1 inline-block max-w-full align-top">
-        <button type="button" onClick={() => setOpen(true)} title={ref.name} aria-label={t("Open {name}", { name: ref.name })} className="block overflow-hidden rounded-lg border border-edge bg-panel">
+        <button type="button" onClick={() => setOpen(true)} title={ref.name} aria-label={t("Open {name}", { name: ref.name })} aria-describedby={description} className="block overflow-hidden rounded-lg border border-edge bg-panel">
           <img src={api().contentUrl(id)} alt={ref.name} loading="lazy" onError={() => setThumbFailed(true)} className={cx("block w-auto max-w-72 object-cover", compact ? "max-h-32" : "max-h-60")} />
         </button>
         <a
           href={download}
           download={ref.name}
           aria-label={t("Download {name}", { name: ref.name })}
+          aria-describedby={description}
           className="absolute top-1.5 right-1.5 inline-flex h-7 w-7 items-center justify-center rounded-md bg-raised/90 text-muted opacity-0 shadow-sm group-hover/file:opacity-100 hover:text-ink focus-visible:opacity-100"
         >
           <Download size={14} />
         </a>
+        <SaveAs id={id} description={description} className="absolute top-1.5 right-10 bg-raised/90 opacity-0 shadow-sm group-hover/file:opacity-100 focus-visible:opacity-100" />
+        {notice}
         {open && <Preview refd={ref} onClose={() => setOpen(false)} />}
       </div>
     );
   return (
     <div className={cx("group/file my-1 inline-flex max-w-full items-center gap-2.5 rounded-lg border border-line bg-raised py-1.5 pr-1.5 pl-2.5", compact && "py-1")}>
       <FileIcon media={ref.media_type} name={ref.name} />
-      <button
-        type="button"
-        className="min-w-0 text-left"
-        onClick={() => (previewable(ref.media_type) ? show() : window.open(download, "_self"))}
-        title={ref.name}
-      >
-        <div className="truncate text-[13px] font-medium">{ref.name}</div>
-        <div className="text-[11.5px] text-faint">{bytes(ref.size)}</div>
-      </button>
+      <div className="min-w-0">
+        <button
+          type="button"
+          className="block max-w-full text-left"
+          onClick={() => (previewable(ref.media_type) ? show() : window.open(download, "_self"))}
+          title={ref.name}
+          aria-describedby={description}
+        >
+          <div className="truncate text-[13px] font-medium">{ref.name}</div>
+          <div className="text-[11.5px] text-faint">{bytes(ref.size)}</div>
+        </button>
+        {notice}
+      </div>
       <div className="ml-1 flex shrink-0 items-center">
         {previewable(ref.media_type) && (
           <IconButton label={t("Open")} onClick={show}>
@@ -84,11 +122,13 @@ export function FileCard({ id, given, compact }: { id: string; given?: Ref; comp
           href={download}
           download={ref.name}
           aria-label={t("Download")}
+          aria-describedby={description}
           className="inline-flex h-7 items-center gap-1 rounded-md px-2 text-[12.5px] text-muted hover:bg-panel hover:text-ink"
         >
           <Download size={14} />
           {t("Download")}
         </a>
+        <SaveAs id={id} description={description} />
       </div>
       {open && <Preview refd={ref} onClose={() => setOpen(false)} />}
     </div>
@@ -121,6 +161,7 @@ function Preview({ refd, onClose }: { refd: Ref; onClose: () => void }) {
                   {t("Download")}
                 </Button>
               </a>
+              <SaveAs id={refd.attachment_id} />
               <Dialog.Close asChild>
                 <IconButton label={t("Close")}>
                   <X size={16} />

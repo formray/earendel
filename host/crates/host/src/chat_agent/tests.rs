@@ -17,6 +17,7 @@ struct Script {
     /// The engine's model routes better when it reasons first (`router_thinks`).
     thinks: bool,
     compact: bool,
+    one: bool,
 }
 
 /// The engine's progress frames of a tool call being written (`earendel_call`, for the classifier's
@@ -135,7 +136,7 @@ fn a_busy_engine_does_not_turn_into_a_wrong_route() {
 
 impl Script {
     fn new(replies: Vec<Vec<Value>>) -> Script {
-        Script { replies, sent: Vec::new(), chunks: Vec::new().into_iter(), read: 0, thinks: false, compact: false }
+        Script { replies, sent: Vec::new(), chunks: Vec::new().into_iter(), read: 0, thinks: false, compact: false, one: false }
     }
     fn thinking(replies: Vec<Vec<Value>>) -> Script {
         Script { thinks: true, ..Script::new(replies) }
@@ -143,6 +144,7 @@ impl Script {
 }
 
 impl ModelStream for Script {
+    fn one_model(&mut self) -> bool { self.one }
     fn compact_router(&mut self) -> bool { self.compact }
     fn router_thinks(&mut self) -> bool {
         self.thinks
@@ -718,7 +720,7 @@ fn fake_engine(mode: &str, connections: usize) -> String {
     fake_engine_protocol(mode, connections, false)
 }
 
-fn fake_engine_protocol(mode: &str, connections: usize, compact: bool) -> String {
+pub(super) fn fake_engine_protocol(mode: &str, connections: usize, compact: bool) -> String {
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let port = listener.local_addr().unwrap().port();
     let tags = format!(r#"{{"models":[{{"name":"qwen3.6:35b-coding","model":"qwen3.6:35b-coding","size":1}}],"memory_mode":"{mode}","compact_router":{compact}}}"#);
@@ -1373,9 +1375,11 @@ fn compact_router_uses_one_stable_prefix_and_constrained_decisions() {
     assert_eq!(ordinary["messages"][0], restricted["messages"][0]);
     assert!(ordinary.get("tools").is_none());
     assert_eq!(ordinary["think"], false);
-    assert!(ordinary["format"]["properties"]["route"]["enum"].as_array().unwrap().contains(&json!("command")));
-    assert!(!restricted["format"]["properties"]["route"]["enum"].as_array().unwrap().contains(&json!("command")));
-    // The default prompt carries the rule for answers in a format (on by default since 0.6.0-rc.15): 807 bytes.
+    let allows_command = |r: &Value| r["format"]["oneOf"].as_array().unwrap().iter().any(|b|
+        b["properties"]["route"]["enum"].as_array().unwrap().contains(&json!("command")));
+    assert!(allows_command(&ordinary));
+    assert!(!allows_command(&restricted));
+    // Keep the shared classifier prefix compact.
     assert!(ordinary["messages"][0]["content"].as_str().unwrap().len() < 900);
 }
 
@@ -1509,4 +1513,71 @@ fn a_command_route_that_writes_no_command_answers_in_the_chat() {
         assert_eq!(result["route"], "chat", "{result}");
         assert_eq!(result["reply"], "answer", "{result}");
     }
+}
+
+#[test]
+fn compact_development_requires_runtime_without_forcing_a_project_or_assuming_an_archive() {
+    let schema = |q: &str, project| compact_payload(&json!([{"role":"user","content":q}]), &json!(ROUTER_MODEL), project).unwrap()["format"].clone();
+    let ordinary = schema("Can you build a small utility?", false);
+    let branches = ordinary["oneOf"].as_array().expect("route-specific constraints");
+    let development = branches.iter().find(|b| b["properties"]["route"]["enum"] == json!(["develop"])).unwrap();
+    assert_eq!(development["required"], json!(["route","runtime","delivery"]));
+    assert_eq!(development["properties"]["delivery"]["enum"], json!(["auto","project_zip"]));
+    assert!(development["properties"]["runtime"]["enum"].as_array().unwrap().contains(&json!("unknown")));
+    assert_eq!(schema("Add a test",true)["oneOf"],json!([development]));
+    for b in branches.iter().filter(|b| *b != development) {
+        assert!(b["properties"].get("runtime").is_none());
+        assert!(b["properties"].get("delivery").is_none());
+        assert_eq!(b["additionalProperties"],false);
+    }
+    let restricted = schema("Niente codice, spiegami il teorema.", false);
+    assert!(!restricted.to_string().contains("\"develop\""));
+    assert!(!restricted.to_string().contains("\"command\""));
+}
+
+#[test]
+fn native_startup_primes_the_default_chat_once_without_a_route_or_a_personal_turn() {
+    let mut script = Script { one: true, compact: true, ..Script::new(vec![text_reply("")]) };
+    let kind = prime_for_slot(&mut script, true, || {
+        Some(crate::chat_v1::runner::primer_body(CHAT_MODELS[0], "high", Some(3), true, "Europe/Rome"))
+    }).unwrap();
+    assert_eq!(kind, "native chat");
+    assert_eq!(script.sent.len(), 1);
+    let warm = &script.sent[0];
+    assert_eq!(warm["model"], CHAT_MODELS[0]);
+    let names = warm["tools"].as_array().unwrap().iter().map(|t| t["function"]["name"].as_str().unwrap()).collect::<Vec<_>>();
+    assert_eq!(names, ["start_project", "write_file", "ask_person", "get_current_timestamp", "calculate_timestamp",
+                       "cerca_sessioni", "ricorda", "search_web", "fetch_url"]);
+    assert_eq!(warm["messages"].as_array().map(Vec::len), Some(2));
+    assert_eq!(warm["messages"][1]["content"], crate::task_loop::prewarm::MARK);
+    assert_eq!(warm["think"], "high");
+    assert_eq!(warm["options"]["earendel_internal"], true);
+    assert!(warm["format"].is_null());
+    assert!(warm["options"][earendel_job::ollama::PERSON_MARK].is_null());
+}
+
+#[test]
+fn post_job_two_model_and_missing_chat_keep_the_classifier_primer() {
+    for (startup, one) in [(false, true), (true, false), (true, true)] {
+        let mut script = Script { one, compact: true, ..Script::new(vec![text_reply("")]) };
+        let kind = prime_for_slot(&mut script, startup, || {
+            assert!(one && startup, "no lookup for another slot or after a job");
+            None
+        }).unwrap();
+        assert_eq!(kind, "classifier");
+        assert_eq!(script.sent.len(), 1);
+        assert!(script.sent[0]["format"].is_object());
+        assert_eq!(script.sent[0]["think"], false);
+    }
+}
+
+#[test]
+fn startup_primer_respects_the_web_default_and_the_selected_reasoning_level() {
+    let warm = crate::chat_v1::runner::primer_body(CHAT_MODELS[1], "off", None, false, "UTC");
+    assert_eq!(warm["think"], false);
+    assert_eq!(warm["model"], CHAT_MODELS[1]);
+    let tools = warm["tools"].as_array().unwrap();
+    assert_eq!(tools.len(), 7);
+    assert!(!tools.iter().any(|t| crate::chat_v1::web::is_tool(t["function"]["name"].as_str().unwrap())));
+    assert!(!tools[0]["function"]["description"].as_str().unwrap().contains("use_app"));
 }

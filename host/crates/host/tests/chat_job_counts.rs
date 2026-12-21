@@ -7,24 +7,52 @@
 //!
 //! A whole chat job through the real runner, on a loopback engine (no model): the chat's turn calls
 //! `start_project`, the job writes 15 files of three lines, five a turn (more than the 12 diffs a job keeps
-//! for display), then finishes; the host writes ARC.md on delivery.
+//! for display), then finishes; the host writes ARC.md on delivery. A second conversation on the
+//! same isolated host checks live replies while another list is in progress.
 
 use earendel_chat::{api, Body, ChatService, Config, Request};
 use earendel_host::chat_v1::runner::ArcRunner;
 use serde_json::{json, Value};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpListener;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
 const FILES: usize = 15;
 
-fn engine() -> u16 {
+const QUESTION: &str = "Which part is left to write?";
+const FIRST: &str = "I am putting the parts in separate files.";
+const ANSWER: &str = "I still need to write the final part.";
+
+fn update_turn(messages: &[Value], answered: usize) -> Value {
+    let call = |name: &str, args: Value| json!({"function":{"name":name,"arguments":args}});
+    let say = |line: &str| call("send_message_to_user", json!({"message":line}));
+    let write = |path: &str| call("write_file", json!({"path":path,"content":"part\n"}));
+    let heard = messages.iter().any(|m| m["content"].as_str().is_some_and(|s| s.contains(QUESTION)));
+    let wrote_last = messages.iter().any(|m| m["role"] == "tool" && m["content"].as_str().is_some_and(|s| s.contains("final-part.txt")));
+    let calls = if answered == 0 {
+        vec![say(FIRST)]
+    } else if wrote_last || answered > 24 {
+        vec![call("finish", json!({"summary":"The list is ready."}))]
+    } else if heard {
+        vec![say(ANSWER), write("final-part.txt")]
+    } else {
+        // Pace the scripted generation while the inbox is polled. Only the actual question
+        // in a subsequent request triggers the answer, never a timer or a fixed turn number.
+        std::thread::sleep(Duration::from_millis(250));
+        vec![write(&format!("part-{answered}.txt"))]
+    };
+    json!({"role":"assistant","thinking":"private planning","content":"","tool_calls":calls})
+}
+
+fn engine(updates: Arc<AtomicBool>) -> u16 {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let port = listener.local_addr().unwrap().port();
     std::thread::spawn(move || {
         for stream in listener.incoming() {
             let Ok(mut stream) = stream else { continue };
+            let updates = updates.load(Ordering::Acquire);
             std::thread::spawn(move || {
                 let mut reader = BufReader::new(stream.try_clone().unwrap());
                 let (mut first, mut len) = (String::new(), 0usize);
@@ -61,6 +89,8 @@ fn engine() -> u16 {
                     } else {
                         json!({"role": "assistant", "content": "Done."})
                     }
+                } else if updates && tools.contains(&"write_file") && tools.contains(&"send_message_to_user") {
+                    update_turn(&messages, answered)
                 } else if tools.contains(&"write_file") {
                     // Five files a turn (a model's parallel calls), then finish.
                     let turn = answered / 5;
@@ -107,7 +137,8 @@ async fn a_job_cards_files_and_lines_are_review_or_undos_set_without_arc_md() {
     for d in [&support, &home, &projects] {
         std::fs::create_dir_all(d).unwrap();
     }
-    let port = engine();
+    let updates = Arc::new(AtomicBool::new(false));
+    let port = engine(updates.clone());
     std::env::set_var("EARENDEL_TEST_ISOLATION", "1");
     std::env::set_var("EARENDEL_SUPPORT_DIR", &support);
     std::env::set_var("EARENDEL_PROJECTS_DIR", &projects);
@@ -136,6 +167,8 @@ async fn a_job_cards_files_and_lines_are_review_or_undos_set_without_arc_md() {
         tokio::time::sleep(Duration::from_millis(25)).await;
     }
     assert_eq!(job["status"], "delivered", "{job}");
+    let (_, got) = call(&svc, "GET", &format!("/conversations/{conv}"), Value::Null).await;
+    assert_eq!(got["conversation"]["title"], "List of Parts", "replace the opening command with the subject");
     let folder = std::path::Path::new(job["project_dir"].as_str().unwrap());
     assert!(folder.join("ARC.md").is_file(), "the host wrote the project's memory: the case this test is about");
     // The folder the job made is named by the request for the sidebar; like ARC.md, not one of its files.
@@ -159,5 +192,57 @@ async fn a_job_cards_files_and_lines_are_review_or_undos_set_without_arc_md() {
     let plus: u64 = changes.iter().map(|c| c["plus"].as_u64().unwrap()).sum();
     let minus: u64 = changes.iter().map(|c| c["minus"].as_u64().unwrap()).sum();
     assert_eq!((plus, minus), (3 * FILES as u64, 0), "the total is the whole change's lines");
+    updates.store(true, Ordering::Release);
+    tokio::time::timeout(Duration::from_secs(60), live_replies(&svc)).await.expect("live reply and delivery");
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+// One test process owns the support folder and loopback engine environment.
+async fn live_replies(svc: &ChatService) {
+    let (_, conv) = call(svc, "POST", "/conversations", json!({})).await;
+    let id = conv["id"].as_str().unwrap();
+    let mut stream = svc.store_of(id).subscribe(id);
+    let path = format!("/conversations/{id}/messages");
+    let (status, sent) = call(svc, "POST", &path, json!({"client_message_id":"start","text":"Make another parts list."})).await;
+    assert_eq!(status, 202, "{sent}");
+    let mut anchor = sent["assistant"]["id"].clone();
+    let mut seen = Vec::new();
+    let mut job_id = Value::Null;
+    loop {
+        let event = stream.recv().await.unwrap();
+        match event.body.name() {
+            "job.started" => job_id = serde_json::to_value(&event.body).unwrap()["data"]["id"].clone(),
+            "job.update" => {
+                let frame = serde_json::to_value(&event.body).unwrap();
+                let data = &frame["data"];
+                assert_eq!(data["job_id"], job_id);
+                let update = &data["update"];
+                assert_eq!(update["after_message_id"], anchor);
+                assert_eq!(update["text"], [FIRST, ANSWER][seen.len()]);
+                assert!(update["at"].as_i64().unwrap() > 0);
+                assert!(!frame.to_string().contains("private planning"));
+                seen.push(update.clone());
+                if seen.len() == 1 {
+                    let snap = svc.snapshot(id).unwrap();
+                    assert_eq!(snap.jobs[0].id, data["job_id"].as_str().unwrap());
+                    assert_eq!(snap.jobs[0].status, earendel_chat::model::JobStatus::Running);
+                    let (status, asked) = call(svc, "POST", &path, json!({"client_message_id":"ask","text":QUESTION})).await;
+                    assert_eq!(status, 202, "{asked}");
+                    assert_eq!(asked["assistant"]["id"], anchor);
+                    anchor = asked["user"]["id"].clone();
+                }
+            }
+            "job.finished" => assert_eq!(seen.len(), 2, "both updates arrived before delivery"),
+            "turn.finished" => break,
+            _ => {}
+        }
+    }
+    let (_, snap) = call(svc, "GET", &format!("/conversations/{id}"), Value::Null).await;
+    assert_eq!(snap["jobs"].as_array().unwrap().len(), 1);
+    let job = &snap["jobs"][0];
+    assert_eq!(job["status"], "delivered", "{job}");
+    assert_eq!(seen.len(), 2, "one spontaneous update, one direct reply");
+    assert_eq!(job["updates"], json!(seen));
+    let folder = std::path::Path::new(job["project_dir"].as_str().unwrap());
+    assert_eq!(std::fs::read_to_string(folder.join("final-part.txt")).unwrap(), "part\n");
 }

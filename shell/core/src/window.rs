@@ -68,13 +68,45 @@ pub fn title_double_click(setting: Option<&str>) -> TitleAction {
 /// The setup window (founder, 2026-12-07): a fixed size, centred, that moves but does not resize, zoom or go
 /// full screen (it may be minimised) while setup runs.
 pub const SETUP_SIZE: (f64, f64) = (900.0, 680.0);
+
+/// Centre setup before showing it. On a display change only adjust a size that needs to change,
+/// keeping the dragged position as far as the new work area permits.
+pub fn setup_frame(visible: Rect, current: Option<Rect>) -> Option<Rect> {
+    if !(visible.width > 0.0 && visible.height > 0.0) {
+        return None;
+    }
+    let centred = handover_frame(SETUP_SIZE, visible);
+    let Some(frame) = current else { return Some(centred) };
+    if (frame.width - centred.width).abs() < 0.5 && (frame.height - centred.height).abs() < 0.5 {
+        return None;
+    }
+    Some(fit(Rect::new(frame.x, frame.y, centred.width, centred.height), Some(visible), SETUP_SIZE))
+}
+
 /// The work window's size when none was saved, and the least it may be resized to.
 pub const WORK_SIZE: (f64, f64) = (1280.0, 820.0);
 pub const MIN_SIZE: (f64, f64) = (800.0, 560.0);
 
+/// A display may have less room than the normal chat minimum on just one axis.
+pub fn work_minimum(visible: Option<Rect>) -> (f64, f64) {
+    work_size_on(MIN_SIZE, visible.map(|v| (v.width, v.height)))
+}
+
+/// Apply the same limits on read and write. A temporary fit below the normal minimum is
+/// never a replacement for the user's preferred size, even on a later move or resize event.
+pub fn valid_work_size((width, height): (f64, f64)) -> bool {
+    (MIN_SIZE.0..=10_000.0).contains(&width) && (MIN_SIZE.1..=10_000.0).contains(&height)
+}
+
 /// The size the window takes when the chat opens: the last one saved, else `WORK_SIZE`.
 pub fn work_size(saved: Option<(f64, f64)>) -> (f64, f64) {
     saved.unwrap_or(WORK_SIZE)
+}
+
+/// Setup may move to another display before chat opens. Discard a temporary below-minimum
+/// fit from the screen used at launch, retaining the usual fitted size on ordinary screens.
+pub fn handover_size(fitted: (f64, f64), saved: Option<(f64, f64)>) -> (f64, f64) {
+    if valid_work_size(fitted) { fitted } else { work_size(saved) }
 }
 
 /// The work window's frame at the handover: the size fitted to the visible area of the screen the window
@@ -150,6 +182,63 @@ mod tests {
         assert_eq!(title_double_click(Some("Maximize")), TitleAction::Zoom);
         assert_eq!(title_double_click(Some("Fill")), TitleAction::Zoom);
         assert_eq!(title_double_click(None), TitleAction::Zoom, "unset: the system default zooms");
+    }
+
+    #[test]
+    fn setup_centres_in_the_work_area_even_below_the_chat_minimum() {
+        let desktop = Rect::new(72.0, 38.0, 1368.0, 862.0);
+        assert_eq!(setup_frame(desktop, None), Some(Rect::new(306.0, 129.0, 900.0, 680.0)));
+        let short = Rect::new(-1280.0, 24.0, 1280.0, 628.0);
+        assert_eq!(setup_frame(short, None), Some(Rect::new(-1090.0, 24.0, 900.0, 628.0)));
+        let small = Rect::new(120.0, -580.0, 736.0, 516.0);
+        assert_eq!(setup_frame(small, None), Some(small));
+        assert_eq!(setup_frame(Rect::new(0.0, 0.0, 0.0, 0.0), None), None);
+    }
+
+    #[test]
+    fn moving_setup_preserves_a_drag_and_restores_its_size_on_a_larger_screen() {
+        let short = Rect::new(-1280.0, 24.0, 1280.0, 628.0);
+        let moved = Rect::new(-1190.0, 36.0, 900.0, 680.0);
+        let resized = setup_frame(short, Some(moved)).unwrap();
+        assert_eq!(resized, Rect::new(-1190.0, 24.0, 900.0, 628.0));
+        assert_eq!(setup_frame(short, Some(resized)), None);
+        let large = Rect::new(0.0, 24.0, 1440.0, 820.0);
+        let moved_back = Rect::new(150.0, 80.0, 900.0, 628.0);
+        assert_eq!(setup_frame(large, Some(moved_back)), Some(Rect::new(150.0, 80.0, 900.0, 680.0)));
+        assert_eq!(setup_frame(large, Some(Rect::new(-50.0, 60.0, 900.0, 680.0))), None);
+    }
+
+    #[test]
+    fn chat_minimum_fits_each_axis_and_small_screens_keep_the_saved_preference() {
+        let saved = (1160.0, 742.0);
+        for (area, minimum) in [
+            (Rect::new(120.0, -580.0, 736.0, 516.0), (736.0, 516.0)),
+            (Rect::new(0.0, 24.0, 1280.0, 520.0), (800.0, 520.0)),
+            (Rect::new(-720.0, 36.0, 720.0, 940.0), (720.0, 560.0)),
+        ] {
+            let frame = handover_frame(saved, area);
+            assert_eq!(work_minimum(Some(area)), minimum);
+            assert!(minimum.0 <= frame.width && minimum.1 <= frame.height);
+            assert!(!valid_work_size((frame.width, frame.height)), "temporary fit must not replace window.json");
+        }
+        let desktop = Rect::new(0.0, 24.0, 1440.0, 860.0);
+        let back = handover_frame(saved, desktop);
+        assert_eq!(work_minimum(Some(desktop)), MIN_SIZE);
+        assert_eq!((back.width, back.height), saved);
+        assert!(valid_work_size(saved) && valid_work_size(MIN_SIZE));
+        assert_eq!(work_minimum(None), MIN_SIZE);
+        assert_eq!(work_minimum(Some(Rect::new(0.0, 0.0, 0.0, 0.0))), MIN_SIZE);
+    }
+
+    #[test]
+    fn setup_moved_before_handover_keeps_the_preference_from_before_a_temporary_fit() {
+        let saved = Some((1160.0, 742.0));
+        let tiny = (736.0, 516.0);
+        let desktop = Rect::new(0.0, 24.0, 1440.0, 860.0);
+        let restored = handover_frame(handover_size(tiny, saved), desktop);
+        assert_eq!((restored.width, restored.height), saved.unwrap());
+        assert_eq!(handover_size(tiny, None), WORK_SIZE);
+        assert_eq!(handover_size((1100.0, 720.0), saved), (1100.0, 720.0), "normal fitting is unchanged");
     }
 
     #[test]

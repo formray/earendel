@@ -1,7 +1,7 @@
 {
   "name": "earendel-chat-ui",
   "private": true,
-  "version": "0.6.0-rc.21",
+  "version": "0.7.0-rc.8",
   "type": "module",
   "license": "AGPL-3.0-only",
   "scripts": {
@@ -37,6 +37,7 @@
     "@xterm/addon-fit": "0.11.0",
     "@xterm/addon-unicode11": "0.9.0",
     "@xterm/xterm": "6.0.0",
+    "@yogesharc/thinking-orbs": "0.1.2",
     "katex": "0.19.1",
     "lucide-react": "1.87.0",
     "radix-ui": "1.8.1",

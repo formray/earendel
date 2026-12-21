@@ -215,6 +215,8 @@ pub struct State {
     pub reserve_s: f64,
     pub history: Vec<Value>,
     pub feedback: Vec<Value>,
+    pub(crate) reviewed_run: Option<(String, Value)>,
+    pub(crate) reviewed_denied: bool,
     pub progress: Map<String, Value>,
     pub phase_at: f64,
     pub last_event: f64,
@@ -268,6 +270,11 @@ impl Drop for StateAccess {
 }
 
 pub struct Job {
+    // Internal integrity metadata stays out of the model's previous-job context.
+    resume_guard: Option<Value>,
+    pub(crate) user_message: Option<crate::job_runner::UserMessageSink>,
+    pub(crate) experience: Option<earendel_core::developer_skill_learning::Ctx>,
+    pub(crate) reviewed_suite: Option<crate::job_runner::ReviewedSuite>,
     pub inputs: Contract,
     pub kind: Kind,
     /// Class attributes, refreshed by each bridge call (an instance may set one).
@@ -406,7 +413,12 @@ impl Job {
 
     /// `DeveloperJob.__init__` (and `ToolLoopJob.__init__` for a tool loop). `limit_s` arrives
     /// as the contract's value; `round_limit` as MAX_ROUNDS at construction.
-    pub fn new(kind: Kind, attrs: ClassAttrs, cfg: JobsConfig, mut contract: Value, model: Value, prepared_support: Value) -> Job {
+    pub fn new(kind: Kind, mut attrs: ClassAttrs, cfg: JobsConfig, mut contract: Value, model: Value, prepared_support: Value) -> Job {
+        // A per-job opt-out takes the same path as disabling helpers in Settings,
+        // including lookup, direct calls, brief builders and parallel dispatch.
+        if attrs.delegate && contract[Field::Request.name()].as_str().is_some_and(crate::developer_subagent::declined) {
+            attrs.delegate = false;
+        }
         if let Some(format) = contract[Field::Request.name()].as_str().and_then(crate::static_delivery::format) {
             contract[Field::StaticFormat.name()] = json!(format);
         }
@@ -425,6 +437,8 @@ impl Job {
             reserve_s: 0.0,
             history: Vec::new(),
             feedback: Vec::new(),
+            reviewed_run: None,
+            reviewed_denied: false,
             progress: Map::new(),
             phase_at: started,
             last_event: started,
@@ -450,11 +464,16 @@ impl Job {
             journal_fields: None,
             board: std::sync::Arc::default(),
         };
-        Job { inputs: Contract::from(contract), kind, attrs: Mutex::new(attrs), cfg: Mutex::new(cfg), state: Mutex::new(state) }
+        let resume_guard = contract.get_mut(Field::ResumeContext.name())
+            .and_then(Value::as_object_mut).and_then(|facts| facts.remove("resume_guard"));
+        Job { resume_guard, user_message: None, experience: None, reviewed_suite: None, inputs: Contract::from(contract), kind, attrs: Mutex::new(attrs), cfg: Mutex::new(cfg), state: Mutex::new(state) }
     }
 
     /// The body of `DeveloperJob.__init__` that talks to the workspace.
     pub async fn init(&self, h: &Host<'_>, migration_binding: Value) -> JR<()> {
+        if self.resume_guard.as_ref().is_some_and(|guard| !crate::journal::resume_still_current(h.workspace, guard)) {
+            return Err(JobError::value("recovery_requires_review"));
+        }
         let cfg = self.cfg();
         let contract = &self.inputs;
         self.with_state(|st| {
@@ -686,7 +705,14 @@ impl Job {
                 json!((ms.max(0.0) as i64).min(3_600_000))
             };
             let mut value = st.progress.clone();
-            value.insert("phase_elapsed_ms".into(), age(st.phase_at));
+            let mut phase_at = st.phase_at;
+            if let Some((phase, since)) = st.tl.preparing {
+                if st.tl.in_flight.is_empty() && matches!(value.get("phase").and_then(Value::as_str), Some("first_action" | "generation")) {
+                    value.insert("phase".into(), s(phase));
+                    phase_at = since;
+                }
+            }
+            value.insert("phase_elapsed_ms".into(), age(phase_at));
             value.insert("last_event_age_ms".into(), age(st.last_event));
             value.insert("last_fragment_age_ms".into(), st.last_fragment.map(age).unwrap_or(Value::Null));
             dj::clean_job_progress(&Value::Object(value))
@@ -1017,7 +1043,11 @@ impl Job {
                     ("upstream_error", get(&error.metrics(), "upstream_error").clone()),
                     ("waited_s", py::float(waited)),
                 ]));
-                tokio::time::sleep(std::time::Duration::from_secs_f64(poll)).await;
+                tokio::select! {
+                    biased;
+                    _ = crate::job_runner::on_cancel(Some(h.cancel)) => return Err(JobError::cancelled()),
+                    _ = tokio::time::sleep(std::time::Duration::from_secs_f64(poll)) => {}
+                }
                 waited += poll;
                 // The engine loading the model is not the job's work: its time is given back.
                 self.pause_clock(poll, "model_wait");
@@ -1035,7 +1065,16 @@ impl Job {
                 }
                 let left = self.remaining(h)? - 60.0;
                 let limit = py_min(json!(180), py_max(json!(0), py::float(left)));
-                let back = self.wait_for_engine(h, limit).await?;
+                // Stop must also interrupt the gap between HTTP requests. Drop only the
+                // probe so the job still runs its normal cancellation and journal cleanup.
+                let back = tokio::select! {
+                    biased;
+                    _ = crate::job_runner::on_cancel(Some(h.cancel)) => return Err(JobError::cancelled()),
+                    result = self.wait_for_engine(h, limit) => result?,
+                };
+                if h.cancel.is_set() {
+                    return Err(JobError::cancelled());
+                }
                 let upstream = get(&error.metrics(), "upstream_error").clone();
                 self.history_push(dict(vec![
                     ("phase", s("engine_retry")),
@@ -1079,6 +1118,9 @@ impl Job {
             Ok(outcome) => outcome,
             Err(_) => Err(JobError::timeout("")),
         };
+        // The last snapshot of a generation reports the underlying job phase,
+        // including after cancellation or a failed stream.
+        self.end_named_call();
         self.progress_event(h, None, true, vec![]);
         let result = match outcome {
             Ok(result) => result,
@@ -1467,13 +1509,26 @@ impl Job {
                     paths.push(path.clone());
                 }
             }
-            if paths.is_empty() {
-                paths.push(s("main.js"));
+            // The chat can choose Node as its JavaScript runtime for an offline
+            // page. Check the actual browser entry instead of a fictitious main.js.
+            let has = |name: &str| py::list(&files).iter().any(|row| row["path"] == name);
+            let browser_entry = paths.is_empty() && runtime == "node" && recipe.is_none()
+                && !contract.continues() && !self.run_only() && contract.field(Field::Role) != "backend"
+                && has("index.html") && !has("package.json")
+                && crate::static_delivery::opens_index(contract.request().unwrap_or_default());
+            if browser_entry {
+                checks.push(json!({"profile":CheckProfile::CheckWeb,"path":"index.html"}));
+            } else {
+                if paths.is_empty() {
+                    paths.push(s("main.js"));
+                }
+                for path in paths {
+                    checks.push(dict(vec![("profile", s(CheckProfile::NodeCheck.as_str())), ("path", path)]));
+                }
             }
-            for path in paths {
-                checks.push(dict(vec![("profile", s(CheckProfile::NodeCheck.as_str())), ("path", path)]));
+            if !browser_entry || self.tests_wanted() {
+                checks.push(json!({"profile": CheckProfile::NodeTest, "path": ""}));
             }
-            checks.push(json!({"profile": CheckProfile::NodeTest, "path": ""}));
         }
         if !self.with_state(|st| st.migration_binding.is_null()) {
             checks.push(json!({"profile": CheckProfile::SqliteMigrate, "path": "migration.sql"}));
@@ -1485,6 +1540,14 @@ impl Job {
     }
 
     pub async fn check(&self, h: &Host<'_>, check: &Value, remaining: f64) -> JR<Value> {
+        // Check targets are project names, never shell operands. This also
+        // covers automatic rechecks and the checks at finish.
+        if check["path"].as_str().is_some_and(|path| path.starts_with(['/', '~'])
+            || matches!(path.split('/').next(), Some("$HOME" | "${HOME}"))
+            || path.split('/').any(|part| part == ".."))
+        {
+            return Ok(crate::developer_tools::project_path_refusal());
+        }
         if let Some(f) = h.overrides.get("check") {
             return f.call(vec![check.clone(), py::float(remaining)], Map::new(), Scope::default()).await;
         }

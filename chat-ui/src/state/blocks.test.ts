@@ -60,6 +60,24 @@ describe("liveActivity", () => {
     const r = liveActivity({ ...base, parts: [{ type: "job", job_id: "j" }] }, { j: { status: "running", progress: { phase: "check", round: 2, round_limit: 8 } } }, {});
     expect(r).toEqual({ label: "Running checks", since: 1000, round: 2, limit: 8 });
   });
+  it("uses the current reasoning step until the actor names a file", () => {
+    const parts: Part[] = [{ type: "job", job_id: "j" }];
+    const steps = [{ seq: 1, at: 1001, kind: "thinking" as const, title: "Plan", status: "running" as const }];
+    const show = (phase: string) => liveActivity({ ...base, parts }, { j: { status: "running", progress: { phase }, steps } }, {}).label;
+    expect(show("first_action")).toBe("Thinking");
+    expect(show("generation")).toBe("Thinking");
+    expect(show("preparing_file")).toBe("Preparing a file");
+    expect(show("check")).toBe("Running checks");
+  });
+  it("reports a proposed file or edit without restarting the timer or claiming a write", () => {
+    expect(liveActivity({ ...base, parts: [] }, {}, {}, 750, true)).toEqual({ label: "Preparing a file", since: 750 });
+    expect(liveActivity({ ...base, parts: [] }, {}, {}, 750, false)).toEqual({ label: "Thinking", since: 750 });
+    for (const [phase, label] of [["preparing_file", "Preparing a file"], ["preparing_edit", "Preparing an edit"]] as const) {
+      const progress = { phase, round: 3, round_limit: 80 };
+      const activity = liveActivity({ ...base, parts: [{ type: "job", job_id: "j" }] }, { j: { status: "running", progress } }, {}, 750);
+      expect(activity).toEqual({ label, since: 750, round: 3, limit: 80 });
+    }
+  });
   it("a queued answer waits for the turn before it", () => {
     expect(liveActivity({ ...base, status: "queued" }, {}, {}).label).toBe("Waiting for the previous answer");
   });

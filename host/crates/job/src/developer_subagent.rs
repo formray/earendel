@@ -18,6 +18,18 @@ use pycompat::text;
 use serde_json::{json, Map, Value};
 use std::sync::OnceLock;
 
+/// Only the person's current instruction can narrow the job's delegation
+/// switch. Ignore examples, quoted labels and code, as in the request router.
+pub(crate) fn declined(request: &str) -> bool {
+    let current = earendel_core::developer_intent::after_follow(request);
+    let text = earendel_core::rea_intent::rea_unquoted(current).to_lowercase();
+    pycompat::pyre!(concat!(
+        r"\b(?:non\s+(?:delegare|usare\s+(?:sotto|sub)?agenti)|senza\s+(?:delegare|(?:sotto|sub)?agenti)|",
+        r"(?:do\s+not|don['’]t)\s+(?:delegate|use\s+(?:any\s+)?(?:sub)?agents)|",
+        r"(?:without|no)\s+(?:sub)?agents|without\s+delegat(?:ing|ion))\b"
+    )).is_search(&text)
+}
+
 pub const KINDS: [(&str, &[&str]); 4] = [
     ("explore", &["list_files", "read_file", "search_files", "view_image", "query_table", "read_skill"]),
     ("diagnose", &["list_files", "read_file", "search_files", "view_image", "query_table", "read_skill", "run_check", "run_command"]),
@@ -188,6 +200,12 @@ pub async fn delegate(job: &Job, h: &Host<'_>, arguments: &Value, turn: i64) -> 
     }
     job.history_push(row);
     let mut result = outcome;
+    if run.investigating {
+        py::set(&mut result, "host_observations", Value::Array(run.observations));
+        if let Some(report) = result.as_object_mut().and_then(|r| r.remove("result")) {
+            py::set(&mut result, "untrusted_evidence", report);
+        }
+    }
     py::set(&mut result, "kind", s(&kind));
     py::set(&mut result, "turns", json!(run.turns));
     if py::truthy(&restored) {
@@ -275,6 +293,14 @@ impl Generator for SubagentGenerator<'_> {
     }
 }
 
+/// A lost stream is not a report. A worker that already ran project code
+/// cannot be replaced without risking a second execution of that code.
+#[derive(Clone, Copy, PartialEq)]
+pub(crate) enum BuilderCut {
+    ReturnDraft,
+    CanHandoff,
+}
+
 pub(crate) struct Subagent<'a> {
     job: &'a Job,
     h: &'a Host<'a>,
@@ -287,19 +313,26 @@ pub(crate) struct Subagent<'a> {
     part: Option<crate::developer_builder::Part>,
     /// The part's check as the host last ran it when the builder reported (its tool result).
     pub(crate) checked: Option<Value>,
+    pub(crate) cut: Option<BuilderCut>,
     /// Reports the host sent back because the part's check failed.
     check_retries: usize,
+    /// Capture the assignment once. A queued correction cannot widen its permissions.
+    investigating: bool,
+    observations: Vec<Value>,
 }
 
 /// What Arc receives when the person stopped the subagent from the Agenti panel.
-fn stopped(job: &Job, h: &Host<'_>) -> Value {
+pub(crate) fn stopped(job: &Job, h: &Host<'_>) -> Value {
     job.live(h, "step", "  aiuto fermato dalla persona");
     Reason::StoppedByPerson.with_fields([("detail", s(crate::agent_board::STOPPED_DETAIL))])
 }
 
 impl<'a> Subagent<'a> {
     pub(crate) fn new(job: &'a Job, h: &'a Host<'a>, task: String, kind: &str, parent_turn: i64, agent: crate::agent_board::Agent) -> Subagent<'a> {
-        Subagent { job, h, task, kind: kind.to_string(), parent_turn, turns: 0, agent, part: None, checked: None, check_retries: 0 }
+        let investigating = matches!(kind, "explore" | "diagnose")
+            && job.with_state(|st| st.tl.combined_checks.first().is_some_and(|c| c["investigation"] == kind));
+        Subagent { job, h, task, kind: kind.to_string(), parent_turn, turns: 0, agent, part: None,
+            checked: None, cut: None, check_retries: 0, investigating, observations: Vec::new() }
     }
 
     pub(crate) fn with_part(mut self, part: crate::developer_builder::Part) -> Subagent<'a> {
@@ -308,6 +341,18 @@ impl<'a> Subagent<'a> {
     }
 
     fn allowed(&self) -> &'static [&'static str] {
+        if self.investigating {
+            return if self.kind == "diagnose" {
+                &["list_files", "read_file", "search_files", "run_check"]
+            } else {
+                &["list_files", "read_file", "search_files"]
+            };
+        }
+        if self.part.is_some() && self.job.with_state(|st| !st.tl.combined_checks.is_empty()) {
+            // The host runs the assigned profile. No shell, deletion, or second
+            // delegation from a work unit created by the automatic planner.
+            return &["list_files", "read_file", "search_files", "write_file", "apply_edit"];
+        }
         allowed(&self.kind)
     }
 
@@ -340,6 +385,15 @@ impl<'a> Subagent<'a> {
             .filter(|tool| tool["function"]["name"].as_str().is_some_and(|n| self.allowed().contains(&n) && (n != dt::VIEW_IMAGE || self.job.a().vision)))
             .cloned()
             .collect();
+        if self.investigating {
+            if let Some(check) = out.iter_mut().find(|t| t["function"]["name"] == "run_check") {
+                check["function"]["description"] = json!("Check syntax of current project sources.");
+                check["function"]["parameters"]["properties"] = json!({
+                    "profile":{"type":"string","enum":["python_check","node_check"]},
+                    "path":{"type":"string"}
+                });
+            }
+        }
         out.push(report().clone());
         Value::Array(out)
     }
@@ -349,10 +403,12 @@ impl<'a> Subagent<'a> {
         let system = INSTRUCTION
             .replace("{place}", place)
             .replace("{network}", network)
-            .replace("{rule}", rule(&self.kind))
+            .replace("{rule}", if self.investigating && self.kind == "diagnose" {
+                "Read sources. Only python_check and node_check syntax checks on current files are allowed. Never run project code."
+            } else { rule(&self.kind) })
             .replace("{calls}", &MAX_CALLS_PER_TURN.to_string())
             .replace("{reads}", &crate::developer_tools::MAX_READS_PER_TURN.to_string())
-            .replace("{turns}", &self.budget().0.to_string())
+            .replace("{turns}", &(self.budget().0 - self.turns).to_string())
             .replace("{chars}", &RESULT_CHARS.to_string());
         let mut files = Vec::new();
         for row in py::list(&self.h.workspace.list_files()?) {
@@ -365,6 +421,12 @@ impl<'a> Subagent<'a> {
         ];
         if let Some(part) = &self.part {
             parts.push(part.opening(self.h.workspace.terminal() == "open"));
+            if self.turns > 0 {
+                parts.push("A previous worker was interrupted before any check. Read the drafts in this private copy and continue from them. Do not replay completed changes.".into());
+            }
+            if !self.allowed().contains(&"run_check") {
+                parts.push("Read existing sources before editing. Write only your named files, including the tests. Call report to run your assigned check; the host returns failures for repair. Name the public interfaces for integration.".into());
+            }
         }
         if self.allowed().contains(&"run_command") && self.h.workspace.has("commands") {
             let commands = self.h.workspace.commands()?;
@@ -453,6 +515,16 @@ impl<'a> Subagent<'a> {
                     if ["project_context_too_large", "host_support_changed"].contains(&error.message()) {
                         return Err(error);
                     }
+                    if self.part.is_some() && !self.allowed().contains(&"run_check")
+                        && matches!(error.message(), "local_model_truncated" | "local_model_incomplete")
+                        && !model.as_str().is_some_and(|m| m.starts_with("cloud/")) {
+                        self.cut = Some(if !forced && self.turns < max_turns && self.check_retries == 0
+                            && job.with_state(|st| st.tl.cfg.generation_retries > 0) {
+                            BuilderCut::CanHandoff
+                        } else {
+                            BuilderCut::ReturnDraft
+                        });
+                    }
                     return Ok(refusal(&format!("subagent_{}", error.message()), []));
                 }
                 Err(error) => return Err(error),
@@ -464,6 +536,9 @@ impl<'a> Subagent<'a> {
                 py::truthy(function) && get(function, "name").as_str() == Some("report")
             });
             if let Some(reported) = reported {
+                if self.agent.stop_asked() {
+                    return Ok(stopped(job, h));
+                }
                 let arguments = get(&reported["function"], "arguments");
                 let arguments = if py::truthy(arguments) { arguments.clone() } else { json!({}) };
                 // A builder's report counts only once its part's check passes: the host runs it in the
@@ -471,6 +546,9 @@ impl<'a> Subagent<'a> {
                 // a check its builder never saw, and Arc rewrote the parts itself).
                 if let Some(part) = self.part.clone() {
                     let checked = self.run_part_check(&part).await?;
+                    if self.agent.stop_asked() {
+                        return Ok(stopped(job, h));
+                    }
                     let passed = checked.get("ok") == Some(&json!(true));
                     if !passed && budget.is_none() && self.check_retries < crate::developer_builder::CHECK_RETRIES {
                         self.check_retries += 1;
@@ -537,6 +615,17 @@ impl<'a> Subagent<'a> {
                 let (count, cap) = if read { (&mut reads, crate::developer_tools::MAX_READS_PER_TURN) } else { (&mut actions, MAX_CALLS_PER_TURN) };
                 *count += 1;
                 let result = self.execute(item, *count <= cap).await?;
+                // Distinguish the host's record from claims in the report. Never
+                // copy source or command output into this bounded list.
+                if self.investigating && self.observations.len() < 12 {
+                    let mut fact = json!({"tool":text::head(tool_name.as_str().unwrap_or(""), 40)});
+                    for key in ["ok", "reason", "profile", "exit_code", "path"] {
+                        if let Some(v) = result.get(key) {
+                            fact[key] = v.as_str().map_or_else(|| v.clone(), |value| s(text::head(value, 160)));
+                        }
+                    }
+                    self.observations.push(fact);
+                }
                 let content = crate::developer_tools::model_tool_result(tool_name.as_str().unwrap_or(""), &result)?;
                 messages.push(dict(vec![("role", s("tool")), ("tool_name", tool_name), ("content", s(&content))]));
             }
@@ -572,6 +661,14 @@ impl<'a> Subagent<'a> {
             }
             Err(error) => return Err(error),
         };
+        // Some check profiles run arbitrary project code. "previous" swaps the
+        // working tree. Neither belongs in a pre-edit investigation.
+        if name == "run_check" && self.investigating
+            && (!matches!(arguments["profile"].as_str(), Some("python_check" | "node_check"))
+                || arguments.get("on").is_some_and(|on| on != "current"))
+        {
+            return Ok(Reason::NotAllowedForSubagent.with_detail("Only python_check and node_check on current files."));
+        }
         // A background command belongs to Arc's own turns: a helper's would outlive its report.
         if name == "run_command" && py::flag(get(&arguments, "background")) {
             return Ok(Reason::BackgroundNotForSubagent.without_detail());

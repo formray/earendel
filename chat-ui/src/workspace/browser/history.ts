@@ -1,4 +1,5 @@
 import { create } from "zustand";
+import { shell } from "@/frame/shell";
 
 /** The Browser section's page and its back and forward lists, for the page's own frame (no native view). */
 export type BrowserHistory = { url: string | null; back: string[]; forward: string[] };
@@ -21,3 +22,11 @@ export function goForward(h: BrowserHistory): BrowserHistory {
 }
 
 export const closePage = (): BrowserHistory => ({ url: null, back: [], forward: [] });
+
+/** A hidden panel keeps its page. Closing the page or tab must discard it before another
+ * chat can reveal the same native view while its own URL is still loading. */
+export function disposeBrowserPage() {
+  const native = shell()?.browser;
+  if (native) void native.close();
+  else useBrowser.setState(closePage());
+}

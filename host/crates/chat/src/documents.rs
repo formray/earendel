@@ -8,12 +8,16 @@
 use crate::model::*;
 use crate::service::ChatService;
 use crate::store::{self, R};
-use rusqlite::{params, Connection, OptionalExtension};
+use rusqlite::{params, Connection};
 use std::collections::HashMap;
 use tokio::sync::mpsc;
 
 /// Turns passages into vectors (blocking; called off the async threads).
 pub trait Embedder: Send + Sync {
+    /// An embedder requiring its own model can wait for an actual semantic search.
+    fn defer_until_search(&self) -> bool {
+        false
+    }
     /// The model's name, kept with the vectors: a different model rebuilds them.
     fn model(&self) -> String;
     fn embed(&self, texts: &[String]) -> Result<Vec<Vec<f32>>, String>;
@@ -112,8 +116,17 @@ pub fn readable(name: &str, media_type: &str, bytes: &[u8]) -> bool {
         || earendel_documents::attachment_text(name, &bytes[..bytes.len().min(64 * 1024)]).is_some()
 }
 
-/// The text of an attachment, or the reason it has none.
+/// Plain attachment text for indexing and exact searches. Keep offsets stable.
 pub fn text_of(name: &str, bytes: &[u8]) -> Result<String, String> {
+    attachment_text(name, bytes, false)
+}
+
+/// Keep physical page references in the text supplied directly to the chat.
+pub fn text_for_chat(name: &str, bytes: &[u8]) -> Result<String, String> {
+    attachment_text(name, bytes, true)
+}
+
+fn attachment_text(name: &str, bytes: &[u8], label_pdf: bool) -> Result<String, String> {
     if let Some(kind) = earendel_documents::Kind::of(name) {
         let document = match earendel_documents::helper() {
             Some(program) => earendel_documents::extract_in_child(
@@ -124,6 +137,9 @@ pub fn text_of(name: &str, bytes: &[u8]) -> Result<String, String> {
             ),
             None => earendel_documents::extract_in_thread(kind, bytes, &earendel_documents::LIMITS),
         }?;
+        if label_pdf && kind == earendel_documents::Kind::Pdf {
+            return Ok(document.pdf_context());
+        }
         let pages: Vec<String> = document.pages.into_iter().map(|p| p.text).collect();
         return Ok(pages.join("\n\n"));
     }
@@ -190,7 +206,10 @@ pub fn start_indexer(svc: &ChatService) {
     tokio::spawn(async move {
         while let Some(id) = rx.recv().await {
             let worker = svc.clone();
-            let done = tokio::task::spawn_blocking(move || index(&worker, &id)).await;
+            let done = tokio::task::spawn_blocking(move || {
+                let embedder = worker.0.config.embedder.as_deref().filter(|e| !e.defer_until_search());
+                index_with(&worker, &id, embedder, true)
+            }).await;
             if let Ok(Err(e)) = done {
                 eprintln!("earendel-chat: documents index: {}", e.message);
             }
@@ -215,32 +234,43 @@ pub fn queue(svc: &ChatService, attachment_id: &str) {
     }
 }
 
-/// Indexes one attachment now (the indexer's work; tests call it directly).
+/// Explicitly index one attachment now, including its vectors when configured.
 pub fn index(svc: &ChatService, attachment_id: &str) -> R<TextStatus> {
+    index_with(svc, attachment_id, svc.0.config.embedder.as_deref(), false)
+}
+
+fn embed_passages(e: &dyn Embedder, texts: &[String]) -> Result<Vec<Vec<f32>>, String> {
+    let mut all = Vec::with_capacity(texts.len());
+    for batch in texts.chunks(16) {
+        let vectors = e.embed(batch)?;
+        if vectors.len() != batch.len() {
+            return Err("the embedder returned another count".into());
+        }
+        all.extend(vectors);
+    }
+    if all.iter().any(|v| v.is_empty() || v.len() != all[0].len()) {
+        return Err("the embedder returned inconsistent dimensions".into());
+    }
+    Ok(all)
+}
+
+fn index_with(svc: &ChatService, attachment_id: &str, embedder: Option<&dyn Embedder>, pending_only: bool) -> R<TextStatus> {
     let store = svc.store_of_row("attachments", attachment_id);
     let a = store.read(|c| store::get_attachment(c, attachment_id))?;
+    // Pending recovery, an upload and rapid replacements can queue the same ID.
+    // Only an explicit index request should rebuild a completed revision.
+    if pending_only && a.text_status != TextStatus::Pending {
+        return Ok(a.text_status);
+    }
     let bytes = store.get_bytes(&a.sha256)?;
     let cut = svc.retrieval();
     let pieces = text_of(&a.name, &bytes).map(|t| passages_of(&t, cut.chunk_size, cut.chunk_overlap));
-    let embedder = svc.0.config.embedder.clone();
-    let vectors = match (&pieces, &embedder) {
+    let vectors = match (&pieces, embedder) {
         (Ok(p), Some(e)) if !p.is_empty() => {
             let texts: Vec<String> = p.iter().map(|(_, _, t)| t.clone()).collect();
-            let mut all = Vec::with_capacity(texts.len());
-            let mut failed = None;
-            for batch in texts.chunks(16) {
-                match e.embed(batch) {
-                    Ok(v) if v.len() == batch.len() => all.extend(v),
-                    Ok(_) => failed = Some("the embedder returned another count".to_string()),
-                    Err(err) => failed = Some(err),
-                }
-                if failed.is_some() {
-                    break;
-                }
-            }
-            match failed {
-                None => Some((e.model(), all)),
-                Some(err) => {
+            match embed_passages(e, &texts) {
+                Ok(all) => Some((e.model(), all)),
+                Err(err) => {
                     eprintln!(
                         "earendel-chat: no vectors for {}: {err}; words only",
                         a.name
@@ -259,8 +289,11 @@ pub fn index(svc: &ChatService, attachment_id: &str) -> R<TextStatus> {
     store.write(|tx| {
         let t = &tx.tx;
         let mut a = match store::get_attachment(t, attachment_id) {
-            Ok(a) => a,
-            Err(_) => return Ok(()), // deleted meanwhile
+            // The card keeps its ID when Arc rewrites it. Never publish old passages
+            // over the new revision or change its pending status to ready.
+            Ok(current) if current.sha256 != a.sha256 => return Ok(current.text_status),
+            Ok(current) => current,
+            Err(_) => return Ok(TextStatus::None), // deleted meanwhile
         };
         delete_passages(t, "attachment_id = ?1", attachment_id)?;
         if let Ok(pieces) = &pieces {
@@ -282,21 +315,77 @@ pub fn index(svc: &ChatService, attachment_id: &str) -> R<TextStatus> {
         t.execute("UPDATE attachments SET text_status = ?2 WHERE id = ?1", params![attachment_id, serde_json::to_value(status)?.as_str()])?;
         let conversation = a.conversation_id.clone();
         tx.emit(conversation.as_deref(), EventBody::AttachmentUpdated(a));
-        Ok(())
+        Ok(status)
+    })
+}
+
+/// Fill the requested scope from the existing text index. No second extraction or OCR,
+/// and no SQLite lock held during inference. Commit all passages of a file together.
+fn embed_missing(store: &store::Store, e: &dyn Embedder, dims: usize, conversation: Option<&str>, file: Option<&str>) -> R<()> {
+    let model = e.model();
+    let ids = store.read(|c| {
+        let mut sql = String::from(
+            "SELECT a.id FROM attachments a WHERE a.text_status = 'ready' AND a.source != 'job'
+             AND (?1 IS NULL OR a.conversation_id = ?1) AND (?2 IS NULL OR a.id = ?2)
+             AND EXISTS (SELECT 1 FROM passages p WHERE p.attachment_id = a.id)"
+        );
+        if vector_space(c, &model, dims)? {
+            sql.push_str(" AND NOT EXISTS (SELECT 1 FROM passages p JOIN passage_vectors v ON v.rowid = p.id WHERE p.attachment_id = a.id)");
+        }
+        let mut stmt = c.prepare(&sql)?;
+        let rows = stmt.query_map(params![conversation, file], |r| r.get(0))?;
+        Ok(rows.collect::<Result<Vec<String>, _>>()?)
     })?;
-    Ok(status)
+    for id in ids {
+        let passages = |c: &Connection| -> R<(Vec<i64>, Vec<String>)> {
+            let mut stmt = c.prepare(
+                "SELECT p.id, p.text FROM passages p JOIN attachments a ON a.id = p.attachment_id
+                 WHERE p.attachment_id = ?1 AND (?2 IS NULL OR a.conversation_id = ?2) ORDER BY p.id"
+            )?;
+            let rows = stmt.query_map(params![id, conversation], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)))?;
+            Ok(rows.collect::<Result<Vec<_>, _>>()?.into_iter().unzip())
+        };
+        let snapshot = store.read(passages)?;
+        if snapshot.0.is_empty() {
+            continue;
+        }
+        let vectors = match embed_passages(e, &snapshot.1) {
+            Ok(v) if v[0].len() == dims => v,
+            _ => {
+                eprintln!("earendel-chat: could not embed passages; words only");
+                break;
+            }
+        };
+        store.write(|tx| {
+            let c = &tx.tx;
+            if passages(c)? != snapshot {
+                return Ok(()); // Removed or reindexed while the engine was working.
+            }
+            vector_table(c, &model, dims)?;
+            let mut insert = c.prepare(
+                "INSERT INTO passage_vectors (rowid, embedding) SELECT ?1, ?2
+                 WHERE NOT EXISTS (SELECT 1 FROM passage_vectors WHERE rowid = ?1)"
+            )?;
+            for (row, vector) in snapshot.0.iter().zip(&vectors) {
+                insert.execute(params![row, blob(vector)])?;
+            }
+            Ok(())
+        })?;
+    }
+    Ok(())
+}
+
+fn vector_space(c: &Connection, model: &str, dimensions: usize) -> R<bool> {
+    Ok(c.query_row(
+        "SELECT EXISTS (SELECT 1 FROM passage_vectors_meta WHERE model = ?1 AND dimensions = ?2)",
+        params![model, dimensions as i64],
+        |r| r.get(0),
+    )?)
 }
 
 /// The vector table for `model` with `dimensions`; a different model or size starts it again.
 fn vector_table(c: &Connection, model: &str, dimensions: usize) -> R<(String, usize)> {
-    let meta: Option<(String, i64)> = c
-        .query_row(
-            "SELECT model, dimensions FROM passage_vectors_meta",
-            [],
-            |r| Ok((r.get(0)?, r.get(1)?)),
-        )
-        .optional()?;
-    if meta.as_ref().map(|(m, d)| (m.as_str(), *d as usize)) != Some((model, dimensions)) {
+    if !vector_space(c, model, dimensions)? {
         c.execute_batch("DROP TABLE IF EXISTS passage_vectors; DELETE FROM passage_vectors_meta;")?;
         c.execute_batch(&format!(
             "CREATE VIRTUAL TABLE passage_vectors USING vec0(embedding float[{dimensions}])"
@@ -371,11 +460,14 @@ pub fn search(
     let pool = (limit * 4).max(40) as i64;
     let embedder = svc.0.config.embedder.clone();
     let query_vector = match &embedder {
-        Some(e) if !q.trim().is_empty() => e.embed(&[q.to_string()]).ok().and_then(|mut v| v.pop()),
+        Some(e) if !q.trim().is_empty() => e.embed(&[q.to_string()]).ok().and_then(|mut v| v.pop().filter(|v| !v.is_empty())),
         _ => None,
     };
     // A temporary chat's files are searched in its own store; every other search is the person's.
     let store = conversation.map_or(svc.store(), |c| svc.store_of(c));
+    if let (Some(e), Some(v)) = (&embedder, &query_vector) {
+        embed_missing(store, e.as_ref(), v.len(), conversation, None)?;
+    }
     store.read(|c| {
         let scope = "a.id = p.attachment_id AND (?2 IS NULL OR a.conversation_id = ?2)";
         let mut ranks: HashMap<i64, (f64, bool, bool)> = HashMap::new();
@@ -391,9 +483,8 @@ pub fn search(
                 e.1 = true;
             }
         }
-        if let (Some(v), true) = (&query_vector, has_vectors(c)?) {
-            let dims: Option<i64> = c.query_row("SELECT dimensions FROM passage_vectors_meta", [], |r| r.get(0)).optional()?;
-            if dims == Some(v.len() as i64) {
+        if let (Some(e), Some(v)) = (&embedder, &query_vector) {
+            if vector_space(c, &e.model(), v.len())? {
                 // In one conversation: its own passages ranked by distance (a global nearest-k
                 // filtered afterwards would lose them when other chats hold nearer ones).
                 // Everywhere: sqlite-vec's nearest-k.
@@ -450,8 +541,8 @@ pub fn search(
 /// `retrieval/utils.py`, no reranker): hybrid off, the `top_k` nearest the question by meaning
 /// (cosine). Hybrid on, the `top_k` by words and the `top_k` by meaning (one side alone at weight 1
 /// or 0), scored again by cosine, those under the threshold dropped, the best
-/// `min(top_k, top_k_reranker)` kept. A file indexed with no vectors (before 1.44.0, or the engine
-/// failed then) is embedded now, before the answer, when the question's own vector came back (b17
+/// `min(top_k, top_k_reranker)` kept. A file indexed with no vectors is embedded on demand
+/// before the answer, when the question's own vector came back (b17
 /// embeds a file before it is asked about); with no vectors still, it is read by words: its `top_k`
 /// by bm25, `matched: text`.
 /// What a search went without, of what the person's settings ask, is in [`Retrieved::fallbacks`].
@@ -471,14 +562,12 @@ pub fn retrieve(svc: &ChatService, q: &str, conversation: &str, attachment: &str
         },
         _ => None,
     };
-    let (mut hits, unembedded, mut reranker) = rank(svc, q, query_vector.as_deref(), conversation, attachment, r)?;
+    if let (Some(e), Some(v)) = (&svc.0.config.embedder, &query_vector) {
+        embed_missing(svc.store_of(conversation), e.as_ref(), v.len(), Some(conversation), Some(attachment))?;
+    }
+    let (hits, unembedded, reranker) = rank(svc, q, query_vector.as_deref(), conversation, attachment, r)?;
     if unembedded {
-        index(svc, attachment)?;
-        let still;
-        (hits, still, reranker) = rank(svc, q, query_vector.as_deref(), conversation, attachment, r)?;
-        if still {
-            fallbacks.push(Fallback::FileNotEmbedded);
-        }
+        fallbacks.push(Fallback::FileNotEmbedded);
     }
     fallbacks.extend(reranker.map(Fallback::RerankerFailed));
     Ok(Retrieved { hits, fallbacks })
@@ -517,10 +606,9 @@ fn rank(svc: &ChatService, q: &str, query_vector: Option<&[f32]>, conversation: 
         _ => None,
     };
     let (plan, unembedded) = store.read(|c| {
-        let embedded = match query_vector {
-            Some(v) if has_vectors(c)? => {
-                let dims: Option<i64> = c.query_row("SELECT dimensions FROM passage_vectors_meta", [], |r| r.get(0)).optional()?;
-                dims == Some(v.len() as i64)
+        let embedded = match (query_vector, &svc.0.config.embedder) {
+            (Some(v), Some(e)) => {
+                vector_space(c, &e.model(), v.len())?
                     && c.query_row(
                         "SELECT EXISTS (SELECT 1 FROM passages p JOIN passage_vectors v ON v.rowid = p.id WHERE p.attachment_id = ?1)",
                         [attachment],
@@ -589,8 +677,7 @@ fn rank(svc: &ChatService, q: &str, query_vector: Option<&[f32]>, conversation: 
             }
             _ => Plan::Ranked(by_words(k)?.into_iter().map(|(id, s)| (id, s, MatchKind::Text)).collect()),
         };
-        // Ready with passages but none embedded: indexed while there was no embedder, or the
-        // engine failed then.
+        // A ready file can still lack vectors after a failed embedding request.
         let ready = c.query_row(
             "SELECT EXISTS (SELECT 1 FROM attachments a JOIN passages p ON p.attachment_id = a.id WHERE a.id = ?1 AND a.text_status = 'ready')",
             [attachment],

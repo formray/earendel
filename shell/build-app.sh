@@ -8,7 +8,7 @@
 # Contents/Resources is not assembled here: it is the Swift build's own, so nothing is duplicated.
 #   EARENDEL_SHELL_RESOURCES_FROM=<a built Earendel.app>  take its Resources as they are (signed);
 #   otherwise scripts/build-mac-app.sh builds one into <dist>/.swift-stage first.
-#   EARENDEL_HOST_BIN_DIR=<dir>  replaces earendel-{host,migrate,engine,setup,documents} in the copied
+#   EARENDEL_HOST_BIN_DIR=<dir>  replaces earendel-{host,migrate,engine,setup,documents} and optional voice/bin/earendel-tts in the copied
 #   Resources (and re-signs them), e.g. a release build of a newer host than the source app's.
 #   EARENDEL_CHAT_UI_DIST=<dir>  the built web chat (chat-ui/dist), copied to Resources/chat-ui.
 # Then: notarize with scripts/notarize-mac-app.sh <dist> (it works on <dist>/Earendel.app).
@@ -40,8 +40,13 @@ fi
 [ -f "$SOURCE_APP/Contents/Resources/mac-setup.sh" ] || { echo "No Resources/mac-setup.sh in $SOURCE_APP." >&2; exit 1; }
 
 # The shell: release, UI embedded (custom-protocol), its own target folder.
-(cd shell && CARGO_TARGET_DIR="$ROOT/shell/target" MACOSX_DEPLOYMENT_TARGET=14.0 \
-  cargo build --release --locked -p earendel-shell --features custom-protocol)
+(
+  source scripts/release-paths.sh
+  earendel_release_paths "$ROOT/shell/target"
+  cd shell
+  CARGO_TARGET_DIR="$ROOT/shell/target" MACOSX_DEPLOYMENT_TARGET=14.0 \
+    cargo build --release --locked -p earendel-shell --features custom-protocol
+)
 
 BUILD="$(mktemp -d "$DIST/.build-XXXXXX")"
 trap 'rm -rf "$BUILD"' EXIT
@@ -49,6 +54,12 @@ APP="$BUILD/Earendel.app"
 mkdir -p "$APP/Contents/MacOS"
 # ditto keeps the inner signatures, symlinks and extended attributes of the signed Resources.
 ditto "$SOURCE_APP/Contents/Resources" "$APP/Contents/Resources"
+# Direct, embedded cua-driver has no AppKit loop for a cursor overlay.
+# Keep the visual helper beside its host and sign it before the outer bundle.
+pointer="$APP/Contents/Resources/earendel-pointer"
+MACOSX_DEPLOYMENT_TARGET=14.0 xcrun swiftc -O shell/arc-pointer.swift -o "$BUILD/earendel-pointer"
+cp "$BUILD/earendel-pointer" "$pointer"
+codesign --force --timestamp --options runtime --sign "$IDENTITY" "$pointer"
 # A __pycache__ written beside the scripts after signing is not part of any build.
 rm -rf "$APP/Contents/Resources/__pycache__"
 if [ -n "${EARENDEL_HOST_BIN_DIR:-}" ]; then
@@ -57,6 +68,13 @@ if [ -n "${EARENDEL_HOST_BIN_DIR:-}" ]; then
     chmod 755 "$APP/Contents/Resources/$name"
     codesign --force --timestamp --options runtime --sign "$IDENTITY" "$APP/Contents/Resources/$name"
   done
+  # A partial host build can omit TTS. A complete one must not ship the previous voice helper.
+  tts="$APP/Contents/Resources/voice/bin/earendel-tts"
+  if [ -f "$EARENDEL_HOST_BIN_DIR/earendel-tts" ] && [ -f "$tts" ]; then
+    cp "$EARENDEL_HOST_BIN_DIR/earendel-tts" "$tts"
+    chmod 755 "$tts"
+    codesign --force --timestamp --options runtime --sign "$IDENTITY" "$tts"
+  fi
 fi
 # The web chat's built page (session 6's chat-ui/dist), which the host serves at /earendel/chat/ from
 # chat-ui beside its binary (contract 1.1.0 §2.1). Without it the shell shows its placeholder.

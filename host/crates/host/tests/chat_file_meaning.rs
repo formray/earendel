@@ -229,6 +229,19 @@ fn ledger(code: &str) -> String {
     text
 }
 
+async fn upload(svc: &ChatService, conv: &str, name: &str, mime: &str, text: &str) -> String {
+    use earendel_chat::{attachments, model::AttachmentSource};
+    let file = attachments::put(svc, name, mime, text.as_bytes(), AttachmentSource::Upload, Some(conv), None, None, None, None).unwrap();
+    for _ in 0..250 {
+        let (_, meta) = call(svc, "GET", &format!("/attachments/{}", file.id), Value::Null).await;
+        if meta["text_status"] == "ready" {
+            return file.id;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    panic!("indexing {name} did not finish");
+}
+
 #[tokio::test]
 async fn a_large_file_is_read_by_the_passages_nearest_the_question_with_the_persons_settings() {
     let dir = std::env::temp_dir().join(format!("earendel-chat-file-meaning-{}", std::process::id()));
@@ -412,5 +425,49 @@ async fn a_large_file_is_read_by_the_passages_nearest_the_question_with_the_pers
     let shown = steps(&m);
     assert_eq!(shown.len(), 1, "{shown:?}");
     assert_eq!(shown[0]["status"], "ok", "{shown:?}");
+    // The production upload queue prepares text even when the embedding model is cold.
+    use earendel_chat::{documents, model::MatchKind};
+    documents::start_indexer(&svc);
+    let (_, a) = call(&svc, "POST", "/conversations", json!({})).await;
+    let (_, b) = call(&svc, "POST", "/conversations", json!({})).await;
+    let (a, b) = (a["id"].as_str().unwrap(), b["id"].as_str().unwrap());
+    let count = || EMBEDDED.lock().unwrap().len();
+    let before = count();
+    let note = upload(&svc, a, "note.txt", "text/plain", "A vessel departed harbour at dawn carrying indigo.").await;
+    let table = upload(&svc, a, "fruit.csv", "text/csv", "fruit,count\npear,14\nplum,27\n").await;
+    let other = upload(&svc, b, "other.txt", "text/plain", "A vessel departed at midnight.").await;
+    assert_eq!(count(), before, "upload should not start a second model");
+    let calls = ask(&svc, &seen, a, "direct", "Read both files.", json!([note, table])).await;
+    let prompt = calls[0]["messages"].to_string();
+    assert!(prompt.contains("indigo") && prompt.contains("pear"), "{prompt}");
+    assert_eq!(count(), before, "reading the files directly does not need vectors");
+
+    // Explicit search still finds the note by meaning, and embeds only the requested scope.
+    let hits = documents::search(&svc, "ship", Some(a), 10).unwrap().hits;
+    assert!(hits.iter().any(|h| h.attachment_id == note && h.matched == MatchKind::Vector));
+    assert_eq!(count(), before + 3, "the question and two passages");
+    documents::search(&svc, "ship", Some(a), 10).unwrap();
+    assert_eq!(count(), before + 4, "only the new question");
+    let hits = documents::search(&svc, "ship", None, 50).unwrap().hits;
+    assert!(hits.iter().any(|h| h.attachment_id == other && h.matched == MatchKind::Vector));
+    assert_eq!(count(), before + 6, "the question and the remaining passage");
+
+    // Even when a table cannot fit whole, its exact query path needs no vectors.
+    let (_, c) = call(&svc, "POST", "/conversations", json!({})).await;
+    let c = c["id"].as_str().unwrap();
+    let before = count();
+    let csv = include_str!("fixtures/oracle-b17/big.csv");
+    let big = upload(&svc, c, "big.csv", "text/csv", csv).await;
+    let calls = ask(&svc, &seen, c, "table", "How many rows are there?", json!([big])).await;
+    assert_eq!(blocks(&calls[0]), [include_str!("fixtures/oracle-b17/source-16.txt")]);
+    assert_eq!(count(), before, "the table card does not need semantic search");
+
+    // A long document in the same conversation gets vectors when it is actually read.
+    let long = upload(&svc, c, "log.txt", "text/plain", &ledger("KITE-2")).await;
+    assert_eq!(count(), before);
+    let calls = ask(&svc, &seen, c, "search", question, json!([long])).await;
+    assert!(blocks(&calls[0]).iter().any(|text| text.contains("KITE-2")));
+    assert_eq!(count(), before + 1 + documents::passages_of(&ledger("KITE-2"), 1000, 100).len(),
+        "only the searchable document and the question");
     let _ = std::fs::remove_dir_all(&dir);
 }

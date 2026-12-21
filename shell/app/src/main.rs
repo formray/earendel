@@ -45,23 +45,63 @@ pub(crate) fn in_setup_window() -> bool {
     STAGE.get().is_some_and(|(stage, _)| stage.is_setup())
 }
 
+fn window_work_area(w: &tauri::Window) -> Option<earendel_shell_core::window::Rect> {
+    let m = w.current_monitor().ok().flatten()?;
+    let (a, s) = (m.work_area(), m.scale_factor());
+    let (p, size) = (a.position.to_logical::<f64>(s), a.size.to_logical::<f64>(s));
+    Some(earendel_shell_core::window::Rect::new(p.x, p.y, size.width, size.height))
+}
+
+/// Fit while still hidden. A move onto a different display may need a new size, but repeated
+/// moves within it (including the move we cause) must leave the window alone.
+fn fit_setup(w: &tauri::Window, opening: bool) {
+    use earendel_shell_core::window::{setup_frame, Rect};
+    static LAST_AREA: std::sync::Mutex<Option<Rect>> = std::sync::Mutex::new(None);
+    let Some(area) = window_work_area(w) else { return };
+    let current = if opening {
+        None
+    } else {
+        if *LAST_AREA.lock().unwrap() == Some(area) {
+            return;
+        }
+        let (Ok(scale), Ok(pos), Ok(size)) = (w.scale_factor(), w.outer_position(), w.inner_size()) else { return };
+        let (p, size) = (pos.to_logical::<f64>(scale), size.to_logical::<f64>(scale));
+        Some(Rect::new(p.x, p.y, size.width, size.height))
+    };
+    *LAST_AREA.lock().unwrap() = Some(area);
+    let Some(f) = setup_frame(area, current) else { return };
+    let _ = w.set_size(tauri::LogicalSize::new(f.width, f.height));
+    let _ = w.set_position(tauri::LogicalPosition::new(f.x, f.y));
+}
+
+/// Install the chat minimum at handover. During a drag, only change it when crossing
+/// to or from a work area too small for 800 × 560. Record it before any resize callback.
+fn set_work_minimum(w: &tauri::Window, visible: Option<earendel_shell_core::window::Rect>, opening: bool) -> bool {
+    use earendel_shell_core::window::{work_minimum, MIN_SIZE};
+    static LAST: std::sync::Mutex<(f64, f64)> = std::sync::Mutex::new(MIN_SIZE);
+    let minimum = work_minimum(visible);
+    let previous = std::mem::replace(&mut *LAST.lock().unwrap(), minimum);
+    if !opening && previous == minimum {
+        return false;
+    }
+    let _ = w.set_min_size(Some(tauri::LogicalSize::new(minimum.0, minimum.1)));
+    true
+}
+
 /// The chat's page has loaded: the setup window becomes the work window, once (founder, 2026-12-07): the
-/// last saved size (else 1280 × 820), centred, resizable again down to 800 × 560.
+/// last saved size (else 1280 × 820), centred, resizable again down to 800 × 560 where space permits.
 fn hand_over(app: &AppHandle) {
-    use earendel_shell_core::window::{handover_frame, work_size_on, Rect, MIN_SIZE};
+    use earendel_shell_core::window::{handover_frame, work_size_on};
     let Some((stage, saved)) = STAGE.get() else { return };
     if !stage.hand_over() {
         return;
     }
     let Some(w) = main_window(app) else { return };
     // The screen the setup window is on now (it may have been moved), not the one the size was saved on.
-    let visible = w.current_monitor().ok().flatten().map(|m| {
-        let (a, s) = (m.work_area(), m.scale_factor());
-        Rect::new(a.position.x as f64 / s, a.position.y as f64 / s, a.size.width as f64 / s, a.size.height as f64 / s)
-    });
+    let visible = window_work_area(&w);
     let _ = w.set_resizable(true);
     let _ = w.set_maximizable(true);
-    let _ = w.set_min_size(Some(tauri::LogicalSize::new(MIN_SIZE.0, MIN_SIZE.1)));
+    set_work_minimum(&w, visible, true);
     match visible.map(|v| handover_frame(*saved, v)) {
         Some(f) => {
             let _ = w.set_size(tauri::LogicalSize::new(f.width, f.height));
@@ -91,6 +131,7 @@ const BRIDGE_PERMISSIONS: &[&str] = &[
     "allow-open-external",
     "allow-notify",
     "allow-save-file",
+    "allow-save-attachment",
     "allow-open-path",
     "allow-quick-look",
     "allow-keep-awake",
@@ -203,19 +244,18 @@ fn finish_menu(app: &AppHandle, keys: &std::collections::BTreeMap<String, String
     });
 }
 
-/// A download goes to ~/Downloads under its own name, numbered when the name is taken.
-pub fn download_to(destination: &mut PathBuf) {
-    let downloads = std::env::var_os("HOME").map(PathBuf::from).unwrap_or_default().join("Downloads");
-    let name = destination.file_name().map(|n| n.to_owned()).unwrap_or_else(|| "download".into());
-    let mut target = downloads.join(&name);
-    let mut n = 1;
-    while target.exists() {
-        let stem = std::path::Path::new(&name).file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
-        let ext = std::path::Path::new(&name).extension().map(|e| format!(".{}", e.to_string_lossy())).unwrap_or_default();
-        target = downloads.join(format!("{stem} ({n}){ext}"));
-        n += 1;
+pub fn download_to(destination: &mut PathBuf) -> bool {
+    let home = std::env::var_os("HOME").map(PathBuf::from).unwrap_or_default();
+    match ui::download_path(&home, destination) {
+        Ok(target) => {
+            *destination = target;
+            true
+        }
+        Err(e) => {
+            eprintln!("[earendel-shell] cannot prepare Downloads: {e}");
+            false
+        }
     }
-    *destination = target;
 }
 
 /// Sets the interface scale (one of core `zoom::STEPS`) in the host's `/preferences`, the one scale the
@@ -295,6 +335,7 @@ fn init_script(shell: &Shell) -> String {
     services: function () {{ return call("services"); }},
     servicePressed: function () {{ return call("service_pressed"); }},
     saveFile: function (o) {{ return call("save_file", {{ options: o }}); }},
+    saveAttachment: function (id) {{ return call("save_attachment", {{ id: id }}); }},
     openPath: function (path) {{ return call("open_path", {{ path: path }}); }},
     quickLook: function (path) {{ return call("quick_look", {{ path: path }}); }},
     keepAwake: function (on) {{ return call("keep_awake", {{ on: !!on }}); }},
@@ -413,15 +454,8 @@ fn handle_menu(app: &AppHandle, id: &str) {
         Action::Quit => request_quit(app, "the menu (Quit or ⌘Q)"),
         Action::Page(command, arg) => page_command(app, command, arg.as_deref()),
         Action::Responder(selector) => shell.platform.send_action(selector),
-        Action::AttachFiles => {
-            let app = app.clone();
-            tauri::async_runtime::spawn(async move {
-                let paths = bridge::pick_files(app.clone(), bridge::PickOptions { multiple: true, ..Default::default() }).await;
-                if !paths.is_empty() {
-                    dispatch(&app, "earendel:files", serde_json::json!({ "paths": paths }));
-                }
-            });
-        }
+        // Ask the composer to open its own file input. Only WebKit's selection grants it the bytes.
+        Action::AttachFiles => dispatch(app, "earendel:pick-files", serde_json::Value::Null),
         Action::Zoom(direction) => {
             let app = app.clone();
             std::thread::spawn(move || {
@@ -459,7 +493,7 @@ fn frame_file(shell: &Shell) -> PathBuf {
 
 fn saved_frame(shell: &Shell) -> Option<Frame> {
     let f: Frame = serde_json::from_slice(&std::fs::read(frame_file(shell)).ok()?).ok()?;
-    (f.width >= 800.0 && f.height >= 560.0 && f.width <= 10_000.0 && f.height <= 10_000.0).then_some(f)
+    earendel_shell_core::window::valid_work_size((f.width, f.height)).then_some(f)
 }
 
 /// N1.29: the saved frame brought inside the screen it is mostly on (core `window::fit`, Swift's
@@ -478,11 +512,29 @@ fn fitted(app: &tauri::App, f: Frame) -> Frame {
         })
         .collect();
     let frame = Rect::new(f.x, f.y, f.width, f.height);
-    let r = fit(frame, screen_for(&frame, &screens), (800.0, 560.0));
+    let r = fit(frame, screen_for(&frame, &screens), earendel_shell_core::window::MIN_SIZE);
     if r != frame {
         eprintln!("[earendel-shell] window: the saved frame {frame:?} fitted to {r:?}");
     }
     Frame { x: r.x, y: r.y, width: r.width, height: r.height }
+}
+
+/// A temporarily smaller minimum must not follow the chat back onto a normal display.
+/// Keep the dragged position where possible and size from the last usable preference.
+fn fit_compact_chat(w: &tauri::Window) -> bool {
+    use earendel_shell_core::window::{fit, work_minimum, work_size, Rect, MIN_SIZE};
+    let Some(area) = window_work_area(w) else { return false };
+    if !set_work_minimum(w, Some(area), false) {
+        return work_minimum(Some(area)) != MIN_SIZE;
+    }
+    let saved = saved_frame(w.state::<Shared>().inner());
+    let (width, height) = work_size(saved.map(|f| (f.width, f.height)));
+    let (Ok(scale), Ok(pos)) = (w.scale_factor(), w.outer_position()) else { return true };
+    let p = pos.to_logical::<f64>(scale);
+    let f = fit(Rect::new(p.x, p.y, width, height), Some(area), MIN_SIZE);
+    let _ = w.set_size(tauri::LogicalSize::new(f.width, f.height));
+    let _ = w.set_position(tauri::LogicalPosition::new(f.x, f.y));
+    true
 }
 
 fn save_frame(app: &AppHandle) {
@@ -490,16 +542,19 @@ fn save_frame(app: &AppHandle) {
     if in_setup_window() {
         return;
     }
-    let scale = w.scale_factor().unwrap_or(1.0);
-    let (Ok(pos), Ok(size)) = (w.outer_position(), w.inner_size()) else { return };
-    if w.is_fullscreen().unwrap_or(false) || w.is_minimized().unwrap_or(false) {
+    if w.is_fullscreen().unwrap_or(false) || w.is_minimized().unwrap_or(false) || fit_compact_chat(&w) {
         return;
     }
+    let scale = w.scale_factor().unwrap_or(1.0);
+    let (Ok(pos), Ok(size)) = (w.outer_position(), w.inner_size()) else { return };
     let (pos, size) = (pos.to_logical::<f64>(scale), size.to_logical::<f64>(scale));
     write_frame(app, Frame { x: pos.x, y: pos.y, width: size.width, height: size.height });
 }
 
 fn write_frame(app: &AppHandle, frame: Frame) {
+    if !earendel_shell_core::window::valid_work_size((frame.width, frame.height)) {
+        return;
+    }
     let shell = app.state::<Shared>();
     let _ = std::fs::create_dir_all(shell.support.join("shell"));
     let _ = std::fs::write(frame_file(&shell), serde_json::to_vec(&frame).unwrap());
@@ -549,6 +604,7 @@ fn main() {
             bridge::open_external,
             bridge::notify,
             bridge::save_file,
+            bridge::save_attachment,
             bridge::open_path,
             bridge::quick_look,
             bridge::keep_awake,
@@ -627,12 +683,14 @@ fn main() {
             app.add_capability(host)?;
             let origins = shell.origins();
             let nav_origins = origins.clone();
-            let frame = saved_frame(&shell).map(|f| fitted(app, f));
+            let saved = saved_frame(&shell);
+            let frame = saved.map(|f| fitted(app, f));
             // The setup page opens in a fixed, compact window; the chat's page in the work size.
-            use earendel_shell_core::window::{work_size, Stage, MIN_SIZE, SETUP_SIZE};
+            use earendel_shell_core::window::{handover_size, work_size, Stage, MIN_SIZE, SETUP_SIZE};
             let setup = shell.setup_ui.is_some();
             let work = work_size(frame.map(|f| (f.width, f.height)));
-            let _ = STAGE.set((Stage::new(setup), work));
+            let preferred = handover_size(work, saved.map(|f| (f.width, f.height)));
+            let _ = STAGE.set((Stage::new(setup), preferred));
             let size = if setup { SETUP_SIZE } else { work };
             // With the bundled chat, the window opens on its setup page; without it, on the shell's own
             // start-up screen.
@@ -645,7 +703,6 @@ fn main() {
                 // Shown once the first page has loaded, on the window's own colour: no white flash.
                 .visible(false)
                 .background_color(if shell.platform.prefers_dark() { DARK } else { LIGHT })
-                .min_inner_size(MIN_SIZE.0, MIN_SIZE.1)
                 .inner_size(size.0, size.1)
                 // The setup window moves and minimises; it does not resize, zoom or go full screen.
                 .resizable(!setup)
@@ -700,15 +757,19 @@ fn main() {
                     NewWindowResponse::Deny
                 })
                 .on_download(|webview, event| {
-                    match event {
-                        DownloadEvent::Requested { destination, .. } => download_to(destination),
-                        DownloadEvent::Finished { url, success, .. } => {
-                            let detail = serde_json::json!({ "url": url.as_str(), "success": success });
-                            let _ = webview.eval(format!("window.dispatchEvent(new CustomEvent('earendel:download', {{ detail: {detail} }}))"));
+                    let (url, success, allow) = match event {
+                        DownloadEvent::Requested { url, destination } => {
+                            if download_to(destination) {
+                                return true;
+                            }
+                            (url, false, false)
                         }
-                        _ => {}
-                    }
-                    true
+                        DownloadEvent::Finished { url, success, .. } => (url, success, true),
+                        _ => return true,
+                    };
+                    let detail = serde_json::json!({ "url": url.as_str(), "success": success });
+                    let _ = webview.eval(format!("window.dispatchEvent(new CustomEvent('earendel:download', {{ detail: {detail} }}))"));
+                    allow
                 });
             #[cfg(target_os = "macos")]
             {
@@ -719,12 +780,23 @@ fn main() {
                     .hidden_title(true)
                     .traffic_light_position(tauri::LogicalPosition::new(18.0, 28.0));
             }
+            // A small display can have less room than the chat minimum. hand_over installs it later.
+            if !setup {
+                builder = builder.min_inner_size(MIN_SIZE.0, MIN_SIZE.1);
+            }
             if let Some(f) = frame.filter(|_| !setup) {
                 builder = builder.position(f.x, f.y);
             } else {
                 builder = builder.center();
             }
             no_backspace_back(&builder.build()?);
+            if let Some(w) = main_window(app) {
+                if setup {
+                    fit_setup(&w, true);
+                } else {
+                    fit_compact_chat(&w);
+                }
+            }
             Ok(())
         })
         .build(tauri::generate_context!())
@@ -742,6 +814,11 @@ fn main() {
             RunEvent::WindowEvent { label, event: WindowEvent::CloseRequested { api, .. }, .. } if label == quick_entry::LABEL => {
                 api.prevent_close();
                 quick_entry::close(app);
+            }
+            RunEvent::WindowEvent { label, event: WindowEvent::Moved(_) | WindowEvent::ScaleFactorChanged { .. }, .. } if label == "main" && in_setup_window() => {
+                if let Some(w) = main_window(app) {
+                    fit_setup(&w, false);
+                }
             }
             RunEvent::WindowEvent { label, event: WindowEvent::Moved(_) | WindowEvent::Resized(_), .. } if label == "main" => save_frame(app),
             RunEvent::ExitRequested { api, code: None, .. } => {

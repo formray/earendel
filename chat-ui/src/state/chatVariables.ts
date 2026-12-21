@@ -82,10 +82,15 @@ export const useDraftVariables = create<{ values: Record<string, VariableValue> 
 /** The composer's values: the chat's, or a new chat's draft. */
 export const valuesFor = (c: Conversation | null) => (c ? variablesOf(c) : useDraftVariables.getState().values);
 
-/** A new chat just created: its draft values are stored before the first turn reads the prompt. */
-export async function applyDraftVariables(id: string) {
+/** Detach the values at Send so a later form starts empty even while the host is busy. */
+export function takeDraftVariables() {
   const { values } = useDraftVariables.getState();
   useDraftVariables.setState({ values: {} });
+  return values;
+}
+
+/** A new chat just created: its draft values are stored before the first turn reads the prompt. */
+export async function applyDraftVariables(id: string, values = takeDraftVariables()) {
   if (Object.keys(values).length) await api().patchConversation(id, { variables: values } as never);
 }
 

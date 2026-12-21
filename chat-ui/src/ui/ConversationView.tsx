@@ -1,3 +1,4 @@
+import { ThemeOrb } from "./ThemeOrb";
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { observeElementRect, useVirtualizer, type Virtualizer } from "@tanstack/react-virtual";
 import { ArrowDown, FolderGit2, MessageCircleCheck, MessageCircleDashed, Plus, WifiOff, X } from "lucide-react";
@@ -69,6 +70,7 @@ export function ConversationView({ id }: { id: string | null }) {
   // there at once (one can type, and send to the right chat), so switching chats never blinks the window's frame.
   const listed = useStore((s) => (loading && id ? (s.app.conversations[id] ?? null) : null));
   const head = conv ?? listed;
+  const title = head ? head.title || t("New chat") : id ? "" : t("New chat");
   // The project the sidebar files it under: the one it names.
   const headProject = head ? chatProject(head) : null;
   // Today's temporary chat (1.39.0): the switch on a new chat, the marker in a temporary one.
@@ -88,6 +90,7 @@ export function ConversationView({ id }: { id: string | null }) {
   return (
     <main
       ref={frame}
+      data-chat-canvas={id ? "conversation" : "welcome"}
       className="relative flex min-w-0 flex-1 flex-col"
       onDragEnter={(e) => {
         if (!e.dataTransfer.types.includes("Files")) return;
@@ -113,7 +116,7 @@ export function ConversationView({ id }: { id: string | null }) {
         {tabs.ids.length > 1 ? (
           <TabStrip />
         ) : (
-          <h1 {...dragRegion} className="min-w-0 truncate text-[14px] font-medium">{head ? head.title || t("New chat") : id ? "" : t("New chat")}</h1>
+          <h1 {...dragRegion} title={title} className="min-w-0 truncate text-[14px] font-medium">{title}</h1>
         )}
         {temporaryChat && (
           <span className="inline-flex shrink-0 items-center gap-1 rounded-md border border-dashed border-line px-1.5 py-0.5 text-[12px] text-muted" title={t("This chat won't appear in history and your messages will not be saved.")}>
@@ -121,12 +124,7 @@ export function ConversationView({ id }: { id: string | null }) {
             {t("Temporary Chat")}
           </span>
         )}
-        {headProject && (
-          <span className="inline-flex items-center gap-1 rounded-md bg-accent-soft px-1.5 py-0.5 text-[12px] text-accent">
-            <FolderGit2 size={12} />
-            <ProjectChipName id={headProject} />
-          </span>
-        )}
+        {headProject && <ProjectChip id={headProject} />}
         {id && conv && (stream === "retrying" || stream === "failed") && (
           <span className="ml-auto inline-flex items-center gap-1 text-[12px] text-warn" role="status">
             <WifiOff size={13} />
@@ -232,7 +230,7 @@ function Welcome({ temporary }: { temporary: boolean }) {
     // A short window (800×600, or zoomed in) scrolls the welcome itself: the composer stays inside the window, and
     // the safe centring never clips the mark at the top (check-layout's «page taller than the window», rc.4).
     <div className="flex min-h-0 flex-1 flex-col items-center justify-center-safe overflow-y-auto px-6 py-4 text-center">
-      <BrandMark size={44} className="mb-4" />
+      <ThemeOrb place="welcome"><BrandMark size={44} className="mb-4" /></ThemeOrb>
       <h2 className="text-[22px] font-semibold tracking-tight">{temporary ? t("Temporary Chat") : t("What shall we build?")}</h2>
       <p className="mt-2 max-w-md text-[13.5px] text-muted">
         {temporary ? t("This chat won't appear in history and your messages will not be saved.") : t("Arc answers here, works on projects on this Mac, and asks before it runs anything you should see.")}
@@ -402,6 +400,12 @@ function Messages({ id }: { id: string }) {
 }
 
 /** The chat header's project chip: the name the project shows in the sidebar (a rename included). */
-function ProjectChipName({ id }: { id: string }) {
-  return <>{useProjectName()(id)}</>;
+function ProjectChip({ id }: { id: string }) {
+  const name = useProjectName()(id);
+  return (
+    <span title={name} className="inline-flex max-w-[min(28%,14rem)] shrink-0 items-center gap-1 rounded-md bg-accent-soft px-1.5 py-0.5 text-[12px] text-accent">
+      <FolderGit2 size={12} className="shrink-0" aria-hidden />
+      <span className="truncate">{name}</span>
+    </span>
+  );
 }

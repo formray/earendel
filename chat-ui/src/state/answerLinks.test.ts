@@ -2,7 +2,9 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import type { ChatApi } from "@/api/client";
 import { onCommand, runCommand } from "@/frame/shell";
 import { showLive } from "@/pages/artifacts/live";
-import { answerLink, deliveredPageId, followAnswerLink, livePath } from "./answerLinks";
+import { answerLink, deliveredPageId, followAnswerLink, livePath, openDeliveredPage } from "./answerLinks";
+import type { ConvState } from "./conversation";
+import { navigate } from "./route";
 import { useStore } from "./store";
 
 const ID = "0123456789abcdef0123456789abcdef";
@@ -86,6 +88,63 @@ describe("the host's links in an answer (N7.5)", () => {
     followAnswerLink({ kind: "page", id: ID });
     await vi.waitFor(() => expect(useStore.getState().toast?.text).toBe("The page could not be opened."));
     expect(open).not.toHaveBeenCalled();
+  });
+});
+
+describe("waiting for a delivered page", () => {
+  const chat = (id: string) => ({ conversation: { id } }) as ConvState;
+  const url = "http://127.0.0.1:52011/first/";
+
+  function start(destination = "a") {
+    let resolve!: (value: { url: string }) => void;
+    let reject!: (error: Error) => void;
+    const pending = new Promise<{ url: string }>((ok, fail) => { resolve = ok; reject = fail; });
+    const request = vi.fn().mockReturnValueOnce(pending);
+    navigate(destination);
+    useStore.setState({ api: { host: () => ({ request }) } as unknown as ChatApi, activeId: "a", conv: chat("a"), toast: undefined });
+    const open = vi.fn();
+    const off = onCommand("open-url", open);
+    return { request, open, off, resolve, reject, first: openDeliveredPage(ID) };
+  }
+
+  afterEach(() => {
+    navigate(null);
+    useStore.setState({ activeId: null, conv: null, api: null });
+  });
+
+  it.each(["loaded", "route only", "route already ahead", "active id only", "conversation only", "away and back"])("does not show A after switching chats (%s)", async (step) => {
+    const { open, off, first, resolve, request } = start(step === "route already ahead" ? "b" : "a");
+    if (step === "loaded" || step === "route only" || step === "away and back") navigate("b");
+    if (step === "loaded") useStore.setState({ activeId: "b", conv: chat("b") });
+    if (step === "active id only") useStore.setState({ activeId: "b" });
+    if (step === "conversation only") useStore.setState({ conv: chat("b") });
+    if (step === "away and back") navigate("a");
+    resolve({ url });
+    await first;
+    off();
+    expect(open).not.toHaveBeenCalled();
+    // A stale selection should not replace the live page. Never issue a global stop.
+    expect(request).toHaveBeenCalledTimes(step === "route already ahead" ? 0 : 1);
+  });
+
+  it("only opens the last page requested in the same chat, even if it arrives first", async () => {
+    const { open, off, first, resolve, request } = start();
+    const second = "http://127.0.0.1:52012/second/";
+    request.mockResolvedValueOnce({ url: second });
+    await openDeliveredPage("b".repeat(32));
+    resolve({ url });
+    await first;
+    off();
+    expect(open.mock.calls).toEqual([[second]]);
+  });
+
+  it("does not report a late error in a different chat", async () => {
+    const { off, first, reject } = start();
+    navigate("b");
+    reject(new Error("offline"));
+    await first;
+    off();
+    expect(useStore.getState().toast).toBeUndefined();
   });
 });
 

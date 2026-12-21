@@ -30,6 +30,15 @@ function run(state: ConvState, events: ChatEvent[]): ConvState {
 }
 
 describe("applyEvent", () => {
+  it("keeps a file in preparation with its live answer and clears it on finish", () => {
+    const baseState = fromSnapshot({ ...base, messages: [msg("a", "assistant")] });
+    const pending = run(baseState, [ev("turn.activity", { message_id: "a", preparing_file: true }, 3)]);
+    expect(pending.preparingFile).toBe("a");
+    expect(pending.messages.a!.parts).toEqual([]);
+    expect(run(pending, [ev("turn.activity", { message_id: "a", preparing_file: false }, 4)]).preparingFile).toBeUndefined();
+    expect(run(pending, [ev("turn.finished", { message_id: "a", status: "stopped" }, 4)]).preparingFile).toBeUndefined();
+    expect(run(baseState, [ev("turn.activity", { message_id: "missing", preparing_file: true }, 3)]).preparingFile).toBeUndefined();
+  });
   it("remembers when a queued answer started, so its live timer counts from there", () => {
     seq = 2;
     const s = run(fromSnapshot(base), [
@@ -119,6 +128,27 @@ describe("applyEvent", () => {
     expect(j.changes).toEqual([{ path: "a.py", change: "modified", diff: "+x", diff_truncated: false }]);
     expect(j.progress?.round).toBe(2);
     expect(s.corrections["u2"]).toBe("j");
+  });
+
+  it("keeps interim replies separate from job steps and final text through replay and reload", () => {
+    const job = { id: "j", conversation_id: CONV, message_id: "a", project: "p", project_dir: "/p", status: "running" as const, started_at: 1, steps: [], changes: [] };
+    const first = { at: 2, after_message_id: "a", text: "The parser works." };
+    const reply = { at: 4, after_message_id: "u2", text: "I am checking the export." };
+    const snapshot = { ...base, jobs: [job], messages: [msg("a", "assistant"), msg("u2", "user", { parent_id: "a" })] };
+    // The correction event can predate our snapshot. The reply must still find its question.
+    const earlier = fromSnapshot(snapshot);
+    const event = ev("job.update", { job_id: "j", update: reply }, 4);
+    const live = run(earlier, [ev("job.update", { job_id: "j", update: first }, 3), event, event]);
+    expect(live.jobs.j).toEqual({ ...job, updates: [first, reply] });
+    expect(live.corrections).toEqual({ u2: "j" });
+    expect(live.messages).toBe(earlier.messages);
+    expect(earlier.jobs.j).toEqual(job);
+    const delivered = { ...job, status: "delivered" as const, updates: [first, reply] };
+    const finished = run(live, [ev("job.finished", delivered, 5)]);
+    const restored = fromSnapshot({ ...snapshot, jobs: [delivered], seq: 5 });
+    expect(restored.corrections).toEqual({ u2: "j" });
+    expect(restored.jobs).toEqual(finished.jobs);
+    expect(applyEvent(fromSnapshot(base), ev("job.update", { job_id: "j", update: reply }, 3))).toEqual({ reload: "missing_job" });
   });
 
   it("marks jobs undone and redone as the host says (1.56.0, C1)", () => {

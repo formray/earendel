@@ -52,7 +52,12 @@ cd host && EARENDEL_LIVE_ROUTING=../output/reasoning-table/routing-<label>.jsonl
 python3 -B ../bench/reasoning/score_routing.py ../output/reasoning-table/routing-<label>.jsonl
 ```
 
-This measures the router as the product sets it. On 2026-11-29 the levels of the router's thinking came from a
+Since 2026-12-14 both live probes (`live_routing_sets` and `live_turns`) ask the engine
+for its memory mode and compact routing support, like the native chat. Keep the
+engine response and the ordered case list with the scores. Older runs without
+that negotiation can use a different classification protocol on the same weights.
+
+On 2026-11-29 the levels of the router's thinking came from a
 patched copy of the host (`EARENDEL_ROUTER_THINKING`), which is not in the repository, so those rows cannot be rerun
 from here.
 

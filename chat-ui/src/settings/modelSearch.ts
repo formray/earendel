@@ -1,8 +1,9 @@
 import { translate, type Lang } from "@/i18n/i18n";
 import { arr, bool, num, obj, str } from "./host";
 import { levelName, ROLES, type Badge, type Role } from "./library";
+import { validRepo } from "./popularity";
 import { pref, setPref } from "./prefs";
-import { decimal, macosGB, size } from "./units";
+import { downloadPercent, decimal, macosGB, size } from "./units";
 
 // «Find more models» and «Your models» (ModelSearch.swift): the engine searches Hugging Face for GGUF files
 // (`GET /earendel/models/search?q=`, `/models/files?repo=`), downloads one with its SHA-256
@@ -18,8 +19,21 @@ export const readAdded = (): string[] => pref("EarendelAddedModels");
 export const writeAdded = (paths: string[]) => void setPref("EarendelAddedModels", paths);
 export const addPath = (paths: string[], path: string) => (path.toLowerCase().endsWith(".gguf") && !paths.includes(path) ? [...paths, path] : paths);
 
+/** Search downloads have independent owner/repository/file keys. Catalog progress is separate. */
+export function foundTransfers(answer: unknown) {
+  const transfers = obj(answer).transfers;
+  if (!Array.isArray(transfers)) return undefined;
+  return transfers.flatMap((entry) => {
+    const row = obj(entry);
+    const key = str(row.key);
+    const state = str(row.state);
+    if (!key || !state || !["downloading", "verifying", "failed", "cancelled", "installed"].includes(state)) return [];
+    return [{ key, state, active: state === "downloading" || state === "verifying", percent: downloadPercent(num(row.done) ?? 0, num(row.total) ?? 0), error: str(row.error) }];
+  });
+}
+
 export type Measure = { gb: number; architecture: string; ctx: number; fits: Record<Role, boolean> };
-export type Mine = { path: string; file: string; added: boolean; mmprojPath?: string; size?: number; measure?: Measure; error?: string };
+export type Mine = { path: string; repo?: string; file: string; added: boolean; mmprojPath?: string; size?: number; measure?: Measure; error?: string };
 
 const fileName = (path: string) => path.split("/").pop() ?? path;
 
@@ -28,7 +42,7 @@ export function parseMine(found: unknown, added: string[]): Mine[] {
   const rows = arr(obj(found).found).flatMap((r): Mine[] => {
     const o = obj(r);
     const path = str(o.path);
-    return path ? [{ path, file: str(o.file) ?? fileName(path), added: false, mmprojPath: str(o.mmproj_path), size: num(o.size_bytes) }] : [];
+    return path ? [{ path, repo: str(o.repo), file: str(o.file) ?? fileName(path), added: false, mmprojPath: str(o.mmproj_path), size: num(o.size_bytes) }] : [];
   });
   return [...rows, ...added.filter((p) => !rows.some((r) => r.path === p)).map((path) => ({ path, file: fileName(path), added: true }))];
 }
@@ -68,7 +82,7 @@ export function parseRepos(v: unknown): Repo[] {
     .flatMap((r): Repo[] => {
       const o = obj(r);
       const repo = str(o.repo);
-      return repo ? [{ repo, license: str(o.license) ?? "", licenseOk: bool(o.license_ok) ?? false }] : [];
+      return repo && validRepo(repo) ? [{ repo, license: str(o.license) ?? "", licenseOk: bool(o.license_ok) ?? false }] : [];
     })
     .slice(0, 20);
 }
@@ -79,17 +93,31 @@ export function repoBadges(r: Repo, lang: Lang): Badge[] {
   ];
 }
 
-export type RepoFiles = { repo: string; revision: string; files: { file: string; size: number; sha256: string }[]; projectors: unknown[] };
+type Projector = { file: string; size_bytes?: number; sha256?: string };
+export type RepoFiles = { repo: string; revision: string; base?: string; license?: string; files: { file: string; size: number; sha256: string }[]; projectors: Projector[] };
+
+// The offer store supports one complete GGUF and one optional projector at the repository root.
+// Apply these checks to old hosts too. A separate speculative head is not a chat model.
+function variants(values: unknown, projector: boolean) {
+  return arr(values).flatMap((f) => {
+    const r = obj(f);
+    const file = str(r.file);
+    const size = num(r.size_bytes);
+    const sha256 = str(r.sha256);
+    if (!file || !/^[^/\\]+\.gguf$/.test(file) || file.includes("..") || /-\d+-of-\d+|^(?:mtp|draft)[-_.]|(?:^|[-_.])dflash2?[-_.]/i.test(file)) return [];
+    if (/mmproj/i.test(file) !== projector || !size || size < 0 || !Number.isSafeInteger(size) || !sha256 || !/^[a-f0-9]{64}$/i.test(sha256)) return [];
+    return [{ file, size_bytes: size, sha256 }];
+  }).sort((a, b) => a.size_bytes - b.size_bytes);
+}
 export function parseFiles(repo: string, v: unknown): RepoFiles | null {
   const o = obj(v);
   const revision = str(o.revision);
-  if (!revision) return null;
-  const files = arr(o.files).flatMap((f) => {
-    const r = obj(f);
-    const file = str(r.file);
-    return file ? [{ file, size: num(r.size_bytes) ?? 0, sha256: str(r.sha256) ?? "" }] : [];
-  });
-  return { repo, revision, files, projectors: arr(o.projectors) };
+  if (!validRepo(repo) || (o.repo !== undefined && o.repo !== repo) || !revision || !/^[a-f0-9]{40}$/i.test(revision)) return null;
+  const files = variants(o.files, false).map(({ file, size_bytes: size, sha256 }) => ({ file, size, sha256 }));
+  const base = str(o.base_model);
+  const license = str(o.license);
+  return { repo, revision, files, projectors: variants(o.projectors, true),
+    base: base && validRepo(base) ? base : undefined, license: license && /^[a-z0-9_.-]{1,64}$/i.test(license) ? license : undefined };
 }
 /** The body of a found file's download: the pinned revision and its SHA-256, with the first projector. */
 export function downloadBody(f: RepoFiles, file: string): Record<string, unknown> | undefined {

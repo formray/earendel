@@ -52,6 +52,7 @@ METRICS = [
     ('wall', lambda b: b.get('wall_s'), 'min'),
     ('brief', lambda b: (b.get('phases') or {}).get('before_first_actor_s'), 'min'),
     ('first write', lambda b: b.get('first_write_s'), 'min'),
+    ('first saved edit', lambda b: (b.get('first_saved_edit') or {}).get('wall_s'), 'min'),
     ('turns', lambda b: b.get('actor_turns'), 'n'),
     ('prefill', lambda b: (b.get('model') or {}).get('prefill_s'), 'min'),
     ('decode', lambda b: (b.get('model') or {}).get('decode_s'), 'min'),
@@ -464,7 +465,7 @@ def render(name_a, name_b, a_lines, b_lines):
             sa, sb = table[t]
             if sa['pass'] * sb['runs'] != sb['pass'] * sa['runs']:
                 out.append(f'- {t}: ' + pass_verdict(sa['pass'], sa['runs'], sb['pass'], sb['runs']))
-    for name, unit in (('wall', 'min'), ('brief', 'min'), ('first write', 'min'), ('prefill', 'min'), ('decode', 'min'), ('tools', 'min')):
+    for name, unit in (('wall', 'min'), ('brief', 'min'), ('first write', 'min'), ('first saved edit', 'min'), ('prefill', 'min'), ('decode', 'min'), ('tools', 'min')):
         sa, sb = totals[name]
         out.append(f'- {name}: A {fmt(sa, unit)} min, B {fmt(sb, unit)} min ({change(sa, sb)})')
     small_text = render_small(a_lines, b_lines)

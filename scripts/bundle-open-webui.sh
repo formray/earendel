@@ -54,6 +54,9 @@ find "$site" -name .DS_Store -type f -delete
 # Bytecode for the bundled 3.12, never checked against sources (the app is sealed, the child runs -B).
 "$python" -I -B -m compileall -q -f -s "$resources" -p /Earendel/Contents/Resources -j 0 --invalidation-mode unchecked-hash "$site" >/dev/null || true
 "$python" -I -B -m compileall -q -f -s "$resources" -p /Earendel/Contents/Resources --invalidation-mode unchecked-hash "${site}/open_webui" "${site}/earendel_project_reply.py" "${dest}/serve.py" >/dev/null
+# Some wheels contain owner-only files. Only adjust staged copies, never links or the uv cache.
+# Python also inherits those permissions when generating bytecode.
+find "$site" -type f ! -perm -0444 -exec chmod a+r {} +
 "$python" -I -B - "$site" "$dest" "$requirements" <<'PY'
 import hashlib, os, sys
 from importlib.metadata import distributions

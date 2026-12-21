@@ -16,6 +16,9 @@ use std::net::TcpListener;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+const ORIGINAL: &str = "# Programme\n\n| Place | Count |\n| --- | ---: |\n| Roma | 61 |\n\n**Signed:** A. B., Chair.";
+const REVISED: &str = "# Programme\n\n| Place | Count |\n| --- | ---: |\n| Torino | 61 |\n\n**Signed:** A. B., Chair.";
+
 /// Lists `qwen3.5:9b`. A request whose last user message says «[tool]» and has no tool result yet
 /// gets a call of a tool no chat has (one more round); every other request gets «Ok.».
 fn engine() -> (u16, Arc<Mutex<Vec<Value>>>) {
@@ -61,7 +64,20 @@ fn engine() -> (u16, Arc<Mutex<Vec<Value>>>) {
             let messages = request["messages"].as_array().cloned().unwrap_or_default();
             let last_user = messages.iter().rev().find(|m| m["role"] == "user").and_then(|m| m["content"].as_str()).unwrap_or("").to_string();
             let answered = messages.iter().any(|m| m["role"] == "tool");
-            let message = if last_user.contains("[tool]") && !answered {
+            let message = if let Some(cmd) = last_user.strip_prefix("[deliver] ").filter(|_| !answered) {
+                let name = cmd.split_whitespace().next().unwrap().replace("%20", " ");
+                let content = match name.as_str() {
+                    "plan.pdf" | "plan.docx" if cmd.contains("[revise]") => REVISED.into(),
+                    "plan.pdf" | "plan.docx" => ORIGINAL.into(),
+                    "large.docx" => format!("**Start** {} **End**", "long text ".repeat(2000)),
+                    "Private memo.txt" => "PrivateVersion 7741".into(),
+                    "sums.xlsx" => "| Category | Amount |\n| --- | --- |\n| Meridian | 531 |".to_string(),
+                    "ledger.txt" => format!("LongHeader {} EndMarker", "detail ".repeat(6000)),
+                    _ if cmd.contains("[revise]") => "CurrentVersion 8243".into(),
+                    _ => "EarlierVersion 4169".into(),
+                };
+                json!({"role":"assistant", "content":"", "tool_calls":[{"function":{"name":"write_file","arguments":{"path":name,"content":content}}}]})
+            } else if last_user.contains("[tool]") && !answered {
                 json!({"role": "assistant", "content": "", "tool_calls": [{"function": {"name": "no_such_tool", "arguments": {}}}]})
             } else {
                 json!({"role": "assistant", "content": "Ok."})
@@ -249,6 +265,25 @@ async fn attached_files_are_read_and_numbered_as_the_open_webui_chat_reads_them(
     let svc = ChatService::open(&dir.join("chat"), config, Arc::new(runner)).unwrap();
     let question = "What does the file say about BETA?";
 
+    // The attachment number belongs to the source, not to the physical PDF page.
+    let pdf_chat = new_chat(&svc).await;
+    let bytes = include_bytes!("../../documents/tests/fixtures/datasheet.pdf").to_vec();
+    let pdf = upload(&svc, &pdf_chat, "sheet.pdf", "application/pdf", bytes).await;
+    let (_, calls) = turn(&svc, &seen, &pdf_chat, &format!("/conversations/{pdf_chat}/messages"),
+        json!({"client_message_id":"pages","text":"Where does the sheet specify the voltage?", "attachments":[pdf]})).await;
+    let sources_pdf = blocks(&context(&calls[0]));
+    assert_eq!(sources_pdf.len(), 1);
+    let pages: Vec<_> = sources_pdf[0].1.split("--- PDF page ").skip(1).collect();
+    assert_eq!(pages.len(), 3, "physical PDF page boundaries were lost");
+    assert!(system(&calls[0]).contains("p. N [id]"), "a source id alone cannot identify a PDF page");
+    for (page, prefix, content) in [
+        (pages[0], "1 ---", "TS-42 temperature sensor"),
+        (pages[1], "2 ---", "Supply voltage 2.7 3.3 5.5 V"),
+        (pages[2], "3 ---", "SOT-23"),
+    ] {
+        assert!(page.starts_with(prefix) && page.contains(content), "{page}");
+    }
+
     // Case a: a file that fits goes whole, byte for byte, as `<source id="1">` of the template; the
     // person's message is the files' list of a saved chat (`add_file_context`), their words and the
     // language line, as b17 sent it in a saved chat (engine-14.jsonl; engine-5 in a local one).
@@ -384,6 +419,94 @@ async fn attached_files_are_read_and_numbered_as_the_open_webui_chat_reads_them(
     assert_eq!(last_user(&calls[0]), format!("{}{question}\n\n[Earendel: answer in English.]", listed(&[file_tag(&pending, "pending.txt")])));
     let pending_source = json!([{"index": 1, "kind": "file", "attachment_id": pending, "title": "pending.txt"}]);
     assert_eq!(sources(&svc, &h, sent["assistant"]["id"].as_str().unwrap()).await, read_as_sent(&pending_source, &calls[0]));
+    // Arc's own files live on the branch as answer parts, never as new uploads.
+    let branch = new_chat(&svc).await;
+    let path = format!("/conversations/{branch}/messages");
+    let ask = |id: &str, text: &str| turn(&svc, &seen, &branch, &path, json!({"client_message_id":id, "text":text}));
+    let mut first_question = String::new();
+    for (n, name) in ["invoice.docx", "rates.pdf", "memo.txt", "sums.xlsx", "ledger.txt", "Private%20memo.txt"].iter().enumerate() {
+        let (sent, _) = ask(&format!("make-{n}"), &format!("[deliver] {name}")).await;
+        if n == 0 { first_question = sent["user"]["id"].as_str().unwrap().to_string(); }
+        let m = ended(&svc, &branch, sent["assistant"]["id"].as_str().unwrap()).await;
+        assert!(m["parts"].as_array().unwrap().iter().any(|p| p["type"] == "file"), "{m}");
+    }
+    let (_, named) = ask("name-with-space", "Read Private memo.txt.").await;
+    assert!(context(&named[0]).contains("PrivateVersion") && !context(&named[0]).contains("EarlierVersion"));
+    let (_, unrelated) = ask("unrelated", "What is in old-memo.txt and rates.pdf.backup?").await;
+    assert!(context(&unrelated[0]).is_empty());
+    let other = new_chat(&svc).await;
+    let (_, outside) = turn(&svc, &seen, &other, &format!("/conversations/{other}/messages"),
+        json!({"client_message_id":"outside","text":"Read invoice.docx."})).await;
+    assert!(context(&outside[0]).is_empty());
+    let (_, edit) = ask("revise", "[deliver] invoice.docx [revise]").await;
+    assert!(context(&edit[0]).contains("EarlierVersion"), "a named edit must see the file being edited");
+    let (sent, calls) = ask("read", "Find the number in `INVOICE.DOCX`.").await;
+    let read = blocks(&context(&calls[0]));
+    assert_eq!(read.len(), 1, "two cards for a single revision");
+    assert!(read[0].1.contains("CurrentVersion") && !read[0].1.contains("EarlierVersion"), "{read:?}");
+    let saved = sources(&svc, &branch, sent["assistant"]["id"].as_str().unwrap()).await;
+    assert_eq!(saved[0]["passages"][0], read[0].1);
+    let (_, calls) = ask("many", "Compare rates.pdf with memo.txt.").await;
+    assert_eq!(context(&calls[0]).matches("EarlierVersion").count(), 2);
+    let (_, calls) = ask("sheet", "Which columns are in sums.xlsx?").await;
+    assert!(context(&calls[0]).contains("Category") && context(&calls[0]).contains("Amount"));
+    let (_, calls) = ask("long", "Read ledger.txt.").await;
+    let excerpt = context(&calls[0]);
+    assert!(excerpt.contains("LongHeader") && !excerpt.contains("EndMarker") && excerpt.len() < 15_000);
+    let _ = ask("background", &format!("Here are additional project notes. {}", "small detail ".repeat(800))).await;
+    let (_, calls) = ask("long-again", "What is the first line of ledger.txt?").await;
+    let current = context(&calls[0]);
+    assert!(current.contains("LongHeader") && current.len() < excerpt.len());
+    assert!(calls[0]["messages"].to_string().contains(&"small detail ".repeat(800)), "keep the user's whole message");
+    let (_, calls) = ask("unrelated-again", "What time is it?").await;
+    assert!(context(&calls[0]).is_empty(), "previous mentions do not reopen other files");
+
+    let memo = upload(&svc, &branch, "memo.txt", "text/plain", b"EarlierVersion 4169".to_vec()).await;
+    let (_, calls) = turn(&svc, &seen, &branch, &path,
+        json!({"client_message_id":"same","text":"Read memo.txt.","attachments":[memo]})).await;
+    assert_eq!(context(&calls[0]).matches("EarlierVersion").count(), 1, "same upload and delivery");
+
+    // An edit forks at the original user message. The other branch's cards are not in scope.
+    let (_, calls) = turn(&svc, &seen, &branch, &format!("/messages/{first_question}/edit"),
+        json!({"client_message_id":"forked","text":"What is in invoice.docx?"})).await;
+    assert!(context(&calls[0]).is_empty());
+    for name in ["plan.pdf", "plan.docx"] {
+        let c = new_chat(&svc).await;
+        let path = format!("/conversations/{c}/messages");
+        let send = |id: &str, text: &str| turn(&svc, &seen, &c, &path, json!({"client_message_id":id,"text":text}));
+        send("create", &format!("[deliver] {name}")).await;
+        let (_, read) = send("read", &format!("Read {name} without an edit.")).await;
+        assert!(context(&read[0]).contains("Roma"));
+        assert_eq!(context(&read[0]).contains("--- PDF page 1 ---"), name == "plan.pdf");
+        assert_eq!(system(&read[0]).contains("p. N [id]"), name == "plan.pdf");
+        assert!(!last_user(&read[0]).contains(ORIGINAL));
+        let (_, edit) = send("change", &format!("[deliver] {name} [revise]")).await;
+        assert!(last_user(&edit[0]).contains(ORIGINAL), "exact signed table missing for {name}");
+        assert!(!system(&edit[0]).contains("Roma"), "do not duplicate the file in the system prompt");
+        assert!(!system(&edit[0]).contains("p. N [id]"), "a revision uses the exact original source");
+        let (_, again) = send("next", &format!("[deliver] {name} [revise]")).await;
+        assert!(last_user(&again[0]).contains(REVISED));
+        assert!(!again[0]["messages"].to_string().contains("Roma"));
+        let (_, normal) = send("normal", &format!("Read {name}.")).await;
+        assert!(context(&normal[0]).contains("Torino"));
+        assert!(!normal[0]["messages"].to_string().contains("**Signed:**"));
+
+        // The current bytes have no corresponding write receipt, despite the ID being the same.
+        let id = earendel_chat::attachments::latest_written(&svc, &c, name).unwrap().unwrap();
+        let (_, bytes) = earendel_chat_tools::write::prepare(name, "# FurtherVersion", None).unwrap();
+        earendel_chat::attachments::replace_written(&svc, &id, "", &bytes).unwrap();
+        let (_, changed) = send("mismatch", &format!("[deliver] {name} [revise]")).await;
+        assert!(context(&changed[0]).contains("FurtherVersion"));
+        assert!(!last_user(&changed[0]).contains(REVISED));
+    }
+
+    let c = new_chat(&svc).await;
+    let path = format!("/conversations/{c}/messages");
+    turn(&svc, &seen, &c, &path, json!({"client_message_id":"start","text":"[deliver] large.docx"})).await;
+    let (_, large) = turn(&svc, &seen, &c, &path,
+        json!({"client_message_id":"next","text":"[deliver] large.docx [revise]"})).await;
+    assert!(!last_user(&large[0]).contains("**Start**") && !last_user(&large[0]).contains("**End**"));
+    assert!(context(&large[0]).contains("Start"), "large documents keep the bounded text path");
     let _ = std::fs::remove_dir_all(&dir);
 }
 

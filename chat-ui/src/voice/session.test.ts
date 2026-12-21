@@ -2,7 +2,10 @@ import { act } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { ChatApi } from "@/api/client";
 import type { Conversation, Message } from "@/contract";
+import { useDraftChoice } from "@/state/choice";
+import { draftKey, saveChips } from "@/state/drafts";
 import { useStore } from "@/state/store";
+import { FLUSH_DRAFT_EVENT } from "@/state/temporary";
 
 // The call's microphone, a stand-in whose gate the test opens and closes.
 const gateOpen = { now: false };
@@ -12,10 +15,10 @@ vi.mock("./mic", () => ({
   openMic: () => Promise.resolve({ stream: {}, now: () => ({ mic: 0, open: gateOpen.now, dead: false, plain: false }), speaking: () => undefined, stop: mic.stop }),
 }));
 // What the person said goes through the composer's own submit: one deferred answer per call of it.
-const submits: { text: string; conversation: Conversation | null; done: (id: string) => void }[] = [];
+const submits: { text: string; webSearch?: boolean; conversation: Conversation | null; done: (id: string) => void }[] = [];
 vi.mock("@/state/submit", () => ({
-  submit: (conversation: Conversation | null, out: { text: string }) =>
-    new Promise((resolve) => submits.push({ text: out.text, conversation, done: (id) => resolve({ conversationId: "c1", sent: { assistant: { id } } }) })),
+  submit: (conversation: Conversation | null, out: { text: string; webSearch?: boolean }) =>
+    new Promise((resolve) => submits.push({ ...out, conversation, done: (id) => resolve({ conversationId: conversation?.id ?? "c1", sent: { assistant: { id } } }) })),
 }));
 
 const { startCall, endCall, useCall } = await import("./session");
@@ -78,6 +81,8 @@ describe("a voice call's turns (session)", () => {
   const heard = ["What is two plus two?", "And times three?"];
   beforeEach(() => {
     vi.useFakeTimers();
+    history.replaceState(null, "", "#/");
+    mic.stop.mockClear();
     vi.stubGlobal("Audio", FakeAudio);
     vi.stubGlobal("MediaRecorder", FakeRecorder);
     vi.stubGlobal("URL", Object.assign(URL, { createObjectURL: () => "blob:x", revokeObjectURL: () => undefined }));
@@ -97,8 +102,114 @@ describe("a voice call's turns (session)", () => {
   });
   afterEach(() => {
     endCall();
+    useDraftChoice.setState({ project: null });
+    localStorage.removeItem("earendel.draftChips");
     vi.useRealTimers();
     vi.unstubAllGlobals();
+  });
+
+  async function switchCalls() {
+    startCall(conv);
+    await act(() => vi.advanceTimersByTimeAsync(10));
+    await say();
+    endCall();
+    const other = { ...conv, id: "c2" };
+    useStore.setState({
+      app: { ...useStore.getState().app, conversations: { c1: conv, c2: other } },
+      conv: { conversation: other, messages: {} },
+    } as never);
+    startCall(other);
+    await act(() => vi.advanceTimersByTimeAsync(10));
+    return useCall.getState().call;
+  }
+
+  it("keeps the second call in its chat when the first send returns late", async () => {
+    const second = await switchCalls();
+    submits[0]!.done("a1");
+    await act(() => vi.advanceTimersByTimeAsync(10));
+    await say();
+    expect(submits.map((s) => s.conversation?.id)).toEqual(["c1", "c2"]);
+    expect(useCall.getState()).toMatchObject({ call: second, conversationId: "c2", answer: null });
+  });
+
+  it("keeps the second send pending when the first send returns", async () => {
+    await switchCalls();
+    await say();
+    submits[0]!.done("a1");
+    await act(() => vi.advanceTimersByTimeAsync(10));
+    expect(useCall.getState()).toMatchObject({ sending: true, answer: null });
+    submits[1]!.done("a2");
+    await act(() => vi.advanceTimersByTimeAsync(10));
+    expect(useCall.getState()).toMatchObject({ sending: false, answer: "a2", conversationId: "c2" });
+  });
+
+  it("uses each chat's Web toggle when sending voice", async () => {
+    saveChips("c1", { files: [], refs: [], web: false });
+    saveChips("c2", { files: [], refs: [], web: true });
+    await switchCalls();
+    await say();
+    expect(submits.map((s) => s.webSearch)).toEqual([false, true]);
+  });
+
+  it("uses the draft Web toggle for the first voice message", async () => {
+    saveChips(null, { files: [], refs: [], web: false });
+    startCall(null);
+    await act(() => vi.advanceTimersByTimeAsync(10));
+    await say();
+    expect(submits[0]?.webSearch).toBe(false);
+  });
+
+  it("reads a pending Web toggle from this project's draft before sending", async () => {
+    useDraftChoice.setState({ project: "B" });
+    saveChips(null, { files: [], refs: [], web: true });
+    const flush = () => saveChips(draftKey(null, "B"), { files: [], refs: [], web: false });
+    window.addEventListener(FLUSH_DRAFT_EVENT, flush);
+    try {
+      startCall(null);
+      await act(() => vi.advanceTimersByTimeAsync(10));
+      await say();
+      expect(submits[0]?.webSearch).toBe(false);
+    } finally {
+      window.removeEventListener(FLUSH_DRAFT_EVENT, flush);
+    }
+  });
+
+  it("ends a voice call when a new chat changes project without changing the address", async () => {
+    useDraftChoice.setState({ project: "A" });
+    startCall(null);
+    await act(() => vi.advanceTimersByTimeAsync(10));
+    useDraftChoice.setState({ project: "B" });
+    await say();
+    expect(submits).toHaveLength(0);
+    expect(useCall.getState().call).toBeNull();
+    expect(mic.stop).toHaveBeenCalled();
+  });
+
+  it("does not adopt an unrelated chat opened while the first voice send is pending", async () => {
+    startCall(null);
+    await act(() => vi.advanceTimersByTimeAsync(10));
+    await say();
+    location.hash = "#/c/c2";
+    window.dispatchEvent(new HashChangeEvent("hashchange"));
+    expect(useCall.getState().call).toBeNull();
+    submits[0]!.done("a1");
+    await act(() => vi.advanceTimersByTimeAsync(10));
+    expect(useCall.getState().call).toBeNull();
+    expect(useCall.getState().answer).toBeNull();
+  });
+
+  it("keeps the call when its own accepted first send clears the draft and opens the new chat", async () => {
+    useDraftChoice.setState({ project: "A" });
+    startCall(null);
+    await act(() => vi.advanceTimersByTimeAsync(10));
+    await say();
+    useDraftChoice.setState({ project: null });
+    location.hash = "#/c/c1";
+    submits[0]!.done("a1");
+    await act(() => vi.advanceTimersByTimeAsync(10));
+    window.dispatchEvent(new HashChangeEvent("hashchange"));
+    expect(useCall.getState().conversationId).toBe("c1");
+    expect(useCall.getState().call).not.toBeNull();
   });
 
   it("reads each answer once, and never the last one again while the next is on its way", async () => {

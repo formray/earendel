@@ -2,7 +2,7 @@ import type { Theme as Appearance } from "@/onboarding/model";
 import { translate } from "@/i18n/i18n";
 import { useStore } from "@/state/store";
 import { applyLayout, currentLayout, type Layout } from "./layout";
-import { ACCENTS, hex, resolveAccent, type Accent, type Theme } from "./look";
+import { ACCENTS, hex, resolveAccent, type Accent, type PresetAccent, type Theme } from "./look";
 import { pref, save, setPref, usePrefs } from "./prefs";
 import { saveSettings } from "./v1";
 
@@ -12,7 +12,7 @@ export type PresentedLook = { accent: string; theme: Appearance; layout: Layout 
 /** v1 `appearance` as the presentation knows it; anything else is «system». */
 const appearanceOf = (a: string | undefined): Appearance => (a === "light" || a === "dark" ? a : "system");
 
-const isAccent = (id: string): id is Accent => Object.hasOwn(ACCENTS, id);
+const isAccent = (id: string): id is Accent => id === "custom" || Object.hasOwn(ACCENTS, id);
 
 function dark(appearance: Appearance): boolean {
   return appearance === "dark" || (appearance === "system" && matchMedia("(prefers-color-scheme: dark)").matches);
@@ -28,17 +28,25 @@ export function lookPort() {
   const lang = settings()?.language === "it" ? "it" : "en";
   const appearance = appearanceOf(settings()?.appearance);
   const theme = pref("EarendelTheme") as Theme;
+  const accents = (Object.keys(ACCENTS) as PresetAccent[]).map((id) => ({
+    id: id as string,
+    name: translate(lang, ACCENTS[id].name),
+    color: hex(resolveAccent(theme, id, dark(appearance)).accent),
+  }));
+  if (pref("EarendelAccent") === "custom") {
+    accents.push({
+      id: "custom",
+      name: translate(lang, "Custom"),
+      color: hex(resolveAccent(theme, "custom", dark(appearance), pref("EarendelCustomAccent")).accent),
+    });
+  }
   let saved = { prefs: usePrefs.getState().values, appearance };
   const show = (a: Appearance) => {
     const now = settings();
     if (now) useStore.setState({ settings: { ...now, appearance: a } });
   };
   return {
-    accents: (Object.keys(ACCENTS) as Accent[]).map((id) => ({
-      id,
-      name: translate(lang, ACCENTS[id].name),
-      color: hex(resolveAccent(theme, id, dark(appearance)).accent),
-    })),
+    accents,
     current: (): PresentedLook => ({ accent: pref("EarendelAccent"), theme: appearanceOf(settings()?.appearance), layout: currentLayout() ?? "simple" }),
     preview: (look: PresentedLook) => {
       if (isAccent(look.accent)) setPref("EarendelAccent", look.accent);

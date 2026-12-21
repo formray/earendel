@@ -43,6 +43,7 @@ encoding_rs = "=0.8.35"
 earendel-media = { path = "../media" }
 url = "=2.5.8"
 pycompat = { path = "../pycompat" }
+serde.workspace = true
 serde_json.workspace = true
 # host leaves: flock, statvfs, getrusage, localtime_r, renameatx_np, fd-relative file operations.
 libc.workspace = true
@@ -59,10 +60,10 @@ sha2.workspace = true
 ring = "=0.17.14"
 # connectors: a confirmation card never shows a combining mark as written.
 unicode-normalization.workspace = true
+# Read the job's immutable project ZIP for single-source chat downloads.
+zip = { version = "=8.6.0", default-features = false, features = ["deflate"] }
 
 # task_loop::pins duplicates three readings of earendel_setup::pin_chat_models (that crate depends
 # on this one); the parity test compares them (a dev-dependency cycle is allowed).
 [dev-dependencies]
 earendel-setup = { path = "../setup" }
-# Reads the diagnostics archive back in the export tests (same pinned version as documents, tables).
-zip = { version = "=8.6.0", default-features = false, features = ["deflate"] }

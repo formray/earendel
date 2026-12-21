@@ -28,9 +28,9 @@ pub const NO_CONTENT: &str = "Non ho creato il file: manca il contenuto completo
 /// Formats with no writer here: a plain answer, never text saved under a binary name.
 pub const NOT_MADE_HERE: [&str; 9] = [".doc", ".xls", ".ppt", ".key", ".pages", ".numbers", ".odt", ".ods", ".odp"];
 /// Binary formats with no writer here. Every other name is text and is written as given.
-pub const BINARY_SUFFIXES: [&str; 69] = [
+pub const BINARY_SUFFIXES: [&str; 67] = [
     ".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp", ".tif", ".tiff", ".heic", ".ico", ".psd", ".ai", ".sketch", ".mp3", ".wav", ".ogg", ".flac", ".m4a", ".aiff",
-    ".aif", ".mid", ".midi", ".mp4", ".m4v", ".mov", ".webm", ".avi", ".mkv", ".zip", ".tar", ".gz", ".tgz", ".bz2", ".xz", ".7z", ".rar", ".dmg", ".iso", ".pkg",
+    ".aif", ".mp4", ".m4v", ".mov", ".webm", ".avi", ".mkv", ".zip", ".tar", ".gz", ".tgz", ".bz2", ".xz", ".7z", ".rar", ".dmg", ".iso", ".pkg",
     ".sqlite", ".sqlite3", ".db", ".mdb", ".accdb", ".parquet", ".feather", ".npy", ".npz", ".pkl", ".pickle", ".h5", ".hdf5", ".mobi", ".azw", ".azw3", ".ttf",
     ".otf", ".woff", ".woff2", ".bin", ".exe", ".dll", ".so", ".dylib", ".o", ".a", ".class", ".jar", ".pyc",
 ];
@@ -92,14 +92,28 @@ pub fn prepare(path: &str, content: &str, picture: Option<&[u8]>) -> Result<(Str
 pub fn render_format(suffix: &str, content: &str, name: &str, picture: Option<&[u8]>) -> Result<Vec<u8>, Refused> {
     match suffix {
         ".pdf" => return Ok(crate::pdf::pdf_bytes(content)),
+        ".mid" | ".midi" => return crate::midi::render(content).map_err(|e| Refused::Invalid(e.into())),
         ".docx" => return Ok(crate::docx::docx_bytes(content, stem(name))),
         ".xlsx" => return Ok(crate::xlsx::xlsx_bytes(content, stem(name))),
         ".pptx" => return crate::pptx::pptx_bytes(content, picture),
         ".epub" => return Ok(crate::epub::epub_bytes(content)),
         _ => {}
     }
-    if suffix == ".csv" {
-        let rows = markdown::md_rows(content);
+    if suffix == ".csv" && content.contains('|') && crate::xlsx::delimited_table(content).is_none() {
+        // Use the table parser shared by XLSX. The simple PDF renderer splits
+        // escaped pipes and transliterates Unicode symbols into ASCII.
+        let mut rows = Vec::new();
+        for block in markdown::md_document(content) {
+            if let markdown::Doc::Table(table, _) = block {
+                for row in table {
+                    rows.push(row.into_iter().map(|cell| {
+                        if cell.starts_with('=') { cell }
+                        else if cell.contains("](") { markdown::inline(&cell) }
+                        else { markdown::plain(&markdown::md_runs(&cell)) }
+                    }).collect());
+                }
+            }
+        }
         if !rows.is_empty() {
             return Ok(csv_text(&rows).into_bytes());
         }
@@ -122,6 +136,8 @@ pub fn csv_text(rows: &[Vec<String>]) -> String {
 pub fn content_type(name: &str) -> &'static str {
     match suffix_of(name).as_str() {
         ".pdf" => "application/pdf",
+        ".mid" | ".midi" => "audio/midi",
+        ".wav" => "audio/wav",
         ".docx" => "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
         ".xlsx" => "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
         ".pptx" => "application/vnd.openxmlformats-officedocument.presentationml.presentation",
@@ -251,6 +267,118 @@ pub fn write_file(ledger: &Ledger, files: &dyn Files, scope: (&str, &str), path:
     if let Some(p) = picture {
         identity.extend(sha(p));
     }
+    save(ledger, files, scope, identity, || prepare(path, content, picture))
+}
+
+/// Store only a successfully patched Word package, using the same receipt and replay rules.
+pub fn write_word_edits(
+    ledger: &Ledger, files: &dyn Files, scope: (&str, &str), name: &str, original: &[u8], edits: &[(&str, &str)],
+) -> Written {
+    let identity = serde_json::to_vec(&("word-edits", name, sha(original), edits)).expect("string pairs");
+    save(ledger, files, scope, sha(&identity), || {
+        crate::docx_edit::patch(original, edits)
+            .map(|payload| (name.to_owned(), payload))
+            .map_err(|why| Refused::Invalid(why.to_owned()))
+    })
+}
+
+/// A variation is always a new object. Replaying a successful call reuses its receipt.
+#[derive(serde::Deserialize, serde::Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct Transposition {
+    pub path: String,
+    pub channel: u8,
+    pub first_bar: u32,
+    pub last_bar: u32,
+    pub semitones: i16,
+}
+
+pub fn write_transposition(
+    ledger: &Ledger, files: &dyn Files, scope: (&str, &str), original: &[u8], edit: &Transposition,
+) -> Written {
+    let identity = serde_json::to_vec(&("transpose", sha(original), edit)).expect("integer parameters");
+    save(ledger, files, scope, sha(&identity), || {
+        let name = output_name(&edit.path);
+        if name != edit.path || name.chars().count() > 180 || name.chars().any(char::is_control)
+            || !matches!(suffix_of(&name).as_str(), ".mid" | ".midi") || name.starts_with('.') {
+            return Err(Refused::Invalid("Supply a new MIDI filename.".into()));
+        }
+        crate::midi::transpose(original, edit.channel, edit.first_bar, edit.last_bar, edit.semitones)
+            .map(|payload| (name, payload))
+            .map_err(|why| Refused::Invalid(why.to_owned()))
+    })
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WaveCut {
+    pub path: String,
+    pub start_seconds: Option<f64>,
+    pub end_seconds: Option<f64>,
+    pub start_frame: Option<u64>,
+    pub frames: Option<u64>,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WavePreview {
+    pub path: String,
+    pub channel: Option<u8>,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WaveScore {
+    pub path: String,
+    pub content: String,
+}
+
+/// A typed audio operation. Ordinary write_file still rejects text labelled as WAV.
+/// A replay uses the same source digest, channel/range and target name.
+#[derive(serde::Serialize)]
+pub enum Wave {
+    Cut { start: u64, frames: u64 },
+    Preview { channel: Option<u8> },
+    Score,
+}
+
+pub fn write_wave(
+    ledger: &Ledger,
+    files: &dyn Files,
+    scope: (&str, &str),
+    name: &str,
+    source: &[u8],
+    op: Wave,
+) -> Written {
+    let identity = serde_json::to_vec(&("wave", name, sha(source), &op)).expect("simple audio operation");
+    save(ledger, files, scope, sha(&identity), || {
+        if output_name(name) != name
+            || name.chars().count() > 180
+            || name.chars().any(char::is_control)
+            || name.starts_with('.')
+            || suffix_of(name) != ".wav"
+            || name.contains('\\')
+        {
+            return Err(Refused::Invalid("Use only the requested WAV filename, without any directory or URL. Keep the same filename when removing a path.".into()));
+        }
+        let audio = match op {
+            Wave::Cut { start, frames } => crate::wav::cut(source, start, frames),
+            Wave::Preview { channel } => crate::midi::render_wav(source, channel),
+            Wave::Score => std::str::from_utf8(source)
+                .map_err(|_| "Expected a JSON score.")
+                .and_then(crate::midi::render)
+                .and_then(|smf| crate::midi::render_wav(&smf, None)),
+        }
+        .map_err(|why| Refused::Invalid(why.to_owned()))?;
+        Ok((name.to_owned(), audio))
+    })
+}
+
+fn save(
+    ledger: &Ledger, files: &dyn Files, scope: (&str, &str), identity: Vec<u8>,
+    make: impl FnOnce() -> Result<(String, Vec<u8>), Refused>,
+) -> Written {
+    let plain = |text: &str| Written { output: text.to_string(), card: None, refused_format: false, ok: false };
     let key: Key = (scope.0.to_string(), scope.1.to_string(), identity.clone());
     if let Some(saved) = ledger.reserve(&key) {
         return match saved {
@@ -269,7 +397,7 @@ pub fn write_file(ledger: &Ledger, files: &dyn Files, scope: (&str, &str), path:
             }
         };
     }
-    let (name, payload) = match prepare(path, content, picture) {
+    let (name, payload) = match make() {
         Ok(made) => made,
         Err(Refused::Format(message)) => {
             ledger.fail(&key);

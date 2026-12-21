@@ -13,8 +13,8 @@
 //!
 //! At job start every source file is copied once into a content-addressed store
 //! (`.earendel/journal/blobs/<sha256>`, shared by all jobs of the project), so the project as it
-//! was before any job can be shown and restored. Journal failures never fail the job: the first
-//! one is reported on stderr and the journal stops writing.
+//! was before any job can be shown and restored. Journal failures stop the log, not the job, except when
+//! a durable builder checkpoint would otherwise permit a repeated effect.
 
 use earendel_sandbox::check_profile::CheckProfile;
 use crate::pyshared::Fut;
@@ -28,6 +28,9 @@ use std::io::{self, Read as _, Write as _};
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
+mod recovery;
+pub use recovery::{interrupted_delivery, interrupted_snapshot};
+pub(crate) use recovery::{check_builder_claim, project_digest, resume_still_current};
 
 /// The journal folder, relative to the project root.
 pub const DIR: &str = ".earendel/journal";
@@ -182,11 +185,15 @@ struct Writer {
     calls: (i64, u64),
     /// The tool call running now, for the commands it starts.
     current: Option<String>,
+    /// A serial builder working only in a disposable copy, before its first check.
+    copy_only: Option<(String, String)>,
     streams: u64,
     // None marks an archive already present on first observation. It is never a job output.
     archives: BTreeMap<String, Option<String>>,
     /// The paths the job's calls changed (their `file` records).
     changed: BTreeSet<String>,
+    /// Last confirmed builder version per path, for overlapping before/after scans.
+    builder_versions: BTreeMap<String, (u64, Option<String>)>,
     /// ARC.md's version from before the job's first rewrite is recorded (a `memory` record).
     memory_seen: bool,
 }
@@ -202,6 +209,8 @@ pub struct Journal {
     /// The job's starting snapshot (a host path of the project), while it is kept: the project's
     /// files as they were at the start, from which the blobs of the files the job changes are made.
     snapshot: Mutex<Option<String>>,
+    /// Only a helper created by this journal is eligible for automatic cleanup.
+    data_helper: std::sync::OnceLock<(String, String, File)>,
     /// The baseline manifest: which digest each file had in the snapshot.
     baseline: Manifest,
 }
@@ -216,6 +225,7 @@ impl std::fmt::Debug for Journal {
 #[derive(Debug, Clone)]
 pub struct Call {
     pub call_id: String,
+    intent_seq: u64,
     pub tool: String,
     pub effect: &'static str,
 }
@@ -270,10 +280,11 @@ impl Journal {
             fs,
             job_id: job_id.to_string(),
             path,
-            w: Mutex::new(Writer { file, seq: 0, broken: false, calls: (0, 0), current: None, streams: 0, archives: baseline.keys().filter(|p| root_zip(p)).map(|p| (p.clone(), None)).collect(), changed: BTreeSet::new(), memory_seen: false }),
+            w: Mutex::new(Writer { file, seq: 0, broken: false, calls: (0, 0), current: None, copy_only: None, streams: 0, archives: baseline.keys().filter(|p| root_zip(p)).map(|p| (p.clone(), None)).collect(), changed: BTreeSet::new(), builder_versions: BTreeMap::new(), memory_seen: false }),
             ended: std::sync::atomic::AtomicBool::new(false),
             snapshot: Mutex::new(None),
             baseline: baseline.clone(),
+            data_helper: std::sync::OnceLock::new(),
         };
         let mut start = Map::new();
         start.insert("job_id".into(), json!(job_id));
@@ -319,6 +330,74 @@ impl Journal {
         }
         journal.append("baseline", row, true);
         Ok(journal)
+    }
+
+    /// The host seeds this before the first tool call. Use exclusive creation,
+    /// even if the workspace was empty a moment ago. Journal only the exact
+    /// bytes supplied by the bundle, never a later scan of the project.
+    pub(crate) fn seed_data_helper(&self, name: &str, text: &str) -> io::Result<()> {
+        use rustix::fs::{openat, Mode, OFlags};
+        if !matches!(name, "leggi_dati.py" | "leggi_dati.js") || self.baseline.contains_key(name)
+            || self.data_helper.get().is_some() || text.len() > earendel_sandbox::MAX_FILE_BYTES {
+            return Err(io::Error::other("helper_not_new"));
+        }
+        let call = self.intent(0, "write_file", &json!({"path":name,"content":text,"source":"host"}));
+        let written = (|| -> io::Result<File> {
+            let fd = self.fs.parent(name, false, false, |dir, leaf| {
+                Ok(openat(dir, leaf, OFlags::CREATE | OFlags::EXCL | OFlags::WRONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC, Mode::from_bits_truncate(0o600))?)
+            }).map_err(fs_error)?;
+            let mut file = File::from(fd);
+            file.write_all(text.as_bytes())?;
+            file.sync_all()?;
+            Ok(file)
+        })();
+        let mut after = Manifest::new();
+        let written = written.map(|file| {
+            let digest = sha(text.as_bytes());
+            after.insert(name.to_owned(), digest.clone());
+            let _ = self.data_helper.set((name.to_owned(), digest, file));
+        });
+        self.result(&call, &json!({"ok":written.is_ok()}), Some(&Manifest::new()), Some(&after));
+        written
+    }
+
+    /// Never unlink a path that may have been replaced between checking and
+    /// removal. Move it into private history without clobbering another file,
+    /// verify both the pinned inode and the content again, and restore on a race.
+    pub(crate) fn remove_data_helper(&self, name: &str) -> bool {
+        use rustix::fs::{renameat_with, statat, AtFlags, RenameFlags};
+        use std::os::unix::fs::MetadataExt;
+        let Some((owned, digest, file)) = self.data_helper.get() else { return false };
+        let Ok(meta) = file.metadata() else { return false };
+        let original = |path: &str, internal: bool| {
+            self.fs.parent(path, false, internal, |dir, leaf| {
+                let stat = statat(dir, leaf, AtFlags::SYMLINK_NOFOLLOW)?;
+                Ok(stat.st_dev as u64 == meta.dev() && stat.st_ino as u64 == meta.ino() && stat.st_nlink == 1)
+            }).unwrap_or(false) && self.fs.bytes(path, internal, earendel_sandbox::MAX_FILE_BYTES).is_ok_and(|data| sha(&data) == *digest)
+        };
+        if owned != name || !original(name, false) {
+            return false;
+        }
+        // A guarded finish already journals the deletion. At the turn limit
+        // there may be no surrounding tool call, so record our own instead.
+        let call = self.current_call().is_none().then(|| self.intent(0, "delete_file", &json!({"path":name,"source":"host"})));
+        let backup = format!(".earendel/history/{}", random_hex(16));
+        let removed = self.fs.parent(name, false, false, |dir, leaf| {
+            Ok(self.fs.parent(&backup, true, true, |history, entry| {
+                renameat_with(dir, leaf, history, entry, RenameFlags::NOREPLACE)?;
+                if !original(&backup, true) {
+                    renameat_with(history, entry, dir, leaf, RenameFlags::NOREPLACE)?;
+                    return Ok(false);
+                }
+                Ok(true)
+            }).unwrap_or(false))
+        }).unwrap_or(false);
+        if let Some(call) = call {
+            let before = Manifest::from([(name.to_owned(), digest.clone())]);
+            let after = Manifest::new();
+            self.result(&call, &json!({"ok":removed}), Some(&before), Some(if removed { &after } else { &before }));
+        }
+        removed
     }
 
     pub fn job_id(&self) -> &str {
@@ -448,6 +527,74 @@ impl Journal {
         }
     }
 
+    /// Recovery needs both the durable record and an independent ticket.
+    /// A full or broken journal can then be disarmed without another append.
+    fn ticket_path(copy: &str) -> Option<String> {
+        (1..=96).contains(&copy.len()).then_some(())?;
+        copy.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'-')
+            .then(|| format!("{}/{copy}/.earendel/builder-restart", crate::developer_builder::PARTS_DIR))
+    }
+
+    pub(crate) fn builder_copy(&self, copy: &str) {
+        let mut w = self.lock();
+        let Some(id) = w.current.clone() else { return };
+        let Some(ticket) = Self::ticket_path(copy) else { return };
+        if w.broken || self.fs.atomic(&ticket, id.as_bytes(), true, 0o600).is_err() {
+            return; // No checkpoint. The ordinary pending delegate still blocks recovery.
+        }
+        w.copy_only = Some((id.clone(), ticket));
+        self.append_locked(&mut w, "builder_copy", obj(vec![("call_id", json!(id)), ("copy", json!(copy))]), true);
+    }
+
+    // Each private copy has its own checkpoint directory. A spent ticket
+    // stays spent even if the old file is restored before a journal append.
+    const SPENT_TICKET: &'static str = "builder-restart-used";
+
+    fn ticket_available(fs: &Root, ticket: &str, id: &str) -> bool {
+        use rustix::fs::{statat, AtFlags};
+        fs.bytes(ticket, true, 64).is_ok_and(|bytes| bytes == id.as_bytes())
+            && fs.parent(ticket, false, true, |dir, _| {
+                Ok(matches!(statat(dir, Self::SPENT_TICKET, AtFlags::SYMLINK_NOFOLLOW),
+                    Err(rustix::io::Errno::NOENT)))
+            }).unwrap_or(false)
+    }
+
+    /// Two concurrent unlink calls can both report success on this Mac.
+    /// An exclusive rename arbitrates between the original and a replacement
+    /// in one filesystem operation. A Stop may also revoke an absent ticket.
+    fn disarm_ticket(fs: &Root, ticket: &str, stopping: bool) -> bool {
+        use rustix::fs::{renameat_with, RenameFlags};
+        fs.parent(ticket, false, true, |dir, name| {
+            match renameat_with(dir, name, dir, Self::SPENT_TICKET, RenameFlags::NOREPLACE) {
+                Ok(()) => (),
+                Err(rustix::io::Errno::NOENT) if stopping => (),
+                Err(error) => return Err(error.into()),
+            }
+            rustix::fs::fsync(dir)?;
+            Ok(())
+        }).is_ok()
+    }
+
+    pub(crate) fn builder_stopped(&self) -> bool {
+        let mut w = self.lock();
+        let Some(id) = w.current.clone() else { return true };
+        self.append_locked(&mut w, "builder_stopped", obj(vec![("call_id", json!(id))]), true);
+        w.copy_only.as_ref().is_none_or(|(_, ticket)| Self::disarm_ticket(&self.fs, ticket, true)) || !w.broken
+    }
+
+    /// The marker must reach stable storage *before* running project code,
+    /// even in the private copy. If the disk failed, never cross this barrier.
+    pub(crate) fn before_builder_effect(&self) -> JR<()> {
+        let mut w = self.lock();
+        let Some((id, ticket)) = w.copy_only.clone() else { return Ok(()) };
+        self.append_locked(&mut w, "builder_effect", obj(vec![("call_id", json!(id))]), true);
+        if !Self::disarm_ticket(&self.fs, &ticket, false) || w.broken {
+            return Err(JobError::value("builder_checkpoint_unavailable"));
+        }
+        w.copy_only = None;
+        Ok(())
+    }
+
     /// The `plan` as soon as the brief is ready, before Arc's first turn: the brief's goal, its
     /// pieces, the parts note Arc reads and whether the host starts the helpers itself.
     pub fn plan(&self, brief: &Value, parts_note: Option<&str>, host_builds: bool) {
@@ -469,7 +616,7 @@ impl Journal {
     pub fn intent(&self, turn: i64, tool: &str, arguments: &Value) -> Call {
         let mut w = self.lock();
         w.calls = if w.calls.0 == turn { (turn, w.calls.1 + 1) } else { (turn, 1) };
-        let call = Call { call_id: format!("{turn}.{}", w.calls.1), tool: tool.to_string(), effect: effect(tool) };
+        let call = Call { intent_seq: w.seq + 1, call_id: format!("{turn}.{}", w.calls.1), tool: tool.to_string(), effect: effect(tool) };
         let mut args = arguments.clone();
         if let Some(map) = args.as_object_mut() {
             for key in ["content", "old", "new"] {
@@ -490,10 +637,28 @@ impl Journal {
     pub fn result(&self, call: &Call, result: &Value, before: Option<&Manifest>, after: Option<&Manifest>) -> Vec<Change> {
         let mut w = self.lock();
         let mut changes = Vec::new();
+        // An isolated builder reports exactly which paths it copied back, including
+        // unverified drafts. A concurrent change elsewhere belongs to neither the
+        // live diff nor Undo, even if the final manifest still contains it.
+        let copied = if call.tool == "delegate" {
+            result[if result["ok"] == true { "merged" } else { "kept" }].as_array()
+        } else {
+            None
+        };
         if let (Some(before), Some(after)) = (before, after) {
             for path in before.keys().chain(after.keys()).collect::<BTreeSet<_>>() {
                 let (b, a) = (before.get(path), after.get(path));
                 if b == a {
+                    continue;
+                }
+                if copied.is_some_and(|paths| !paths.iter().any(|p| p.as_str() == Some(path.as_str()))) {
+                    // A sibling may have already committed this exact version
+                    // while this builder was working on its own copy.
+                    if w.builder_versions.get(path).is_some_and(|(seq, hash)| *seq > call.intent_seq && hash.as_ref() == a) {
+                        continue;
+                    }
+                    let row = obj(vec![("call_id", json!(call.call_id)), ("path", json!(path))]);
+                    self.append_locked(&mut w, "outside_builder", row, false);
                     continue;
                 }
                 if root_zip(path) {
@@ -511,6 +676,10 @@ impl Journal {
                 };
                 let row = obj(vec![("call_id", json!(call.call_id)), ("path", json!(path)), ("op", json!(op)), ("before_sha256", json!(b)), ("after_sha256", json!(a))]);
                 self.append_locked(&mut w, "file", row, false);
+                if copied.is_some() {
+                    let seq = w.seq;
+                    w.builder_versions.insert(path.clone(), (seq, a.cloned()));
+                }
             }
         }
         let ok = py::truthy(py::get(result, "ok"));
@@ -560,6 +729,7 @@ impl Journal {
         }
         self.append_locked(&mut w, "result", row, call.effect != "none");
         w.current = None;
+        w.copy_only = None;
         drop(w);
         for change in &changes {
             if let Some(digest) = &change.before {
@@ -624,6 +794,11 @@ impl Journal {
             row.insert("thinking_tokens_cap".into(), r.get("tokens").cloned().unwrap_or(Value::Null));
         }
         self.append("model", row, false);
+    }
+
+    /// Only the guide identity in the next actor input. Never log the body.
+    pub(crate) fn experience_guide(&self, turn: i64, name: &str, profile: &str) {
+        self.append("experience_guide", obj(vec![("turn", json!(turn)), ("name", json!(name)), ("profile", json!(profile))]), false);
     }
 
     /// A check, acceptance or review step of the job (a history row of a check phase).
@@ -1049,6 +1224,9 @@ impl Workspace for Journaled<'_> {
     fn package_app(&self) -> JR<()> {
         self.inner.package_app()
     }
+    fn package_swift_app(&self, files: Vec<(String, String)>) -> Fut<'_, JR<Value>> {
+        self.inner.package_swift_app(files)
+    }
     fn export_declared_archive(&self, name: &str, digest: &str) -> JR<(Value, bool)> {
         self.inner.export_declared_archive(name, digest)
     }
@@ -1219,6 +1397,7 @@ pub struct CommandRecord {
     pub timed_out: bool,
     pub cancelled: bool,
     pub running: bool,
+    pub check_passed: bool,
     /// Its saved output: `<job_id>/streams/<n>.log` ([`command_output`]).
     pub stream: Option<u64>,
 }
@@ -1267,16 +1446,20 @@ pub fn chat_ids(root: &Path) -> io::Result<Vec<(String, String)>> {
         .collect())
 }
 
-fn commands_of(job_id: &str, records: &[Value]) -> Vec<CommandRecord> {
+pub(crate) fn commands_of(job_id: &str, records: &[Value]) -> Vec<CommandRecord> {
     let text = |row: &Value, key: &str| row[key].as_str().filter(|v| !v.is_empty()).map(str::to_string);
     let time = |row: &Value, key: &str| row[key].as_str().and_then(parse_timestamp);
     let mut done = Vec::new();
     let mut open: Vec<CommandRecord> = Vec::new();
+    let mut checks = BTreeMap::new();
     for row in records {
         let call_id = py::str_of(&row["call_id"]);
         match row["kind"].as_str().unwrap_or("") {
             "intent" if row["effect"] == "process" => {
                 let args = &row["args"];
+                if row["tool"] == "run_check" && (args["on"].is_null() || args["on"] == "current") {
+                    checks.insert(call_id.clone(), (text(args, "profile"), text(args, "path")));
+                }
                 let line = match &args["command"] {
                     Value::String(c) => c.clone(),
                     Value::Array(argv) => argv.iter().map(py::str_of).collect::<Vec<_>>().join(" "),
@@ -1290,6 +1473,9 @@ fn commands_of(job_id: &str, records: &[Value]) -> Vec<CommandRecord> {
                     _ => String::new(),
                 });
                 open.retain(|c| c.call_id != call_id);
+                if row["ok"] != true || row["exit_code"] != 0 || row["timed_out"] == true || row["cancelled"] == true {
+                    checks.remove(&call_id);
+                }
                 done.push(CommandRecord {
                     job_id: job_id.into(),
                     call_id,
@@ -1303,11 +1489,19 @@ fn commands_of(job_id: &str, records: &[Value]) -> Vec<CommandRecord> {
                     timed_out: row["timed_out"] == true,
                     cancelled: row["cancelled"] == true,
                     running: false,
+                    check_passed: false,
                     stream: if row["stream_saved"] == true { row["stream"].as_u64() } else { None },
                 });
             }
             // A process tool that ran no command (refused, or a web tool) ends here.
-            "result" => open.retain(|c| c.call_id != call_id),
+            "result" => {
+                open.retain(|c| c.call_id != call_id);
+                if let Some((Some(profile), path)) = checks.remove(&call_id) {
+                    if let Some(cmd) = done.iter_mut().rev().find(|c| c.call_id == call_id) {
+                        cmd.check_passed = row["ok"] == true && cmd.profile.as_ref() == Some(&profile) && cmd.path == path;
+                    }
+                }
+            }
             "end" => open.clear(),
             _ => {}
         }
@@ -1447,6 +1641,13 @@ fn changes_of(records: &[Value]) -> Vec<Change> {
                 after: None,
             });
             entry.after = after;
+        }
+    }
+    // If a later action touches the same path we still cannot safely roll it
+    // back to the job baseline, which predates the person's change.
+    for row in records.iter().filter(|r| r["kind"] == "outside_builder") {
+        if let Some(path) = row["path"].as_str() {
+            out.remove(path);
         }
     }
     out.into_values().filter(|c| c.before != c.after).collect()
@@ -1866,5 +2067,40 @@ pub use retention::{prune, KEEP_BYTES, KEEP_JOBS};
 impl From<JobError> for Refusal {
     fn from(e: JobError) -> Refusal {
         Refusal::Workspace(e.message().to_string())
+    }
+}
+
+#[test]
+fn builder_restart_stop_survives_a_broken_journal() {
+    // Fault injection on our own disposable descriptor. Simulate a write
+    // failure after the private checkpoint was already durable.
+    use crate::agent_board::{Board, Stop};
+    for scenario in ["stop", "effect", "both"] {
+        let root = std::env::temp_dir().canonicalize().unwrap().join(new_job_id());
+        std::fs::create_dir(&root).unwrap();
+        let j = Arc::new(Journal::start(&root, "test", json!({"chat_id":"job","request":"Build sizes.py"}), &Manifest::new()).unwrap());
+        j.intent(1, "delegate", &json!({"kind":"build","files":["sizes.py","tests/test_sizes.py"]}));
+        let board = Arc::new(Board::default());
+        let agent = board.open("build", "sizes.py", "mock");
+        agent.checkpoint(&j, "test-copy");
+        let load = || interrupted_snapshot(&root, File::open(j.path()).unwrap(), "job").unwrap();
+        assert_eq!(load()["uncertain"], 0);
+        j.lock().file = File::open(j.path()).unwrap();
+        if scenario == "effect" {
+            assert_eq!(j.before_builder_effect().unwrap_err().message(), "builder_checkpoint_unavailable");
+            assert!(j.before_builder_effect().is_err(), "retry must remain blocked");
+        } else {
+            if scenario == "both" {
+                // Make the second channel unreachable as well.
+                let ticket = root.join(Journal::ticket_path("test-copy").unwrap());
+                std::fs::rename(ticket.parent().unwrap(), root.join("held")).unwrap();
+            }
+            assert_eq!(board.stop(&agent.id), if scenario == "both" { Stop::RestartNotRevoked } else { Stop::Asked });
+            assert!(agent.stop_asked());
+        }
+        let snap = load();
+        std::fs::remove_dir_all(&root).unwrap();
+        assert_eq!(snap["uncertain"], 1, "{snap}");
+        assert!(snap.get("builder_files").is_none());
     }
 }

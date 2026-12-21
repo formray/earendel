@@ -298,6 +298,41 @@ pub fn ollama_reason(error: &PyExc) -> String {
     }
 }
 
+/// A Light probe can be routed to the planned actor. Its refusal is only a
+/// reason to follow the engine's replacement when that actor lacks memory.
+fn memory_actor(error: &PyExc) -> Option<&'static str> {
+    if let Some((_, status, _, body)) = &error.http {
+        if *status != 503 {
+            return None;
+        }
+        let response = pyjson::loads_bytes(body).ok()?;
+        if let Some(detail) = response.get("memory_refusal") {
+            let Val::Str(actor) = detail.get("actor")? else { return None };
+            return match actor.as_str() {
+                "heavy" => Some(HEAVY),
+                "medium" => Some(MEDIUM),
+                "light" => Some(LIGHT),
+                _ => None,
+            };
+        }
+    } else if !error.is("RuntimeError") {
+        return None;
+    }
+    // Older engines only supply text. Require the exact actor and a known
+    // shortage message. A corrupt file can also produce a "memory map" error.
+    let reason = ollama_reason(error);
+    [HEAVY, MEDIUM, LIGHT].into_iter().find(|model| {
+        let Some(rest) = reason.trim_start().strip_prefix(label(model).unwrap_or(model)) else { return false };
+        rest.starts_with(" aspetta che il Mac liberi memoria")
+            || rest.starts_with(" is waiting for the Mac to free memory")
+            || rest.starts_with(" non entra in memoria")
+            || rest.starts_with(" non entra adesso in memoria")
+            || rest.starts_with(" does not fit in memory")
+            || (rest.starts_with(" non carica ") && rest.contains("mancano ") && rest.contains(" GB (ne servono "))
+            || (rest.starts_with(" does not load ") && rest.contains(" GB short"))
+    })
+}
+
 /// `value / 1e9` for the metadata sizes.
 fn number(v: &Val) -> PyResult<f64> {
     py::as_f64(v).ok_or_else(|| PyExc::new("TypeError", format!("unsupported operand type(s) for /: '{}' and 'float'", earendel_host::resident_model::io::val_type(v))))
@@ -477,7 +512,12 @@ pub trait Prepare {
                 }
                 match self.watched(model, || self.touch(model)) {
                     Ok(_) => return Ok(model),
-                    Err(error) if error.is("Exception") => {}
+                    Err(error) if matches!(memory_actor(&error), Some(HEAVY | MEDIUM)) => {}
+                    Err(error) if error.is("Exception") => {
+                        let reason = ollama_reason(&error);
+                        return Err(if model == LIGHT { self.light_not_loaded(&reason) }
+                            else { runtime(not_loaded(label(model).unwrap_or(model), &reason)) });
+                    }
                     Err(error) => return Err(error),
                 }
             }
@@ -668,29 +708,25 @@ pub trait Prepare {
         }
         let order: Vec<&str> = [HEAVY, LIGHT].into_iter().filter(|m| present(m)).collect();
         let mut heavy_error: Option<String> = None;
-        let mut light_error: Option<String> = None;
+        let mut light_error = None;
         for model in &order {
             self.report("loading", &self.loading_line(model), "Lo carico e controllo che risponda a una domanda breve.", Val::Null);
             let outcome = self.ready(model);
             match outcome {
                 Ok(()) => {}
                 Err(error) if error.is("Exception") && *model == HEAVY => heavy_error = Some(ollama_reason(&error)),
-                Err(error) if error.is("Exception") => light_error = Some(ollama_reason(&error)),
+                Err(error) if error.is("Exception") => light_error = Some(error),
                 Err(error) => return Err(error),
             }
         }
-        if let Some(reason) = &light_error {
-            // A refusal that is not about memory (a broken file, a crash), or Light itself not fitting
-            // (nothing smaller would), stops here, as before: only a refusal with another level's
-            // numbers means the engine is about to load a level in its place.
-            let memory = ["memory", "memoria"].iter().any(|w| reason.contains(w));
-            let light = label(LIGHT).unwrap_or(LIGHT);
-            if !memory || reason.trim_start().starts_with(light) {
-                return Err(self.light_not_loaded(reason));
+        if let Some(error) = &light_error {
+            let reason = ollama_reason(error);
+            if memory_actor(error) != Some(working) {
+                return Err(self.light_not_loaded(&reason));
             }
             // The engine loads the largest level that fits in place of the planned one: startup
             // waits for it, never ends without a chat while some level fits.
-            let level = self.wait_for_level(heavy_error.as_deref().unwrap_or(reason))?;
+            let level = self.wait_for_level(heavy_error.as_deref().unwrap_or(&reason))?;
             if level != HEAVY {
                 let standing = named(label(level).unwrap_or(level), &self.title(level));
                 let planned = named(label(HEAVY).unwrap_or(HEAVY), &self.title(HEAVY));
@@ -755,22 +791,22 @@ pub trait Prepare {
         }
         order.retain(|m| present(m));
         let mut level_error: Option<String> = None;
-        let mut light_error: Option<String> = None;
+        let mut light_error = None;
         for model in &order {
             self.report("loading", &self.loading_line(model), "Lo carico e controllo che risponda a una domanda breve.", Val::Null);
             match self.ready(model) {
                 Ok(()) => {}
                 Err(error) if error.is("Exception") && *model != LIGHT => level_error = Some(ollama_reason(&error)),
-                Err(error) if error.is("Exception") => light_error = Some(ollama_reason(&error)),
+                Err(error) if error.is("Exception") => light_error = Some(error),
                 Err(error) => return Err(error),
             }
         }
-        if let Some(reason) = &light_error {
-            let memory = ["memory", "memoria"].iter().any(|w| reason.contains(w));
-            if !memory || reason.trim_start().starts_with(short(LIGHT)) {
-                return Err(self.light_not_loaded(reason));
+        if let Some(error) = &light_error {
+            let reason = ollama_reason(error);
+            if working == LIGHT || memory_actor(error) != Some(working) {
+                return Err(self.light_not_loaded(&reason));
             }
-            let level = self.wait_for_level(level_error.as_deref().unwrap_or(reason))?;
+            let level = self.wait_for_level(level_error.as_deref().unwrap_or(&reason))?;
             if level != working {
                 let standing = named_of(level);
                 self.report(

@@ -1,8 +1,18 @@
 import { useEffect } from "react";
-import { useStore } from "@/state/store";
+import { useT } from "@/i18n/i18n";
+import { toast, useStore } from "@/state/store";
 
 /** The app's passing message (`toast(text)` in state/store.ts): bottom centre, gone after 5 s. */
 export function Toast() {
+  const t = useT();
+  useEffect(() => {
+    const downloaded = (event: Event) => {
+      const success = (event as CustomEvent<{ success?: boolean }>).detail?.success;
+      if (typeof success === "boolean") toast(success ? t("Saved in Downloads") : t("Download failed"));
+    };
+    window.addEventListener("earendel:download", downloaded);
+    return () => window.removeEventListener("earendel:download", downloaded);
+  }, [t]);
   const shown = useStore((s) => s.toast);
   useEffect(() => {
     if (!shown) return;

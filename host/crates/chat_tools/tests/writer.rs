@@ -538,3 +538,68 @@ fn a_name_and_the_content_are_needed() {
         assert_eq!(prepare("cartella/nota.txt", "x", None).unwrap().0, "nota.txt");
     });
 }
+
+#[test]
+fn the_pdf_preserves_signs_in_measurements_and_tables() {
+    let file = made("meter.pdf", "# Δ °C\n\n| Period | Δ |\n| --- | --- |\n| Q2 | −12,35 |\n\n⚠️ x ≤ −2, y ≥ 5 ≠ 6");
+    let text = pdf_text(&file).join(" ");
+    for part in ["Delta", "-12,35", "[!]", "<= -2", ">= 5", "!= 6"] {
+        assert!(text.contains(part), "{part} missing from {text}");
+    }
+    assert!(!text.contains('?'), "{text}");
+}
+
+#[test]
+fn pdf_tables_keep_columns_and_repeat_the_header_on_new_pages() {
+    let mut text = String::from("# Conto sintetico\n\n| Voce | Importo | Delta | Commento |\n|---|---|---:|---|\n");
+    for i in 0..55 {
+        let amount = if i % 2 == 0 { "1.234.567,89 €" } else { "7,20 €" };
+        text.push_str(&format!("| Riga-{i:02} | {amount} | −12,35% | Spesa correlata ai servizi del trimestre per le sedi di Milano e Bologna. |\n"));
+    }
+    let file = made("budget.pdf", &text);
+    let pages = pdf_text(&file);
+    assert!(pages.len() >= 2);
+    for page in &pages {
+        assert_eq!(page.matches("Voce").count(), 1);
+        assert!(page.contains("Riga-") && page.contains("-12,35%"));
+    }
+    let raw = String::from_utf8_lossy(&file);
+    assert!(raw.contains("Td (Importo) Tj") && raw.contains("Td (Riga-00) Tj"));
+    let x = |amount: &str| -> f64 {
+        let prefix = raw.split(&format!(" Td ({amount}")).next().unwrap();
+        prefix.split_whitespace().rev().nth(1).unwrap().parse().unwrap()
+    };
+    // Six extra digits and two thousands separators in Helvetica.
+    assert!(((x("7,20") - x("1.234.567,89")) / (6.0 * 0.556 + 2.0 * 0.278) - 10.0).abs() < 0.1);
+}
+
+#[test]
+fn pdf_wide_and_oversized_rows_keep_their_contents() {
+    let mut table = String::from("| Product ");
+    for i in 1..=16 { table.push_str(&format!("| Period {i} ")); }
+    table.push_str(&format!("|\n{}|\n| Winter ", "|---".repeat(17)));
+    for i in 1..=16 { table.push_str(&format!("| {i}.234.567,89 EUR ")); }
+    table.push_str("|\n\n| Key | Detail |\n|---|---|\n| Single | ");
+    table.push_str(&"segment ".repeat(1500));
+    table.push_str("END |\n\nAfter");
+    let file = made("wide.pdf", &table);
+    let pages = pdf_text(&file);
+    let shown = pages.join(" ");
+    for i in 1..=16 { assert!(shown.contains(&format!(" {i}.234.567,89 EUR"))); }
+    assert!(shown.matches("Winter").count() > 1, "the key follows the columns");
+    assert_eq!(shown.matches("segment").count(), 1500);
+    assert!(shown.ends_with("END After"));
+    for page in &pages {
+        assert_eq!(page.contains("segment"), page.contains("Detail"), "header and row must stay together");
+    }
+}
+
+#[test]
+fn pdf_cells_preserve_escaped_pipes_line_breaks_and_ragged_rows() {
+    let file = made("cells.pdf", "| Label | Value |\n| --- | :---: |\n| A \\| B | first<br>second |\n| short |\n| extra | 200 | final |");
+    let raw = String::from_utf8_lossy(&file);
+    assert!(raw.contains("Td (A | B) Tj"));
+    for cell in ["first", "second", "short", "extra", "200", "final"] {
+        assert!(raw.contains(&format!("Td ({cell}) Tj")), "{cell}");
+    }
+}

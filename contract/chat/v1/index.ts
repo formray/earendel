@@ -1,7 +1,7 @@
 // Generated from host/crates/chat/src/model.rs by `cargo run -p earendel-chat --features ts --bin chat-contract`.
 // Do not edit: change the Rust types (and docs/0.5.0/chat-protocol.md) and regenerate.
 
-export const PROTOCOL_VERSION = "1.61.0";
+export const PROTOCOL_VERSION = "1.66.0";
 
 export type Conversation = { id: string, title: string, created_at: number, updated_at: number, pinned: boolean, archived: boolean, folder_id?: string | null, project?: string | null, model?: string | null, reasoning?: string | null, current_message_id?: string | null, last_read_at?: number | null, 
 /**
@@ -104,7 +104,7 @@ passages?: Array<string> | null, };
 
 export type SourceKind = "chat" | "file" | "knowledge" | "web";
 
-export type Usage = { prompt_tokens?: number | null, completion_tokens?: number | null, duration_ms?: number | null, tokens_per_second?: number | null, };
+export type Usage = { prompt_tokens?: number | null, cached_tokens?: number | null, first_token_ms?: number | null, completion_tokens?: number | null, duration_ms?: number | null, tokens_per_second?: number | null, };
 
 export type AttachmentRef = { attachment_id: string, name: string, media_type: string, size: number, };
 
@@ -123,6 +123,8 @@ export type JobProgress = { phase: string, round?: number | null, round_limit?: 
 export type JobStepKind = "tool" | "command" | "check" | "note" | "plan" | "thinking";
 
 export type JobStep = { seq: number, at: number, kind: JobStepKind, title: string, detail?: string | null, status: ToolStatus, exit_code?: number | null, };
+
+export type JobUpdate = { at: number, after_message_id: string, text: string, };
 
 export type ChangeKind = "added" | "modified" | "deleted";
 
@@ -180,7 +182,7 @@ request?: string | null, project: string, project_dir: string, status: JobStatus
  * chat or the Projects page), until its redo. Absent when it is not undone. Whatever `status`
  * says, an undone job's files are back as they were before it (0.5's Activity: «Undone» wins).
  */
-undone?: boolean | null, };
+undone?: boolean | null, updates?: Array<JobUpdate>, };
 
 export type ApprovalKind = "command" | "question" | "cloud_consent" | "memory";
 
@@ -341,11 +343,11 @@ EarendelArcAvatar: string,
  */
 EarendelSetupSky: string, 
 /**
- * earendel, notte, carta, ardesia, catppuccin, solarized, everforest, nord, rosepine, tokyonight or one.
+ * earendel, notte, carta, ardesia, catppuccin, solarized, everforest, nord, rosepine, tokyonight, one, helix or caldera.
  */
 EarendelTheme: string, 
 /**
- * earendel, indigo, sage, plum, graphite, orange, coral, raspberry or gold.
+ * earendel, indigo, sage, plum, graphite, orange, coral, raspberry, gold or custom.
  */
 EarendelAccent: string, 
 /**
@@ -468,7 +470,7 @@ EarendelProjectsFolded: Array<string>,
 /**
  * Every project in the sidebar lists all its chats (else its first few), 1.60.0.
  */
-EarendelProjectsShowAll: boolean, };
+EarendelProjectsShowAll: boolean, EarendelCustomAccent: string, EarendelHighContrast: boolean, };
 
 export type Person = { name: string, 
 /**
@@ -639,7 +641,7 @@ params?: ChatParams | null,
  */
 variables?: { [key in string]: string } | null, };
 
-export type PatchPreferences = { notifyWhenArcFinishes?: boolean | null, "EarendelNotify.approval"?: boolean | null, "EarendelNotify.needsAnswer"?: boolean | null, "EarendelNotify.replyReady"?: boolean | null, "EarendelNotify.failed"?: boolean | null, "EarendelNotify.background"?: boolean | null, keepMacAwakeWhileArcWorks?: boolean | null, EarendelShortcuts?: { [key in string]: string } | null, EarendelAutoArchiveDays?: number | null, EarendelWorkFolder?: string | null, EarendelRepoRoots?: Array<string> | null, EarendelRepoExcludes?: Array<string> | null, EarendelVoiceDictation?: boolean | null, EarendelVoiceLanguage?: string | null, EarendelVoiceMaxSeconds?: number | null, EarendelTerminalEnv?: string | null, EarendelLanguage?: string | null, EarendelPersonAvatar?: string | null, EarendelPersonInitials?: string | null, EarendelArcAvatar?: string | null, EarendelSetupSky?: string | null, EarendelTheme?: string | null, EarendelAccent?: string | null, EarendelInterfaceFont?: string | null, EarendelInterfaceScale?: number | null, EarendelChatTextSize?: number | null, EarendelLineSpacing?: string | null, EarendelCodeFont?: string | null, EarendelCodeSize?: number | null, EarendelDensity?: string | null, EarendelComposerStyle?: string | null, EarendelChatWidth?: string | null, EarendelTranscriptView?: string | null, EarendelReasoningOpen?: boolean | null, EarendelDiffView?: string | null, EarendelReduceMotion?: boolean | null, EarendelViewMode?: string | null, EarendelTerminalFont?: string | null, EarendelRightColumn?: boolean | null, EarendelWebSidebar?: boolean | null, EarendelSessionsHidden?: boolean | null, EarendelSidebarWidth?: number | null, EarendelPanelWidth?: number | null, EarendelTerminalHeight?: number | null, EarendelSessionGrouping?: string | null, EarendelSessionOrder?: string | null, EarendelSessionState?: string | null, EarendelSessionArchived?: boolean | null, EarendelTerminalBottom?: boolean | null, EarendelTerminalShown?: boolean | null, EarendelSessionTabs?: Array<string> | null, EarendelSessionSelected?: number | null, EarendelPanelTabs?: Array<string> | null, EarendelPanelSelected?: string | null, EarendelQuickEntryEnabled?: boolean | null, EarendelQuickEntryShortcut?: string | null, EarendelAddedModels?: Array<string> | null, EarendelChatGPTPlanWelcomed?: boolean | null, EarendelProjectOrder?: Array<string> | null, EarendelProjectNames?: { [key in string]: string } | null, EarendelProjectsFolded?: Array<string> | null, EarendelProjectsShowAll?: boolean | null, };
+export type PatchPreferences = { notifyWhenArcFinishes?: boolean | null, "EarendelNotify.approval"?: boolean | null, "EarendelNotify.needsAnswer"?: boolean | null, "EarendelNotify.replyReady"?: boolean | null, "EarendelNotify.failed"?: boolean | null, "EarendelNotify.background"?: boolean | null, keepMacAwakeWhileArcWorks?: boolean | null, EarendelShortcuts?: { [key in string]: string } | null, EarendelAutoArchiveDays?: number | null, EarendelWorkFolder?: string | null, EarendelRepoRoots?: Array<string> | null, EarendelRepoExcludes?: Array<string> | null, EarendelVoiceDictation?: boolean | null, EarendelVoiceLanguage?: string | null, EarendelVoiceMaxSeconds?: number | null, EarendelTerminalEnv?: string | null, EarendelLanguage?: string | null, EarendelPersonAvatar?: string | null, EarendelPersonInitials?: string | null, EarendelArcAvatar?: string | null, EarendelSetupSky?: string | null, EarendelTheme?: string | null, EarendelAccent?: string | null, EarendelCustomAccent?: string | null, EarendelHighContrast?: boolean | null, EarendelInterfaceFont?: string | null, EarendelInterfaceScale?: number | null, EarendelChatTextSize?: number | null, EarendelLineSpacing?: string | null, EarendelCodeFont?: string | null, EarendelCodeSize?: number | null, EarendelDensity?: string | null, EarendelComposerStyle?: string | null, EarendelChatWidth?: string | null, EarendelTranscriptView?: string | null, EarendelReasoningOpen?: boolean | null, EarendelDiffView?: string | null, EarendelReduceMotion?: boolean | null, EarendelViewMode?: string | null, EarendelTerminalFont?: string | null, EarendelRightColumn?: boolean | null, EarendelWebSidebar?: boolean | null, EarendelSessionsHidden?: boolean | null, EarendelSidebarWidth?: number | null, EarendelPanelWidth?: number | null, EarendelTerminalHeight?: number | null, EarendelSessionGrouping?: string | null, EarendelSessionOrder?: string | null, EarendelSessionState?: string | null, EarendelSessionArchived?: boolean | null, EarendelTerminalBottom?: boolean | null, EarendelTerminalShown?: boolean | null, EarendelSessionTabs?: Array<string> | null, EarendelSessionSelected?: number | null, EarendelPanelTabs?: Array<string> | null, EarendelPanelSelected?: string | null, EarendelQuickEntryEnabled?: boolean | null, EarendelQuickEntryShortcut?: string | null, EarendelAddedModels?: Array<string> | null, EarendelChatGPTPlanWelcomed?: boolean | null, EarendelProjectOrder?: Array<string> | null, EarendelProjectNames?: { [key in string]: string } | null, EarendelProjectsFolded?: Array<string> | null, EarendelProjectsShowAll?: boolean | null, };
 
 export type Ready = { host: boolean, engine: boolean, models: boolean, };
 
@@ -780,7 +782,7 @@ export type JobCommand = { call_id: string, command: string, cwd?: string | null
 /**
  * Its saved output: `GET /jobs/{id}/commands/{output_id}/output`.
  */
-output_id?: string | null, };
+output_id?: string | null, check_passed?: boolean | null, };
 
 export type JobCommands = { job_id: string, commands: Array<JobCommand>, };
 
@@ -977,11 +979,15 @@ export type Delta = { message_id: string, index: number, text: string, };
 
 export type TurnStarted = { message_id: string, model?: string | null, path?: string | null, };
 
+export type TurnActivity = { message_id: string, preparing_file: boolean, };
+
 export type TurnFinished = { message_id: string, status: MessageStatus, error?: string | null, usage?: Usage | null, };
 
 export type JobProgressEvent = { job_id: string, progress: JobProgress, };
 
 export type JobStepEvent = { job_id: string, step: JobStep, };
+
+export type JobUpdateEvent = { job_id: string, update: JobUpdate, };
 
 export type JobFileEvent = { job_id: string, change: FileChange, };
 
@@ -1021,13 +1027,13 @@ files_missing: number, failed: Array<ImportFailure>,
  */
 error?: string | null, started_at: number, finished_at?: number | null, };
 
-export type EventBody = { "type": "hello", "data": Hello } | { "type": "conversation.created", "data": Conversation } | { "type": "conversation.updated", "data": Conversation } | { "type": "conversation.deleted", "data": Removed } | { "type": "conversation.saved", "data": Saved } | { "type": "message.created", "data": Message } | { "type": "message.updated", "data": Message } | { "type": "part.added", "data": PartEvent } | { "type": "part.updated", "data": PartEvent } | { "type": "text.delta", "data": Delta } | { "type": "thinking.delta", "data": Delta } | { "type": "turn.started", "data": TurnStarted } | { "type": "turn.finished", "data": TurnFinished } | { "type": "job.started", "data": Job } | { "type": "job.progress", "data": JobProgressEvent } | { "type": "job.step", "data": JobStepEvent } | { "type": "job.file_changed", "data": JobFileEvent } | { "type": "job.correction_received", "data": JobCorrection } | { "type": "job.finished", "data": Job } | { "type": "job.undone", "data": JobsUndone } | { "type": "job.redone", "data": JobRedone } | { "type": "approval.requested", "data": Approval } | { "type": "approval.resolved", "data": Approval } | { "type": "attachment.updated", "data": Attachment } | { "type": "settings.updated", "data": Settings } | { "type": "preferences.updated", "data": Preferences } | { "type": "models.updated", "data": ModelsUpdated } | { "type": "import.updated", "data": ImportStatus } | { "type": "snapshot_required", "data": SnapshotRequired };
+export type EventBody = { "type": "hello", "data": Hello } | { "type": "conversation.created", "data": Conversation } | { "type": "conversation.updated", "data": Conversation } | { "type": "conversation.deleted", "data": Removed } | { "type": "conversation.saved", "data": Saved } | { "type": "message.created", "data": Message } | { "type": "message.updated", "data": Message } | { "type": "part.added", "data": PartEvent } | { "type": "part.updated", "data": PartEvent } | { "type": "text.delta", "data": Delta } | { "type": "thinking.delta", "data": Delta } | { "type": "turn.started", "data": TurnStarted } | { "type": "turn.activity", "data": TurnActivity } | { "type": "turn.finished", "data": TurnFinished } | { "type": "job.started", "data": Job } | { "type": "job.progress", "data": JobProgressEvent } | { "type": "job.update", "data": JobUpdateEvent } | { "type": "job.step", "data": JobStepEvent } | { "type": "job.file_changed", "data": JobFileEvent } | { "type": "job.correction_received", "data": JobCorrection } | { "type": "job.finished", "data": Job } | { "type": "job.undone", "data": JobsUndone } | { "type": "job.redone", "data": JobRedone } | { "type": "approval.requested", "data": Approval } | { "type": "approval.resolved", "data": Approval } | { "type": "attachment.updated", "data": Attachment } | { "type": "settings.updated", "data": Settings } | { "type": "preferences.updated", "data": Preferences } | { "type": "models.updated", "data": ModelsUpdated } | { "type": "import.updated", "data": ImportStatus } | { "type": "snapshot_required", "data": SnapshotRequired };
 
 export type Event = { 
 /**
  * Absent only on `hello`, which is not numbered.
  */
-seq?: number | null, conversation_id?: string | null, at: number, } & ({ "type": "hello", "data": Hello } | { "type": "conversation.created", "data": Conversation } | { "type": "conversation.updated", "data": Conversation } | { "type": "conversation.deleted", "data": Removed } | { "type": "conversation.saved", "data": Saved } | { "type": "message.created", "data": Message } | { "type": "message.updated", "data": Message } | { "type": "part.added", "data": PartEvent } | { "type": "part.updated", "data": PartEvent } | { "type": "text.delta", "data": Delta } | { "type": "thinking.delta", "data": Delta } | { "type": "turn.started", "data": TurnStarted } | { "type": "turn.finished", "data": TurnFinished } | { "type": "job.started", "data": Job } | { "type": "job.progress", "data": JobProgressEvent } | { "type": "job.step", "data": JobStepEvent } | { "type": "job.file_changed", "data": JobFileEvent } | { "type": "job.correction_received", "data": JobCorrection } | { "type": "job.finished", "data": Job } | { "type": "job.undone", "data": JobsUndone } | { "type": "job.redone", "data": JobRedone } | { "type": "approval.requested", "data": Approval } | { "type": "approval.resolved", "data": Approval } | { "type": "attachment.updated", "data": Attachment } | { "type": "settings.updated", "data": Settings } | { "type": "preferences.updated", "data": Preferences } | { "type": "models.updated", "data": ModelsUpdated } | { "type": "import.updated", "data": ImportStatus } | { "type": "snapshot_required", "data": SnapshotRequired });
+seq?: number | null, conversation_id?: string | null, at: number, } & ({ "type": "hello", "data": Hello } | { "type": "conversation.created", "data": Conversation } | { "type": "conversation.updated", "data": Conversation } | { "type": "conversation.deleted", "data": Removed } | { "type": "conversation.saved", "data": Saved } | { "type": "message.created", "data": Message } | { "type": "message.updated", "data": Message } | { "type": "part.added", "data": PartEvent } | { "type": "part.updated", "data": PartEvent } | { "type": "text.delta", "data": Delta } | { "type": "thinking.delta", "data": Delta } | { "type": "turn.started", "data": TurnStarted } | { "type": "turn.activity", "data": TurnActivity } | { "type": "turn.finished", "data": TurnFinished } | { "type": "job.started", "data": Job } | { "type": "job.progress", "data": JobProgressEvent } | { "type": "job.update", "data": JobUpdateEvent } | { "type": "job.step", "data": JobStepEvent } | { "type": "job.file_changed", "data": JobFileEvent } | { "type": "job.correction_received", "data": JobCorrection } | { "type": "job.finished", "data": Job } | { "type": "job.undone", "data": JobsUndone } | { "type": "job.redone", "data": JobRedone } | { "type": "approval.requested", "data": Approval } | { "type": "approval.resolved", "data": Approval } | { "type": "attachment.updated", "data": Attachment } | { "type": "settings.updated", "data": Settings } | { "type": "preferences.updated", "data": Preferences } | { "type": "models.updated", "data": ModelsUpdated } | { "type": "import.updated", "data": ImportStatus } | { "type": "snapshot_required", "data": SnapshotRequired });
 
 /** The SSE `event:` names (`EventBody["type"]`). */
 export type EventType = EventBody["type"];

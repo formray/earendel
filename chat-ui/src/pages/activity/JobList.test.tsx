@@ -85,6 +85,21 @@ describe("the shared job list (side panel, Arc's commands, the activity page)", 
     expect(within(rows[3]!).queryByRole("button")).toBeNull();
   });
 
+  it("keeps a stop distinct from an error and gives explicit reasons priority", async () => {
+    const commands = [
+      cmd({ call_id: "a", command: "node --test", exit_code: -9 }),
+      cmd({ call_id: "b", command: "sleep 50", exit_code: -9, cancelled: true }),
+      cmd({ call_id: "c", command: "npm test", exit_code: -9, timed_out: true }),
+    ];
+    fakeHost(() => [200, { job_id: "j-run", commands }]);
+    panel({ jobs: [running] });
+    const list = await screen.findByRole("list", { name: "Arc’s commands" });
+    const rows = within(list).getAllByRole("listitem");
+    expect(rows.map((r) => r.textContent)).toEqual(["node --test · No normal exit (status -9)", "sleep 50 · Stopped", "npm test · Timed out"]);
+    expect(rows[0]!.querySelector(".text-bad")).toBeNull();
+    expect(rows[2]!.querySelector(".text-bad")).toBeTruthy();
+  });
+
   it("a host without the commands keeps the delivery's commands, as today's page shows them", async () => {
     fakeHost(() => [503, { error: { code: "unavailable", message: "" } }]);
     const delivered = job({ id: "j-old", delivery: { summary: "", files: [], commands: [{ command: "python3 -m unittest", exit_code: 0, output_tail: "OK" }], checks: [] } });

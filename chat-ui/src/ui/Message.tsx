@@ -1,17 +1,17 @@
-import { memo, useEffect, useState } from "react";
+import { Fragment, memo, useEffect, useState } from "react";
 import { DropdownMenu, Popover } from "radix-ui";
 import { AlertTriangle, Box, Check, ChevronLeft, ChevronRight, Copy, Database, FileCode2, FileText, Folder, GitBranch, Globe, Info, MessagesSquare, MoreHorizontal, Pencil, RotateCcw, StepForward, ThumbsDown, ThumbsUp, Wrench, X } from "lucide-react";
 import type { Message, Part, Rating as RatingValue, ReasoningUsed, Reference } from "@/contract";
 import { newId } from "@/api/client";
 import { levelName, useLang, useT } from "@/i18n/i18n";
-import { groupParts, liveActivity, toolLabel, toolsDone } from "@/state/blocks";
+import { groupParts, toolLabel, toolsDone } from "@/state/blocks";
 import { navigate } from "@/state/route";
 import { chatTurnModel } from "@/state/turnModel";
 import { api, CLIENT_ID, errorText, patchLocalConversation, putLocalMessage, toast, useStore } from "@/state/store";
 import { supports, type Feature } from "@/state/supports";
 import { childrenIndex, leafOf, siblingsOf } from "@/state/tree";
 import { ApprovalCard } from "./ApprovalCard";
-import { Button, copyText, cx, duration, IconButton, menuContent, menuItem, Spinner, Tip, useNow, when } from "./common";
+import { Button, copyText, cx, duration, IconButton, menuContent, menuItem, Spinner, Tip, when } from "./common";
 import { FileCard } from "./FileCard";
 import { JobCard } from "./JobCard";
 import { Thinking } from "./Thinking";
@@ -23,10 +23,11 @@ import { failureOf } from "./failure";
 import { answerModel } from "./modelLabel";
 import { isTemporary } from "@/state/temporary";
 import { askSkillNames, useSkillNames } from "@/state/skills";
+import { Activity, usePinnedActivity } from "./LivePill";
 import { ReadAloud } from "./ReadAloud";
+import { commandReply } from "./commandReply";
 
 type ToolPart = Extract<Part, { type: "tool_call" }>;
-const NONE = {};
 
 export const MessageView = memo(function MessageView({ id }: { id: string }) {
   const m = useStore((s) => s.conv?.messages[id]);
@@ -135,6 +136,25 @@ function SkillChips({ ids }: { ids: string[] }) {
   );
 }
 
+/** Only explicit messages from Arc. Keep this live region outside the collapsible job steps. */
+const JobUpdates = memo(function JobUpdates({ jobId, after }: { jobId: string; after: string }) {
+  const updates = useStore((s) => s.conv?.jobs[jobId]?.updates);
+  const lang = useLang();
+  return (
+    <div aria-live="polite" aria-relevant="additions" className="min-w-0 self-stretch text-left">
+      {updates?.map((update, i) => update.after_message_id === after && (
+        <div key={i} className="mt-3">
+          <div className="mb-1 flex items-baseline gap-2 text-[12px]">
+            <span className="font-medium text-accent">Arc</span>
+            <span className="text-faint tabular-nums">{when(update.at, lang)}</span>
+          </div>
+          <p className="whitespace-pre-wrap wrap-anywhere" dir="auto">{update.text}</p>
+        </div>
+      ))}
+    </div>
+  );
+});
+
 function UserMessage({ m }: { m: Message }) {
   const t = useT();
   const lang = useLang();
@@ -180,6 +200,7 @@ function UserMessage({ m }: { m: Message }) {
           </IconButton>
         </div>
       )}
+      {correctionOf && <JobUpdates jobId={correctionOf} after={m.id} />}
     </div>
   );
 }
@@ -250,6 +271,8 @@ function AssistantMessage({ m }: { m: Message }) {
   const t = useT();
   const [editing, setEditing] = useState(false);
   const look = useTranscript();
+  const pinned = usePinnedActivity(m);
+  const command = commandReply(m);
   const blocks = groupParts(m.parts);
   const running = m.status === "running" || m.status === "queued";
   const lastText = [...blocks].reverse().find((b) => b.kind === "text");
@@ -270,21 +293,30 @@ function AssistantMessage({ m }: { m: Message }) {
             return <Thinking key={`${b.index}:${look.reasoningOpen}`} text={b.part.text} ms={b.part.duration_ms ?? null} live={live} open={look.reasoningOpen} />;
           }
           case "tools":
-            return <ToolGroup key={`${b.index}:${look.stepsOpen}`} parts={b.parts} open={look.stepsOpen} technical={look.technical} detail={look.toolDetail} />;
+            return <ToolGroup key={`${b.index}:${look.stepsOpen}`} parts={b.parts} evidence={command?.evidence} open={look.stepsOpen} technical={look.technical} detail={look.toolDetail} />;
           case "text":
             return (
               <div key={b.index} className="my-1">
-                <Markdown text={b.text} streaming={running && b === lastText} sources={sources} />
+                {command?.literal ? (
+                  <div className="prose-arc font-mono whitespace-pre-wrap break-words">{command.text}</div>
+                ) : (
+                  <Markdown text={command?.text ?? b.text} streaming={running && b === lastText} sources={sources} />
+                )}
               </div>
             );
           case "file":
             return (
               <div key={b.index}>
-                <FileCard id={b.attachment_id} />
+                <FileCard id={b.attachment_id} provisional={running} />
               </div>
             );
           case "job":
-            return <JobCard key={b.index} jobId={b.job_id} approvals={b.approvals} files={b.files} />;
+            return (
+              <Fragment key={b.index}>
+                <JobCard pinned={pinned} answerRunning={running} answerError={m.status === "failed" ? m.error : undefined} jobId={b.job_id} approvals={b.approvals} files={b.files} />
+                <JobUpdates jobId={b.job_id} after={m.id} />
+              </Fragment>
+            );
           case "approval":
             return <ApprovalCard key={b.index} id={b.approval_id} />;
           case "notice":
@@ -297,13 +329,13 @@ function AssistantMessage({ m }: { m: Message }) {
         }
       })}
       <SourcesRow sources={sources} messageId={m.id} />
-      {running && <LiveLine m={m} />}
+      {running && !pinned && <Activity m={m} />}
       {!running && <Ending m={m} />}
       {!running && (
         <div className="mt-1 flex items-center gap-0.5 opacity-0 transition-opacity group-hover/msg:opacity-100 focus-within:opacity-100">
           <Siblings m={m} />
-          <CopyButton text={textOf(m)} />
-          <ReadAloud text={textOf(m)} />
+          <CopyButton text={command?.text ?? textOf(m)} />
+          <ReadAloud text={command?.text ?? textOf(m)} />
           <RegenerateMenu m={m} />
           <RateAnswer m={m} />
           <MoreActions m={m} onEdit={() => setEditing(true)} />
@@ -581,6 +613,8 @@ function Usage({ m }: { m: Message }) {
   if (!u) return null;
   const rows = [
     u.prompt_tokens != null && t("{n} tokens read", { n: u.prompt_tokens }),
+    u.cached_tokens != null && t("{n} tokens reused", { n: u.cached_tokens }),
+    u.first_token_ms != null && t("First token in {ms} ms", { ms: u.first_token_ms }),
     u.completion_tokens != null && t("{n} tokens written", { n: u.completion_tokens }),
     u.tokens_per_second != null && t("{n} tokens/s", { n: u.tokens_per_second.toFixed(1) }),
     u.duration_ms != null && t("took {time}", { time: duration(u.duration_ms) }),
@@ -633,27 +667,8 @@ function Failed({ m }: { m: Message }) {
   );
 }
 
-/** The one live line: spinner, what Arc does now, the turn's timer (never empty). */
-function LiveLine({ m }: { m: Message }) {
-  const t = useT();
-  const now = useNow(true);
-  const jobs = useStore((s) => s.conv?.jobs ?? NONE);
-  const approvals = useStore((s) => s.conv?.approvals ?? NONE);
-  const started = useStore((s) => s.conv?.started[m.id]);
-  const live = liveActivity(m, jobs, approvals, started);
-  return (
-    <div className="my-1.5 flex items-center gap-2 text-[13px] text-muted" role="status">
-      <Spinner className="text-accent" />
-      <span>{t(live.label)}</span>
-      {live.round != null && <span className="text-faint">· {live.limit ? t("round {n} of {m}", { n: live.round, m: live.limit }) : t("round {n}", { n: live.round })}</span>}
-      <span className="font-mono text-[12px] tabular-nums text-faint">{duration(now - live.since)}</span>
-    </div>
-  );
-}
-
-
 /** `technical`: tools named as they are; `detail`: the data each got and gave (Settings › Appearance › Chat). */
-function ToolGroup({ parts, open: first, technical, detail }: { parts: ToolPart[]; open: boolean; technical: boolean; detail: boolean }) {
+function ToolGroup({ parts, open: first, technical, detail, evidence }: { parts: ToolPart[]; open: boolean; technical: boolean; detail: boolean; evidence?: string }) {
   const t = useT();
   const [open, setOpen] = useState(first);
   const running = parts.some((p) => p.status === "running");
@@ -681,7 +696,7 @@ function ToolGroup({ parts, open: first, technical, detail }: { parts: ToolPart[
               {detail && (
                 <>
                   <pre className="mt-0.5 max-h-40 overflow-auto rounded border border-line bg-panel px-2 py-1 font-mono text-[11.5px] whitespace-pre-wrap">{JSON.stringify(p.arguments, null, 2)}</pre>
-                  {p.output && <pre className="mt-0.5 max-h-60 overflow-auto rounded border border-line bg-panel px-2 py-1 font-mono text-[11.5px] whitespace-pre-wrap">{p.output}</pre>}
+                  {p.output && <pre className="mt-0.5 max-h-60 overflow-auto rounded border border-line bg-panel px-2 py-1 font-mono text-[11.5px] whitespace-pre-wrap">{evidence ?? p.output}</pre>}
                 </>
               )}
             </li>

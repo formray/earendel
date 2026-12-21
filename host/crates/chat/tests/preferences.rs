@@ -38,6 +38,8 @@ fn defaults() -> Value {
         "EarendelSetupSky": "nebulosa",
         "EarendelTheme": "earendel",
         "EarendelAccent": "earendel",
+        "EarendelCustomAccent": "#7C5CFC",
+        "EarendelHighContrast": false,
         "EarendelInterfaceFont": "system",
         // 110% unless the person chose a scale (founder, 2026-12-04).
         "EarendelInterfaceScale": 110,
@@ -444,4 +446,32 @@ async fn the_list_groups_by_status_too() {
     let (status, prefs) = call(&svc, "PATCH", "/preferences", json!({"EarendelSessionGrouping": "status"})).await;
     assert_eq!(status, 200, "{prefs}");
     assert_eq!(prefs["EarendelSessionGrouping"], "status");
+}
+
+#[tokio::test]
+async fn palettes_contrast_and_custom_accent_are_independent() {
+    let (svc, _) = service("custom-appearance");
+    for theme in ["helix", "caldera"] {
+        let (status, prefs) = call(&svc, "PATCH", "/preferences", json!({
+            "EarendelTheme": theme, "EarendelHighContrast": true,
+            "EarendelAccent": "custom", "EarendelCustomAccent": "#eA30b1"
+        })).await;
+        assert_eq!(status, 200, "{prefs}");
+        assert_eq!(prefs["EarendelTheme"], theme);
+        assert_eq!(prefs["EarendelAccent"], "custom");
+        assert_eq!(prefs["EarendelCustomAccent"], "#eA30b1");
+        assert_eq!(prefs["EarendelHighContrast"], true);
+    }
+    let (_, saved) = call(&svc, "PATCH", "/preferences", json!({
+        "EarendelAccent":"plum", "EarendelHighContrast":false
+    })).await;
+    assert_eq!(saved["EarendelCustomAccent"], "#eA30b1");
+    assert_eq!(saved["EarendelHighContrast"], false);
+    for invalid in ["#fff", "aabbcc", "#FF000000", "#12345g", " #abc123", "#000;{}","＃12345"] {
+        let (status, _) = call(&svc, "PATCH", "/preferences", json!({
+            "EarendelTheme":"carta", "EarendelCustomAccent":invalid
+        })).await;
+        assert!((400..500).contains(&status), "{invalid}");
+    }
+    assert_eq!(call(&svc, "GET", "/preferences", Value::Null).await.1, saved);
 }

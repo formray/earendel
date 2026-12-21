@@ -20,6 +20,7 @@
     "allow-open-external",
     "allow-notify",
     "allow-save-file",
+    "allow-save-attachment",
     "allow-open-path",
     "allow-quick-look",
     "allow-keep-awake",

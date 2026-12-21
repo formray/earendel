@@ -424,8 +424,14 @@ func statusDetails(_ status: [String: Any]?) -> String {
         lines.append(L("In memoria: nessun modello"))
     } else {
         lines.append(L("In memoria:"))
+        let catalog = DownloadsStatus(status: status)?.models ?? []
         for model in resident {
-            lines.append("  \(model["role"] as? String ?? "") (\(model["model"] as? String ?? ""))")
+            let role = model["role"] as? String ?? ""
+            let id = model["model"] as? String ?? ""
+            let row = catalog.first { $0.name == id }
+            let title = row?.title?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            // A caller id can refer to several models. Without a title, keep only the role.
+            lines.append(title.isEmpty || title == id || title == role ? "  \(role)" : "  \(role) (\(title))")
         }
     }
     if let activity = status["activity"] as? String, !activity.isEmpty { lines.append(activity) }

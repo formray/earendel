@@ -59,7 +59,7 @@ fn engine(working: &'static str) -> (u16, Arc<Mutex<Vec<Value>>>) {
             let lines = format!(
                 "{}\n{}\n",
                 json!({"message": {"role": "assistant", "content": "Canberra."}, "done": false}),
-                json!({"message": {"role": "assistant", "content": ""}, "done": true, "done_reason": "stop", "prompt_eval_count": 10, "eval_count": 5})
+                json!({"message": {"role": "assistant", "content": ""}, "done": true, "done_reason": "stop", "prompt_eval_count": 10, "prompt_cached_count": 390, "eval_count": 5})
             );
             reply(&mut stream, "application/x-ndjson", lines);
         }
@@ -120,9 +120,27 @@ async fn a_chat_on_auto_answers_with_the_engines_working_level() {
     assert_eq!(status, 202, "{sent}");
     let answer = ended(&svc, &conv, sent["assistant"]["id"].as_str().unwrap()).await;
     assert_eq!(answer["status"], "complete", "{answer}");
+    assert_eq!(answer["usage"]["prompt_tokens"], 10);
+    assert_eq!(answer["usage"]["cached_tokens"], 390);
+    assert_eq!(answer["usage"]["completion_tokens"], 5);
+    assert!(answer["usage"]["first_token_ms"].as_u64().is_some(), "{answer}");
     let models: Vec<String> = seen.lock().unwrap().iter().filter_map(|r| r["model"].as_str().map(str::to_string)).collect();
     assert!(!models.is_empty() && models.iter().all(|m| m == "qwen3.6:35b-coding"), "the working level answers, never Light's name: {models:?}");
     assert_eq!(answer["model"], "qwen3.6:35b-coding", "the answer names it");
+
+    // Auto starts without a model. The live job card needs the resolved model
+    // before a final snapshot, otherwise its one-shot restart checkbox is absent.
+    {
+        let db = rusqlite::Connection::open_with_flags(dir.join("chat/chat.db"), rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
+        let mut events = db.prepare("SELECT frame FROM events WHERE stream=?1 ORDER BY seq").unwrap();
+        let frames: Vec<Value> = events.query_map([&conv], |r| r.get::<_, String>(0)).unwrap()
+            .map(|r| serde_json::from_str(&r.unwrap()).unwrap()).collect();
+        let live = frames.iter().take_while(|e| e["type"] != "part.added").any(|e| {
+            e["type"] == "message.updated" && e["data"]["id"] == answer["id"]
+                && e["data"]["status"] == "running" && e["data"]["model"] == answer["model"]
+        });
+        assert!(live, "Auto must report its choice before the first part");
+    }
 
     // A level the person picks is theirs, Light included.
     let (_, sent) = call(&svc, "POST", &format!("/conversations/{conv}/messages"), json!({"client_message_id": "a2", "text": "And of Canada?", "model": "qwen3.5:9b"})).await;

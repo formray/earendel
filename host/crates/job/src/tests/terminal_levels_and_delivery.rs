@@ -634,7 +634,7 @@ fn page_facts_are_offered_once_and_only_final_observations_are_delivered() {
         let ws = MemWs::with(&[("index.html", "<main>CV</main>")]);
         *ws.web.lock().unwrap() = Some(json!({"ok":false,"reason":"page_errors","flat_colour":true,
             "drawing":[{"canvas":1,"context":"none"}], "console":[{"kind":"console","text":"fixture error"}],
-            "missing":["/photo.jpg"], "print":{"pages":2,"last_nearly_empty":true}}));
+            "webgpu":["GPUOutOfMemoryError"], "missing":["/photo.jpg"], "print":{"pages":2,"last_nearly_empty":true}}));
         let cancel = Flag::default();
         let h = host(&ws, &cancel, None, None, None);
         let job = tool_job(earendel_core::developer_intent::routed_contract(request, &json!({"runtime":"node"})));
@@ -643,7 +643,7 @@ fn page_facts_are_offered_once_and_only_final_observations_are_delivered() {
         let (feedback, _) = block(job.finish(&h, &s("CV."), 1)).unwrap();
         let feedback = feedback.unwrap();
         assert_eq!(feedback["reason"], "page_facts", "{feedback}");
-        for fact in ["fixture error", "/photo.jpg", "canvas", "2"] {
+        for fact in ["fixture error", "/photo.jpg", "canvas", "2", "gpuoutofmemoryerror"] {
             assert!(feedback["observations"].to_string().to_lowercase().contains(fact), "{feedback}");
         }
         if fixed {
@@ -656,6 +656,7 @@ fn page_facts_are_offered_once_and_only_final_observations_are_delivered() {
         let text = crate::developer_checker::facts_text(&delivery["acceptance"]);
         assert!(text.contains(if fixed {"A4 pages: 1"} else {"A4 pages: 2"}), "{text}");
         assert_eq!(text.contains("fixture error"), !fixed, "{text}");
+        assert_eq!(text.contains("GPUOutOfMemoryError"), !fixed, "{text}");
         assert_eq!(text.contains("nearly empty"), !fixed, "{text}");
     });
 }
@@ -922,6 +923,7 @@ fn one_named_data_delivery_finishes_on_the_file_and_keeps_a_snapshot_of_its_byte
 #[test]
 fn an_explicit_file_handover_uses_its_own_check_and_delivers_only_its_bytes() {
     for (request, name, content, profile) in [
+        ("Build a star atlas. Deliver one self-contained atlas.html with keyboard navigation.", "atlas.html", "<!doctype html><title>Atlas</title>", "check_web"),
         ("In a new local project, build a tiny offline counter for a board game. Start at seven, label its only button Add a turn, and increase the displayed count by one on each click. Give me the finished page as a single file named turn-counter.html.", "turn-counter.html", "<!doctype html><button>Add a turn</button>", "check_web"),
         ("Build a small browser instrument in a new local project and deliver one offline file named tally.html. Show a starting count of 12. Give me one button labeled Count down that subtracts one from the displayed value.", "tally.html", "<!doctype html><button>Count down</button>", "check_web"),
         ("Design a map of my walk and send me the result as one file named walk.htm.", "walk.htm", "<!doctype html><title>Walk</title>", "check_web"),
@@ -939,6 +941,10 @@ fn an_explicit_file_handover_uses_its_own_check_and_delivers_only_its_bytes() {
         let job = tool_job(contract);
         block(job.init(&h, Value::Null)).unwrap();
         job.init_tool_loop(4);
+        if name == "atlas.html" {
+            let tools = job.offered_tool_names(&h);
+            assert!(tools.as_array().unwrap().contains(&json!("check_web")), "before the first write: {tools}");
+        }
         if name == "turn-counter.html" {
             job.with_state(|st| st.tl.brief = json!({"goal":"Build a tiny offline counter for a board game: a single self-contained HTML page that starts at seven and lets the user add a turn with one button.", "parts":[]}));
         }
@@ -1022,6 +1028,46 @@ fn the_project_archive_is_named_in_the_apps_language() {
         job.init_tool_loop(4);
         let artifact = earendel_i18n::in_language(english, || block(job.deliver(&h, 1))).unwrap().1.unwrap();
         assert_eq!(artifact["name"], name, "english: {english}");
+    }
+}
+
+#[test]
+fn browser_entry_in_project_archives_checks_the_page_without_inventing_a_node_file() {
+    let cancel = Flag::default();
+    let page = ("index.html", "<!doctype html><title>Dashboard</title><script>window.ok=true</script>");
+    for (request,extra,web) in [
+        ("Crea un progetto in ZIP da usare offline aprendo index.html sul computer.", None, true),
+        ("Build a dashboard in a ZIP. I want to open index.html directly in my browser.", None, true),
+        ("Build a Node CLI that reads index.html and exports a ZIP.", None, false),
+        ("Build a Node server that serves index.html.", None, false),
+        ("Crea un progetto in ZIP da usare offline aprendo index.html sul computer.", Some(("package.json", "{}")), false),
+        ("Crea un progetto in ZIP da usare offline aprendo index.html sul computer.", Some(("app.js", "start()")), false),
+        ("Build a Node CLI to analyze the report.", None, false),
+    ] {
+        let mut files = vec![page];
+        files.extend(extra);
+        let mut ws = MemWs::with(&files);
+        ws.zip_exports = true;
+        let h = host(&ws, &cancel, None, None, None);
+        let prompt = if web { request.to_owned() } else { format!("{request} Include tests.") };
+        let task = json!({"language":"node","delivery":"project_zip"});
+        let c = crate::job_runner::contract_for(&task, &prompt).unwrap();
+        if request.starts_with("Crea") {
+            assert_eq!(c["runtime"], "node");
+            assert!(c["static_format"].is_null());
+        }
+        let job = tool_job(c);
+        block(job.init(&h, Value::Null)).unwrap();
+        job.init_tool_loop(4);
+        let checks = job.mandatory_checks(&h).unwrap();
+        if web {
+            assert_eq!(checks, [json!({"profile":"check_web","path":"index.html"})], "{request}");
+            let artifact = block(job.deliver(&h, 1)).unwrap().1.unwrap();
+            assert!(artifact["name"].as_str().unwrap().ends_with(".zip"), "{artifact}");
+        } else {
+            assert!(checks.iter().any(|c| c["profile"] == "node_check"), "{request}: {checks:?}");
+            assert!(checks.iter().any(|c| c["profile"] == "node_test"), "{request}: {checks:?}");
+        }
     }
 }
 
@@ -1184,6 +1230,68 @@ fn explicit_interpreted_cli_keeps_generic_execution_and_real_python_checks_separ
         let checks = job.mandatory_checks(&h).unwrap();
         assert_eq!(checks.first().and_then(|c| c["profile"].as_str()), profile, "{request} {added} {command:?} {checks:?}");
     }
+}
+
+#[test]
+fn desktop_swift_packaging_is_scoped_to_app_delivery() {
+    let request = "Build a native window for my Mac.";
+    let wire = crate::job_runner::contract_for(&json!({"language":"generic","graphical":true,"desktop":true}), request).unwrap();
+    assert!(tool_job(wire.clone()).desktop_window());
+    for (field, value) in [("runtime", s("rust")), ("export_desktop", json!(false)), ("window_app", json!(false)),
+                           ("delivery", s("project_zip")), ("source_readonly", json!(true))] {
+        let mut other = wire.clone();
+        other[field] = value;
+        assert!(!tool_job(other).desktop_window(), "{field}");
+    }
+}
+
+#[test]
+#[cfg(target_os = "macos")]
+fn desktop_swift_delivery_builds_only_the_new_window_module_in_protected_mode() {
+    let dir = std::env::temp_dir().join(format!("earendel-swift-{}", crate::journal::new_job_id()));
+    let python = ["/opt/homebrew/bin/python3", "/usr/local/bin/python3", "/usr/bin/python3"]
+        .into_iter().find(|p| Path::new(p).is_file()).unwrap();
+    let ws = crate::job_runner::RustWs::open_at(&dir,
+        &earendel_sandbox::HostConfig { python:python.into(), support_dir:None },
+        None, earendel_sandbox::exec::Event::new(), "protected").unwrap();
+    let cancel = Flag::default();
+    let h = host(&ws, &cancel, None, None, None);
+    let wire = crate::job_runner::contract_for(&json!({"language":"generic","graphical":true,"desktop":true}),
+        "Make a native macOS app with a window for my Desktop.").unwrap();
+    assert_eq!(wire["export_desktop"], true);
+    assert_eq!(wire["window_app"], true, "{wire}");
+    let job = tool_job(wire.clone());
+    block(job.init(&h, Value::Null)).unwrap();
+    job.init_tool_loop(4);
+    job.note_start_files(&h).unwrap();
+    ws.write_file(&s("Fern/Fern.swift"), &s("import SwiftUI\n@main\nstruct FernApp: App { var body: some Scene { WindowGroup { Text(label) } } }")).unwrap();
+    ws.write_file(&s("Fern/Data.swift"), &s("let label = \"Hello\"")).unwrap();
+    ws.write_file(&s("Fern/tests/main.swift"), &s("print(42)")).unwrap();
+    let (_, done) = block(job.deliver(&h, 1)).unwrap();
+    let done = done.unwrap();
+    assert_eq!(done["desktop_saved"], false);
+    assert_eq!(done["launch_observed"], false);
+    let files = done["delivered_files"].as_array().unwrap();
+    for path in ["Info.plist", "MacOS/Fern", "_CodeSignature/CodeResources"] {
+        assert!(files.contains(&json!(format!("build/Fern.app/Contents/{path}"))), "{files:?} {}", done["history"]);
+    }
+    assert!(std::process::Command::new("/usr/bin/codesign").args(["--verify","--strict"]).arg(dir.join("build/Fern.app")).status().unwrap().success());
+    let first = std::fs::read(dir.join("build/Fern.app/Contents/MacOS/Fern")).unwrap();
+    let again = crate::job_runner::RustWs::open_at(&dir,
+        &earendel_sandbox::HostConfig { python:python.into(), support_dir:None },
+        None, earendel_sandbox::exec::Event::new(), "protected").unwrap();
+    again.write_file(&s("Fern/Outside.swift"), &s("#error(\"unrelated source\")")).unwrap();
+    let h = host(&again, &cancel, None, None, None);
+    let edit = tool_job(wire);
+    block(edit.init(&h, Value::Null)).unwrap();
+    edit.init_tool_loop(4);
+    edit.note_start_files(&h).unwrap();
+    again.write_file(&s("Fern/Data.swift"), &s("let label = \"Updated\"")).unwrap();
+    let (_, done) = block(edit.deliver(&h, 1)).unwrap();
+    let done = done.unwrap();
+    assert!(done["delivered_files"].as_array().unwrap().contains(&json!("build/Fern.app/Contents/MacOS/Fern")), "{}",done["history"]);
+    assert_ne!(first, std::fs::read(dir.join("build/Fern.app/Contents/MacOS/Fern")).unwrap());
+    std::fs::remove_dir_all(dir).unwrap();
 }
 
 #[test]

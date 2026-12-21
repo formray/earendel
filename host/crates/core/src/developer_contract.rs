@@ -84,12 +84,13 @@ impl<'de> Deserialize<'de> for Contract {
     }
 }
 
-/// Old saved jobs predate the delivery field and retain their original selection.
+/// Automatic delivery, like jobs that predate the field, honors an explicit
+/// archive handoff in the person's request. A routed ZIP remains authoritative.
 pub fn requests_project_archive(contract: &Value) -> bool {
     match contract.get(Field::Delivery.name()).and_then(Value::as_str) {
-        Some(delivery) => delivery == "project_zip",
-        None => contract.get(Field::Request.name()).and_then(Value::as_str)
+        None | Some("auto") => contract.get(Field::Request.name()).and_then(Value::as_str)
             .is_some_and(crate::developer_intent::project_archive_request),
+        Some(delivery) => delivery == "project_zip",
     }
 }
 

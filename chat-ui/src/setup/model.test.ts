@@ -126,3 +126,8 @@ describe("a failure (SetupCheck.errors)", () => {
     expect(s.heading).toBe("Setup stopped.");
   });
 });
+
+it("uses the level when setup has only a caller id", () => {
+  const s = apply(start("it"), model('{"phase":"downloading","model":"qwen3.5:9b","percent":10}'), 1);
+  expect(s.download?.name).toBe("Arc Light");
+});

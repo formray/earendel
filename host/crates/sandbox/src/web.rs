@@ -31,16 +31,17 @@ use crate::WorkspaceError;
 /// and a way out that works for any library.
 pub const OFFLINE_NOTE_HEAD: &str = "needs ";
 pub const OFFLINE_NOTE_TAIL: &str = " from the internet, but the page must work offline: write that code into the page itself \
-(Earendel supplies only Three.js r128, as <script src=\"vendor/three-r128/three.min.js\"></script> and vendor/three-r128/OrbitControls.js)";
+(Earendel supplies Three.js r187 at vendor/three-r187/three.min.js or vendor/three-r187/three.webgpu.min.js, each with OrbitControls)";
 
 /// Where the screenshot of the last check is written (build/ is the host's output area).
 pub const WEB_CHECK_DIR: &str = "build/web-check";
 pub const MAX_STEPS: usize = 10;
 /// `reload` loads the page again, as ⌘R: what it stored (localStorage) stays (founder 2026-12-10: Hermes
 /// reloaded to check a choice persisted).
-pub const ACTIONS: [&str; 7] = ["click", "type", "press", "hold", "drag", "wait", "reload"];
+pub const ACTIONS: [&str; 8] = ["click", "type", "press", "hold", "drag", "wait", "wait_for", "reload"];
 /// A held key or a wait lasts at most this long (seconds); one second when not given.
 pub const MAX_STEP_SECONDS: f64 = 5.0;
+const MAX_TIMED_SECONDS: f64 = MAX_STEPS as f64 * MAX_STEP_SECONDS;
 pub const MAX_TARGET_CHARS: usize = 120;
 pub const MAX_STEP_TEXT_CHARS: usize = 400;
 pub const MAX_PAGE_TEXT_CHARS: usize = 4000;
@@ -56,6 +57,18 @@ fn base(reason: &str) -> Value {
 /// `resolve(target, files)`: the listed source a request line names, or None. See [`clean`].
 pub fn resolve(target: &str, files: &[String]) -> Option<String> {
     clean(target).filter(|path| files.contains(path))
+}
+
+/// Validate the file addressed by a project page. Queries and fragments belong
+/// to the browser navigation, never to the source name or extension check.
+pub fn project_html_path(page: &str) -> Option<String> {
+    let target = page.split(['?', '#']).next()?;
+    if target.is_empty() || target.ends_with('/') {
+        return None;
+    }
+    let path = clean(&format!("/{page}"))?;
+    let (_, ext) = path.rsplit_once('.')?;
+    (ext.eq_ignore_ascii_case("htm") || ext.eq_ignore_ascii_case("html")).then_some(path)
 }
 
 /// The relative path a request line names, or None. Only absolute paths, no empty, `.` or `..`
@@ -356,7 +369,16 @@ fn valid_steps(steps: &Value) -> Result<Vec<Value>, String> {
             return Err(format!("step {n}: type needs a target, the field's visible label"));
         }
         let mut row = json!({"action": action, "target": target, "text": text});
-        if action == "hold" || action == "wait" {
+        if action == "wait_for" {
+            if text.trim().is_empty() {
+                return Err(format!("step {n}: wait_for needs text to appear on the page"));
+            }
+            let seconds = match step.get("seconds") {
+                None | Some(Value::Null) => MAX_STEP_SECONDS,
+                Some(v) => v.as_f64().filter(|s| *s > 0.0).ok_or(format!("step {n}: wait_for seconds must be positive"))?,
+            };
+            row["seconds"] = json!(seconds);
+        } else if action == "hold" || action == "wait" {
             // 0 is the contract schema's value for «not given»: one second.
             let seconds = match step.get("seconds") {
                 None | Some(Value::Null) => 1.0,
@@ -376,6 +398,9 @@ fn valid_steps(steps: &Value) -> Result<Vec<Value>, String> {
     }
     if rows.len() > MAX_STEPS {
         return Err(format!("{} steps, at most {MAX_STEPS} per call: split them over two calls", rows.len()));
+    }
+    if rows.iter().filter_map(|row| row["seconds"].as_f64()).sum::<f64>() > MAX_TIMED_SECONDS {
+        return Err(format!("each check allows up to {MAX_TIMED_SECONDS} seconds across hold, wait and wait_for"));
     }
     Ok(rows)
 }
@@ -505,12 +530,11 @@ impl Workspace {
             remaining -= delivered.len();
             files.insert(row.path, delivered);
         }
-        let lower = page.to_ascii_lowercase();
-        if !(lower.ends_with(".html") || lower.ends_with(".htm")) || resolve(&format!("/{page}"), &files.keys().cloned().collect::<Vec<_>>()).is_none() {
+        let Some(html) = project_html_path(page).and_then(|path| files.get(&path)) else {
             return Ok((base("no_page"), None));
-        }
+        };
         // What the page would fetch from the internet: blocked here as for the person offline.
-        let internet = files.get(page).map(|html| crate::offline_html::internet_resources(html)).unwrap_or_default();
+        let internet = crate::offline_html::internet_resources(html);
         let server = Server::start(files)?;
         let url = format!("http://127.0.0.1:{}/{page}", server.port);
         self.drive(name, private, &url, page, steps, print, internet, move || server.finish())
@@ -565,6 +589,12 @@ impl Workspace {
         }
         answer.insert("text".into(), json!(text));
         answer.insert("console".into(), console);
+        // Device diagnostics and file receipts are independent of page_errors.
+        for key in ["webgpu", "downloads"] {
+            if let Some(value) = helper.remove(key) {
+                answer.insert(key.into(), value);
+            }
+        }
         answer.insert("missing".into(), json!(log.missing));
         answer.insert("internet".into(), json!(internet));
         answer.insert("served".into(), json!(log.served));

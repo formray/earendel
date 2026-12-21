@@ -133,6 +133,28 @@ class BundledLicenceTests(unittest.TestCase):
     def test_checked_in_notices_resolve(self):
         self.assertEqual(licences.check_notice_archive(ROOT / "docs/third-party/release"), [])
 
+    def test_each_three_js_release_has_its_own_upstream_notice(self):
+        release = licences.RELEASE
+        rows = licences.read_table(release / "components.tsv")
+        with gzip.open(release / "bundle-paths.txt.gz", "rt", encoding="utf-8") as stream:
+            paths = set(stream.read().splitlines())
+        with zipfile.ZipFile(release / "notices.zip") as archive:
+            for version in ("r128", "r187"):
+                with self.subTest(version=version):
+                    source = ROOT / f"host/crates/sandbox/assets/three-{version}/LICENSE"
+                    notice = source.read_bytes()
+                    name = f"three-{version}-MIT.txt"
+                    self.assertEqual((ROOT / "scripts/licenses" / name).resolve(), source)
+                    self.assertIn(f"Resources/licenses/{name}", paths)
+                    digest = hashlib.sha256(notice).hexdigest() + ".txt"
+                    self.assertEqual(archive.read(digest), notice)
+                    for kind, component in (("bundle-notice", name), ("bundled", "Three.js")):
+                        matches = [row for row in rows if row["kind"] == kind and row["component"] == component
+                                   and (kind == "bundle-notice" or row["version"] == version)]
+                        self.assertEqual(len(matches), 1)
+                        self.assertEqual(matches[0]["notices"], digest)
+                        self.assertEqual(matches[0]["existing bundle locations"], f"licenses/{name}")
+
 
 class CodeEditorInventoryTests(unittest.TestCase):
     """The Files panel's editor (CodeMirror 6) ships with its notice and registered paths."""
@@ -162,3 +184,57 @@ class CodeEditorInventoryTests(unittest.TestCase):
         notice = (ROOT / "scripts/licenses/codemirror-6-MIT.txt").read_text()
         for name in lock["packages"][""]["dependencies"]:
             self.assertIn(name + " ", notice)
+
+
+class RC8InventoryTests(unittest.TestCase):
+    def test_native_chat_and_music_have_upstream_notices(self):
+        release = licences.RELEASE
+        rows = {(r["kind"], r["component"], r["version"]): r
+                for r in licences.read_table(release / "components.tsv")}
+        with zipfile.ZipFile(release / "notices.zip") as archive:
+            def texts(key):
+                return [archive.read(name) for name in rows[key]["notices"].split()]
+
+            self.assertIn((ROOT / "scripts/licenses/sqlite-vec-MIT.txt").read_bytes(),
+                          texts(("crate", "sqlite-vec", "0.1.6")))
+            self.assertIn(b"This is free and unencumbered software released into the public domain",
+                          b"".join(texts(("crate", "midly", "0.5.3"))))
+            self.assertTrue(texts(("crate", "tauri", "2.11.5")))
+            orbs = (ROOT / "chat-ui/public/licenses/thinking-orbs.txt").read_bytes()
+            self.assertIn(orbs, texts(("chat-ui", "@yogesharc/thinking-orbs", "0.1.2")))
+            payload = {r["path"]: r["sha256"]
+                       for r in licences.read_table(release / "chat-ui-payload.tsv")}
+            self.assertEqual(payload["licenses/thinking-orbs.txt"], hashlib.sha256(orbs).hexdigest())
+            self.assertIn("index.html", payload)
+            self.assertTrue(any(name.endswith(".js.map") for name in payload))
+
+    def test_chat_lock_and_payload_owners_are_covered(self):
+        release = licences.RELEASE
+        owners = {(r["component"], r["version"]) for r in
+                  licences.read_table(release / "components.tsv") if r["kind"] == "chat-ui"}
+        packages = json.loads((ROOT / "chat-ui/package-lock.json").read_text())["packages"]
+        for path, package in packages.items():
+            if path and not package.get("dev"):
+                self.assertIn((path.split("node_modules/")[-1], package["version"]), owners)
+        files = licences.read_table(release / "files.tsv")
+        self.assertTrue(any(r["path"].startswith("chat-ui/assets/") and
+                            "chat-ui @yogesharc/thinking-orbs " in r["distribution"] for r in files))
+
+    def test_host_refresh_only_replaces_one_hash_with_matching_linkage(self):
+        import runpy
+        from unittest.mock import patch
+
+        with patch.dict("sys.modules", {"licences": licences}):
+            refresh = runpy.run_path(str(ROOT / "packaging/refresh_licences.py"))["refresh_host"]
+        data = ("path\tdistribution\tMach-O current_version\tloaded libraries\texecutable section hashes\n"
+                "earendel-host\tEarendel repository / build-mac-app.sh\t\tMetal\t100000c-0:old\n"
+                "earendel-engine\tEarendel repository / build-mac-app.sh\t\tMetal\t100000c-0:old\n")
+        with tempfile.TemporaryDirectory() as folder:
+            table = Path(folder) / "macho.tsv"
+            table.write_text(data)
+            self.assertEqual(refresh(table, "Metal", "100000c-0:new"),
+                             data.replace(":old", ":new", 1))
+            for libraries, digest in [("Metal, Other", "100000c-0:new"), ("Metal", "1000007-0:new")]:
+                with self.assertRaises(ValueError):
+                    refresh(table, libraries, digest)
+            self.assertEqual(table.read_text(), data)

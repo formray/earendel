@@ -435,6 +435,7 @@ impl<Z: Zone> Service<Z> {
     }
 
     pub fn create(&self, owner: &str, body: &Value, now: i64) -> Res {
+        let _guard = self.lock();
         let name = body["name"].as_str().and_then(|t| plain(t, 80)).ok_or((400, "invalid_routine_name"))?;
         let request = body["request"].as_str().and_then(|t| plain(t, 4000)).ok_or((400, "invalid_routine_request"))?;
         let project = body["project_id"].as_str().filter(|p| project_ok(p)).ok_or((400, "invalid_project"))?;
@@ -459,6 +460,7 @@ impl<Z: Zone> Service<Z> {
     }
 
     pub fn edit(&self, owner: &str, body: &Value, now: i64) -> Res {
+        let _guard = self.lock();
         let id = body["id"].as_str().ok_or((400, "invalid_routine"))?;
         let (project, mut routines, i) = self.find(owner, id)?;
         let routine = &mut routines[i];
@@ -487,6 +489,7 @@ impl<Z: Zone> Service<Z> {
     }
 
     pub fn pause(&self, owner: &str, body: &Value, now: i64) -> Res {
+        let _guard = self.lock();
         let id = body["id"].as_str().ok_or((400, "invalid_routine"))?;
         let paused = body["paused"].as_bool().ok_or((400, "invalid_routine"))?;
         let (project, mut routines, i) = self.find(owner, id)?;
@@ -501,11 +504,11 @@ impl<Z: Zone> Service<Z> {
     }
 
     pub fn delete(&self, owner: &str, body: &Value) -> Res {
+        let mut desk = self.lock();
         let id = body["id"].as_str().ok_or((400, "invalid_routine"))?;
         let (project, mut routines, i) = self.find(owner, id)?;
         routines.remove(i);
         self.save(owner, &project, &routines)?;
-        let mut desk = self.lock();
         if desk.ready.as_ref().is_some_and(|r| r.routine == id && r.claimed.is_none()) {
             desk.ready = None;
         }
@@ -513,8 +516,25 @@ impl<Z: Zone> Service<Z> {
     }
 
     pub fn run_now(&self, owner: &str, body: &Value, now: i64) -> Res {
+        let _guard = self.lock();
         let id = body["id"].as_str().ok_or((400, "invalid_routine"))?;
         let (project, mut routines, i) = self.find(owner, id)?;
+        if let Some(value) = body.get("event_id") {
+            let event = value.as_str().filter(|s| !s.is_empty() && s.len() <= 64 && s.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b,b'_'|b'-')))
+                .ok_or((400,"invalid_event_id"))?;
+            let digest = pycompat::text::sha256_hex(event.as_bytes());
+            let routine = &mut routines[i];
+            if routine.recent_events.contains(&digest) {
+                return Ok(json!({"routine":routine.to_json(),"duplicate":true}));
+            }
+            if !routine.enabled { return Err((409,"routine_paused")); }
+            if routine.pending.is_some() || routine.running_session().is_some() { return Err((409,"routine_busy")); }
+            if routine.recent_events.len() == 64 { routine.recent_events.remove(0); }
+            routine.recent_events.push(digest);
+            routine.queue_now(now);
+            self.save(owner, &project, &routines)?;
+            return Ok(json!({"routine":routines[i].to_json(),"duplicate":false}));
+        }
         routines[i].queue_now(now);
         let value = routines[i].to_json();
         self.save(owner, &project, &routines)?;

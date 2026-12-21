@@ -16,6 +16,15 @@ pub(crate) fn single_html_page(request: &str) -> bool {
         r"(?:pagina|file)\s+html\s+(?:singol[oa]|unic[oa]))\b"), I).is_search(request))
 }
 
+/// A ZIP can contain a browser entry point without being a single-file handover.
+/// Require the opening instruction, not just a filename that could be input data.
+pub(crate) fn opens_index(request: &str) -> bool {
+    use earendel_core::developer_intent as intent;
+    intent::opens_browser_entry(request)
+        && !intent::requests_cli(request) && !intent::names_runtime(request)
+        && !pyre!(r"\b(?:server|backend|parser|npm|node|vite|webpack|script|converter|convertitore)\b", I).is_search(request)
+}
+
 /// Resolve the deliverable once using the user's requested name and the workspace files.
 pub(crate) fn entry(format: &str, paths: &[String], request: &str, named_output: Option<&str>) -> Option<String> {
     let matches_format = |path: &str| {
@@ -94,6 +103,12 @@ fn screen_facts(page: &Value) -> Vec<String> {
             Some("resource") => facts.push(trf!("Richiesta non riuscita: {}", message)),
             _ => {}
         }
+    }
+    // Uncaptured device errors can leave a moving HUD over an empty canvas. Both
+    // check_web and the final check consume these facts. Keep one copy per error
+    // in the model's input, separate from console errors and their offline policy.
+    for message in crate::jobs_py::list(&page["webgpu"]).iter().filter_map(Value::as_str) {
+        facts.push(format!("WebGPU · {message}"));
     }
     for path in crate::jobs_py::list(&page["missing"]).iter().filter_map(Value::as_str) {
         facts.push(trf!("Risorsa mancante: {}", path));

@@ -1,12 +1,55 @@
-import { useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { Globe, Save, WrapText } from "lucide-react";
 import { useT } from "@/i18n/i18n";
 import { Button, ConfirmDialog, cx, IconButton, Spinner } from "@/kit";
+import type { Artifact } from "@/pages/artifacts/api";
+import { openDeliveredPage } from "@/state/answerLinks";
+import { api, useStore } from "@/state/store";
 import { project } from "../api";
 import { showHtml } from "../browser/delivered";
 import { CodeEditor } from "../editor/CodeEditor";
 import { lockReason, openRefusal, saveRefusal } from "./refusals";
+import { useFileSelection } from "./selection";
 import type { DocState } from "./useDocument";
+
+/** An inert template keeps untrusted scripts and resource loads out of the chat. */
+function needsProject(text: string) {
+  const template = document.createElement("template");
+  template.innerHTML = text;
+  const relative = (value: string) => !!value.trim() && !/^(?:[a-z][a-z0-9+.-]*:|\/|#)/i.test(value.trim());
+  for (const el of template.content.querySelectorAll("[src],link[href],object[data],[poster]")) {
+    if (["src", "href", "data", "poster"].some((attr) => relative(el.getAttribute(attr) ?? ""))) return true;
+  }
+  for (const el of template.content.querySelectorAll("style,[style],script:not([src])")) {
+    const css = el.tagName === "STYLE" ? el.textContent : el.getAttribute("style");
+    for (const match of (css ?? "").matchAll(/(?:\burl\(\s*["']?|@import\s+["'])([^"')\s]+)/gi)) {
+      if (relative(match[1]!)) return true;
+    }
+    if (el.tagName !== "SCRIPT") continue;
+    for (const match of (el.textContent ?? "").matchAll(/\b(?:import\s*(?:\(\s*)?|from\s+|fetch\(\s*)["']([^"']+)["']/g)) {
+      if (relative(match[1]!)) return true;
+    }
+  }
+  return false;
+}
+
+function openProjectPage(conversation: string, path: string, signal: AbortSignal) {
+  const owner = useStore.getState().conv?.conversation.project;
+  return openDeliveredPage({
+    current: () => {
+      const chat = useStore.getState().conv?.conversation;
+      return !signal.aborted && chat?.id === conversation && chat.project === owner && useFileSelection.getState().path === path;
+    },
+    resolve: async () => {
+      // The host may group several chats under a project. Match the Files root and the full path.
+      const [{ dir }, { artifacts }] = await Promise.all([
+        project.info(conversation),
+        api().host().request<{ artifacts: Artifact[] }>("GET", "/artifacts"),
+      ]);
+      return dir ? artifacts.find((a) => a.kind === "web" && a.project_path === dir && a.relative === path)?.id : undefined;
+    },
+  });
+}
 
 /**
  * The left of Files: the selected file at once. Text in the editor (saved with ⌘S or Save),
@@ -22,6 +65,14 @@ export function FilePreview({ conversation, doc, arcWorking, edit, save, resolve
 }) {
   const t = useT();
   const [wrap, setWrap] = useState(false);
+  const preview = useRef<AbortController | null>(null);
+  const filePath = doc.status === "open" ? doc.path : null;
+  const text = doc.status === "open" ? doc.text : null;
+  useEffect(() => {
+    const current = new AbortController();
+    preview.current = current;
+    return () => current.abort();
+  }, [conversation, filePath, text]);
   if (doc.status === "none") return <Quiet text={t("Opened files appear here")} />;
   if (doc.status === "loading") return <div className="flex h-full items-center justify-center text-muted"><Spinner /></div>;
   if (doc.status === "failed") {
@@ -47,7 +98,10 @@ export function FilePreview({ conversation, doc, arcWorking, edit, save, resolve
         {status && <span className={cx("min-w-0 truncate", doc.refused ? "text-bad" : "text-muted")} title={status}>· {status}</span>}
         <span className="ml-auto" />
         {html && (
-          <Button variant="quiet" size="xs" onClick={() => showHtml(doc.text, name, url)}>
+          <Button variant="quiet" size="xs" onClick={() => {
+            if (!doc.dirty && preview.current && needsProject(doc.text)) void openProjectPage(conversation, path, preview.current.signal);
+            else showHtml(doc.text, name, url);
+          }}>
             <Globe size={12} />
             {t("Open in browser")}
           </Button>

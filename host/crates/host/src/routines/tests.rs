@@ -490,6 +490,30 @@ mod service_flow {
     }
 
     #[test]
+    fn routine_event_survives_restart_and_duplicate_delivery_without_starting_again() {
+        let (root, svc) = setup("event");
+        let now = rome(2026, 10, 30, 8, 0);
+        let id = create(&svc, "ogni giorno alle 9", now);
+        let event = json!({"id":id, "event_id":"bridge-3001"});
+        assert!(svc.run_now(OTHER,&event,now).is_err());
+        assert_eq!(svc.run_now(OWNER,&event,now).unwrap()["duplicate"],false);
+        drop(svc);
+        let svc = Service::new(root.0.clone(),Rome);
+        assert_eq!(svc.run_now(OWNER,&event,now+1).unwrap()["duplicate"],true);
+        assert_eq!(svc.run_now(OWNER,&json!({"id":id,"event_id":"different"}),now+1).unwrap_err().0,409);
+        svc.tick(&idle(),now+2);
+        let run = svc.claim(OWNER,now+3,0).unwrap();
+        assert_eq!(run["run"]["routine_id"],id);
+        assert_eq!(svc.run_now(OWNER,&event,now+4).unwrap()["duplicate"],true);
+        assert_eq!(svc.claim(OWNER,now+4,0).unwrap()["run"],Value::Null);
+        let (_other_root, other) = setup("event-pause");
+        let id = create(&other, "ogni giorno alle 9", now);
+        other.pause(OWNER,&json!({"id":id,"paused":true}),now).unwrap();
+        assert_eq!(other.run_now(OWNER,&json!({"id":id,"event_id":"new"}),now).unwrap_err().0,409);
+        assert_eq!(other.run_now(OWNER,&json!({"id":id,"event_id":"not an id"}),now).unwrap_err().0,400);
+    }
+
+    #[test]
     fn a_due_run_is_claimed_by_its_owner_opened_as_a_chat_and_labelled_by_the_job() {
         let (root, svc) = setup("flow");
         let id = create(&svc, "ogni giorno alle 9", rome(2026, 10, 30, 8, 0));

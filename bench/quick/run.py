@@ -350,7 +350,9 @@ def summary_rows(lines):
         rows.append({
             'task': line['task'], 'outcome': line['outcome'], 'wall_min': minutes(b.get('wall_s')),
             'brief_min': minutes((b.get('phases') or {}).get('before_first_actor_s')),
-            'first_write_min': minutes(b.get('first_write_s')), 'turns': b.get('actor_turns'),
+            'first_write_min': minutes(b.get('first_write_s')),
+            'first_saved_edit_min': minutes((b.get('first_saved_edit') or {}).get('wall_s')),
+            'turns': b.get('actor_turns'),
             'prefill_min': minutes((b.get('model') or {}).get('prefill_s')),
             'decode_min': minutes((b.get('model') or {}).get('decode_s')),
             'cache_hit': (b.get('cache') or {}).get('hit_rate'),
@@ -377,7 +379,7 @@ def aggregate_sinks(lines):
 
 def render_summary(lines, header):
     rows = summary_rows(lines)
-    cols = ['task', 'outcome', 'wall_min', 'brief_min', 'first_write_min', 'turns', 'prefill_min', 'decode_min',
+    cols = ['task', 'outcome', 'wall_min', 'brief_min', 'first_write_min', 'first_saved_edit_min', 'turns', 'prefill_min', 'decode_min',
             'cache_hit', 'thinking_share', 'tools_min', 'refusals', 'wasted_turns', 'top_sink']
     out = [header, '', '| ' + ' | '.join(cols) + ' |', '|' + '---|' * len(cols)]
     for row in rows:

@@ -5,8 +5,11 @@ import { msg } from "@/i18n/i18n";
 // Tailwind's --font-sans and --font-mono follow the chosen fonts; new: --ui-scale, --chat-text-scale,
 // --chat-line-height, --code-size, --fill, --on-fill (6a's message and code views read them).
 
-export type Theme = "earendel" | "notte" | "carta" | "ardesia" | "catppuccin" | "solarized" | "everforest" | "nord" | "rosepine" | "tokyonight" | "one";
-export type Accent = "earendel" | "indigo" | "sage" | "plum" | "graphite" | "orange" | "coral" | "raspberry" | "gold";
+export type Theme = "earendel" | "notte" | "carta" | "ardesia" | "catppuccin" | "solarized" | "everforest" | "nord" | "rosepine" | "tokyonight" | "one" | "helix" | "caldera";
+export type PresetAccent = "earendel" | "indigo" | "sage" | "plum" | "graphite" | "orange" | "coral" | "raspberry" | "gold";
+export type Accent = PresetAccent | "custom";
+export const DEFAULT_CUSTOM_ACCENT = "#7C5CFC";
+export const isHexColor = (s: unknown): s is string => typeof s === "string" && /^#[a-f0-9]{6}$/i.test(s);
 type Colors = { page: number; side: number; panel: number; card: number; text: number; muted: number; accent: number; onFill: number };
 
 const c = (page: number, side: number, panel: number, card: number, text: number, muted: number, accent: number, onFill: number): Colors => ({ page, side, panel, card, text, muted, accent, onFill });
@@ -14,6 +17,8 @@ const c = (page: number, side: number, panel: number, card: number, text: number
 /** Each theme, light then dark (ThemeChoice.colors). */
 export const THEMES: Record<Theme, { name: string; about: string; licence: string; light: Colors; dark: Colors }> = {
   earendel: { name: "Earendel", about: msg("Night, Paper and Ice: the logo’s colors."), licence: "Earendel", light: c(0xffffff, 0xf0f0f3, 0xf2f5f7, 0xffffff, 0x081321, 0x3f4f5c, 0x1f5f7a, 0xffffff), dark: c(0x171717, 0x222226, 0x081321, 0x0f2236, 0xf2f5f7, 0xb7cbd6, 0xc7e6f3, 0x171717) },
+  helix: { name: "Helix", about: msg("A cyan and violet spiral over ultramarine."), licence: "Earendel", light: c(0xf8f8ff, 0xe3e1ff, 0xebeaff, 0xffffff, 0x181442, 0x514f81, 0x5523c8, 0xffffff), dark: c(0x0a0b2c, 0x171750, 0x111440, 0x202058, 0xf4f5ff, 0xb6b8ee, 0x47f3fb, 0x080b2b) },
+  caldera: { name: "Caldera", about: msg("An amber and coral ring over deep burgundy."), licence: "Earendel", light: c(0xfff8ec, 0xffdeca, 0xffeddb, 0xfffcf6, 0x411121, 0x7a3b3e, 0xab3304, 0xfffcf6), dark: c(0x220d1b, 0x43162b, 0x301222, 0x4a1f2c, 0xfff2d9, 0xebb6af, 0xff994d, 0x260d19) },
   notte: { name: msg("Night"), about: msg("Earendel’s Night blue as the background."), licence: "Earendel", light: c(0xf2f5f7, 0xdfe8ef, 0xe6edf2, 0xf9fbfc, 0x081321, 0x3f4f5c, 0x1f5f7a, 0xf2f5f7), dark: c(0x081321, 0x0e2034, 0x0b1a2b, 0x0f2236, 0xf2f5f7, 0xb7cbd6, 0xc7e6f3, 0x081321) },
   carta: { name: msg("Paper"), about: msg("Warm paper and ink, for long reading."), licence: "Earendel", light: c(0xfbf8f2, 0xefeadf, 0xf1ece2, 0xfffdf8, 0x2a2620, 0x5b5348, 0x55652a, 0xfbf8f2), dark: c(0x1d1b18, 0x292621, 0x26231f, 0x2c2924, 0xece6da, 0xb9b0a2, 0xd6cfa0, 0x1d1b18) },
   ardesia: { name: msg("Slate"), about: msg("Neutral grays, no extra color."), licence: "Earendel", light: c(0xf7f7f8, 0xe9e9ec, 0xececee, 0xffffff, 0x1c1c1e, 0x4a4a4f, 0x3f4f5c, 0xf7f7f8), dark: c(0x121214, 0x1f1f22, 0x1c1c1f, 0x232327, 0xececf0, 0xa8a8b0, 0xd3dde4, 0x121214) },
@@ -29,7 +34,7 @@ export const THEMES: Record<Theme, { name: string; about: string; licence: strin
 /** Each accent, light and dark (AccentChoice). Vivid, with four warm ones (Giuseppe, 2026-12-05: today's read as
  *  dull, «aggiungi anche qualche colore più caldo»). Each is AA as text on the Earendel theme's surfaces and under
  *  its filled button's text, light (≥ 4.7) and dark (≥ 6.7); Graphite stays the neutral one. */
-export const ACCENTS: Record<Accent, { name: string; light: number; dark: number }> = {
+export const ACCENTS: Record<PresetAccent, { name: string; light: number; dark: number }> = {
   earendel: { name: "Earendel", light: 0x1f5f7a, dark: 0xc7e6f3 },
   indigo: { name: msg("Indigo"), light: 0x3b4fd8, dark: 0x9aa8ff },
   sage: { name: msg("Sage"), light: 0x16794d, dark: 0x4fd393 },
@@ -80,8 +85,14 @@ export function contrast(a: number, b: number): number {
 
 /** The accent, the fill and the text on it (EarendelLook.resolve): another accent only when it is AA on
  *  every surface of the theme, so no combination is ever unreadable. */
-export function resolveAccent(theme: Theme, accent: Accent, dark: boolean): { accent: number; fill: number; onFill: number } {
+export function resolveAccent(theme: Theme, accent: Accent, dark: boolean, custom = DEFAULT_CUSTOM_ACCENT): { accent: number; fill: number; onFill: number } {
   const colors = THEMES[theme][dark ? "dark" : "light"];
+  if (accent === "custom") {
+    const raw = parseInt((isHexColor(custom) ? custom : DEFAULT_CUSTOM_ACCENT).slice(1), 16);
+    const surfaces = [colors.page, colors.side, colors.panel, colors.card];
+    const readable = nearest(raw, dark ? 0xffffff : 0, (x) => worstOn(x, surfaces) >= 4.5);
+    return { accent: readable, fill: readable, onFill: dark ? 0 : 0xffffff };
+  }
   const onFill = dark ? ON_FILL.dark : ON_FILL.light;
   const a = ACCENTS[accent];
   if (theme === "earendel" && accent === "earendel") {
@@ -137,6 +148,8 @@ export const LINE_SPACING = { tight: 1.35, normal: 1.55, airy: 1.8 } as const;
 export type Look = {
   theme: Theme;
   accent: Accent;
+  customAccent?: string;
+  highContrast?: boolean;
   font: keyof typeof UI_FONTS;
   scale: number;
   chatText: number;
@@ -148,26 +161,41 @@ export type Look = {
 /** The CSS variables for a look in light or dark. */
 export function lookVars(l: Look, dark: boolean): Record<string, string> {
   const t = THEMES[l.theme][dark ? "dark" : "light"];
-  const a = resolveAccent(l.theme, l.accent, dark);
+  const a = resolveAccent(l.theme, l.accent, dark, l.customAccent);
+  const strong = l.highContrast;
+  const ink = dark ? 0xffffff : 0;
+  const paper = dark ? 0 : 0xffffff;
+  const selected = nearest(t.page, a.accent, (x) => Math.min(contrast(x, t.page), contrast(x, t.side)) >= 1.15, dark ? 0.2 : 0.12);
+  // Keep the text readable even inside a selected row. On the lightest dark themes the
+  // usual highlight can leave too little contrast even with white ink.
+  const soft = strong ? nearest(selected, paper, (x) => contrast(x, ink) >= 8) : selected;
+  const surfaces = [t.page, t.side, t.card];
+  const all = [...surfaces, soft];
+  const stronger = (color: number, min = 7) => nearest(color, ink, (x) => worstOn(x, all) >= min);
+  const accent = strong ? stronger(a.accent) : l.accent === "custom" ? stronger(a.accent, 4.5) : a.accent;
   // Giuseppe, 2026-12-05: more marked contrast. The derived tokens are found, not fixed: captions as light as they
   // can be while AA on every surface, dividers and the selected row a visible step from each surface.
-  const surfaces = [t.page, t.side, t.card];
-  const muted = nearest(t.muted, t.text, (x) => worstOn(x, surfaces) >= 4.6);
+  const muted = strong ? stronger(t.muted, 7.5) : nearest(t.muted, t.text, (x) => worstOn(x, surfaces) >= 4.6);
   return {
     "--bg": hex(t.page),
     "--panel": hex(t.side),
     "--raised": hex(t.card),
-    "--line": hex(nearest(t.page, t.text, (x) => worstOn(x, surfaces) >= 1.6)),
+    "--line": hex(strong ? stronger(t.page, 3.5) : nearest(t.page, t.text, (x) => worstOn(x, surfaces) >= 1.6)),
     // A control's outline (buttons, fields, the selected tab): a visible step on the page and the side, where controls
     // sit, softer than a divider; --line drawn round every control looked near white on the dark themes (rc.1).
-    "--edge": hex(nearest(t.page, t.text, (x) => worstOn(x, [t.page, t.side]) >= 1.3)),
-    "--ink": hex(t.text),
+    "--edge": hex(strong ? stronger(t.page, 3) : nearest(t.page, t.text, (x) => worstOn(x, [t.page, t.side]) >= 1.3)),
+    "--ink": hex(strong ? ink : t.text),
     "--muted": hex(muted),
-    "--faint": hex(nearest(t.page, muted, (x) => worstOn(x, surfaces) >= 4.6, 0.72)),
-    "--accent": hex(a.accent),
-    "--accent-soft": hex(nearest(t.page, a.accent, (x) => Math.min(contrast(x, t.page), contrast(x, t.side)) >= 1.15, dark ? 0.2 : 0.12)),
-    "--fill": hex(a.fill),
-    "--on-fill": hex(a.onFill),
+    "--faint": hex(strong ? stronger(t.page) : nearest(t.page, muted, (x) => worstOn(x, surfaces) >= 4.6, 0.72)),
+    "--accent": hex(accent),
+    "--accent-soft": hex(soft),
+    "--fill": hex(strong ? accent : a.fill),
+    "--on-fill": hex(strong ? paper : a.onFill),
+    // Empty values remove the inline override when the person turns high contrast off.
+    "--ok": strong ? hex(stronger(dark ? 0x6fcf97 : 0x276b42)) : "",
+    "--bad": strong ? hex(stronger(dark ? 0xff8a80 : 0xb42318)) : "",
+    "--warn": strong ? hex(stronger(dark ? 0xe6b450 : 0x845900)) : "",
+    "--on-bad": strong ? hex(paper) : "",
     "--font-sans": UI_FONTS[l.font].css,
     "--ui-scale": String(l.scale / 100),
     "--chat-text-scale": String(l.chatText / 100),

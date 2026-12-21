@@ -55,25 +55,49 @@ pub fn split_parts(path: &Path) -> Option<(Vec<PathBuf>, u32)> {
     Some(((1..=count).map(|i| path.with_file_name(format!("{stem}-{i:05}-of-{count:05}.gguf"))).collect(), index))
 }
 
+// Persist the intended pairing before any model bytes can become visible. The same
+// receipts used by installed() must then match for *both* files, including on restart.
+// Only absence of the selection file means an older download.
+fn selected_projector(model: &Path, projectors: &[&Path]) -> Option<Option<PathBuf>> {
+    let bytes = match std::fs::read(model.with_extension("gguf.selection.json")) {
+        Ok(bytes) => bytes,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return Some(match projectors { [only] => Some(only.to_path_buf()), _ => None });
+        }
+        Err(_) => return None,
+    };
+    let choice: Value = serde_json::from_slice(&bytes).ok()?;
+    let matches = |p: &Path, spec: &Value| {
+        p.file_name().and_then(|n| n.to_str()) == spec["file"].as_str()
+            && spec["size"].as_u64().zip(spec["sha256"].as_str()).is_some_and(|(size, sha)| receipt_matches(p, size, sha))
+    };
+    if !matches(model, &choice["model"]) { return None; }
+    match choice.get("projector")? {
+        Value::Null => Some(None),
+        spec => projectors.iter().find(|p| matches(p, spec)).map(|p| Some(p.to_path_buf())),
+    }
+}
+
 pub fn found(models: &Path) -> Vec<Value> {
     // The offers' files and every file of the catalog's own models (a level's Qwen4 35B-A3B has no offer): each
     // has its row in the library, never one here (bug060 A2).
     let pinned = crate::catalog::Catalog::pinned();
-    let catalog: Vec<&str> = OFFERS.iter().flat_map(|o| std::iter::once(o.file).chain(o.mmproj.map(|m| m.0)))
-        .chain(pinned.entries.iter().chain(pinned.alternatives.iter()).flat_map(|e| e.hf_files()).map(|f| f.file.as_str())).collect();
+    let catalog: HashSet<PathBuf> = OFFERS.iter().map(|o| folder(models, o).join(o.file))
+        .chain(pinned.entries.iter().chain(pinned.alternatives.iter()).flat_map(|e| e.hf_files()).map(|f| f.path(models))).collect();
     let mut out = Vec::new();
     let Ok(dirs) = std::fs::read_dir(models.join("offers")) else { return out };
     for dir in dirs.flatten().map(|d| d.path()).filter(|p| p.is_dir()) {
         let verified = |p: &Path| p.extension().is_some_and(|e| e == "gguf") && p.with_extension("gguf.sha256").exists();
         let files: Vec<PathBuf> = std::fs::read_dir(&dir).into_iter().flatten().flatten().map(|e| e.path()).filter(|p| verified(p)).collect();
         let name = |p: &PathBuf| p.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
-        let projector = files.iter().find(|p| name(p).to_ascii_lowercase().contains("mmproj")).cloned();
+        let projectors: Vec<_> = files.iter().filter(|p| name(p).to_ascii_lowercase().contains("mmproj")).map(PathBuf::as_path).collect();
         // A model's separate MTP head is not a model (measuring one crashed llama-server, 2026-11-29).
         let head = |p: &PathBuf| crate::gguf::is_mtp_head(p).unwrap_or(false);
         // A split model is one row, its first part, with the bytes of every part (bug060 A2).
         let later_part = |p: &PathBuf| split_parts(p).is_some_and(|(_, i)| i > 1);
         let bytes = |p: &PathBuf| split_parts(p).map_or_else(|| vec![p.clone()], |(all, _)| all).iter().map(|q| std::fs::metadata(q).map(|m| m.len()).unwrap_or(0)).sum::<u64>();
-        for f in files.iter().filter(|p| !name(p).to_ascii_lowercase().contains("mmproj") && !catalog.contains(&name(p).as_str()) && !later_part(p) && !head(p)) {
+        for f in files.iter().filter(|p| !name(p).to_ascii_lowercase().contains("mmproj") && !catalog.contains(*p) && !later_part(p) && !head(p)) {
+            let Some(projector) = selected_projector(f, &projectors) else { continue };
             let repo = dir.file_name().map(|n| n.to_string_lossy().replacen("--", "/", 1)).unwrap_or_default();
             out.push(json!({"repo": repo, "file": name(f), "path": f, "mmproj_path": projector, "size_bytes": bytes(f)}));
         }
@@ -106,6 +130,7 @@ pub fn remove(models: &Path, gguf: &Path, protected: &HashSet<PathBuf>) -> Resul
     let mut freed = size(&file);
     std::fs::remove_file(&file).map_err(|e| earendel_i18n::trf!("non rimosso: {}", e))?;
     let _ = std::fs::remove_file(file.with_extension("gguf.sha256"));
+    let _ = std::fs::remove_file(file.with_extension("gguf.selection.json"));
     // A split model leaves whole: its other parts with it, never part by part (bug060 A2).
     for part in split_parts(&file).map(|(all, _)| all).unwrap_or_default().into_iter().filter(|p| *p != file && p.is_file()) {
         if part.canonicalize().is_ok_and(|f| protected.contains(&f)) {
@@ -115,6 +140,7 @@ pub fn remove(models: &Path, gguf: &Path, protected: &HashSet<PathBuf>) -> Resul
         if std::fs::remove_file(&part).is_ok() {
             freed += bytes;
             let _ = std::fs::remove_file(part.with_extension("gguf.sha256"));
+            let _ = std::fs::remove_file(part.with_extension("gguf.selection.json"));
         }
     }
     let left: Vec<PathBuf> = std::fs::read_dir(&dir).into_iter().flatten().flatten().map(|e| e.path()).collect();
@@ -264,7 +290,31 @@ fn catalog_parts(offer: &Offer, hf_base: &str, registry: &str) -> Vec<(String, S
     }).collect()
 }
 
+fn is_found_key(key: &str) -> bool {
+    key.split('/').nth(2).is_some()
+}
+
+fn record_selection(dir: &Path, parts: &[(String, String, u64, String)]) -> std::io::Result<()> {
+    let spec = |(_, name, size, sha): &(String, String, u64, String)| {
+        json!({"file": Path::new(name).file_name().and_then(|n| n.to_str()), "size": size, "sha256": sha})
+    };
+    let choice = json!({"model": spec(&parts[0]), "projector": parts.get(1).map(spec)});
+    let model = dir.join(Path::new(&parts[0].1).file_name().unwrap_or_default());
+    let tmp = model.with_extension("gguf.selection.tmp");
+    std::fs::create_dir_all(dir)?;
+    std::fs::write(&tmp, choice.to_string())?;
+    std::fs::rename(tmp, model.with_extension("gguf.selection.json"))
+}
+
 impl OfferDownloads {
+    /// Found downloads are keyed by owner/repository/path. Catalog keys are filenames.
+    pub fn found_transfers(&self) -> Vec<Value> {
+        let running = self.running.lock().unwrap_or_else(|e| e.into_inner());
+        running.iter().filter(|(key, _)| is_found_key(key)).map(|(key, (p, _))| {
+            json!({"key": key, "state": p.state, "done": p.done, "total": p.total, "error": p.error})
+        }).collect()
+    }
+
     pub fn progress(&self, file: &str) -> Option<Progress> {
         self.running.lock().unwrap_or_else(|e| e.into_inner()).get(file).map(|(p, _)| p.clone())
     }
@@ -322,6 +372,15 @@ impl OfferDownloads {
         let answer = json!({"file": file, "state": "downloading"});
         let file = file.to_string();
         std::thread::spawn(move || {
+            if is_found_key(&file) {
+                if let Err(e) = record_selection(&dir, &parts) {
+                    me.set(&file, |p| {
+                        p.state = "failed".into();
+                        p.error = Some(e.to_string());
+                    });
+                    return;
+                }
+            }
             let mut before = 0u64;
             for (url, name, size, sha) in parts {
                 let local = dir.join(Path::new(&name).file_name().unwrap_or_default());

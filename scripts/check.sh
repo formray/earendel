@@ -80,6 +80,7 @@ if [ "${EARENDEL_CHECK_FAST:-0}" = "1" ]; then
   echo "fast mode: test_curriculum_tasks skipped (unset EARENDEL_CHECK_FAST for the full run)"
 fi
 run python-suites tests "$PYTHON" -m unittest $MODULES
+run routine-telegram . node --test scripts/routine-telegram.test.mjs
 for test in tests/test_*.cjs; do
   run "node-$(basename "$test" .cjs)" . node "$test"
 done

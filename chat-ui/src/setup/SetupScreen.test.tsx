@@ -148,6 +148,15 @@ describe("the first-start screen (SetupViewCheck)", () => {
     expect(progress()).toBe(failure);
   });
 
+  it("keeps Enter now accurate while a different model loads", () => {
+    withShell({ enterNow: vi.fn(async () => undefined) });
+    render(<SetupScreen languages={["en-US"]} />);
+    send(LIGHT.replaceAll("Arc Light", "Arc Heavy"));
+    const help = screen.getByRole("button", { name: "Enter now" }).title;
+    expect(help).toMatch(/model/i);
+    expect(help).not.toContain("Arc Light");
+  });
+
   it("while the models download, Enter now opens the chat through the shell; never on an error", () => {
     const enterNow = vi.fn(async () => undefined);
     withShell({ enterNow });

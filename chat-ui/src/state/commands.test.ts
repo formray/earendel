@@ -90,3 +90,8 @@ describe("a prompt's tags (today's textVariableHandler)", () => {
     expect(r.failed).toEqual(["clipboard", "location"]);
   });
 });
+
+it("counts the cached prefix once even when the last prompt read only its new suffix", () => {
+  const usage = { prompt_tokens: 64, cached_tokens: 12250, completion_tokens: 258 };
+  expect(contextUsage([{ text: "earlier" }, { text: "ok", usage }])).toBe(12572);
+});

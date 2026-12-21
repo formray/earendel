@@ -19,21 +19,15 @@ import type { PageProps } from "./types";
 
 
 export function Models({ sub, title, summary }: PageProps) {
+  const t = useT();
   return (
-    <Page title={title} summary={summary}>
-      {sub === 0 && <OnTheMac />}
+    <Page title={title} summary={sub === 0 ? t("Select a level to filter your library.") : summary}>
+      {(sub === 0 || sub === 4) && <ModelLibrary discover={sub === 4} afterLevels={<Reasoning />} />}
       {sub === 1 && <CloudProviders />}
       {sub === 2 && <Subagents />}
       {sub === 3 && <Fallback />}
     </Page>
   );
-}
-
-/** On the Mac: the three levels first (model, state, size, context, download), then how each model
- *  reasons and the default, then This Mac and the library (host routes). One place per fact: the
- *  levels' cards say what is on disk and in memory, the reasoning group says how each one thinks. */
-function OnTheMac() {
-  return <ModelLibrary afterLevels={<Reasoning />} />;
 }
 
 function Reasoning() {
@@ -45,13 +39,16 @@ function Reasoning() {
   const def = list.find((m) => m.id === models?.default) ?? list[0];
   if (!list.length) return null;
   return (
-    <Group title={t("Reasoning")}>
-      {list.map((m) => (
-        <Row key={m.id} title={modelName(m)} detail={m.reasoning.length > 0 ? m.reasoning.map((r) => levelName(lang, r)).join(" · ") : t("No reasoning levels")}>
-          {m.vision && <Eye size={14} className="text-faint" aria-label={t("sees pictures")} />}
-          {m.id === models?.default && <Badge>{t("default")}</Badge>}
-        </Row>
-      ))}
+    <Group>
+      <details className="border-b border-line">
+        <summary className="focus-ring cursor-pointer px-4 py-3 text-[13px] font-medium">{t("Reasoning by model")}</summary>
+        {list.map((m) => (
+          <Row key={m.id} title={modelName(m)} detail={m.reasoning.length > 0 ? m.reasoning.map((r) => levelName(lang, r)).join(" · ") : t("No reasoning levels")}>
+            {m.vision && <Eye size={14} className="text-faint" aria-label={t("sees pictures")} />}
+            {m.id === models?.default && <Badge>{t("default")}</Badge>}
+          </Row>
+        ))}
+      </details>
       {def && def.reasoning.length > 0 && s && (
         <Row item="defaultReasoning">
           <Select

@@ -241,16 +241,21 @@ pub fn extract_with(kind: Kind, bytes: &[u8], limits: &Limits) -> Result<Documen
 /// A page with fewer characters than this has no usable text layer.
 const SCANNED_CHARS: usize = 20;
 
+impl Page {
+    // A long PDF page is stored in several parts, all with the same physical number.
+    fn pdf_number_after(&self, previous: usize) -> usize {
+        self.origin.as_deref().and_then(|o| o.strip_prefix("page ")?.split(',').next()?.parse().ok())
+            .unwrap_or(previous + 1)
+    }
+}
+
 /// OCR for the PDF pages without text. A page split in parts has text and names its PDF page
 /// ("page 4, part 1 of 2"); an unsplit one is the page after the one before it.
 fn read_scanned(document: &mut Document, bytes: &[u8]) {
     let mut numbers = Vec::new();
     let mut number = 0;
     for (index, page) in document.pages.iter().enumerate() {
-        number = match page.origin.as_deref().and_then(|o| o.strip_prefix("page ")?.split(',').next()?.parse().ok()) {
-            Some(named) => named,
-            None => number + 1,
-        };
+        number = page.pdf_number_after(number);
         if page.origin.is_none() && page.text.trim().chars().count() < SCANNED_CHARS {
             numbers.push((index, number));
         }
@@ -628,10 +633,20 @@ fn entry(zip: &mut zip::ZipArchive<Cursor<&[u8]>>, name: &str, left: &mut u64) -
     Ok(data)
 }
 
-/// The text of Office XML: `text` tags hold text, `paragraph` ends a line, `cell` ends a table
-/// cell (a tab), `row` ends a table row; tabs and breaks are kept.
-fn office_text(xml: &[u8], text: &[u8], paragraph: &[u8], cell: Option<&[u8]>, row: Option<&[u8]>) -> Result<String, String> {
+mod word_margins;
+mod word_revisions;
+use word_revisions::{Changes, WordView};
+
+/// Added once before current Word text when an extracted part contains tracked text edits.
+pub const WORD_REVISION_NOTICE: &str =
+    "[Tracked text changes detected. Only current text is shown. Revision history is omitted.]";
+
+/// Word and PowerPoint share text, paragraph and table tags. In Word margins
+/// a cached field result (e.g. PAGE = 1) need not describe the current page.
+fn office_text(xml: &[u8], skip_fields: bool, mut word: Option<&mut WordView>) -> Result<String, String> {
     use quick_xml::events::Event;
+    let mut fields = 0usize;
+    let mut changes = Changes::default();
     let mut reader = quick_xml::Reader::from_reader(xml);
     let mut out = String::new();
     let mut inside = false;
@@ -639,30 +654,63 @@ fn office_text(xml: &[u8], text: &[u8], paragraph: &[u8], cell: Option<&[u8]>, r
         element.attributes().flatten().find(|a| a.key.local_name().as_ref() == b"id")
             .and_then(|a| std::str::from_utf8(&a.value).ok()?.parse::<i32>().ok())
     };
-    let mut buf = Vec::new();
     loop {
-        match reader.read_event_into(&mut buf).map_err(|_| "unreadable".to_string())? {
-            Event::Start(e) if e.local_name().as_ref() == text => inside = true,
-            Event::Start(e) if e.local_name().as_ref() == b"footnote" => {
-                if !e.attributes().flatten().any(|a| a.key.local_name().as_ref() == b"type") {
-                    if let Some(id) = note_id(&e) {
-                        out.push_str(&format!("[{id}] "));
+        let event = reader.read_event().map_err(|_| "unreadable".to_string())?;
+        if let Some(view) = word.as_deref_mut() {
+            if let Event::Start(e) = &event {
+                if matches!(e.local_name().as_ref(), b"trPrChange" | b"pPrChange" | b"rPrChange" | b"sectPrChange") {
+                    reader.read_to_end(e.name()).map_err(|_| "unreadable")?;
+                    continue;
+                }
+            }
+            if !matches!(event, Event::Eof) && changes.hidden(&event, view) {
+                continue;
+            }
+        }
+        match event {
+            Event::Eof => break,
+            Event::Start(e) if skip_fields && e.local_name().as_ref() == b"fldSimple" => {
+                reader.read_to_end(e.name()).map_err(|_| "unreadable")?;
+            }
+            Event::Start(e) | Event::Empty(e) if skip_fields && e.local_name().as_ref() == b"fldChar" => {
+                for a in e.attributes().flatten().filter(|a| a.key.local_name().as_ref() == b"fldCharType") {
+                    match a.value.as_ref() {
+                        b"begin" => fields += 1,
+                        b"end" => fields = fields.saturating_sub(1),
+                        _ => {}
                     }
+                }
+            }
+            _ if fields > 0 => continue,
+            Event::Start(e) if e.local_name().as_ref() == b"t" => inside = true,
+            Event::Start(e) | Event::Empty(e) if e.local_name().as_ref() == b"footnoteReference" => {
+                if let Some(id) = note_id(&e) {
+                    if let Some(view) = word.as_deref_mut() { view.notes.insert(id); }
+                    out.push_str(&format!("[{id}]"));
+                }
+            }
+            Event::Start(e) if e.local_name().as_ref() == b"footnote" && word.is_some() => {
+                let live = note_id(&e).filter(|id| word.as_ref().is_some_and(|view| view.notes.contains(id)));
+                if let Some(id) = live {
+                    out.push_str(&format!("[{id}] "));
+                } else {
+                    // A removed row or passage may have left its footnote in the package.
+                    reader.read_to_end(e.name()).map_err(|_| "unreadable")?;
                 }
             }
             Event::End(e) => {
                 let name = e.local_name();
                 let name = name.as_ref();
-                if name == text {
+                if name == b"t" {
                     inside = false;
-                } else if name == paragraph {
+                } else if name == b"p" {
                     out.push('\n');
-                } else if Some(name) == cell {
+                } else if name == b"tc" {
                     if out.ends_with('\n') {
                         out.pop();
                     }
                     out.push('\t');
-                } else if Some(name) == row {
+                } else if name == b"tr" {
                     if out.ends_with('\t') {
                         out.pop();
                     }
@@ -670,11 +718,6 @@ fn office_text(xml: &[u8], text: &[u8], paragraph: &[u8], cell: Option<&[u8]>, r
                 }
             }
             Event::Empty(e) => match e.local_name().as_ref() {
-                b"footnoteReference" => {
-                    if let Some(id) = note_id(&e) {
-                        out.push_str(&format!("[{id}]"));
-                    }
-                }
                 b"tab" => out.push('\t'),
                 b"br" | b"cr" => out.push('\n'),
                 _ => {}
@@ -696,10 +739,8 @@ fn office_text(xml: &[u8], text: &[u8], paragraph: &[u8], cell: Option<&[u8]>, r
                     });
                 }
             }
-            Event::Eof => break,
             _ => {}
         }
-        buf.clear();
     }
     Ok(out)
 }
@@ -708,14 +749,19 @@ fn word(bytes: &[u8], limits: &Limits) -> Result<Units, String> {
     let mut zip = archive(bytes, limits)?;
     let mut left = limits.max_unpacked;
     let xml = entry(&mut zip, "word/document.xml", &mut left)?;
-    let mut text = office_text(&xml, b"t", b"p", Some(b"tc"), Some(b"tr"))?;
+    let mut view = WordView::default();
+    let mut text = office_text(&xml, false, Some(&mut view))?;
     if zip.index_for_name("word/footnotes.xml").is_some() {
         let notes = entry(&mut zip, "word/footnotes.xml", &mut left)?;
-        let notes = office_text(&notes, b"t", b"p", Some(b"tc"), Some(b"tr"))?;
+        let notes = office_text(&notes, false, Some(&mut view))?;
         if !notes.trim().is_empty() {
             text.push_str("\nFootnotes\n");
             text.push_str(notes.trim());
         }
+    }
+    word_margins::append(&mut zip, &mut left, &xml, &mut text, &mut view)?;
+    if view.changed {
+        text.insert_str(0, &format!("{WORD_REVISION_NOTICE}\n"));
     }
     Ok(vec![(None, tidy(&text))])
 }
@@ -756,7 +802,7 @@ fn slides(bytes: &[u8], limits: &Limits) -> Result<Units, String> {
         let path = targets.get(String::from_utf8_lossy(&id.value).as_ref()).ok_or_else(|| "unreadable".to_string())?;
         let xml = entry(&mut zip, path, &mut left)?;
         let number = units.len() + 1;
-        let text = office_text(&xml, b"t", b"p", Some(b"tc"), Some(b"tr"))?;
+        let text = office_text(&xml, false, None)?;
         units.push((Some(format!("slide {number}")), tidy(&text)));
     }
     if units.is_empty() { return Err("unreadable".into()); }
@@ -868,6 +914,31 @@ fn notebook(bytes: &[u8]) -> Result<Units, String> {
 const NO_TEXT: &str = "(no text on this page: it may be a scanned image)";
 
 impl Document {
+    /// Direct PDF reading uses file order, independently of printed page labels.
+    /// Empty pages count, but never supply evidence. A bounded extraction may
+    /// stop early, so the number of stored parts cannot be used as a page total.
+    pub fn pdf_context(&self) -> String {
+        let mut out = String::new();
+        let (mut number, mut last) = (0, 0);
+        for page in &self.pages {
+            number = page.pdf_number_after(number);
+            if page.text.trim().is_empty() {
+                continue;
+            }
+            if number != last {
+                if !out.is_empty() {
+                    out.push_str("\n\n");
+                }
+                out.push_str(&format!("--- PDF page {number} ---\n"));
+                last = number;
+            } else {
+                out.push('\n');
+            }
+            out.push_str(&page.text);
+        }
+        out
+    }
+
     pub fn has_text(&self) -> bool {
         self.pages.iter().any(|p| !p.text.trim().is_empty())
     }

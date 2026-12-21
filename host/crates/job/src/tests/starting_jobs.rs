@@ -232,6 +232,66 @@ fn the_brief_streams_its_reasoning_to_the_live_view() {
     assert_eq!(*briefer.live.lock().unwrap(), vec![true], "the brief's call is live");
 }
 
+#[test]
+fn a_silent_actor_closes_the_live_reasoning_even_on_the_jobs_last_turn() {
+    struct Silent<'a>(&'a Replaced, bool);
+    impl Callable for Silent<'_> {
+        fn identity(&self) -> u64 { self.0.identity() }
+        fn call<'a>(&'a self, _: Vec<Value>, _: Map<String, Value>, scope: Scope) -> Fut<'a, JR<Value>> {
+            Box::pin(async move {
+                assert!(scope.live);
+                self.0.call_sync(vec![s("thinking"), s("Considering the scale.")], Map::new())?;
+                if self.1 {
+                    return Err(JobError::value("thinking_budget"));
+                }
+                Ok(py::tuple(vec![json!({"thinking":"Considering the scale.","content":"","tool_calls":[],"done_reason":"stop"}), json!({})]))
+            })
+        }
+        fn call_sync(&self, _: Vec<Value>, _: Map<String, Value>) -> JR<Value> { unreachable!() }
+    }
+    for interrupted in [false, true] {
+        let ws = MemWs::with(&[]);
+        let cancel = Flag::default();
+        let sink = Replaced { value: Value::Null, seen: Mutex::default() };
+        let actor = Silent(&sink, interrupted);
+        let mut h = host(&ws, &cancel, Some(&actor), None, None);
+        h.live_sink = Some(&sink);
+        let job = tool_job(contract("python"));
+        block(job.init(&h, Value::Null)).unwrap();
+        job.init_tool_loop(1);
+        block(job.run_tool_loop(&h)).unwrap();
+        let events = sink.seen.lock().unwrap();
+        let thought = events.iter().position(|event| event[0] == "thinking").unwrap();
+        assert_eq!(events.get(thought + 1), Some(&vec![s("text"), s("")]), "interrupted={interrupted}, {events:?}");
+        assert!(job.tool_in_flight(monotonic()).is_null());
+        assert!(ws.files.lock().unwrap().is_empty());
+    }
+}
+
+#[test]
+fn a_silent_actor_recovers_once_then_keeps_high_and_the_complete_tool_output() {
+    let ws = MemWs::with(&[]);
+    let cancel = Flag::default();
+    let source = format!("# {}\nprint(12)\n", "ruler ".repeat(8192));
+    let actor = Script::new(vec![
+        json!({"thinking":"Considering the scale.","content":"","tool_calls":[],"done_reason":"stop",
+               "_metrics":{"earendel_reasoning":{"level":"high","tokens":8192}}}),
+        turn(vec![call("write_file", json!({"path":"ruler.py","content":source}))]),
+        turn(vec![call("finish", json!({"summary":"Added ruler.py."}))]),
+    ]);
+    let h = host(&ws, &cancel, Some(&actor), None, None);
+    let job = tool_job(contract("python"));
+    block(job.init(&h, Value::Null)).unwrap();
+    job.init_tool_loop(3);
+    job.with_state(|st| st.tl.cfg.think_level = Some("effort:high".into()));
+    block(job.run_tool_loop(&h)).unwrap();
+    let sent = actor.options.lock().unwrap();
+    assert_eq!(sent.iter().map(|options| options["think"].clone()).collect::<Vec<_>>(), [json!("high"), json!(false), json!("high")]);
+    assert!(sent.iter().all(|options| options["num_predict"] == options["num_ctx"] && options["think_budget"] == 0));
+    assert_eq!(ws.read_file(&json!("ruler.py")).unwrap(), json!(source));
+    assert_eq!(job.with_state(|st| st.tl.reasoning.clone().unwrap()["level"].clone()), "high");
+}
+
 /// Live test 2026-11-30, jobs 23c, 25c, 26c and c9c: a change to a project made from a one-file or a
 /// picture request spent 112-297 s on a brief before Arc's first turn (295 s for «Make it a line chart
 /// instead»), and Arc then read the same files itself. A continued request of that kind starts at once;
@@ -516,6 +576,68 @@ fn a_run_only_job_changes_no_file_and_delivers_its_report() {
     // The opening tells the model it only runs and reports.
     let opening = serde_json::to_string(&seen[0]).unwrap();
     assert!(opening.contains("do not change any file"), "{opening}");
+}
+
+/// Stop after the first model request failed, while the retry is already waiting.
+/// A pending probe stands in for an engine that never returns; no network or model.
+fn stop_during_retry(loading: bool) {
+    use std::time::Duration;
+    struct Offline(AtomicBool);
+    impl Transport for Offline {
+        fn thinking_supported<'a>(&'a self, _: &'a Value) -> Fut<'a, JR<bool>> {
+            Box::pin(async { Ok(true) })
+        }
+        fn engine_answers<'a>(&'a self, _: f64) -> Fut<'a, JR<bool>> {
+            Box::pin(async move {
+                self.0.store(true, Ordering::SeqCst);
+                std::future::pending().await
+            })
+        }
+    }
+
+    let ws = MemWs::with(&[]);
+    let cancel = Flag::default();
+    let offline = Offline(AtomicBool::new(false));
+    let chat = Script::new(vec![if loading {
+        json!({"raise":"local_model_failed","metrics":{"upstream_status":503}})
+    } else {
+        json!({"raise":"local_model_unreachable"})
+    }]);
+    let mut h = host(&ws, &cancel, Some(&chat), None, None);
+    h.transport = &offline;
+    let job = tool_job(contract("python"));
+    block(job.init(&h, Value::Null)).unwrap();
+    job.init_tool_loop(3);
+    job.with_state(|st| st.tl.cfg.model_wait_poll_s = 30.0);
+    block(async {
+        let run = job.run_tool_loop(&h);
+        tokio::pin!(run);
+        let entered = async {
+            while !offline.0.load(Ordering::SeqCst) && !job.history().iter().any(|r| r["phase"] == "model_wait") {
+                tokio::task::yield_now().await;
+            }
+        };
+        tokio::select! {
+            result = &mut run => panic!("job ended before the retry: {result:?}"),
+            ready = tokio::time::timeout(Duration::from_secs(3), entered) => ready.expect("retry never began"),
+        }
+        assert_eq!(offline.0.load(Ordering::SeqCst), !loading);
+        cancel.set();
+        let result = tokio::time::timeout(Duration::from_secs(1), run).await.expect("Stop left the retry waiting");
+        assert!(result.unwrap_err().is_cancelled());
+    });
+    assert_eq!(chat.seen.lock().unwrap().len(), 1);
+    assert!(!job.history().iter().any(|row| row["phase"] == "engine_retry"));
+}
+
+#[test]
+fn stop_interrupts_the_engine_retry_probe() {
+    stop_during_retry(false);
+}
+
+#[test]
+fn stop_interrupts_the_loading_model_poll_delay() {
+    stop_during_retry(true);
 }
 
 /// Live final27t, 2026-11-03: a job opened, the engine reloaded Heavy for it and answered 503 while the
@@ -879,4 +1001,73 @@ fn an_existing_project_edits_its_sources_and_reproduces_only_reported_failures()
     let text = opening[1]["content"].as_str().unwrap();
     assert!(text.contains("If the person reports a failure"), "{text}");
     assert!(text.contains("For an addition or change"), "{text}");
+}
+
+#[test]
+fn live_project_messages_answer_and_continue_with_the_same_job() {
+    let ws = MemWs::with(&[]);
+    let cancel = Flag::default();
+    let mut job = tool_job(contract("rust"));
+    let update = |message: &str| call("send_message_to_user", json!({"message":message}));
+    let mut first = turn(vec![update("Ho scelto il formato."), call("list_files", json!({}))]);
+    first["thinking"] = json!("PRIVATE_TRACE");
+    let script = Script::new(vec![
+        first,
+        turn(vec![update("Ho pronto il formato, ora scrivo il programma."),
+                  call("write_file", json!({"path":"main.rs","content":"fn main() {}\n"}))]),
+        turn(vec![call("finish", json!({"summary":"Done."}))]),
+    ]);
+    let text = "Mi aggiorni su cosa manca?";
+    let offered = |job: &Job, h: &Host<'_>| crate::tool_loop::offered_tools(job, h).as_array().unwrap().iter()
+        .filter(|t| t["function"]["name"] == "send_message_to_user").count();
+    assert_eq!(offered(&job, &host(&ws, &cancel, None, None, None)), 0);
+    let sent = Arc::new(Mutex::new(Vec::new()));
+    let out = sent.clone();
+    job.user_message = Some(Arc::new(move |msg, n| {
+        out.lock().unwrap().push((msg.to_string(), n));
+        true
+    }));
+    let chat = CorrectedDuringTurn { inner: &script, job: &job, text };
+    let reviewer = Script::new(vec![verdict(true, "ok")]);
+    let h = host(&ws, &cancel, Some(&chat), Some(&reviewer), None);
+    block(job.init(&h, Value::Null)).unwrap();
+    job.init_tool_loop(6);
+    assert_eq!(offered(&job, &h), 1);
+    let result = block(job.run_tool_loop(&h)).unwrap();
+    assert_eq!(*sent.lock().unwrap(), [("Ho scelto il formato.".to_owned(), 0),
+        ("Ho pronto il formato, ora scrivo il programma.".to_owned(), 1)]);
+    let seen = script.seen.lock().unwrap();
+    assert!(seen[1].to_string().contains(text));
+    assert!(seen[1].to_string().contains("send_message_to_user"));
+    assert_eq!(result["ok"], true, "{result}");
+    assert!(job.history().iter().any(|r| r["tool"] == "write_file" && r["ok"] == true));
+}
+
+#[test]
+fn live_message_tool_needs_the_native_sink_in_every_toolset() {
+    let name = "send_message_to_user";
+    for (terminal, shell, small) in [("open", true, true), ("protected", true, false), ("strict", false, true)] {
+        let ws = MemWs::with(&[]);
+        let cancel = Flag::default();
+        let h = host(&ws, &cancel, None, None, None);
+        let mut job = level_job(&ws, terminal, "python");
+        {
+            let mut attrs = job.attrs.lock().unwrap();
+            attrs.shell = shell;
+            attrs.small_toolset = small;
+        }
+        let args = json!({"message":"Controllo il formato."});
+        assert!(job.tool_arguments(name, &args).is_err());
+        assert!(!job.offered_tool_names(&h).as_array().unwrap().iter().any(|n| n == name));
+        job.user_message = Some(Arc::new(|_, _| false));
+        block(job.init(&h, Value::Null)).unwrap();
+        job.init_tool_loop(10);
+        assert!(job.offered_tool_names(&h).as_array().unwrap().iter().any(|n| n == name));
+        assert!(job.opening(&h).unwrap()[0]["content"].as_str().unwrap().contains(name));
+        assert!(job.tool_arguments(name, &json!({"message":"ok","conversation_id":"other"})).is_err());
+        assert!(job.tool_arguments(name, &json!({"message": 42})).is_err());
+        let reply = guarded(&job, &h, name, args, 1);
+        assert_eq!(reply["sent"], false);
+        assert_eq!(reply["ok"], false);
+    }
 }

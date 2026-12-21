@@ -164,7 +164,10 @@ export function shown(s: Screen): Shown {
   const lang = setup.lang;
   const t = (text: string, vars?: Record<string, string | number>) => translate(lang, text, vars);
   const count = setup.steps.length;
-  const eyebrow = s.failed ? t("ANOTHER ATTEMPT IS NEEDED") : setup.ready ? t("READY") : t("SETUP · {n} OF {count}", { n: Math.min((current(setup) ?? 0) + 1, count), count });
+  // There can be a gap between "done" and the next step starting.
+  // Show the last step reached without marking it active again.
+  const reached = current(setup) ?? setup.steps.reduce((last, x, i) => x.state === "waiting" ? last : i, 0);
+  const eyebrow = s.failed ? t("ANOTHER ATTEMPT IS NEEDED") : setup.ready ? t("READY") : t("SETUP · {n} OF {count}", { n: reached + 1, count });
   const d = !s.failed ? setup.download : null;
   const amount = s.failed ? (setup.error ?? "") : d ? amountText(lang, d) : setup.detail;
   let meter: Meter | null = null;

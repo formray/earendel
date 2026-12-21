@@ -36,6 +36,7 @@ STAGE="${BUILD}/Earendel-${VERSION}"
 mkdir -p "${APP}/Contents/MacOS" "${APP}/Contents/Resources"
 
 cp scripts/mac-setup.sh "${APP}/Contents/Resources/mac-setup.sh"
+cp scripts/routine-telegram.mjs "${APP}/Contents/Resources/routine-telegram.mjs"
 cp assets/brand/final/earendel-symbol-white-1024.png "${APP}/Contents/Resources/SetupSymbol.png"
 bash scripts/bundle-python.sh "${APP}/Contents/Resources" "$IDENTITY"
 # The chat without Docker (Open WebUI 0.11.4, its dependencies, signed): earendel-host runs it.
@@ -194,28 +195,19 @@ swiftc -O -parse-as-library -target arm64-apple-macosx13.0 \
 HOST_BIN_DIR="${EARENDEL_HOST_BIN_DIR:-}"
 if [ -z "$HOST_BIN_DIR" ]; then
   HOST_TARGET="${CARGO_TARGET_DIR:-$PWD/host/target}"
-  # Cargo's encoded form preserves paths with spaces. Later, more-specific mappings take priority.
-  encoded="${CARGO_ENCODED_RUSTFLAGS:-}"
-  if [ -z "$encoded" ] && [ -n "${RUSTFLAGS:-}" ]; then
-    encoded="$(printf '%s' "$RUSTFLAGS" | tr -s '[:space:]' '\037')"
-  fi
-  c_path_flags=""
-  for mapping in "$HOME=/home/build" "${CARGO_HOME:-$HOME/.cargo}=/cargo" \
-      "${RUSTUP_HOME:-$HOME/.rustup}=/rustup" "$(rustc --print sysroot)=/rust" \
-      "$(pwd -P)=/sources/earendel" "$HOST_TARGET=/build"; do
-    encoded="${encoded:+$encoded$'\x1f'}--remap-path-prefix=$mapping"
-    printf -v escaped '%q' "-ffile-prefix-map=$mapping"
-    c_path_flags="${c_path_flags:+$c_path_flags }$escaped"
-  done
-  # C and C++ in crates such as DuckDB also compile __FILE__ and choose system APIs by deployment target.
+  # C and C++ in crates such as DuckDB choose system APIs by deployment target.
   mac_min="$(/usr/libexec/PlistBuddy -c 'Print :LSMinimumSystemVersion' packaging/Info.plist)"
   # Stripping build-only proc macros makes dyld reject their LINKEDIT when targeting macOS 14.
-  (cd host && MACOSX_DEPLOYMENT_TARGET="$mac_min" CARGO_PROFILE_RELEASE_BUILD_OVERRIDE_STRIP=none CC_SHELL_ESCAPED_FLAGS=1 \
-    CFLAGS="${CFLAGS:+$CFLAGS }$c_path_flags" CXXFLAGS="${CXXFLAGS:+$CXXFLAGS }$c_path_flags" \
-    CARGO_ENCODED_RUSTFLAGS="$encoded" CARGO_TARGET_DIR="$HOST_TARGET" cargo build --release --locked -q \
-    -p earendel-verify --bin earendel-host -p earendel-data --bin earendel-migrate \
-    -p earendel-engine --bin earendel-engine --bin earendel-tts -p earendel-setup --bin earendel-setup \
-    -p earendel-documents --bin earendel-documents)
+  (
+    source scripts/release-paths.sh
+    earendel_release_paths "$HOST_TARGET"
+    cd host
+    MACOSX_DEPLOYMENT_TARGET="$mac_min" CARGO_PROFILE_RELEASE_BUILD_OVERRIDE_STRIP=none CARGO_TARGET_DIR="$HOST_TARGET" \
+      cargo build --release --locked -q \
+        -p earendel-verify --bin earendel-host -p earendel-data --bin earendel-migrate \
+        -p earendel-engine --bin earendel-engine --bin earendel-tts -p earendel-setup --bin earendel-setup \
+        -p earendel-documents --bin earendel-documents
+  )
   HOST_BIN_DIR="${HOST_TARGET}/release"
 fi
 # earendel-documents reads attached PDF/Office/notebook files for the job, in a process of its own.
@@ -295,6 +287,7 @@ required=(
   verification-fixtures/quick-v1.json
   verification-fixtures/extended-v1.json
   mac-setup.sh
+  routine-telegram.mjs
   write_file_tool.py
   see_image_filter.py
   earendel_bridge.py

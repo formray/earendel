@@ -161,15 +161,15 @@ export function SettingsWindow({ target, onClose }: { target: SettingsTarget; on
                       </button>
                       {here && paged(x) && (
                         <div className="my-0.5 ml-[22px] border-l border-line pl-2">
-                          {x.subsections.map((sub, i) => (
+                          {(x.menuOrder ?? x.subsections.map((_, i) => i)).map((i) => (
                             <button
-                              key={sub}
+                              key={i}
                               type="button"
                               onClick={() => setAt({ section: x.id, sub: i })}
                               aria-current={at.sub === i ? "page" : undefined}
-                              className={cx("block w-full truncate rounded-md px-2 py-1 text-left text-[12.5px]", at.sub === i ? "font-medium text-ink" : "text-muted hover:text-ink")}
+                              className={cx("block w-full truncate rounded-md px-2 py-1 text-left text-[12.5px]", at.sub === i ? "bg-accent-soft/50 font-medium text-ink" : "text-muted hover:bg-panel hover:text-ink")}
                             >
-                              {t(sub)}
+                              {t(x.subsections[i]!)}
                             </button>
                           ))}
                         </div>

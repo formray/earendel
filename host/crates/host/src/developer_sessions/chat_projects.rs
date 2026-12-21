@@ -76,7 +76,7 @@ pub fn folders(chat_root: &Path, jobs: &[ChatJob]) -> Vec<(String, Vec<String>)>
     out
 }
 
-/// The name a chat job gave the project it made ([`short_name`]; the sidebar shows it, not the folder's
+/// The name a chat job gave the project it made ([`suggested_name`]; the sidebar shows it, not the folder's
 /// slug) and the request it was made for: `{"name": "...", "request": "..."}`, in the folder's host-only
 /// `.earendel/`.
 pub const NAME_FILE: &str = ".earendel/project.json";
@@ -196,21 +196,23 @@ fn named_in(words: &[&str]) -> Option<Vec<String>> {
     None
 }
 
-/// A new project's name from the person's request (`start_project` takes no name, and the chat's title
-/// is the request's first line): the name the request gives («called Zeta» → «Zeta»), else its first
-/// words that name a thing, without the asking and the articles («Make a list of parts.» → «List of
-/// Parts»), at most three, never ending on a connector, in title case. None for a request without words.
+/// Keep the request-derived slug and names from legacy records independent
+/// of the model's suggestion and of the display rules for new projects.
 pub fn short_name(request: &str) -> Option<String> {
     let line = request.lines().map(str::trim).find(|l| !l.is_empty())?;
     let words: Vec<&str> = line.split_whitespace().collect();
-    if let Some(named) = named_in(&words) {
-        return fit_short(named);
-    }
+    named_in(&words).and_then(fit_short).or_else(|| name_prefix(subject(&words)))
+}
+
+fn subject<'a>(words: &'a [&'a str]) -> &'a [&'a str] {
     let skip = words.iter().take_while(|w| LEADING.contains(&bare(w).as_str()) && !w.ends_with(END_MARKS)).count();
     // A request of asking words only («make») keeps them.
-    let rest = if skip < words.len() { &words[skip..] } else { &words[..] };
+    if skip < words.len() { &words[skip..] } else { words }
+}
+
+fn name_prefix(words: &[&str]) -> Option<String> {
     let mut out: Vec<String> = Vec::new();
-    for word in rest {
+    for word in words {
         let clean: String = word.trim_matches(|c| QUOTES.contains(&c) || END_MARKS.contains(&c)).to_string();
         if !clean.is_empty() {
             out.push(clean);
@@ -243,10 +245,106 @@ pub fn taken_names(chat_root: &Path) -> Vec<String> {
     shown_names(chat_root, &names).into_iter().filter_map(|(shown, _)| shown).collect()
 }
 
-/// The name for a new folder under `chat_root` made for `request`: [`short_name`], made unique; None
-/// for a request without words.
+/// A short subject for a new sidebar label when the model did not supply one.
+fn fallback_label(words: &[&str]) -> Option<String> {
+    let mut rest = subject(words);
+    // In a chain such as "build and run a ..." the second verb is also a
+    // request. Require an article so a "run tracker" keeps its first word.
+    let action = rest.strip_prefix(&["ed"]).unwrap_or(rest);
+    if let [verb, next, _, ..] = action {
+        let verb = bare(verb);
+        let article = matches!(bare(next).as_str(), "a" | "an" | "the" | "un" | "una" | "uno" | "il" | "lo" | "la");
+        if matches!(verb.as_str(), "fix" | "add" | "update" | "repair" | "remove" | "correggi" | "aggiungi" | "aggiorna" | "ripara" | "rimuovi")
+            || article && matches!(verb.as_str(), "run" | "test" | "launch" | "start" | "execute" | "esegui" | "prova" | "avvia" | "testa")
+        {
+            rest = subject(&action[1..]);
+        }
+    }
+    // Long compounds often start with a stack of qualifiers. Keep the last
+    // two words of the subject, before the purpose or implementation details.
+    let mut end = 0;
+    for word in rest {
+        let lower = bare(word);
+        if end > 0 && matches!(lower.as_str(), "showing" | "displaying" | "using" | "including" | "featuring" | "usando" | "tramite") {
+            rest = &rest[..end];
+            break;
+        }
+        if CONNECTORS.contains(&lower.as_str()) {
+            break;
+        }
+        end += 1;
+        if word.trim_end_matches(QUOTES).ends_with(END_MARKS) {
+            break;
+        }
+    }
+    name_prefix(if end > NAME_WORDS { &rest[end - 2..end] } else { rest })
+}
+
+fn credential_hint(text: &str) -> bool {
+    let lower = text.to_ascii_lowercase();
+    let mut previous = "";
+    for word in lower.split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()) {
+        if matches!(word, "password" | "passwd" | "passphrase" | "bearer" | "token" | "credential" | "credentials" |
+            "secret" | "apikey" | "credenziali" | "segreto")
+            || matches!((previous, word), ("api" | "private" | "access", "key") | ("chiave", "api" | "privata"))
+        {
+            return true;
+        }
+        previous = word;
+    }
+    false
+}
+
+/// A short task label grounded in the person's own words. Decline rather
+/// than infer a name from technical details the model supplied on its own.
+pub fn task_label(request: &str, task: &str) -> Option<String> {
+    let task = one_line(Some(task), 256)?;
+    let words: Vec<_> = task.split_whitespace().collect();
+    // A task can contain a path, address or key. Keep such text out of
+    // labels even if the same string also occurs in the person's request.
+    if words.iter().any(|w| {
+        let term = bare(w);
+        term.starts_with("sk-") || term.chars().any(|c| !c.is_alphanumeric() && !matches!(c, '-' | '’' | '\''))
+    }) || credential_hint(request) || credential_hint(&task) {
+        return None;
+    }
+
+    let label = fallback_label(&words)?;
+    let mut shared = std::collections::HashSet::new();
+    for word in label.split_whitespace().map(bare) {
+        if CONNECTORS.contains(&word.as_str()) {
+            continue;
+        }
+        if !word.starts_with(char::is_alphabetic) || word.chars().any(char::is_numeric) || !request.split_whitespace().any(|w| bare(w) == word) {
+            return None;
+        }
+        if !LEADING.contains(&word.as_str()) && !matches!(word.as_str(),
+            "app" | "application" | "project" | "script" | "tool" | "offline" | "online" | "python" | "rust" | "node" |
+            "applicazione" | "progetto" | "programma" | "strumento")
+        {
+            shared.insert(word);
+        }
+    }
+    (shared.len() >= 2).then_some(label)
+}
+
+/// Choose a display label only. An explicit name wins over the model's
+/// summary. Both follow the same size and uniqueness rules as other labels.
+pub fn suggested_name(chat_root: &Path, request: &str, suggestion: Option<&str>) -> Option<String> {
+    let line = request.lines().map(str::trim).find(|l| !l.is_empty()).unwrap_or_default();
+    let words: Vec<_> = line.split_whitespace().collect();
+    let label = named_in(&words)
+        .and_then(fit_short)
+        .or_else(|| {
+            let suggested = one_line(suggestion, NAME_READ_CHARS)?;
+            name_prefix(&suggested.split_whitespace().collect::<Vec<_>>())
+        })
+        .or_else(|| fallback_label(&words))?;
+    Some(unique_name(&label, &taken_names(chat_root)))
+}
+
 pub fn new_name(chat_root: &Path, request: &str) -> Option<String> {
-    short_name(request).map(|n| unique_name(&n, &taken_names(chat_root)))
+    suggested_name(chat_root, request, None)
 }
 
 /// Writes [`NAME_FILE`] in a folder a chat job has just made: its `name` and the `request` it was
@@ -361,6 +459,69 @@ mod tests {
         for empty in ["", "   ", "\n\t"] {
             assert_eq!(short_name(empty), None, "{empty:?}");
         }
+    }
+
+    #[test]
+    fn new_labels_keep_the_subject_after_a_chain_of_verbs() {
+        let root = std::env::temp_dir().join(format!("earendel-uncreated-labels-{}", std::process::id()));
+        let request = "Build and run an offline Python standard-library compression monitor in a new project.";
+        assert_eq!(new_name(&root, request).as_deref(), Some("Compression Monitor"));
+        assert_eq!(new_name(&root, "Create and test a daily sensor report for the lab.").as_deref(), Some("Daily Sensor Report"));
+        assert_eq!(new_name(&root, "Crea ed esegui un registro presenze per la scuola.").as_deref(), Some("Registro Presenze"));
+        assert_eq!(new_name(&root, "Make a run tracker for beginners.").as_deref(), Some("Run Tracker"));
+        assert_eq!(new_name(&root, "Make a list of parts.").as_deref(), Some("List of Parts"));
+    }
+
+    #[test]
+    fn use_task_words_only_when_the_person_supplied_the_subject() {
+        let cases = [
+            ("Plan the updates. Make a list of parts.", "make a list of parts", "List of Parts"),
+            ("Build and run an offline Python standard-library compression monitor in a new project.",
+             "Build an offline compression monitor with real measurements", "Offline Compression Monitor"),
+            ("Il totale mensile è errato. Correggi il riepilogo delle spese.", "Correggi il totale mensile", "Totale Mensile"),
+            ("Our login form stopped working.", "Fix login form", "Login Form"),
+        ];
+        for (request, task, expected) in cases {
+            assert_eq!(task_label(request, task).as_deref(), Some(expected), "{task}");
+        }
+        let game = "ottimo mi realizzi un giochino veloce con three.js? scegli tu cosa";
+        assert_eq!(task_label(game, "Three.js mini game: pilot a ship orbiting a planet, collect rings, avoid mines"), None);
+        for task in ["Orbital Dash", "Orbital giochino veloce", "giochino giochino", "Crea un gioco"] {
+            assert_eq!(task_label(game, task), None, "{task}");
+        }
+        assert_eq!(task_label("Create an offline Python project", "Offline Python project"), None);
+    }
+
+    #[test]
+    fn keep_paths_credentials_and_links_out_of_task_labels() {
+        for task in ["Cost plan /Users/me", "Cost plan https://example.org", "Cost plan me@example.org",
+                     "Cost plan user:pass", "Cost plan token=abcd", "Cost plan Bearer abc", "Cost plan\nsecret",
+                     "Cost plan sk-1234", "Cost plan \\server", "Cost plan __TOKEN__"] {
+            assert_eq!(task_label(task, task), None, "{task}");
+        }
+        assert_eq!(task_label("Password: Orange River", "Orange River"), None);
+        assert_eq!(task_label("API key: Orange River", "Orange River"), None);
+        assert_eq!(task_label("Chiave API: Orange River", "Orange River"), None);
+    }
+
+    #[test]
+    fn project_labels_prefer_the_person_then_the_suggestion_and_never_rename_a_folder() {
+        let root = std::env::temp_dir().join(format!("earendel-new-project-label-{}", std::process::id()));
+        std::fs::create_dir(&root).unwrap();
+        let dir = root.join("original-abc123");
+        std::fs::create_dir_all(&dir).unwrap();
+        write_name(&dir, "Wind Chart", "Make a wind chart");
+        let request = "Build and test a web page showing trends over time.";
+        let label = |s| suggested_name(&root, request, s);
+        assert_eq!(label(Some("wind chart")).as_deref(), Some("Wind Chart 2"));
+        assert_eq!(label(Some("Radar API")).as_deref(), Some("Radar API"));
+        assert_eq!(label(None).as_deref(), Some("Web Page"));
+        assert_eq!(label(Some("  ")), label(None));
+        assert_eq!(label(Some("One\nTwo")), label(None));
+        assert_eq!(suggested_name(&root, "Crea una pagina chiamata «Orto Felice».", Some("Wind Chart")).as_deref(), Some("Orto Felice"));
+        assert_eq!(read_name(&dir).as_deref(), Some("Wind Chart"));
+        assert_eq!(read_request(&dir).as_deref(), Some("Make a wind chart"));
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]

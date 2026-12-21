@@ -1,6 +1,7 @@
 import { create } from "zustand";
 import { pref, setPref, usePrefs } from "@/settings/prefs";
 import { followAppEvents } from "@/state/store";
+import { disposeBrowserPage } from "./browser/history";
 import { closeSection, panelTabs, showSection, type PanelTabs, type Section } from "./layout/tabs";
 import { clamp, PANEL, TERMINAL } from "./layout/widths";
 
@@ -87,6 +88,7 @@ export function openSection(section: Section) {
 export function closeTab(section: Section, { asked = false } = {}) {
   const s = get();
   if (!asked && s.unsaved.includes(section)) return set({ closing: section });
+  if (section === "browser" && s.tabs.open.includes("browser")) disposeBrowserPage();
   const tabs = closeSection(s.tabs, section);
   set({ closing: null, expanded: tabs.open.length > 0 && s.expanded });
   keep({ tabs, open: s.open && tabs.open.length > 0 });

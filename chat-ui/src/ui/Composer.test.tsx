@@ -1,11 +1,14 @@
+import { readFileSync } from "node:fs";
+import { join } from "node:path";
 import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { Tooltip } from "radix-ui";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { ChatApi } from "@/api/client";
 import type { Conversation, ModelChoice, ModelDefaults, SystemInfo } from "@/contract";
+import { newChatIn } from "@/state/projects";
 import { useDraftMemory } from "@/state/personalMemory";
 import { emptyApp } from "@/state/app";
-import { chipsOf, draftOf, saveChips, saveDraft } from "@/state/drafts";
+import { chipsOf, draftKey, draftOf, saveChips, saveDraft } from "@/state/drafts";
 import { useStore } from "@/state/store";
 import { onCommand } from "@/frame/shell";
 import { usePrompts } from "@/state/prompts";
@@ -158,6 +161,107 @@ describe("the chat's project (today's «Auto · Project» menu)", () => {
   // A new chat (no conversation yet): the chip chooses where it starts.
   const newChat = () => act(() => useStore.setState({ app: emptyApp() }));
   afterEach(() => useDraftChoice.setState({ project: null }));
+
+  it("keeps a separate unsent draft for each project and the unassigned chat", async () => {
+    localStorage.clear();
+    const host = () => ({ request: () => Promise.resolve({ projects: [] }) });
+    const upload = vi.fn(() => Promise.resolve({ id: "file-a", name: "only-a.txt", size: 1 }));
+    useStore.setState({
+      api: { host, upload, activity: () => Promise.resolve() } as unknown as ChatApi,
+      settings: { web_search_default: true } as never,
+      models: { models: [model("light", true)], default: "light" }, app: emptyApp(),
+    });
+    saveChips(draftKey(null, "project-a"), {
+      files: [], refs: [{ conversation_id: "c2", title: "Reference A" }],
+      skills: [{ id: "skill-a", name: "Skill A" }],
+    });
+    newChatIn("project-a");
+    render(<Composer conversation={null} />, { wrapper: Tooltip.Provider });
+    const box = () => screen.getByRole("textbox") as HTMLTextAreaElement;
+    const web = () => screen.getByRole("button", { name: "Web search" });
+    fireEvent.change(box(), { target: { value: "Only A" } });
+    fireEvent.click(web());
+    act(() => window.dispatchEvent(new CustomEvent(FILES_EVENT, { detail: [new File(["A"], "only-a.txt")] })));
+    await waitFor(() => expect(upload).toHaveBeenCalledOnce());
+    await waitFor(() => expect((screen.getByRole("button", { name: "Send" }) as HTMLButtonElement).disabled).toBe(false));
+    act(() => newChatIn("project-b"));
+    expect(box().value).toBe("");
+    expect(screen.queryByText("only-a.txt")).toBeNull();
+    expect(screen.queryByText("Reference A")).toBeNull();
+    expect(screen.queryByText("Skill A")).toBeNull();
+    expect(web().getAttribute("aria-pressed")).toBe("true");
+    fireEvent.change(box(), { target: { value: "Only B" } });
+    act(() => newChatIn(null));
+    expect(box().value).toBe("");
+    act(() => newChatIn("project-a"));
+    expect(box().value).toBe("Only A");
+    expect(screen.queryByText("only-a.txt")).toBeTruthy();
+    expect(screen.queryByText("Reference A")).toBeTruthy();
+    expect(screen.queryByText("Skill A")).toBeTruthy();
+    expect(web().getAttribute("aria-pressed")).toBe("false");
+    act(() => newChatIn("project-b"));
+    expect(box().value).toBe("Only B");
+    expect(web().getAttribute("aria-pressed")).toBe("true");
+    cleanup();
+    localStorage.clear();
+  });
+
+  it.each([false, true])("returns a delayed upload only to its own draft (back before completion: %s)", async (early) => {
+    localStorage.clear();
+    let finish!: () => void;
+    const upload = vi.fn(() => new Promise((resolve) => {
+      finish = () => resolve({ id: "late-a", name: "delayed-a.txt", size: 1 });
+    }));
+    useStore.setState({
+      api: { host: () => ({ request: () => Promise.resolve({}) }), upload } as unknown as ChatApi,
+      models: { models: [model("light", true)], default: "light" }, app: emptyApp(),
+    });
+    newChatIn("project-a");
+    render(<Composer conversation={null} />, { wrapper: Tooltip.Provider });
+    act(() => window.dispatchEvent(new CustomEvent(FILES_EVENT, { detail: [new File(["A"], "delayed-a.txt")] })));
+    await waitFor(() => expect(upload).toHaveBeenCalledOnce());
+    act(() => newChatIn("project-b"));
+    expect(screen.queryByText("delayed-a.txt")).toBeNull();
+    if (early) act(() => newChatIn("project-a"));
+    await act(async () => finish());
+    if (!early) {
+      expect(screen.queryByText("delayed-a.txt")).toBeNull();
+      act(() => newChatIn("project-a"));
+    }
+    expect(screen.queryByText("delayed-a.txt")).toBeTruthy();
+    cleanup();
+    expect(chipsOf(draftKey(null, "project-a")).files.map((f) => f.id)).toEqual(["late-a"]);
+    expect(chipsOf(draftKey(null, "project-b")).files).toEqual([]);
+    localStorage.clear();
+  });
+
+  it("retargets an unsent message from the picker without overwriting an occupied destination", async () => {
+    localStorage.clear();
+    const projects = [{ project_id: "a", name: "Alpha" }, { project_id: "b", name: "Beta" }];
+    const host = () => ({ request: () => Promise.resolve({ projects }) });
+    useStore.setState({
+      api: { host, activity: () => Promise.resolve() } as unknown as ChatApi,
+      settings: { web_search_default: true } as never,
+      models: { models: [model("light", true)], default: "light" }, app: emptyApp(),
+    });
+    saveDraft(draftKey(null, "b"), "Existing B");
+    newChatIn(null);
+    render(<Composer conversation={null} />, { wrapper: Tooltip.Provider });
+    const box = () => screen.getByRole("textbox") as HTMLTextAreaElement;
+    fireEvent.change(box(), { target: { value: "Choose my project" } });
+    await open("Project: Auto");
+    fireEvent.click(await screen.findByRole("menuitem", { name: "Alpha" }));
+    expect(box().value).toBe("Choose my project");
+    expect(draftOf(null)).toBe("");
+    await screen.findByRole("button", { name: "Project: Alpha" });
+    await open("Project: Alpha");
+    fireEvent.click(await screen.findByRole("menuitem", { name: "Beta" }));
+    expect(box().value).toBe("Existing B");
+    act(() => newChatIn("a"));
+    expect(box().value).toBe("Choose my project");
+    cleanup();
+    localStorage.clear();
+  });
 
   it("on a new chat, lists the Mac's projects from the host and keeps the one chosen for it, by its folder", async () => {
     const request = vi.fn(() => Promise.resolve({ projects: [{ project_id: "chat/site-1a2b3c", name: "site-1a2b3c" }, { project_id: "progetto-0123456789ab", name: "games" }] }));
@@ -330,6 +434,21 @@ describe("the chat's draft, as today's tab draft (Chat.svelte saveDraft, restore
     expect(screen.getByRole("button", { name: "Web search" }).getAttribute("aria-pressed")).toBe("true");
   });
 
+  it("retains a saved chat's Web choice when leaving before the host accepts the send", async () => {
+    let finish!: () => void;
+    const send = vi.fn(() => new Promise<void>((resolve) => { finish = resolve; }));
+    const first = show({ send });
+    fireEvent.click(screen.getByRole("button", { name: "Web search" }));
+    const box = screen.getByRole("textbox");
+    fireEvent.change(box, { target: { value: "Send this" } });
+    fireEvent.keyDown(box, { key: "Enter" });
+    await waitFor(() => expect(send).toHaveBeenCalledOnce());
+    first.unmount();
+    await act(async () => finish());
+    show();
+    expect(screen.getByRole("button", { name: "Web search" }).getAttribute("aria-pressed")).toBe("true");
+  });
+
   it("a model change sets the new model's tools, skills and filters, kept with the chat; a model without defaults selects no skills and leaves the rest", async () => {
     const patchConversation = vi.fn(() => Promise.resolve(chat));
     const view = show({ patchConversation });
@@ -348,6 +467,49 @@ describe("a new chat's draft after its first message", () => {
     cleanup();
     localStorage.clear();
     location.hash = "";
+    useDraftChoice.setState({ project: null });
+  });
+
+  const firstSend = (send: () => Promise<unknown>) => {
+    useStore.setState({
+      api: { activity: () => Promise.resolve(), host: () => ({ request: () => Promise.resolve() }), createConversation: () => Promise.resolve({}), send } as unknown as ChatApi,
+      toast: undefined, models: { models: [model("light", true)], default: "light" }, app: emptyApp(),
+    });
+    newChatIn("project-a");
+    const view = render(<Composer conversation={null} />, { wrapper: Tooltip.Provider });
+    const box = screen.getByRole("textbox") as HTMLTextAreaElement;
+    fireEvent.change(box, { target: { value: "First" } });
+    fireEvent.keyDown(box, { key: "Enter" });
+    return { view, box };
+  };
+
+  it("restores the original draft and files when the send is refused in place", async () => {
+    saveChips(draftKey(null, "project-a"), { files: [{ id: "f1", name: "notes.txt", size: 12 }], refs: [] });
+    const { box } = firstSend(() => Promise.reject(new Error("refused")));
+    await waitFor(() => expect(useStore.getState().toast?.text).toBe("refused"));
+    expect(box.value).toBe("First");
+    expect(draftOf(draftKey(null, "project-a"))).toBe("First");
+    expect(screen.getByText("notes.txt")).toBeTruthy();
+    expect(chipsOf(draftKey(null, "project-a")).files[0]?.id).toBe("f1");
+  });
+
+  it.each(["accepted", "refused"])("keeps a second project's text after the first send is %s", async (result) => {
+    let finish!: () => void;
+    const send = vi.fn(() => new Promise((resolve, reject) => {
+      finish = () => result === "accepted" ? resolve({}) : reject(new Error("refused"));
+    }));
+    const { view, box } = firstSend(send);
+    await waitFor(() => expect(send).toHaveBeenCalledOnce());
+    expect(box.value).toBe("");
+    act(() => newChatIn("project-b"));
+    const secondBox = screen.getByRole("textbox") as HTMLTextAreaElement;
+    fireEvent.change(secondBox, { target: { value: "Second" } });
+    act(() => window.dispatchEvent(new Event(FLUSH_DRAFT_EVENT_NAME)));
+    await act(async () => finish());
+    expect(secondBox.value).toBe("Second");
+    expect(draftOf(draftKey(null, "project-b"))).toBe("Second");
+    view.unmount();
+    expect(draftOf(draftKey(null, "project-b"))).toBe("Second");
   });
 
   it("forgets the files it sent, though the new chat's address takes the composer away first", async () => {
@@ -402,6 +564,24 @@ describe("personal memory per chat (today's «+» › Personal memory, protocol 
     fireEvent.keyDown(trigger, { key: "Enter" });
     return screen.findByRole("menuitemcheckbox", { name: /Personal memory/ });
   };
+
+  it("keeps Web search an icon-only circle matching Personal memory, even when toggled", () => {
+    setup({});
+    act(() => useStore.setState({ system: system("1.29.2") }));
+    const web = screen.getByRole("button", { name: "Web search" });
+    const memory = screen.getByRole("button", { name: "Personal memory on · Turn off for this chat" });
+    if (web.getAttribute("aria-pressed") !== "true") fireEvent.click(web);
+    expect(web.textContent).toBe("");
+    expect(web.querySelector("svg")).toBeTruthy();
+    expect(web.className).toBe(memory.className);
+    fireEvent.click(web);
+    expect(web.getAttribute("aria-pressed")).toBe("false");
+    expect(web.classList.contains("rounded-full")).toBe(true);
+    expect(web.textContent).toBe("");
+    expect(memory.getAttribute("aria-pressed")).toBe("true");
+    fireEvent.click(web);
+    expect(web.getAttribute("aria-pressed")).toBe("true");
+  });
 
   it("on by default with its chip; the row or the chip turns it off for this chat only", async () => {
     const patchConversation = vi.fn(() => Promise.resolve({}));
@@ -694,7 +874,7 @@ describe("today's temporary chat in the composer (host 1.39.0, protocol §4.7)",
   const sys = (protocol: string) => ({ protocol, host_version: "0", ready: { host: true, engine: true, models: true }, reasons: [], voice: { dictation: false, speech: false } }) as SystemInfo;
   afterEach(() => {
     cleanup();
-    useTemporary.setState({ on: false, pending: null, live: {} });
+    useTemporary.setState({ on: false, pending: {}, live: {} });
     useStore.setState({ conv: null, system: undefined });
     saveDraft(null, "");
     saveChips(null, { files: [], refs: [] });
@@ -737,6 +917,29 @@ describe("today's temporary chat in the composer (host 1.39.0, protocol §4.7)",
     type("/");
     const list = await screen.findByRole("listbox", { name: "Commands" });
     expect(list.textContent).not.toContain("Temporary");
+  });
+
+  it("does not revive an inactive project's temporary file after closing temporary mode", async () => {
+    const createConversation = vi.fn(() => Promise.resolve({ id: "temporary:late", title: "", temporary: true }));
+    const deleteConversation = vi.fn(() => Promise.resolve());
+    let finish!: () => void;
+    const upload = vi.fn(() => new Promise((resolve) => {
+      finish = () => resolve({ id: "gone", name: "gone.txt", size: 1 });
+    }));
+    newChatIn("project-a");
+    setTemporary(true);
+    show({ createConversation, deleteConversation, upload }, "1.39.0");
+    act(() => window.dispatchEvent(new CustomEvent(FILES_EVENT, { detail: [new File(["A"], "gone.txt")] })));
+    await waitFor(() => expect(upload).toHaveBeenCalledOnce());
+    act(() => newChatIn("project-b"));
+    act(() => setTemporary(false));
+    await act(async () => finish());
+    act(() => newChatIn("project-a"));
+    expect(screen.queryByText("gone.txt")).toBeNull();
+    expect(chipsOf(draftKey(null, "project-a")).files).toEqual([]);
+    cleanup();
+    useDraftChoice.setState({ project: null });
+    localStorage.clear();
   });
 
   it("files dropped on a new temporary chat make the chat once, and each names it", async () => {
@@ -1043,6 +1246,53 @@ describe("the composer names the reasoning level and the project as 0.5 does (6c
   it("labels the project chip «Auto · Project» until a project is chosen", () => {
     show(null);
     expect(screen.getByLabelText("Project: Auto").textContent).toContain("Auto · Project");
+  });
+});
+
+describe("native Attach Files", () => {
+  afterEach(() => {
+    cleanup();
+    saveChips("c1", { files: [], refs: [] });
+  });
+
+  it("requests the composer's picker without passing paths from the shell", () => {
+    const shell = readFileSync(join(import.meta.dirname, "../../../shell/app/src/main.rs"), "utf8");
+    const action = shell.split("Action::AttachFiles =>")[1]?.split("Action::")[0];
+    expect(action).toContain('"earendel:pick-files"');
+    expect(action).not.toContain("pick_files");
+  });
+
+  it("offers a real click when WebKit ignores the menu click, then uploads each selected file once", async () => {
+    const upload = vi.fn((f: File) => Promise.resolve({ id: f.name, name: f.name, size: f.size }));
+    setup({ upload } as unknown as Partial<ChatApi>);
+    const input = document.querySelector<HTMLInputElement>('input[type="file"]')!;
+    const click = vi.spyOn(input, "click").mockImplementation(() => {});
+    act(() => void window.dispatchEvent(new CustomEvent("earendel:pick-files")));
+    expect(click).toHaveBeenCalledOnce();
+    expect(upload).not.toHaveBeenCalled();
+    fireEvent.click(await screen.findByRole("menuitem", { name: "Upload files from this Mac" }));
+    expect(click).toHaveBeenCalledTimes(2);
+    const files = [new File(["A"], "first.txt"), new File(["B"], "second.txt")];
+    fireEvent.change(input, { target: { files } });
+    await waitFor(() => expect(upload).toHaveBeenCalledTimes(2));
+    expect(upload.mock.calls).toEqual(files.map((file) => [file, file.name, "c1"]));
+    expect(screen.queryByRole("menu")).toBeNull();
+  });
+
+  it("closes the fallback on picker cancellation and never treats path strings as files", async () => {
+    const upload = vi.fn();
+    setup({ upload });
+    const input = document.querySelector<HTMLInputElement>('input[type="file"]')!;
+    vi.spyOn(input, "click").mockImplementation(() => { throw new DOMException("Blocked", "NotAllowedError"); });
+    act(() => void window.dispatchEvent(new CustomEvent("earendel:pick-files")));
+    await screen.findByRole("menuitem", { name: "Upload files from this Mac" });
+    fireEvent(input, new Event("cancel"));
+    expect(screen.queryByRole("menu")).toBeNull();
+    await act(async () => {
+      window.dispatchEvent(new CustomEvent(FILES_EVENT, { detail: { paths: ["/private/example"] } }));
+      window.dispatchEvent(new CustomEvent(FILES_EVENT, { detail: ["/private/example"] }));
+    });
+    expect(upload).not.toHaveBeenCalled();
   });
 });
 

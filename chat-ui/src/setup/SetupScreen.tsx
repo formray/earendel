@@ -1,3 +1,4 @@
+import "./setup.css";
 import { useEffect, useRef, useState } from "react";
 import { translate } from "@/i18n/i18n";
 import { onSetup, shell } from "@/frame/shell";
@@ -34,6 +35,7 @@ export function SetupScreen({ languages = navigator.languages }: { languages?: r
   );
   const [details, setDetails] = useState(false);
   const retry = useRef<HTMLButtonElement>(null);
+  const body = useRef<HTMLElement>(null);
 
   useEffect(() => onSetup((line) => setScreen((s) => receive(s, line, Date.now() / 1000))), []);
   useEffect(() => {
@@ -61,6 +63,7 @@ export function SetupScreen({ languages = navigator.languages }: { languages?: r
   const tryAgain = () => {
     const bridge = shell();
     if (!bridge) return;
+    if (body.current) body.current.scrollTop = 0;
     setScreen(reset(lang));
     void bridge.retrySetup().catch(() => setScreen(failed));
   };
@@ -71,18 +74,20 @@ export function SetupScreen({ languages = navigator.languages }: { languages?: r
   return (
     // The setup window only moves (founder, 2026-12-07): any empty part of the page drags it; buttons, fields
     // and labels stay controls (Tauri's "deep" drag region), and the details text stays selectable.
-    <div data-tauri-drag-region="deep" style={SETUP_VARS} className="h-full overflow-y-auto text-(--setup-ink) antialiased [color-scheme:dark]">
-      <div className="relative flex min-h-full flex-col">
+    <div data-tauri-drag-region="deep" style={SETUP_VARS} className="setup-frame h-full overflow-hidden text-(--setup-ink) antialiased [color-scheme:dark]">
+      <div className="relative h-full">
         <Backdrop sky={sky} running={running(motion)} fade={crossfades(motion, true)} reduced={reduced(motion)} onRenderer={(renderer) => setMotion((m) => ({ ...m, renderer }))} />
-        <main className="mx-auto w-full max-w-[1140px] px-12 pt-[clamp(58px,9.5vh,120px)] pb-[35px] max-[850px]:px-[30px]">
-          <div className="flex items-center gap-[13px]">
-            <BrandSymbol />
-            <span className="text-[32px] font-medium tracking-[-1.3px] text-(--setup-title)">earendel</span>
-          </div>
-          <p className="mt-[14px] text-[14px] text-(--setup-tagline)">{t("Your AI space, on this Mac.")}</p>
+        <main className="setup-layout mx-auto w-full max-w-[1140px]">
+          <header className="setup-brand">
+            <div className="flex items-center gap-[13px]">
+              <BrandSymbol />
+              <span className="text-[32px] font-medium tracking-[-1.3px] text-(--setup-title)">earendel</span>
+            </div>
+            <p className="mt-2 text-[14px] text-(--setup-tagline)">{t("Your AI space, on this Mac.")}</p>
+          </header>
 
-          <div className="mt-[60px] grid grid-cols-[190px_1fr] gap-x-[45px] max-[850px]:grid-cols-[155px_1fr] max-[850px]:gap-x-[25px] max-[560px]:block">
-            <ol aria-label={t("Setup steps")} className="grid content-start gap-[29px] max-[560px]:mb-8">
+          <div className="setup-work">
+            <ol aria-label={t("Setup steps")} className="setup-steps grid content-start">
               {v.steps.map((s) => (
                 <li
                   key={s.id}
@@ -91,23 +96,23 @@ export function SetupScreen({ languages = navigator.languages }: { languages?: r
                   className={cx("flex items-center gap-[14px] text-[15px] font-medium whitespace-nowrap", STEP_INK[s.state])}
                 >
                   <StepMark state={s.state} />
-                  {s.title}
+                  <span>{s.title}</span>
                 </li>
               ))}
             </ol>
 
-            <section aria-label={t("Setup")} aria-live="polite" className="min-w-0">
+            <section ref={body} aria-label={t("Setup")} aria-live="polite" data-setup-body="" className="min-h-0 min-w-0 overflow-y-auto [overflow-wrap:anywhere]">
               {/* Fixed rows (founder, 2026-12-10): the headline keeps two lines and the download its row, so
                   a longer step never moves what is below; each new step's words arrive as in the welcome. */}
-              <p key={`e-${v.eyebrow}`} className={cx("setup-rise mb-[22px] text-[12px] font-semibold tracking-[.1em]", v.failed ? "text-(--setup-failure)" : "text-(--setup-ice)")}>{v.eyebrow}</p>
-              <h1 data-setup-row="headline" className={cx("mb-5 min-h-[2.4em] text-[clamp(26px,3vw,36px)] leading-[1.2] font-semibold tracking-[-1.1px]", v.failed ? "text-(--setup-failure)" : "text-(--setup-title)")}>
+              <p key={`e-${v.eyebrow}`} className={cx("setup-rise mb-3 text-[12px] font-semibold tracking-[.1em]", v.failed ? "text-(--setup-failure)" : "text-(--setup-ice)")}>{v.eyebrow}</p>
+              <h1 data-setup-row="headline" className={cx("mb-4 min-h-[2.4em] text-[clamp(21px,3cqw,34px)] leading-[1.2] font-semibold tracking-[-1.1px]", v.failed ? "text-(--setup-failure)" : "text-(--setup-title)")}>
                 <Words key={v.headline} text={v.headline} />
               </h1>
-              <div data-setup-row="progress" className="min-h-[138px]">
+              <div data-setup-row="progress" className="min-h-[110px]">
               {v.amount && <p className="setup-rise text-[17px] text-(--setup-amount) tabular-nums [overflow-wrap:anywhere]">{v.amount}</p>}
               {v.meter && (
                 <div>
-                  <div className="mt-[25px] mb-3 flex justify-between gap-4 text-[14px] text-(--setup-ice) tabular-nums">
+                  <div className="mt-4 mb-2 flex flex-wrap justify-between gap-x-4 text-[14px] text-(--setup-ice) tabular-nums">
                     <span>{v.meter.percent}</span>
                     <span className="text-[12px] text-(--setup-pace)">{v.meter.pace}</span>
                   </div>
@@ -130,42 +135,20 @@ export function SetupScreen({ languages = navigator.languages }: { languages?: r
                   </div>
                 </div>
               )}
-              <p className="mt-[17px] text-[13px] text-(--setup-muted) tabular-nums">{v.time}</p>
+              <p className="mt-3 text-[13px] text-(--setup-muted) tabular-nums">{v.time}</p>
               </div>
-              <p key={`h-${v.hint}`} data-setup-row="hint" className="setup-rise mt-[22px] mb-4 min-h-[3.4em] max-w-[520px] text-[13px] leading-[1.7] text-(--setup-muted)">{v.hint}</p>
-              {(v.retry || canReveal || canEnter) && (
-                <div className="mb-3 flex gap-2.5">
-                  {canEnter && (
-                    <button type="button" onClick={enterNow} title={t("Open Earendel now: the download goes on, and Arc answers as soon as Arc Light is here.")} className={cx(QUIET, FOCUS, "border-(--setup-ice-line) text-(--setup-ice-bright)")}>
-                      {t("Enter now")}
-                    </button>
-                  )}
-                  {v.retry && (
-                    <button ref={retry} type="button" onClick={tryAgain} className={cx(QUIET, FOCUS, "border-(--setup-ice-line) text-(--setup-ice-bright)")}>
-                      {t("Try again")}
-                    </button>
-                  )}
-                  {canReveal && (
-                    <button type="button" onClick={() => revealReport(report.path)} className={cx(QUIET, FOCUS)}>
-                      {t("Show report")}
-                    </button>
-                  )}
-                </div>
-              )}
-              <button type="button" aria-expanded={details} onClick={() => setDetails((d) => !d)} className={cx("min-h-9 text-[13px] text-(--setup-detail) underline underline-offset-2", FOCUS)}>
-                {details ? t("Hide details") : t("Technical details")}
-              </button>
-              {details && (
-                <pre data-tauri-drag-region="false" className="mt-2 h-[140px] overflow-y-auto border border-(--setup-line) bg-(--setup-well) p-3 font-mono text-[11px] leading-[1.65] whitespace-pre-wrap text-(--setup-detail) [overflow-wrap:anywhere]">
-                  {screen.lines.join("\n")}
-                </pre>
-              )}
+              <p key={`h-${v.hint}`} data-setup-row="hint" className="setup-rise mt-4 pb-2 min-h-[3.4em] max-w-[520px] text-[13px] leading-[1.7] text-(--setup-muted)">{v.hint}</p>
             </section>
           </div>
 
-          {/* The sky selector alone (founder, 2026-12-07): no «Background» caption, no pause and no «Reduced
-              motion» box; the sky stays still when macOS's own Reduce motion is on. */}
-          <div className="mt-[52px]">
+          {details && (
+            <pre id="setup-log" tabIndex={0} data-tauri-drag-region="false" className="setup-log overflow-y-auto rounded-lg border border-(--setup-line) bg-(--setup-well) p-3 font-mono text-[11px] leading-[1.65] whitespace-pre-wrap text-(--setup-detail) [overflow-wrap:anywhere]">
+              {screen.lines.join("\n")}
+            </pre>
+          )}
+          <footer className="setup-footer border-t border-(--setup-line)">
+            {/* The sky selector alone (founder, 2026-12-07): no «Background» caption, no pause and no «Reduced
+                motion» box; the sky stays still when macOS's own Reduce motion is on. */}
             <fieldset aria-label={t("Background")} title={t("Decorative background: it does not affect the download")} className="flex w-fit gap-[3px] rounded-full border border-(--setup-line) bg-(--setup-panel-strong) p-[3px]">
               {(Object.keys(SKIES) as Sky[]).map((k) => (
                 <label key={k} className="group relative cursor-pointer">
@@ -176,7 +159,32 @@ export function SetupScreen({ languages = navigator.languages }: { languages?: r
                 </label>
               ))}
             </fieldset>
-          </div>
+            <button type="button" aria-expanded={details} aria-controls={details ? "setup-log" : undefined} onClick={() => setDetails((d) => !d)} className={cx("setup-toggle inline-flex min-h-9 items-center gap-2 text-[13px] text-(--setup-detail) hover:text-(--setup-title)", FOCUS)}>
+              <svg aria-hidden className={cx("size-3 shrink-0", details && "rotate-180")} viewBox="0 0 12 12" fill="none">
+                <path d="M2 8l4-4 4 4" stroke="currentColor" strokeLinecap="round" strokeLinejoin="round" strokeWidth="1.5" />
+              </svg>
+              {details ? t("Hide details") : t("Technical details")}
+            </button>
+            {(v.retry || canReveal || canEnter) && (
+              <div className="setup-actions flex flex-wrap justify-end gap-2">
+                {canEnter && (
+                  <button type="button" onClick={enterNow} title={t("Open Earendel now. Setup continues and Arc can answer as soon as a model is ready.")} className={cx(QUIET, FOCUS, "border-(--setup-ice-line) text-(--setup-ice-bright)")}>
+                    {t("Enter now")}
+                  </button>
+                )}
+                {v.retry && (
+                  <button ref={retry} type="button" onClick={tryAgain} className={cx(QUIET, FOCUS, "border-(--setup-ice-line) text-(--setup-ice-bright)")}>
+                    {t("Try again")}
+                  </button>
+                )}
+                {canReveal && (
+                  <button type="button" onClick={() => revealReport(report.path)} className={cx(QUIET, FOCUS)}>
+                    {t("Show report")}
+                  </button>
+                )}
+              </div>
+            )}
+          </footer>
         </main>
       </div>
     </div>

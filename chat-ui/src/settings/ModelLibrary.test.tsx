@@ -1,7 +1,9 @@
 import { act, cleanup, fireEvent, render, screen, within } from "@testing-library/react";
 import { Tooltip } from "radix-ui";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { Models } from "./pages/Models";
 import { ModelLibrary } from "./ModelLibrary";
+import { saveRanking } from "./popularity";
 import { pref, usePrefs } from "./prefs";
 
 // Models › On the Mac › the library and Find more models, against the engine answers of today's
@@ -47,8 +49,14 @@ const machine = { memory_gb: 68.7, budget_gb: 41.2, available_gb: 18.0, used_gb:
 
 /** The library as the Settings window holds it (the app's one tooltip provider around it). */
 const show = () => render(<ModelLibrary />, { wrapper: Tooltip.Provider });
+const hub = () => render(<Models sub={4} title="Hugging Face" />, { wrapper: Tooltip.Provider });
 const posts = (path: string) => host.sent.filter(([m, p]) => m === "POST" && p === path).map(([, , b]) => b);
 const click = (name: string | RegExp, scope: HTMLElement = document.body) => act(async () => fireEvent.click(within(scope).getByRole("button", { name })));
+const selectBand = async (name: RegExp) => {
+  const tab = screen.getByRole("tab", { name });
+  await act(async () => { fireEvent.keyDown(tab, { key: "Enter" }); });
+  expect(tab.getAttribute("aria-selected")).toBe("true");
+};
 const row = (name: string) => screen.getByTitle(name).closest("tr")!;
 const confirm = (name: string) => act(async () => fireEvent.click(within(screen.getByRole("alertdialog")).getByRole("button", { name })));
 
@@ -178,7 +186,7 @@ describe("Models › On the Mac › Find more models and Your models", () => {
   it("searches, lists a repository's files and downloads one with its SHA-256", async () => {
     host.answers.set("/models/search", { ok: true, value: { repos: [{ repo: "org/Some-GGUF", license: "apache-2.0", license_ok: true }, { repo: "org/Other-GGUF", license: "llama3", license_ok: false }] } });
     host.answers.set("/models/files", { ok: true, value: { revision: "a".repeat(40), files: [{ file: "some-Q4_K_M.gguf", size_bytes: 5_000_000_000, sha256: "b".repeat(64) }], projectors: [] } });
-    show();
+    hub();
     fireEvent.change(screen.getByRole("textbox", { name: "Search Hugging Face" }), { target: { value: "some model" } });
     await click("Search");
     expect(host.sent.at(-1)!.slice(0, 2)).toEqual(["GET", "/models/search?q=some%20model"]);
@@ -311,4 +319,211 @@ describe("Models › On the Mac › the external models folder", () => {
     expect(screen.getByRole("button", { name: /Arc Medium, Inkling 2 Mini/ }).textContent).toContain("not available: disk not connected");
     expect(screen.queryByRole("button", { name: "Download and set up" })).toBeNull();
   });
+});
+
+it("refreshes Hugging Face only on request, keeps the offline ranking and never changes the model", async () => {
+  const path = "/models/search?ranking=downloads";
+  host.answers.set("/models/search", { ok: true, value: { repos: [{ repo: "org/small", downloads: 123, parameters: 4e9 }] } });
+  const first = hub();
+  expect(host.sent).toEqual([]);
+  await click("Refresh ranking");
+  expect(screen.getByText("1. org/small")).toBeTruthy();
+  expect(screen.getByText("123 downloads")).toBeTruthy();
+  expect(screen.getByText(/^Updated /)).toBeTruthy();
+  first.unmount();
+  hub();
+  expect(screen.getByText("1. org/small")).toBeTruthy();
+  host.answers.set("/models/search", { ok: false });
+  await click("Refresh ranking");
+  expect(screen.getByText(/Could not update the ranking/)).toBeTruthy();
+  expect(screen.getByText("1. org/small")).toBeTruthy();
+  expect(host.sent).toEqual([["GET", path, undefined], ["GET", path, undefined]]);
+});
+
+it("separates exploration from the Mac and only lists files after a click", async () => {
+  const local = show();
+  expect(screen.queryByText("Refresh ranking")).toBeNull();
+  local.unmount();
+  host.answers.set("/models/search", { ok: true, value: { repos: [
+    { repo: "org/Bolt-4B-GGUF", downloads: 123, parameters: 4e9, kind: "text-generation", architecture: "gemma4" },
+    { repo: "other/Test-5B", downloads: 100, parameters: 5e9 },
+  ] } });
+  const sha256 = "a".repeat(64);
+  const revision = "f".repeat(40);
+  host.answers.set("/models/files", { ok: true, value: { revision, files: [
+    { file: "a-Q8.gguf", size_bytes: 3e9, sha256 },
+    { file: "mtp-draft.gguf", size_bytes: 4e9, sha256 },
+    { file: "a-00001-of-00003.gguf", size_bytes: 4e9, sha256 },
+  ] } });
+  hub();
+  await click("Refresh ranking");
+  expect(host.sent).toHaveLength(1);
+  expect(screen.getByText("gemma4")).toBeTruthy();
+  await click("View files · org/Bolt-4B-GGUF");
+  expect(host.sent.at(-1)?.[1]).toBe("/models/files?repo=org%2FBolt-4B-GGUF");
+  expect(screen.queryByText("mtp-draft.gguf")).toBeNull();
+  expect(screen.queryByText("a-00001-of-00003.gguf")).toBeNull();
+  expect(posts("/models/download")).toEqual([]);
+  await click("Download · 3.0 GB");
+  expect(posts("/models/download")).toEqual([{ repo: "org/Bolt-4B-GGUF", revision, file: "a-Q8.gguf", size_bytes: 3e9, sha256 }]);
+  expect(posts("/models/use")).toEqual([]);
+});
+
+it("only offers measured local files from the exact ranked repository and leaves role choice to the person", async () => {
+  host.reads.set("/models/found", { found: [
+    { repo: "other/M", path: "/off/other/m.gguf", file: "m.gguf" },
+    { repo: "org/M", path: "/off/org/m.gguf", file: "m.gguf", mmproj_path: "/off/org/mmproj.gguf" },
+  ] });
+  host.answers.set("/models/inspect", { ok: true, value: { architecture: "m", gb: 4, ctx: 32768, fits: { light: true } } });
+  host.answers.set("/models/search", { ok: true, value: { repos: [{ repo: "org/M", downloads: 888, parameters: 4e9 }] } });
+  hub();
+  await click("Refresh ranking");
+  expect(posts("/models/use")).toEqual([]);
+  const entry = screen.getByRole("article", { name: "org/M" });
+  expect(within(entry).queryByText("Use for Heavy")).toBeNull();
+  await click("Use for Light", entry);
+  expect(posts("/models/use")).toEqual([{ gguf: "/off/org/m.gguf", role: "light", mmproj: "/off/org/mmproj.gguf" }]);
+});
+
+it("puts the publisher, the reason for the lead and an experiment next to a known model, without guessing from a name alone", async () => {
+  const name = "Nemotron-3.5-Bolt-E4B-Artemis-GGUF";
+  host.answers.set("/models/search", { ok: true, value: { repos: [
+    { repo: "turintech/" + name, downloads: 123, parameters: 7518069290 },
+    { repo: "other/" + name, downloads: 100, parameters: 7518069290 },
+    { repo: "turn/medium", downloads: 500, parameters: 9e9 },
+  ] } });
+  hub();
+  await click("Refresh ranking");
+  const lead = within(screen.getByRole("article", { name: "turintech/" + name }));
+  expect(lead.getByText("Nemotron 3.5 Bolt E4B")).toBeTruthy();
+  expect(lead.getByText("turintech")).toBeTruthy();
+  expect(lead.getByText(/23 more downloads/)).toBeTruthy();
+  expect(lead.getByText(/NVIDIA/)).toBeTruthy();
+  expect(within(screen.getByRole("article", { name: "other/" + name })).queryByText(/NVIDIA/)).toBeNull();
+  expect(host.sent).toHaveLength(1);
+});
+
+it("shows the selected projector in the total and includes only that projector in the download", async () => {
+  const revision = "f".repeat(40);
+  const model = { file: "alpha.gguf", size_bytes: 3e9, sha256: "a".repeat(64) };
+  const projector = { file: "mmproj-Q8.gguf", size_bytes: 5e8, sha256: "b".repeat(64) };
+  host.answers.set("/models/search", { ok: true, value: { repos: [{ repo: "org/test", downloads: 8, parameters: 5e9 }] } });
+  host.answers.set("/models/files", { ok: true, value: { revision, files: [model], projectors: [projector, { ...projector, file: "mmproj-F16.gguf", size_bytes: 1e9 }] } });
+  hub();
+  await click("Refresh ranking");
+  await click("View files · org/test");
+  expect(screen.getByText("Download · 3.0 GB")).toBeTruthy();
+  // jsdom provides the select semantics but has no layout or scrollIntoView.
+  const scroll = Element.prototype.scrollIntoView;
+  Element.prototype.scrollIntoView = () => undefined;
+  try {
+    await act(async () => fireEvent.click(screen.getByRole("combobox", { name: "Image projector" })));
+    const option = screen.getByRole("option", { name: /mmproj-Q8.gguf/ });
+    await act(async () => fireEvent.keyDown(option, { key: "Enter" }));
+  } finally {
+    Element.prototype.scrollIntoView = scroll;
+  }
+  await click("Download · 3.5 GB");
+  expect(posts("/models/download")).toEqual([{ repo: "org/test", revision, ...model, mmproj: projector }]);
+});
+
+it("shows transfers from the host without rerunning the inspection when progress changes", async () => {
+  const key = "org/M/m.gguf";
+  const found = [{ repo: "org/S", file: "s.gguf", path: "/off/org/S/s.gguf" }];
+  saveRanking({ updated: Date.now(), repos: [{ repo: "org/S", parameters: 4e9, downloads: 123 }] });
+  host.answers.set("/models/inspect", { ok: true, value: { architecture: "m", gb: 4, ctx: 32768, fits: { light: true } } });
+  host.reads.set("/models/found", { found, transfers: [{ key, state: "downloading", done: 50, total: 100 }] });
+  const result = hub();
+  expect(screen.getByText(/50%/)).toBeTruthy();
+  expect(screen.getByText(/On the Mac · s.gguf/)).toBeTruthy();
+  host.reads.set("/models/found", { found, transfers: [{ key, state: "failed", error: "Disk full" }] });
+  await act(async () => result.rerender(<Models sub={4} title="Hugging Face" />));
+  expect(screen.getByText(/Disk full/)).toBeTruthy();
+  expect(posts("/models/inspect")).toHaveLength(1);
+});
+
+it("inspects only visible repositories and reuses the result on return to a band", async () => {
+  const found = ["small", "large", "absent"].map((name) => ({ repo: "org/" + name, path: "/off/" + name + ".gguf" }));
+  host.reads.set("/models/found", { found, transfers: [] });
+  host.answers.set("/models/search", { ok: true, value: { repos: [
+    { repo: "org/small", parameters: 4e9, downloads: 123 },
+    { repo: "org/large", parameters: 32e9, downloads: 89 },
+  ] } });
+  host.answers.set("/models/inspect", { ok: true, value: { architecture: "m", gb: 4, ctx: 32768, fits: { light: true } } });
+  await act(async () => { hub(); });
+  expect(posts("/models/inspect")).toEqual([]);
+  await click("Refresh ranking");
+  expect(posts("/models/inspect")).toEqual([{ gguf: "/off/small.gguf" }]);
+  await selectBand(/Heavy/);
+  await selectBand(/Light/);
+  expect(posts("/models/inspect")).toEqual([{ gguf: "/off/small.gguf" }, { gguf: "/off/large.gguf" }]);
+  expect(posts("/models/use")).toEqual([]);
+});
+
+it("recognizes an installed catalog copy from the ranked publisher without probing unrelated catalog models", async () => {
+  const local = { ...catalog().offers.at(-1), repo: "org/test", mmproj_path: "/m/projector.gguf" };
+  host.reads.set("/models/catalog", { offers: [local, { ...catalog().offers[3], repo: "other/test" }] });
+  host.answers.set("/models/search", { ok: true, value: { repos: [{ repo: "org/test", downloads: 123, parameters: 4e9 }] } });
+  host.answers.set("/models/inspect", { ok: true, value: { architecture: "m", gb: 4, ctx: 32768, fits: { light: true } } });
+  hub();
+  expect(host.sent).toEqual([]);
+  await click("Refresh ranking");
+  const entry = screen.getByRole("article", { name: "org/test" });
+  expect(within(entry).getByText(/g8.gguf/)).toBeTruthy();
+  expect(posts("/models/inspect")).toEqual([{ gguf: "/m/g8.gguf", mmproj: "/m/projector.gguf" }]);
+  expect(posts("/models/use")).toEqual([]);
+  host.answers.set("/models/use", { ok: false, reason: "this file is busy" });
+  await click("Use for Light", entry);
+  expect(within(entry).getByText(/this file is busy/)).toBeTruthy();
+});
+
+it("shows the installed catalog copy of a search result even when the ranking has never been fetched", async () => {
+  const repo = "org/test";
+  host.reads.set("/models/catalog", { offers: [{ ...catalog().offers.at(-1), repo }, { ...catalog().offers[3], repo: "other/test" }] });
+  host.answers.set("/models/search", { ok: true, value: { repos: [{ repo }] } });
+  host.answers.set("/models/inspect", { ok: true, value: { architecture: "m", gb: 4, ctx: 32768, fits: { light: true } } });
+  hub();
+  expect(host.sent).toEqual([]);
+  fireEvent.change(screen.getByRole("textbox", { name: "Search Hugging Face" }), { target: { value: "test" } });
+  await click("Search");
+  expect(posts("/models/inspect")).toEqual([{ gguf: "/m/g8.gguf" }]);
+  expect(screen.getByText(/g8.gguf/)).toBeTruthy();
+  expect(posts("/models/use")).toEqual([]);
+});
+
+it("keeps a single inspection in flight across On the Mac and Hugging Face", async () => {
+  const found = ["one", "two"].map((name) => ({ repo: "org/" + name, path: "/off/" + name + ".gguf" }));
+  host.reads.set("/models/found", { found, transfers: [] });
+  host.held = [];
+  saveRanking({ updated: Date.now(), repos: [{ repo: "org/two", parameters: 4e9, downloads: 123 }] });
+  host.answers.set("/models/inspect", { ok: true, value: { architecture: "m", gb: 4, ctx: 32768, fits: { light: true } } });
+  const mac = <Models sub={0} title="On the Mac" />;
+  const discover = <Models sub={4} title="Hugging Face" />;
+  const view = render(mac, { wrapper: Tooltip.Provider });
+  view.rerender(discover);
+  expect(screen.getByRole("article", { name: "org/two" })).toBeTruthy();
+  expect(posts("/models/inspect")).toEqual([{ gguf: "/off/one.gguf" }]);
+  await act(async () => host.held!.shift()!());
+  view.rerender(mac);
+  view.rerender(discover);
+  await act(async () => host.held!.shift()!());
+  expect(screen.getByText("Use for Light")).toBeTruthy();
+  view.rerender(mac);
+  expect(posts("/models/inspect")).toEqual([{ gguf: "/off/one.gguf" }, { gguf: "/off/two.gguf" }]);
+  expect(posts("/models/use")).toEqual([]);
+});
+
+it("waits for the running inspection before measuring another band, skipping files that left the page", async () => {
+  const found = ["one", "two", "three"].map((name) => ({ repo: "org/" + name, path: "/off/" + name + ".gguf" }));
+  host.reads.set("/models/found", { found, transfers: [] });
+  host.held = [];
+  saveRanking({ updated: Date.now(), repos: found.map(({ repo }, i) => ({ repo, parameters: i === 2 ? 32e9 : 4e9, downloads: 123 - i })) });
+  host.answers.set("/models/inspect", { ok: true, value: { architecture: "m", gb: 4, ctx: 32768, fits: { heavy: true } } });
+  hub();
+  await selectBand(/Heavy/);
+  expect(posts("/models/inspect")).toEqual([{ gguf: "/off/one.gguf" }]);
+  await act(async () => host.held!.shift()!());
+  expect(posts("/models/inspect")).toEqual([{ gguf: "/off/one.gguf" }, { gguf: "/off/three.gguf" }]);
+  await act(async () => host.held!.shift()!());
+  expect(screen.getByText("Use for Heavy")).toBeTruthy();
 });

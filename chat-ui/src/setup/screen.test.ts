@@ -125,6 +125,11 @@ describe("the setup screen (SetupView, SetupViewCheck)", () => {
     expect(run("it", [`EARENDEL_SHELL {"state": "waiting", "reason": "no_chat_model"}`]).lines).toEqual(["Il servizio locale si sta preparando: nessun modello di chat è ancora pronto"]);
   });
 
+  it("keeps the completed stage number while waiting for the next event", () => {
+    const s = receive(reset("en"), 'EARENDEL_SETUP {"stage":"models","phase":"done","message":"Ready"}', 1);
+    expect(shown(s).eyebrow).toBe("SETUP · 3 OF 5");
+  });
+
   it("ready closes every step", () => {
     const v = shown(run("en", [setup(`{"stage": "search", "phase": "done"}`), setup(`{"stage": "ready", "phase": "active", "message": "Earendel è pronto."}`)]));
     expect(v.eyebrow).toBe("READY");

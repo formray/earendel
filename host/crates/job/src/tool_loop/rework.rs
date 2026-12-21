@@ -187,16 +187,33 @@ impl Job {
             let subject = in_flight_subject(name, &json!({"path": path}));
             self.tl(|t| t.named_call = Some(InFlight { id: 0, name: name.to_string(), subject, started: monotonic(), waiting: false }));
         }
-        if name != "write_file" || path.is_empty() {
-            return false;
-        }
-        match self.rewrite_refusal(h, path, "", turn) {
-            Some(refusal) => {
-                self.tl(|t| t.early_refusal = Some((path.to_string(), refusal)));
-                true
+        if name == "write_file" && !path.is_empty() {
+            if let Some(refusal) = self.rewrite_refusal(h, path, "", turn) {
+                self.tl(|t| {
+                    t.preparing = None;
+                    t.early_refusal = Some((path.to_string(), refusal));
+                });
+                return true;
             }
-            None => false,
         }
+        // A response can contain several calls. The next name supersedes the old
+        // hint. On Ollama we may get no other frames until the file is complete.
+        let phase = match name {
+            "write_file" => Some("preparing_file"),
+            "apply_edit" | "notebook_edit" => Some("preparing_edit"),
+            _ => None,
+        };
+        let changed = self.tl(|t| {
+            if t.preparing.map(|p| p.0) == phase {
+                return false;
+            }
+            t.preparing = phase.map(|p| (p, monotonic()));
+            true
+        });
+        if changed {
+            self.progress_event(h, None, true, vec![]);
+        }
+        false
     }
 
     /// What the delivery carries in `acceptance`: «no_changes» and «run_only» as they are, otherwise the

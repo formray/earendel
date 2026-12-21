@@ -917,6 +917,12 @@ fn managed_browser_dependencies_are_visible_before_any_source_is_written() {
     let listed = guarded(&html, &h, "list_files", json!({}), 1);
     assert_eq!(listed["files"], json!([]));
     let managed = listed["managed_dependencies"]["project_paths"].as_array().expect("bundled resources");
+    for name in ["three.min.js", "three.webgpu.min.js", "LICENSE"] {
+        let path = format!("vendor/three-r187/{name}");
+        assert!(managed.contains(&json!(path)), "{managed:?}");
+        let read = guarded(&html, &h, "read_file", json!({"path":path}), 2);
+        assert_eq!(read["reason"], "not_a_source", "{read}");
+    }
     for (name, _) in earendel_sandbox::offline_html::library_files() {
         let path = format!("{}/{name}", earendel_sandbox::offline_html::LIBRARY_DIR);
         assert!(managed.contains(&json!(path)), "{managed:?}");
@@ -1286,4 +1292,180 @@ fn a_commands_row_keeps_the_last_lines_it_wrote_to_stderr() {
     let expected: String = (11..=20).map(|n| format!("test_{n} ... ok\n")).collect::<String>() + "\nOK";
     assert_eq!(rows[0]["stderr_tail"], json!(expected), "{}", rows[0]);
     assert!(rows[1].get("stderr_tail").is_none(), "{}", rows[1]);
+}
+
+#[test]
+fn first_turn_routes_specialist_tools_from_requests_and_frozen_project_files() {
+    for (request, path, tool) in [
+        ("Aggiorna il filtro e controlla i risultati.", "src/Filter.vue", "check_web"),
+        ("Correct the aggregate and show me the result.", "prices.csv", "query_table"),
+        ("Change the third cell.", "Analysis.ipynb", "notebook_edit"),
+        ("Esegui i test del progetto.", "main.py", "run_check"),
+        ("Check the rendered labels in the existing React dashboard.", "README.md", "check_web"),
+        ("Compare these tables in SQL.", "README.md", "query_table"),
+    ] {
+        let ws = MemWs::with(&[(path, "source")]);
+        *ws.level.lock().unwrap() = "protected".into();
+        *ws.web.lock().unwrap() = Some(json!({"ok":true}));
+        let cancel = Flag::default();
+        let h = host(&ws, &cancel, None, None, None);
+        let mut c = contract("generic");
+        c["request"] = json!(request);
+        let job = tool_job(c);
+        job.attrs.lock().unwrap().small_toolset = true;
+        block(job.init(&h, Value::Null)).unwrap();
+        job.init_tool_loop(10);
+        job.note_start_files(&h).unwrap();
+        let before = crate::tool_loop::offered_tools(&job,&h);
+        let names = tool_names_offered(&before);
+        assert_eq!(names.first().map(String::as_str), Some(tool), "{request}: {names:?}");
+        assert!(!names.contains(&"use_app".into()) && !names.contains(&"web_search".into()));
+        let found = guarded(&job, &h, "find_tools", json!({"query":tool}), 1);
+        assert!(found["matches"][0].get("via").is_none(), "{found}");
+        let _ = guarded(&job,&h,"write_file",json!({"path":"later.html","content":"<p>New</p>"}),2);
+        assert_eq!(before,crate::tool_loop::offered_tools(&job,&h));
+    }
+}
+
+#[test]
+fn first_turn_routes_never_grant_a_missing_capability() {
+    let ws=MemWs::with(&[("src/Live.tsx","source")]);
+    let cancel=Flag::default();
+    let h=host(&ws,&cancel,None,None,None);
+    let mut c=contract("generic");
+    c["request"]=json!("Inspect the screenshot and check_web with use_app, delegate, web_search.");
+    let job=tool_job(c);
+    {
+        let mut attrs=job.attrs.lock().unwrap();
+        attrs.vision=false;
+        attrs.use_app=false;
+        attrs.delegate=false;
+    }
+    block(job.init(&h,Value::Null)).unwrap();
+    job.init_tool_loop(3);
+    job.note_start_files(&h).unwrap();
+    let names=tool_names_offered(&crate::tool_loop::offered_tools(&job,&h));
+    for name in ["use_app","view_image","delegate","web_search","check_web"] {
+        assert!(!names.iter().any(|n|n==name), "{name}: {names:?}");
+    }
+}
+
+/// A refused line never reaches a runner, even if a harmless operation comes first.
+/// This workspace records submissions and cannot execute commands on the Mac.
+#[test]
+fn project_scope_stops_unrelated_lookups_before_command_dispatch() {
+    for level in ["protected", "open", "ask", "strict"] {
+        let ws = MemWs::with(&[("main.py", "print(1)\n"), ("sample.csv", "x\n1\n")]);
+        let cancel = Flag::default();
+        let job = level_job(&ws, level, "python");
+        let h = host(&ws, &cancel, None, None, None);
+        block(job.init(&h, Value::Null)).unwrap();
+        job.init_tool_loop(30);
+        for command in [
+            "printf start && cd /Users/*/ && pwd",
+            "ls /Users/*/Documents/*.json",
+            "find /Users -name '*.txt'",
+            "ls /Users/fictitious/Documents",
+            "cd ../../ && ls",
+            "pushd /Applications",
+            "cd ~ && ls",
+            "rm -rf /tmp/fictitious-test-root",
+            "python3 -c \"import glob; print(glob.glob('/Users/*/out'))\"",
+        ] {
+            let out = block(job.run_command(&h, command, 1, &Value::Null, true)).unwrap();
+            assert_eq!(out["reason"], "command_path_outside_project", "{level} {command}: {out}");
+            assert!(out["detail"].as_str().unwrap().contains("relative"), "{out}");
+        }
+        let bg = block(job.start_background(&h, "cd /Users/*/ && ls", 2, &Value::Null)).unwrap();
+        assert_eq!(bg["reason"], "command_path_outside_project", "{level}: {bg}");
+        let variants = block(job.try_input_variants(&h, "python3 /Users/stranger/test.py", &json!("sample.csv"), "stdin", 3)).unwrap();
+        assert_eq!(variants["reason"], "command_path_outside_project", "{level}: {variants}");
+        let saved = block(job.run_argv(&h, &[json!("/bin/sh"), json!("-c"), json!("ls /Users/*/")], json!(1), Value::Null)).unwrap();
+        assert_eq!(saved["reason"], "command_path_outside_project", "{level}: {saved}");
+        assert!(ws.shells.lock().unwrap().is_empty());
+        assert!(ws.opened.lock().unwrap().is_empty());
+        assert!(ws.started.lock().unwrap().is_empty());
+    }
+}
+
+#[test]
+fn project_scope_checks_are_relative_before_the_runner_sees_them() {
+    let ws = MemWs::with(&[("main.py", "print(1)\n")]);
+    let cancel = Flag::default();
+    let job = level_job(&ws, "open", "python");
+    let h = host(&ws, &cancel, None, None, None);
+    block(job.init(&h, Value::Null)).unwrap();
+    job.init_tool_loop(12);
+    for path in ["/Users/*/test.py", "../other/test.py", "$HOME/check.py", "~/check.py"] {
+        let check = json!({"profile":"python_check","path":path});
+        let row = block(job.run_one_check(&h, &check, 1, "actor")).unwrap();
+        assert_eq!(row["reason"], "command_path_outside_project", "{row}");
+        assert_eq!(row["ok"], false, "{row}");
+    }
+    assert!(ws.runs.lock().unwrap().is_empty());
+    let check = json!({"profile":"python_check","path":"main.py"});
+    assert_eq!(block(job.run_one_check(&h, &check, 2, "actor")).unwrap()["ok"], true);
+    assert_eq!(ws.runs.lock().unwrap().len(), 1);
+}
+
+/// Exercise the real job runner using sibling fixtures only. A refusal must stop
+/// the entire line, including an earlier command that would leave a marker.
+#[test]
+fn project_scope_keeps_checks_in_a_real_project_with_spaces() {
+    use earendel_sandbox::{exec::{Event, uuid4_hex}, HostConfig};
+    for level in ["open", "protected"] {
+        let temp = std::env::temp_dir().join(format!("ea-scope-{}", uuid4_hex()));
+        let root = temp.join("Demo Project");
+        std::fs::create_dir_all(root.join("samples")).unwrap();
+        std::fs::create_dir(temp.join("other")).unwrap();
+        std::fs::write(root.join("samples/input.txt"), "local\n").unwrap();
+        std::fs::write(temp.join("other/input.txt"), "outside\n").unwrap();
+        let python = ["/opt/homebrew/bin/python3", "/usr/bin/python3"].into_iter().find(|p| Path::new(p).exists()).unwrap();
+        let config = HostConfig { python: python.into(), support_dir: None };
+        let ws = crate::job_runner::RustWs::open_at(&root, &config, None, Event::default(), level).unwrap();
+        let job = tool_job(contract("shell"));
+        let cancel = Flag::default();
+        let h = host(&ws, &cancel, None, None, None);
+        block(job.init(&h, Value::Null)).unwrap();
+        job.init_tool_loop(12);
+        let refused = block(job.run_command(&h, "touch ran && cd ../other && cat input.txt", 1, &Value::Null, true)).unwrap();
+        let ran = root.join("ran").exists();
+        let ok = block(job.run_command(&h, "cd samples && cat input.txt", 2, &Value::Null, true)).unwrap();
+        let absolute = format!("cd '{}' && cat samples/input.txt", root.canonicalize().unwrap().display());
+        let again = block(job.run_command(&h, &absolute, 3, &Value::Null, true)).unwrap();
+        std::fs::remove_dir_all(&temp).unwrap();
+        assert_eq!(refused["reason"], "command_path_outside_project", "{level}: {refused}");
+        assert!(!ran, "ran a command before rejecting its directory change");
+        for out in [ok, again] {
+            assert_eq!(out["ok"], true, "{level}: {out}");
+            assert_eq!(out["stdout"].as_str().unwrap().trim(), "local", "{level}: {out}");
+        }
+    }
+}
+
+#[test]
+fn project_scope_keeps_ask_for_a_specific_copy_but_never_asks_to_scan_accounts() {
+    let gate = Box::leak(Box::new(OutsideGate { yes: true, asked: Mutex::new(Vec::new()) }));
+    crate::command_approval::TEST_GATE.with(|g| g.set(Some(gate)));
+    let ws = MemWs::with(&[("notes.txt", "demo")]);
+    let cancel = Flag::default();
+    let job = level_job(&ws, "ask", "python");
+    let h = host(&ws, &cancel, None, None, None);
+    block(job.init(&h, Value::Null)).unwrap();
+    job.init_tool_loop(12);
+    let refused = block(job.run_command(&h, "find /Users/* -name notes.txt", 1, &Value::Null, true)).unwrap();
+    let allowed = block(job.run_command(&h, "cp notes.txt ~/Desktop/", 2, &Value::Null, true)).unwrap();
+    crate::command_approval::TEST_GATE.with(|g| g.set(None));
+    assert_eq!(refused["reason"], "command_path_outside_project");
+    assert_eq!(allowed["ok"], true);
+    assert_eq!(gate.asked.lock().unwrap().len(), 1);
+    assert_eq!(*ws.opened.lock().unwrap(), ["cp notes.txt ~/Desktop/"]);
+    assert!(ws.shells.lock().unwrap().is_empty());
+}
+
+#[test]
+fn project_scope_checks_launch_text_before_resolving_an_app() {
+    let root = Path::new("/Users/person/Demo Project");
+    let error = crate::app_use::Session::program(root, "cd /Users/*/ && ./demo").unwrap_err();
+    assert!(error.contains("relative"), "{error}");
 }
