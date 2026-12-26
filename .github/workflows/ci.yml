@@ -1,0 +1,46 @@
+name: ci
+
+# Builds the Rust host (host/) on Groundbox's Apple Silicon Mac runner.
+# Same steps as scripts/build-mac-app.sh (release build) and scripts/check.sh (cargo test --release --workspace).
+# The test binaries are built but not run here: several host tests spawn sandboxed processes and bind
+# sockets, and scripts/check.sh retries them, so the full check stays a local step for now.
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  CARGO_TERM_COLOR: never
+  CARGO_INCREMENTAL: "0"
+
+jobs:
+  host:
+    name: host (macOS)
+    runs-on: groundbox-macos
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Set up Rust
+        run: |
+          rustup toolchain install stable --profile minimal --no-self-update
+          rustup default stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: host
+      - name: Build (release)
+        working-directory: host
+        run: cargo build --release --locked
+      - name: Build tests (release, no run)
+        working-directory: host
+        run: cargo test --release --workspace --locked --no-run
