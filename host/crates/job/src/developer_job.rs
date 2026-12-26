@@ -748,6 +748,14 @@ impl Job {
         json!(n + 1)
     }
 
+    /// The local server holds file arguments until the call is complete. Report
+    /// activity for the actor's current file only, without guessing its size.
+    pub fn file_advanced(&self, h: &Host<'_>) {
+        if self.with_state(|st| st.tl.preparing.is_some() && st.tl.in_flight.is_empty()) {
+            self.progress_event(h, None, false, vec![]);
+        }
+    }
+
     pub fn stream_progress(&self, h: &Host<'_>, value: &Value) {
         let max_plan_bytes = self.cfg().max_plan_bytes as i128;
         let mut changed = false;

@@ -246,7 +246,9 @@ fn finish_menu(app: &AppHandle, keys: &std::collections::BTreeMap<String, String
 
 pub fn download_to(destination: &mut PathBuf) -> bool {
     let home = std::env::var_os("HOME").map(PathBuf::from).unwrap_or_default();
-    match ui::download_path(&home, destination) {
+    // A user-initiated download still goes to the person's Downloads.
+    let account = if PREVIEW_MODELS.is_some() { earendel_shell_core::preview::account(&home) } else { &home };
+    match ui::download_path(account, destination) {
         Ok(target) => {
             *destination = target;
             true
@@ -560,7 +562,42 @@ fn write_frame(app: &AppHandle, frame: Frame) {
     let _ = std::fs::write(frame_file(&shell), serde_json::to_vec(&frame).unwrap());
 }
 
+// Set in the shell executable by build-app.sh. LaunchServices may discard
+// an inherited environment, including HOME, when reopening a bundle.
+const PREVIEW_MODELS: Option<&str> = option_env!("EARENDEL_PREVIEW_MODELS_DIR");
+
+// A background verification must not take over another application's input.
+// Launch Services -g alone cannot override the webview's explicit set_focus.
+static PREVIEW_HIDDEN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 fn main() {
+    if PREVIEW_MODELS.is_some_and(|p| !p.is_empty()) {
+        if std::env::args_os().any(|arg| arg == "--earendel-preview-background") {
+            PREVIEW_HIDDEN.store(true, std::sync::atomic::Ordering::Release);
+        }
+        // Before Tauri or any of our threads start. Give helpers which still
+        // use HOME directly (backup, diagnostics) the same isolated profile.
+        let home = PathBuf::from(std::env::var_os("HOME").expect("preview needs a home directory"));
+        assert!(home.is_absolute() && home.parent().is_some(), "invalid preview home");
+        let (private, support) = earendel_shell_core::preview::profile(&home);
+        let isolated = std::env::var("EARENDEL_TEST_ISOLATION").as_deref() == Ok("1");
+        for (k, v) in std::env::vars_os() {
+            if earendel_shell_core::preview::discard_inherited(&k, &v, isolated) {
+                std::env::remove_var(k);
+            }
+        }
+        std::env::set_var("HOME", &private);
+        std::env::set_var("CFFIXED_USER_HOME", &private);
+        std::env::set_var("EARENDEL_SUPPORT_DIR", &support);
+        std::env::set_var("EARENDEL_ROOT", &support);
+        std::env::set_var("EARENDEL_MODEL_ENGINE", "embedded");
+        std::env::set_var("EARENDEL_ENGINE_PORT", earendel_shell_core::preview::ENGINE_PORT.to_string());
+        std::env::set_var("EARENDEL_PREVIEW_PROFILE", "080");
+        std::env::set_var("EARENDEL_SHELL_SWIFT_DOMAIN", "com.formray.earendel.preview080.swift");
+        std::env::set_var("EARENDEL_SHELL_PORT", "47481");
+        std::env::set_var("EARENDEL_SHELL_CHAT_PORT", "47482");
+        std::env::set_var("EARENDEL_TEST_ISOLATION", "1");
+    }
     let shell = Shell::from_env();
     shell.platform.type_as_written();
     let script = init_script(&shell);
@@ -734,7 +771,7 @@ fn main() {
                     }
                     if payload.event() == PageLoadEvent::Finished {
                         if let Some(w) = main_window(webview.app_handle()) {
-                            if !w.is_visible().unwrap_or(true) {
+                            if !PREVIEW_HIDDEN.load(std::sync::atomic::Ordering::Acquire) && !w.is_visible().unwrap_or(true) {
                                 let _ = w.show();
                                 let _ = w.set_focus();
                             }
@@ -802,6 +839,11 @@ fn main() {
         .build(tauri::generate_context!())
         .expect("the shell could not start")
         .run(move |app, event| match event {
+            #[cfg(target_os = "macos")]
+            RunEvent::Reopen { .. } if PREVIEW_HIDDEN.swap(false, std::sync::atomic::Ordering::AcqRel) => {
+                // A subsequent explicit open (Finder or Dock) reveals the running preview.
+                open_from_notice(app, None);
+            }
             RunEvent::Ready => {
                 let _ = APP.set(app.clone());
                 started.platform.install_quit_hook(on_system_quit);

@@ -86,3 +86,49 @@ it("offers an unranked search result directly after download and only for the me
   await act(async () => { await vi.advanceTimersByTimeAsync(5000); });
   expect(request.mock.calls).toHaveLength(count);
 });
+
+it("does not bring back a dismissed search when a late reply arrives", async () => {
+  let answer!: (result: unknown) => void;
+  const waiting = new Promise((resolve) => { answer = resolve; });
+  request.mockImplementation(async (_method: string, url: string) => url === "/models/search?q=late" ? waiting : {});
+  await act(async () => { render(<Models sub={4} title="Hugging Face" />, { wrapper: Tooltip.Provider }); });
+  const field = screen.getByRole("textbox", { name: "Search Hugging Face" });
+  fireEvent.change(field, { target: { value: "late" } });
+  fireEvent.click(screen.getByRole("button", { name: "Search" }));
+  expect(screen.getByText("Searching Hugging Face…")).toBeTruthy();
+  fireEvent.click(screen.getByRole("button", { name: "Clear search" }));
+  await act(async () => { answer({ repos: [{ repo: "org/late" }] }); });
+  expect(screen.getByRole("tab", { name: /Light/ })).toBeTruthy();
+  expect(screen.queryByText("org/late")).toBeNull();
+  expect(screen.queryByText(/Not tested by Earendel/)).toBeNull();
+  expect(document.activeElement).toBe(field);
+  expect(request.mock.calls.filter(([m]) => m === "POST")).toHaveLength(0);
+});
+
+it("puts a refused download next to the button and allows retry", async () => {
+  const sha256 = "b".repeat(64);
+  request.mockImplementation(async (_method: string, url: string) => {
+    if (url === "/models/found") return { found: [], transfers: [] };
+    if (url === "/models/files?repo=org%2FS") return { revision: "a".repeat(40), files: [{ file: "s.gguf", size_bytes: 3e9, sha256 }] };
+    if (url === "/models/download") throw new Error("Read-only preview");
+    return { repos: [{ repo: "org/S" }] };
+  });
+  const click = (name: string) => act(async () => { fireEvent.click(screen.getByRole("button", { name })); });
+  await act(async () => { render(<FindModels discover machine={null} onChanged={() => {}} />, { wrapper: Tooltip.Provider }); });
+  fireEvent.change(screen.getByRole("textbox", { name: "Search Hugging Face" }), { target: { value: "S" } });
+  await click("Search");
+  await click("File…");
+  await click("Download · 3.0 GB");
+  expect(screen.getByRole("alert").closest("article")?.getAttribute("aria-label")).toBe("org/S");
+  expect(screen.getByRole("alert").textContent).toContain("Read-only preview");
+  expect(screen.getByRole("button", { name: "Download · 3.0 GB" }).matches(":disabled")).toBe(false);
+});
+
+it("protects shared files while keeping local files manageable", async () => {
+  request.mockImplementation(async (_method: string, url: string) => url === "/models/found" ?
+    { found: [{path:"/shared/a.gguf",borrowed:true},{path:"/preview/b.gguf"}] } :
+    { architecture:"x",gb:2,ctx:32768,fits:{light:true} });
+  await act(async () => { render(<FindModels machine={null} onChanged={() => {}} />, { wrapper: Tooltip.Provider }); });
+  expect(screen.getAllByRole("button", { name: "Remove from the Mac" })).toHaveLength(1);
+  expect(screen.getAllByRole("button", { name: "Use for Light" })).toHaveLength(2);
+});

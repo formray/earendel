@@ -702,6 +702,9 @@ fn live_file_preparation_ends_before_dispatch_and_never_exposes_arguments() {
     let phase = || job.progress_snapshot(None)["phase"].clone();
     assert!(!job.refuse_rewrite_early(&h, "write_file", "private.py"));
     assert_eq!(phase(), "first_action", "a helper is not the actor");
+    let before = progress.seen.lock().unwrap().len();
+    job.file_advanced(&h);
+    assert_eq!(progress.seen.lock().unwrap().len(), before);
     job.with_state(|st| st.tl.own_turn = Some(1));
     assert!(!job.refuse_rewrite_early(&h, "write_file", "private.py"));
     // On the Ollama wire there may be no more text frames until the entire file arrives.
@@ -711,6 +714,16 @@ fn live_file_preparation_ends_before_dispatch_and_never_exposes_arguments() {
     assert_eq!(p["phase"], "preparing_file");
     assert_eq!((p["round"].as_i64(), p["output_bytes"].as_i64()), (Some(1), Some(456)));
     assert!(!p.to_string().contains("private"));
+    job.with_state(|st| st.progress_emitted_at = None);
+    let before = progress.seen.lock().unwrap().len();
+    job.file_advanced(&h);
+    let seen = progress.seen.lock().unwrap();
+    assert_eq!(seen.len(), before + 1);
+    let just_now = &seen.last().unwrap()[0];
+    assert_eq!(just_now["phase"], "preparing_file");
+    assert_eq!(just_now["output_bytes"], 456);
+    assert!(!just_now.to_string().contains("private"));
+    drop(seen);
     assert!(!job.refuse_rewrite_early(&h, "update_plan", ""));
     assert_eq!(phase(), "first_action", "a different call in the same response");
     for edit in ["apply_edit", "notebook_edit"] {

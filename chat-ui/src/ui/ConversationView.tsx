@@ -1,8 +1,9 @@
 import { ThemeOrb } from "./ThemeOrb";
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { observeElementRect, useVirtualizer, type Virtualizer } from "@tanstack/react-virtual";
-import { ArrowDown, FolderGit2, MessageCircleCheck, MessageCircleDashed, Plus, WifiOff, X } from "lucide-react";
+import { BookOpen, ArrowDown, FolderGit2, MessageCircleCheck, MessageCircleDashed, Plus, WifiOff, X } from "lucide-react";
 import { useShallow } from "zustand/react/shallow";
+import { delegationTarget, RevealProgress } from "@/state/idleComposer";
 import { msg, useT } from "@/i18n/i18n";
 import { api, errorText, patchLocalConversation, toast, useStore } from "@/state/store";
 import { tabCommands, useTabs } from "@/state/tabs";
@@ -20,6 +21,7 @@ import { useChatWidth } from "./appearance";
 import { useMarkRead } from "./markRead";
 import { supports } from "@/state/supports";
 import { isTemporary, saveTemporary, setTemporary, useTemporary } from "@/state/temporary";
+import { OPEN_EXAMPLES } from "./TryArc";
 import { BrandMark } from "./BrandMark";
 
 export function ConversationView({ id }: { id: string | null }) {
@@ -256,9 +258,15 @@ const SUGGESTED = [
 function Suggested() {
   const t = useT();
   return (
-    <section aria-label={t("Suggested")} className="@container mt-6 w-full max-w-xl text-left">
-      <h3 className="mb-1.5 px-1 text-[12px] font-medium text-faint">{t("Suggested")}</h3>
-      <div className="grid gap-2 @lg:grid-cols-3">
+    <div className="@container mt-6 w-full max-w-xl text-left">
+      <div className="mb-1.5 flex flex-wrap items-center justify-between gap-x-3 px-1 text-[12px] font-medium">
+        <h3 className="text-faint">{t("Suggested")}</h3>
+        <button type="button" aria-haspopup="dialog" className="focus-ring inline-flex items-center gap-1.5 rounded-md text-muted hover:text-ink"
+          onClick={() => window.dispatchEvent(new Event(OPEN_EXAMPLES))}>
+          <BookOpen size={14} aria-hidden />{t("Try with Arc")}
+        </button>
+      </div>
+      <section aria-label={t("Suggested")} className="grid gap-2 @lg:grid-cols-3">
         {SUGGESTED.map((s) => (
           <button
             key={s.title}
@@ -270,8 +278,8 @@ function Suggested() {
             <span className="block text-[12px] text-faint">{t(s.detail)}</span>
           </button>
         ))}
-      </div>
-    </section>
+      </section>
+    </div>
   );
 }
 
@@ -343,7 +351,23 @@ function Messages({ id }: { id: string }) {
         stick.current = false;
         v.scrollToIndex(i, { align: "start" });
         // Rows above are measured as they render: once more after they settle, so the hit is at the top.
-        requestAnimationFrame(() => requestAnimationFrame(() => v.scrollToIndex(i, { align: "start" })));
+        requestAnimationFrame(() => requestAnimationFrame(() => {
+          if (!scroller.current) return;
+          if (e instanceof RevealProgress) {
+            const message = Array.from(scroller.current.querySelectorAll<HTMLElement>("[data-message-id]"))
+              .find(row => row.dataset.messageId === mid);
+            const target = message && delegationTarget(message);
+            if (target) {
+              target.focus.focus({ preventScroll: true });
+              target.focus.scrollIntoView({ block: "center", inline: "nearest" });
+              // Keep the entire request in view when it fits. On a shorter
+              // screen, make the two choices visible even for a long brief.
+              if (target.watch !== target.focus) target.watch.scrollIntoView({ block: "nearest", inline: "nearest" });
+              return;
+            }
+          }
+          v.scrollToIndex(i, { align: "start" });
+        }));
         setFlash(mid);
         window.setTimeout(() => setFlash((f) => (f === mid ? null : f)), 1800);
       }

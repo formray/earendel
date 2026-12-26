@@ -1,8 +1,13 @@
 //! The chat's terminal (contract §4.3): the person's own shell on a PTY on this Mac, as Terminal.app
 //! would run it (founder, 2026-11-30: the job's terminal is the Mac's own). Output goes out on SSE
 //! (`output` frames, base64 bytes, numbered for `Last-Event-ID`), input, resize and close are
-//! commands. Several at once; each lives as long as the host or until closed. Nothing is stored:
-//! a host that restarts starts with none.
+//! commands. Closing a normal PTY ends its shell. For an explicitly persistent
+//! session this host owns just the client PTY, never the outer session.
+
+pub(crate) mod assignments;
+mod managed;
+mod remote;
+pub(crate) mod sessions;
 
 use crate::api::{Body, Reply};
 use crate::model::{TerminalInfo, TerminalLevel, TerminalSize};
@@ -174,11 +179,15 @@ impl Terminals {
     }
 
     /// Starts `launch` on a new PTY of `cols`×`rows`.
-    pub fn open(&self, mut launch: Launch, cols: i64, rows: i64) -> Result<TerminalInfo, Refusal> {
+    pub fn open(&self, launch: Launch, cols: i64, rows: i64) -> Result<TerminalInfo, Refusal> {
+        self.open_pty(launch, cols, rows, None)
+    }
+
+    fn open_pty(&self, mut launch: Launch, cols: i64, rows: i64, client: Option<Vec<String>>) -> Result<TerminalInfo, Refusal> {
         if lock(&self.0).len() >= MAX_TERMINALS {
             return Err((409, "too_many", format!("at most {MAX_TERMINALS} terminals at once")));
         }
-        let (master, mut child) = spawn(&launch, cols as u16, rows as u16).map_err(|e| (503, "unavailable", format!("the shell did not start: {e}")))?;
+        let (master, mut child) = spawn(&launch, cols as u16, rows as u16, client).map_err(|e| (503, "unavailable", format!("the shell did not start: {e}")))?;
         let reader = master.try_clone().map_err(|e| (503, "unavailable", e.to_string()))?;
         let info = TerminalInfo {
             id: crate::store::new_id(),
@@ -241,7 +250,7 @@ impl Terminals {
     }
 }
 
-fn spawn(launch: &Launch, cols: u16, rows: u16) -> std::io::Result<(File, std::process::Child)> {
+fn spawn(launch: &Launch, cols: u16, rows: u16, client: Option<Vec<String>>) -> std::io::Result<(File, std::process::Child)> {
     let (mut master, mut slave) = (0, 0);
     let ws = winsize(cols, rows);
     // SAFETY: openpty writes the two descriptors it opens; name and termios may be null.
@@ -252,9 +261,10 @@ fn spawn(launch: &Launch, cols: u16, rows: u16) -> std::io::Result<(File, std::p
     let (master, slave) = unsafe { (OwnedFd::from_raw_fd(master), OwnedFd::from_raw_fd(slave)) };
     // The shell must not inherit the PTY's own end.
     unsafe { libc::fcntl(master.as_raw_fd(), libc::F_SETFD, libc::FD_CLOEXEC) };
-    let argv = match &launch.fence {
-        Some(fence) => fence.command(&launch.shell, &tty_name(&slave)?)?,
-        None => {
+    let argv = match (&launch.fence, client) {
+        (Some(fence), _) => fence.command(&launch.shell, &tty_name(&slave)?)?,
+        (None, Some(command)) => command,
+        (None, None) => {
             let name = Path::new(&launch.shell).file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
             vec![format!("-{name}")]
         }

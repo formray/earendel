@@ -133,9 +133,7 @@ pub fn repeats(arguments: &str) -> bool {
 
 /// Text longer than this without a tool call is an answer: stop and let the chat path write it.
 pub const ANSWER_CHARS: usize = 160;
-/// The classifier for every chat model: Light, without thinking (founder decision 2026-11-02: the
-/// classifier must stay under about 2 s). Live final26: Light thinking first put a short question's
-/// route at 11.6 s on warm Heavy.
+/// Light is the idle primer's target. A real request uses [`agent_model`].
 pub const ROUTER_MODEL: &str = "qwen3.5:9b";
 /// Reasoning tokens before the first action (the engine closes the reasoning with ROUTER_CLOSE).
 /// Light reasoned to its output cap and was retried without it: 12-15 s to route a CSV (live
@@ -905,6 +903,11 @@ pub fn router_in_ps(reply: &[u8]) -> bool {
 /// check whether bringing back Light could unload a chat model.
 pub fn router_may_prime_at(base: &str) -> bool {
     let mut http = OllamaHttp::new(base).probing_router();
+    // A missed /api/tags probe must not turn a single-model Mac into a
+    // two-model one. An empty /api/ps would then authorize a cold load.
+    if !http.has_model_listing() {
+        return false;
+    }
     let one = http.one_model();
     if one && !http.compact_router() {
         return false;
@@ -964,6 +967,11 @@ fn prime_in_background(jobs_open: fn() -> usize, startup: bool) {
         let mut kind = "background";
         let mut prime = || {
             let mut http = OllamaHttp::new(&base).probing_router();
+            // The engine can also disappear between the poll and the primer.
+            if !http.has_model_listing() {
+                kind = "skipped (model listing unavailable)";
+                return Ok(());
+            }
             if startup && crate::chat_v1::working() {
                 kind = "skipped (chat busy)";
                 return Ok(());
@@ -1947,13 +1955,18 @@ pub fn asks_for_a_document(text: &str) -> Option<&'static str> {
         && words.iter().any(|w| matches!(w.as_str(), "for" | "per"))
         && !words.iter().any(|w| matches!(w.as_str(), "is" | "are" | "was" | "has" | "can" | "will" | "would" | "not" | "non" | "è" | "ha" | "può"));
     let first = (0..words.len()).find(|&i| verb_at(i)).or(fragment.then_some(0))?;
-    // Inspect the object of the governing verb. A subordinate verb in "an app that can
-    // generate PDFs" describes software; "a PDF about my app" names a document.
-    let object = words[first + 1..].iter().take_while(|w| !DOCUMENT_STOPS.contains(&w.as_str())
-        && !matches!(w.as_str(), "that" | "which" | "che" | "from" | "da" | "of" | "di"));
-    if object.clone().any(|w| DOCUMENT_CODE_WORDS.contains(&w.as_str()))
-        || object.last().is_some_and(|w| matches!(w.as_str(), "page" | "pagina"))
-    {
+    // A project verb may precede the first document verb ("develop an app that can
+    // generate PDFs"). Check its object without making it a document verb as well.
+    let software_object = |object: &[String]| {
+        let head = object.iter().take_while(|w| !DOCUMENT_STOPS.contains(&w.as_str())
+            && !TIE_WORDS.contains(&w.as_str())
+            && !matches!(w.as_str(), "that" | "which" | "che" | "from" | "da"));
+        head.clone().any(|w| DOCUMENT_CODE_WORDS.contains(&w.as_str()))
+            || head.last().is_some_and(|w| matches!(w.as_str(), "page" | "pagina"))
+    };
+    if software_object(&words[first + 1..]) || words[..first].iter()
+        .position(|w| MAKE_VERBS.contains(&w.as_str()))
+        .is_some_and(|verb| software_object(&words[verb + 1..first])) {
         return None;
     }
     // «non creare», «don't make», «senza salvare»: a negation right before a verb.
@@ -2017,10 +2030,8 @@ pub fn asks_for_a_document(text: &str) -> Option<&'static str> {
     found
 }
 
-/// Which model takes the first action for each chat model. Heavy (a coding model) started
-/// projects or files for vague, read-only and writing requests (93-96 %), with or without
-/// thinking; Light thinking first chose right on all 157 measured requests. Heavy still
-/// writes the answer and does the project work. docs/research/m1-0-routing/README.md.
+/// Only for another chat while a local project is running (beside_a_job).
+/// Normal classification stays on the model selected for the turn.
 pub const AGENT_MODELS: [(&str, &str); 1] = [("qwen3.6:35b-coding", "qwen3.5:9b")];
 
 pub fn chat_model(body: &Value) -> &str {

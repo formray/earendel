@@ -64,7 +64,7 @@ pub const ARGUMENTS: (&[&str], &[&str]) = (&["task"], &["kind", "files", "check"
 pub const RULES: [(&str, &str); 4] = [
     ("explore", "You only read: you cannot change files or run programs."),
     ("diagnose", "You can read, run checks and run commands. Do not change source files: no command that writes or deletes them."),
-    ("experiment", "You can write and edit files and run them to test an idea. Every file you change is restored when you report: report what you learned, not the code."),
+    ("experiment", "You can write and edit files and run them to test an idea. Work in this temporary copy. It is discarded after the experiment. Report what you learned."),
     ("build", "You build one part of the project in your own copy of it: write the code of your part, only in the files listed in <part>, run its check yourself, and report what you built. When the part's check passes, your files are merged into the project."),
 ];
 pub const INSTRUCTION: &str = include_str!("jobs_texts/subagent_instruction.txt");
@@ -154,35 +154,91 @@ pub async fn delegate(job: &Job, h: &Host<'_>, arguments: &Value, turn: i64) -> 
     let model = job.with_state(|st| py::str_of(&st.model));
     let agent = job.board().open(&kind, &task, &model);
     job.live(h, "step", &format!("Delego ({kind}): {}", text::head(&task, 120)));
-    let before = if kind == "experiment" {
-        let mut files = Vec::new();
-        for row in py::list(&h.workspace.list_files()?) {
-            let path = py::idx(row, "path")?.clone();
-            let content = h.workspace.read_file(&path)?;
-            files.push((path, content));
+    let result = run_helper(job, h, task, &kind, turn, &agent).await;
+    if let Err(error) = &result {
+        agent.close(Err(error.message()));
+    }
+    result
+}
+
+/// Own one disposable directory. Anchor deletion to the original parent and
+/// verify the leaf's identity, including on an error or a dropped future.
+struct Draft {
+    parent: std::os::fd::OwnedFd,
+    name: String,
+    identity: (u64, u64),
+}
+
+impl Draft {
+    fn reserve(root: &std::path::Path, relative: &str) -> JR<Self> {
+        use rustix::fs::{mkdirat, statat, AtFlags, Mode};
+        earendel_sandbox::fsops::Root::from_resolved(root.to_owned()).parent(relative, true, true, |dir, name| {
+            let parent = rustix::io::dup(dir)?;
+            mkdirat(dir, name, Mode::from_bits_truncate(0o700))?;
+            let st = statat(dir, name, AtFlags::SYMLINK_NOFOLLOW)?;
+            Ok(Self { parent, name: name.into(), identity: (st.st_dev as u64, st.st_ino as u64) })
+        }).map_err(|_| JobError::raise("WorkspaceError", "experiment_copy_unavailable"))
+    }
+}
+
+impl Drop for Draft {
+    fn drop(&mut self) {
+        use rustix::fs::{statat, AtFlags};
+        use std::os::fd::AsFd;
+        let dir = self.parent.as_fd();
+        if let Ok(st) = statat(dir, self.name.as_str(), AtFlags::SYMLINK_NOFOLLOW) {
+            if (st.st_dev as u64, st.st_ino as u64) == self.identity {
+                let _ = earendel_sandbox::files::remove_tree_at(dir, self.name.as_str());
+            }
         }
-        Some(files)
+    }
+}
+
+async fn run_helper(job: &Job, h: &Host<'_>, task: String, kind: &str, turn: i64, agent: &crate::agent_board::Agent) -> JR<Value> {
+    use crate::developer_builder::{digests, on, snapshot, PARTS_DIR};
+    use std::path::Path;
+    // Keep the reservation outside the clone itself: an unsupported APFS
+    // clone may recreate its own destination during a file-by-file fallback.
+    let draft;
+    let copy_root;
+    let copy = if kind == "experiment" {
+        let Some(root) = h.workspace.root()? else {
+            let refused = Reason::BuilderUnavailable.without_detail();
+            agent.close(Ok(&refused));
+            return Ok(refused);
+        };
+        let relative = format!("{PARTS_DIR}/experiment-{}", crate::journal::new_job_id());
+        let root = Path::new(&root);
+        draft = h.workspace.has("clone_into").then(|| Draft::reserve(root, &relative)).transpose()?;
+        copy_root = root.join(relative).join("project");
+        let cloned = h.workspace.clone_into(&copy_root)?;
+        let copy = h.workspace.open_fresh(&copy_root).await?;
+        if draft.is_some() && copy.root()?.as_deref().map(Path::new) != Some(copy_root.as_path()) {
+            return Err(JobError::raise("WorkspaceError", "experiment_copy_mismatch"));
+        }
+        if cloned.is_none() {
+            for (path, content) in snapshot(h.workspace)? {
+                copy.write_file(&s(&path), &content)?;
+            }
+        }
+        Some(copy)
     } else {
         None
     };
-    let mut run = Subagent::new(job, h, task, &kind, turn, agent.clone());
-    let outcome = run.work().await;
-    match &outcome {
-        Ok(value) => agent.close(Ok(value)),
-        Err(error) => agent.close(Err(error.message())),
-    }
-    // finally: the sources are restored even when the subagent raised.
-    let restored = match &before {
-        Some(before) => Some(restore(job, h, before)),
-        None => None,
+    let before = copy.as_deref().map(digests).transpose()?;
+    let child = copy.as_deref().map(|ws| on(h, ws));
+    let mut run = Subagent::new(job, child.as_ref().unwrap_or(h), task, kind, turn, agent.clone());
+    let outcome = run.work().await?;
+    // Keep the existing wire field. These changes disappear with the draft.
+    // Never replay a baseline into the live project or touch its undo stack.
+    let restored = if let Some(before) = before {
+        let after = digests(run.h.workspace)?;
+        let paths = before.keys().chain(after.keys()).filter(|p| before.get(*p) != after.get(*p));
+        json!(paths.collect::<std::collections::BTreeSet<_>>())
+    } else {
+        json!([])
     };
-    // An error while restoring replaces the subagent's own outcome, as in Python's finally.
-    let restored = match restored {
-        Some(r) => r?,
-        None => Vec::new(),
-    };
-    let outcome = outcome?;
-    let restored = Value::Array(restored);
+    agent.close(Ok(&outcome));
     let mut row = dict(vec![
         ("step", json!(turn)),
         ("phase", s("delegate")),
@@ -212,50 +268,6 @@ pub async fn delegate(job: &Job, h: &Host<'_>, arguments: &Value, turn: i64) -> 
         py::set(&mut result, "restored", restored);
     }
     Ok(result)
-}
-
-fn paths_of(rows: &Value) -> JR<Vec<Value>> {
-    py::list(rows).iter().map(|row| py::idx(row, "path").cloned()).collect()
-}
-
-/// Put back every source the experiment changed or created; returns their paths.
-fn restore(job: &Job, h: &Host<'_>, before: &[(Value, Value)]) -> JR<Vec<Value>> {
-    let workspace = h.workspace;
-    let find = |path: &Value| before.iter().find(|(p, _)| py::eq(p, path)).map(|(_, c)| c);
-    let now = paths_of(&workspace.list_files()?)?;
-    let mut touched = Vec::new();
-    for path in &now {
-        let changed = match find(path) {
-            None => true,
-            Some(content) => !py::eq(&workspace.read_file(path)?, content),
-        };
-        if changed && !touched.iter().any(|p| py::eq(p, path)) {
-            touched.push(path.clone());
-        }
-    }
-    touched.sort_by_key(py::str_of);
-    for path in &touched {
-        if let Some(content) = find(path) {
-            workspace.write_file(path, content)?;
-            continue;
-        }
-        for _ in 0..64 {
-            // each write of a new file left one version; the first is "absent"
-            if !paths_of(&workspace.list_files()?)?.iter().any(|p| py::eq(p, path)) {
-                break;
-            }
-            workspace.rollback_file(path)?;
-        }
-    }
-    let mut missing: Vec<Value> = before.iter().filter(|(p, _)| !now.iter().any(|n| py::eq(n, p))).map(|(p, _)| p.clone()).collect();
-    missing.sort_by_key(py::str_of);
-    missing.dedup_by(|a, b| py::eq(a, b));
-    for path in &missing {
-        workspace.write_file(path, find(path).expect("before"))?;
-    }
-    job.current_review(h)?;
-    touched.extend(missing);
-    Ok(touched)
 }
 
 /// The subagent's generator: `job.chat(model, view, tools, timeout=..., think=..., ...)`.
@@ -385,6 +397,15 @@ impl<'a> Subagent<'a> {
             .filter(|tool| tool["function"]["name"].as_str().is_some_and(|n| self.allowed().contains(&n) && (n != dt::VIEW_IMAGE || self.job.a().vision)))
             .cloned()
             .collect();
+        // A helper must finish its own command before reporting. Only the
+        // parent owns process handles, so omit the parent's options entirely.
+        if let Some(run) = out.iter_mut().find(|t| t["function"]["name"] == "run_command") {
+            if let Some(properties) = run["function"]["parameters"]["properties"].as_object_mut() {
+                for key in ["background", "alongside", "interactive"] {
+                    properties.remove(key);
+                }
+            }
+        }
         if self.investigating {
             if let Some(check) = out.iter_mut().find(|t| t["function"]["name"] == "run_check") {
                 check["function"]["description"] = json!("Check syntax of current project sources.");

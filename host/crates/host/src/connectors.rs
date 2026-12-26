@@ -26,6 +26,7 @@
 //! - Each call is a line of the chat's status stack ([`Service::activity`]); a job's calls are in
 //!   its own state (`connector_calls`).
 
+mod delegated;
 pub mod desktop;
 pub mod install;
 pub mod keychain;
@@ -1045,20 +1046,24 @@ impl Service {
     pub fn call_from(&self, chat: Option<&str>, id: &str, tool: &str, arguments: &Value, origin: Origin) -> Result<Value, Refusal> {
         let result = self.call_checked(chat.unwrap_or(""), id, tool, arguments, origin);
         if let Some(chat) = chat {
-            let service = self.connector(id).map(|c| c.shown_title()).unwrap_or_else(|| id.to_string());
-            let state = match &result {
-                Ok(value) if value.get("isError").and_then(Value::as_bool) != Some(true) => "ok",
-                Err(refusal) if refusal.reason == "confirmation_needed" => "pending",
-                _ => "failed",
-            };
-            let mut guard = self.lock();
-            let lines = guard.activity.entry(chat.to_string()).or_default();
-            lines.push(Activity { service, action: tool.chars().take(80).collect(), state, at: Instant::now() });
-            if lines.len() > ACTIVITY_LINES {
-                lines.remove(0);
-            }
+            self.record_activity(chat, id, tool, &result);
         }
         result
+    }
+
+    fn record_activity(&self, chat: &str, id: &str, tool: &str, result: &Result<Value, Refusal>) {
+        let service = self.connector(id).map(|c| c.shown_title()).unwrap_or_else(|| id.to_string());
+        let state = match result {
+            Ok(value) if value.get("isError").and_then(Value::as_bool) != Some(true) => "ok",
+            Err(refusal) if refusal.reason == "confirmation_needed" => "pending",
+            _ => "failed",
+        };
+        let mut guard = self.lock();
+        let lines = guard.activity.entry(chat.to_string()).or_default();
+        lines.push(Activity { service, action: tool.chars().take(80).collect(), state, at: Instant::now() });
+        if lines.len() > ACTIVITY_LINES {
+            lines.remove(0);
+        }
     }
 
     /// The recent connector calls of a chat, oldest first: `[{"service", "action", "state"}]`;
@@ -1084,8 +1089,9 @@ impl Service {
             .collect()
     }
 
-    fn call_checked(&self, chat: &str, id: &str, tool: &str, arguments: &Value, origin: Origin) -> Result<Value, Refusal> {
-        let connector = self.connector(id).ok_or_else(|| Refusal::new("unknown_connector", trf!("Nessun connettore «{}».", id)))?.clone();
+    /// One policy for the chat, project jobs and the tools offered to delegated agents.
+    fn checked_tool(&self, id: &str, tool: &str, arguments: &Value) -> Result<(&Connector, bool), Refusal> {
+        let connector = self.connector(id).ok_or_else(|| Refusal::new("unknown_connector", trf!("Nessun connettore «{}».", id)))?;
         if !self.enabled(id) {
             return Err(Refusal::new("off", trf!("{} è spento: la persona lo accende nella pagina Connettori.", connector.shown_title())));
         }
@@ -1102,7 +1108,12 @@ impl Service {
                 trf!("«{}» vuole anche: {}. Parametri: {}", tool, missing, spec.get("inputSchema").cloned().unwrap_or_else(|| json!({}))),
             ));
         }
-        if !read_only(spec) || write_by_arguments(connector.app.as_deref(), tool, arguments) {
+        Ok((connector, !read_only(spec) || write_by_arguments(connector.app.as_deref(), tool, arguments)))
+    }
+
+    fn call_checked(&self, chat: &str, id: &str, tool: &str, arguments: &Value, origin: Origin) -> Result<Value, Refusal> {
+        let (connector, writes) = self.checked_tool(id, tool, arguments)?;
+        if writes {
             if origin == Origin::Job {
                 return Err(Refusal::new("write_not_allowed", tr("Un lavoro di progetto può solo leggere dai servizi collegati.")));
             }
@@ -1128,15 +1139,22 @@ impl Service {
         if !arguments.is_object() {
             return Err(Refusal::new("invalid_arguments", tr("Gli argomenti devono essere un oggetto JSON.")));
         }
-        let client = self.client(&connector)?;
+        if connector.app.as_deref() == Some("blender") && desktop::scene::managed() {
+            return Err(Refusal::new("scene_busy", earendel_i18n::pick("Blender è in uso in una delega.", "A delegation is using Blender.")));
+        }
+        self.send_tool(connector, tool, arguments)
+    }
+
+    fn send_tool(&self, connector: &Connector, tool: &str, arguments: &Value) -> Result<Value, Refusal> {
+        let client = self.client(connector)?;
         let started = Instant::now();
         let mut guard = client.lock().unwrap_or_else(|e| e.into_inner());
         let before = guard.bytes();
         let result = guard.call_tool(tool, arguments);
         let after = guard.bytes();
         drop(guard);
-        self.egress(id, tool, before, after, started, result.is_ok());
-        result.map_err(|e| self.mcp_failed(&connector, e))
+        self.egress(&connector.id, tool, before, after, started, result.is_ok());
+        result.map_err(|e| self.mcp_failed(connector, e))
     }
 
     /// Records a write the person must confirm; the same call asked again reuses its entry.
@@ -1210,8 +1228,12 @@ impl Service {
 
     /// The connected services with at least one tool on, and those tools: (id, title, tools).
     fn offered(&self) -> Vec<(String, String, Vec<Value>)> {
+        self.offered_where(|_| true)
+    }
+
+    fn offered_where(&self, selected: impl Fn(&Connector) -> bool) -> Vec<(String, String, Vec<Value>)> {
         let mut out = Vec::new();
-        for connector in self.catalog.iter().filter(|c| self.connected(c)) {
+        for connector in self.catalog.iter().filter(|c| selected(c) && self.connected(c)) {
             let Ok(tools) = self.tools(&connector.id) else { continue };
             let on: Vec<Value> = tools.into_iter().filter(|t| self.tool_enabled(&connector.id, t)).collect();
             if !on.is_empty() {
@@ -1228,10 +1250,14 @@ impl Service {
     /// once per request, so a schema found during a turn is used through [`USE_TOOL`].
     pub fn chat_tools(&self) -> Vec<Value> {
         let offered = self.offered();
-        if offered.is_empty() {
+        let services: Vec<String> = offered.into_iter().map(|(_, title, _)| title).collect();
+        Self::chat_tools_for(&services)
+    }
+
+    pub(crate) fn chat_tools_for(services: &[String]) -> Vec<Value> {
+        if services.is_empty() {
             return Vec::new();
         }
-        let services: Vec<&str> = offered.iter().map(|(_, title, _)| title.as_str()).collect();
         vec![
             json!({
                 "name": SEARCH_TOOL,
@@ -1261,7 +1287,10 @@ impl Service {
     /// [`SEARCH_SCHEMAS`]), the names of the other matches; with no match, every name in scope.
     /// A tool the person switched off is never in it.
     pub fn search_tools(&self, what: &str, service: Option<&str>) -> Value {
-        let mut offered = self.offered();
+        Self::search_offered(self.offered(), what, service)
+    }
+
+    pub(crate) fn search_offered(mut offered: Vec<(String, String, Vec<Value>)>, what: &str, service: Option<&str>) -> Value {
         let mut asked = words(what);
         // A service named in the request or in `servizio` narrows the search to it.
         let named = |these: &[String], id: &str, title: &str| these.iter().any(|w| w == id || words(title).contains(w));

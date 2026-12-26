@@ -36,3 +36,10 @@ html[data-high-contrast="true"] .code-block pre.shiki span[style*="color"]:not([
 html[data-high-contrast="true"] button[role="switch"][aria-checked="true"] > span { background: var(--on-fill); }
 html[data-high-contrast="true"] .sticky:has([data-setting="appearancePreview"]) { background-color: var(--raised); }
 html[data-high-contrast="true"] :focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+/* The composer text area shares its rounded frame with the toolbar. Move
+   only its focus indicator, keeping each toolbar control's own ring. */
+html[data-high-contrast="true"] [data-composer-frame] > textarea:focus-visible { outline: none; }
+html[data-high-contrast="true"] [data-composer-frame]:has(> textarea:focus-visible) {
+  outline: 2px solid var(--accent);
+  outline-offset: -2px;
+}

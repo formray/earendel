@@ -14,20 +14,37 @@ fn engine(command: &'static str) -> u16 {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let port = listener.local_addr().unwrap().port();
     std::thread::spawn(move || {
-        let (mut client, _) = listener.accept().unwrap();
-        let mut reader = BufReader::new(&client);
-        let mut size = 0;
-        for line in reader.by_ref().lines() {
-            let line = line.unwrap().to_lowercase();
-            if line.is_empty() {
-                break;
+        // A local turn asks this same engine which reasoning settings the
+        // selected model supports. Only the following chat carries a command.
+        let accept = |expected: &str| {
+            let (client, _) = listener.accept().unwrap();
+            let mut reader = BufReader::new(client);
+            let mut first = String::new();
+            reader.read_line(&mut first).unwrap();
+            assert!(first.starts_with(expected), "expected {expected}, got {first:?}");
+            let mut size = 0;
+            for line in reader.by_ref().lines() {
+                let line = line.unwrap().to_lowercase();
+                if line.is_empty() {
+                    break;
+                }
+                if let Some(n) = line.strip_prefix("content-length:") {
+                    size = n.trim().parse::<usize>().unwrap();
+                }
             }
-            if let Some(n) = line.strip_prefix("content-length:") {
-                size = n.trim().parse::<usize>().unwrap();
-            }
-        }
-        let mut body = vec![0; size];
-        reader.read_exact(&mut body).unwrap();
+            let mut body = vec![0; size];
+            reader.read_exact(&mut body).unwrap();
+            (reader.into_inner(), body)
+        };
+        let (mut probe, body) = accept("GET /earendel/reasoning ");
+        assert!(body.is_empty());
+        let levels = json!({"models": {(earendel_host::chat_agent::DEFAULT_MODEL): {
+            "levels": [{"id":"spento"}, {"id":"acceso"}]
+        }}}).to_string();
+        write!(probe, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", levels.len(), levels).unwrap();
+        drop(probe);
+        let (mut client, body) = accept("POST /api/chat ");
+        assert!(!body.is_empty());
         let req: Value = serde_json::from_slice(&body).unwrap();
         let tools = req["tools"].as_array().unwrap();
         let has = |name: &str| tools.iter().any(|tool| tool["function"]["name"] == name);
@@ -74,7 +91,7 @@ async fn send(svc: &ChatService, text: &str, action: Action, upload: bool) -> Me
     };
     let cmd = SendMessage {
         attachments,
-        tools: (action == Action::WithoutFiles).then_some(ToolChoice { ids: Some(vec![]), web_search: None }),
+        tools: (action == Action::WithoutFiles).then_some(ToolChoice { ids: Some(vec![]), web_search: None, project_job: None }),
         client_message_id: store::new_id(),
         text: text.into(),
         model: Some(earendel_host::chat_agent::DEFAULT_MODEL.into()),

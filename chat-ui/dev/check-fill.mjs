@@ -80,6 +80,39 @@ for (const engine of ["webkit", "chromium"]) {
       console.log(`${fine ? "ok  " : "FAIL"} ${engine} ${width}×${height} scale ${scale}: New routine ${d ? `ends at ${Math.round(d.y + d.height)}, Save at ${save ? Math.round(save.y + save.height) : "?"} of ${height}` : "did not open"}`);
     }
   }
+  // A click on the arrow, not the label, must work at one fixed screen position.
+  // Active scale used to move the edge out from under the pointer before mouseup.
+  await page.setViewportSize({ width: 1440, height: 1000 });
+  await page.evaluate(() => document.documentElement.style.setProperty("--ui-scale", "1"));
+  await page.route("**/earendel/cloud", (route) => route.fulfill({ json: {
+    enabled: true, daily_budget_usd: 2, providers: { anthropic: { enabled: false, has_key: false, models: [] } },
+    today: { spent_usd: 0, calls: 0 }, chatgpt: { state: "disconnected" },
+  } }));
+  await page.getByRole("button", { name: /^Settings(?:\s*⌘,)?$/ }).first().click({ timeout: 5000 });
+  const nav = page.getByRole("dialog", { name: "Settings" }).getByRole("navigation", { name: "Settings" });
+  await nav.getByRole("button", { name: "Models", exact: true }).click({ timeout: 5000 });
+  await nav.getByRole("button", { name: "Cloud providers", exact: true }).click({ timeout: 5000 });
+  const disclosure = page.locator('[data-provider="anthropic"] button[aria-expanded]').first();
+  await disclosure.waitFor({ timeout: 5000 });
+  await disclosure.evaluate((b) => b.scrollIntoView({ block: "center", behavior: "instant" }));
+  await page.waitForTimeout(250);
+  const arrow = disclosure.locator("svg").last();
+  const box = await arrow.boundingBox();
+  const x = box.x + box.width / 2, y = box.y + box.height / 2;
+  const states = [];
+  for (const expected of [true, false, true, false]) {
+    const before = await disclosure.getAttribute("aria-expanded");
+    await page.mouse.click(x, y, { delay: 50 });
+    await page.waitForTimeout(220);
+    const pos = await arrow.boundingBox();
+    const stable = pos && Math.abs(pos.x + pos.width / 2 - x) <= 2 && Math.abs(pos.y + pos.height / 2 - y) <= 3;
+    const expanded = await disclosure.getAttribute("aria-expanded");
+    const visible = await page.locator('[data-provider="anthropic"] input').first().isVisible();
+    states.push(stable && before !== expanded && expanded === String(expected) && visible === expected);
+  }
+  const passed = states.every(Boolean);
+  if (!passed) failed++;
+  console.log(`${passed ? 'ok  ' : 'FAIL'} ${engine} cloud provider arrow: ${states.filter(Boolean).length}/4 clicks at a fixed point`);
   await browser.close();
 }
 process.exit(failed ? 1 : 0);

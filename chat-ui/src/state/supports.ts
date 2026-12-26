@@ -37,6 +37,8 @@ const SINCE = {
   reasoning_used: "1.52.0",
   /** Arc's tools on or off per send: GET /tools, `ToolChoice.ids` (S2, a2f7cffe7). */
   tools_menu: "1.53.0",
+  /** Direct project work for one message, separate from selecting a folder. */
+  project_job: "1.67.0",
 } as const satisfies Record<string, string | null>;
 
 export type Feature = keyof typeof SINCE;

@@ -248,6 +248,23 @@ impl TestPorts {
     }
 }
 
+/// TCP listeners of the active command's group, including child servers.
+/// No request is sent to the server. An address printed to stdout is not evidence.
+pub fn service_ports(group: i32) -> Vec<u16> {
+    if group <= 1 { return Vec::new() }
+    let Ok(out) = earendel_child::command("/usr/sbin/lsof")
+        .args(["-nP", "-a", &format!("-g{group}"), "-iTCP", "-sTCP:LISTEN", "-Fpn"])
+        .stdin(std::process::Stdio::null()).stderr(std::process::Stdio::null()).output() else {
+        return Vec::new();
+    };
+    if !out.status.success() { return Vec::new() }
+    String::from_utf8_lossy(&out.stdout).lines()
+        .filter_map(|line| line.strip_prefix('n')?.rsplit_once(':'))
+        .filter(|(addr, _)| matches!(*addr, "*" | "[::]" | "0.0.0.0" | "127.0.0.1" | "[::1]"))
+        .filter_map(|(_, port)| port.parse::<u16>().ok().filter(|p| *p != 0))
+        .collect::<BTreeSet<_>>().into_iter().take(32).collect()
+}
+
 /// Whether a process that began at or after `since` listens on TCP `port` on this Mac (lsof): the
 /// port a run printed is then its own server, not the engine or another service it only names. No
 /// connection is made, so a server that waits for exactly one visitor keeps it.

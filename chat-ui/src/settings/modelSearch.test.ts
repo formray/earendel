@@ -117,3 +117,71 @@ it("keeps complete variants and verified projectors, excluding split files and s
   expect(result?.projectors).toEqual([part("mmproj-F16.gguf")]);
   expect(parseFiles("org/x", { revision, repo: "other/x", files: [part("x.gguf")] })).toBeNull();
 });
+
+describe("Hugging Face model files", () => {
+  const part = (file: string, size_bytes = 300, sha256 = sha) => ({ file, size_bytes, sha256 });
+  const series = (stem: string, count = 2) => Array.from({ length: count }, (_, i) =>
+    part(`${stem}-${String(i + 1).padStart(5, "0")}-of-${String(count).padStart(5, "0")}.gguf`, 200 + i, String(i % 10).repeat(64)));
+  const parse = (files: unknown[], supports_split: unknown = true, projectors: unknown[] = []) =>
+    parseFiles("org/x", { revision, files, supports_split, projectors })!;
+
+  it("keeps complete models on older hosts while excluding separate helpers and split parts", () => {
+    const good = ["Model-MTP-Q8.gguf", "My-LoRA-merged-Q4.gguf", "Model-imatrix-Q5_K_M.gguf", "Merged-LoRA-Q8_0.gguf", "MindSpark-Q4.gguf"];
+    const helpers = ["dspark-Inkling-2-Mini-Q8_0_Old.gguf", "model-DSpark-F16.gguf", "a_dspark.gguf",
+      "imatrix-Qwen4.gguf", "imatrix.gguf", "Inkling-2-Mini-Uncensored-LoRA.gguf", "adapter_model.gguf", "adapter.gguf"];
+    const result = parse([...good.map(f => part(f)), ...helpers.map(f => part(f)), ...series("Model-Q8")], false);
+    expect(result.files.map(f => f.file)).toEqual(good);
+    expect(result.incomplete).toBe(true);
+    expect(parse(series("Model-Q8"), "true").files).toEqual([]);
+  });
+
+  it("represents a full set by its first path and total size, pinning each part separately on download", () => {
+    const stem = "UD-Q4_K_M/Qwen4-35B-A3B-UD-Q4_K_M";
+    const parts = series(stem, 3);
+    const first = parts[0]!;
+    const projector = part("mmproj-F16.gguf");
+    const small = part("Model-Q3.gguf");
+    const result = parse([...parts].reverse().concat(small), true, [projector, part("nested/mmproj.gguf")]);
+    expect(result.files).toEqual([
+      { file: small.file, size: 300, sha256: sha },
+      { file: first.file, size: 603, sha256: first.sha256, parts },
+    ]);
+    expect(result.incomplete).toBeUndefined();
+    expect(result.projectors).toEqual([projector]);
+    expect(downloadBody(result, first.file)).toEqual({ repo: "org/x", revision, ...first, parts, mmproj: projector });
+    expect(downloadBody(result, parts[1]!.file)).toBeUndefined();
+    expect(downloadBody(result, small.file)).toEqual({ repo: "org/x", revision, ...small, mmproj: projector });
+    expect(parse(series("Root-Q4", 128)).files[0]?.parts).toHaveLength(128);
+  });
+
+  it("never fills a missing, invalid or ambiguous set with parts from another path", () => {
+    const pair = series("a/Model");
+    const first = pair[0]!, last = pair[1]!;
+    for (const files of [
+      [first], [last], [first, series("b/Model")[1]], [first, series("a/Other")[1]],
+      [...pair, first], [...pair, { ...first, sha256: sha }], [...pair, ...series("a/Model", 3)],
+      [...pair, ...series("b/model")], [first, { ...last, size_bytes: 0 }],
+      [first, { ...last, sha256: "!" }], [first, { ...last, size_bytes: Number.MAX_SAFE_INTEGER }],
+      series("x", 1), series("x", 129), [part("Model-1-of-2.gguf"), part("Model-2-of-2.gguf")],
+    ]) {
+      const result = parse([...files, part("fallback.gguf")]);
+      expect(result.files.map(m => m.file)).toEqual(["fallback.gguf"]);
+      expect(result.incomplete).toBe(true);
+    }
+  });
+
+  it("rejects ambiguous filenames for models and projectors on case-insensitive disks", () => {
+    const conflicting = parse([part("One.gguf"), part("one.gguf", 100), part("Two.gguf")], true,
+      [part("mmproj-Q8.gguf"), part("mmproj-Q8.gguf", 50)]);
+    expect(conflicting.files.map(m => m.file)).toEqual(["Two.gguf"]);
+    expect(conflicting.projectors).toEqual([]);
+  });
+
+  it("accepts only safe paths, root single files and model weights", () => {
+    for (const stem of ["https://example.org/M", "../M", "a//M", "a/./M", "a/%2e/M", "/M", ".x/M", "a\\M",
+      "draft/M", "dspark/M", "M-DSpark", "imatrix-M", "mmproj-M", "a".repeat(221), "a/".repeat(515) + "M"]) {
+      expect(parse(series(stem)).files, stem).toEqual([]);
+    }
+    expect(parse([part("dir/model.gguf"), part("https://example.org/M.gguf")]).files).toEqual([]);
+  });
+});

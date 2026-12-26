@@ -37,10 +37,20 @@ describe("Diagnostics › Earendel check", () => {
     expect(refusalText({}, "en")).toBe("Check not started: backend not available.");
   });
 
+  it("uses the same macOS units as This Mac for a 10 GB engine receipt in both windows", () => {
+    const receipt = { unloaded: ["Arc Light"], not_unloaded: [], freed_gb: 10 };
+    expect(freedText(receipt, "it", "library")).toEqual({ text: "Liberati 9,3 GB. I file sono ancora sul disco.", again: false });
+    expect(freedText(receipt, "it").text).toBe("Liberati 9,3 GB: Arc Light. Puoi avviare la verifica.");
+    expect(freedText({ ...receipt, not_unloaded: ["Arc Heavy"] }, "en", "library")).toEqual({
+      text: "Freed 9.3 GB. Some models could not be unloaded.", again: true,
+    });
+    expect(freedText(null, "en", "library")).toEqual({ text: "Could not confirm the change. Refresh memory usage.", again: true });
+  });
+
   it("says what Free memory did, and keeps the button when the engine refused a level", () => {
-    expect(freedText({ unloaded: ["Arc Light", "Arc Heavy"], freed_gb: 31.4 }, "it")).toEqual({ text: "Liberati 31,4 GB: Arc Light, Arc Heavy. Puoi avviare la verifica.", again: false });
+    expect(freedText({ unloaded: ["Arc Light", "Arc Heavy"], freed_gb: 31.4 }, "it")).toEqual({ text: "Liberati 29,2 GB: Arc Light, Arc Heavy. Puoi avviare la verifica.", again: false });
     expect(freedText({ unloaded: ["Arc Heavy"], not_unloaded: ["Arc Light"], freed_gb: 25.4 }, "en")).toEqual({
-      text: "Freed 25.4 GB: Arc Heavy. The engine did not unload Arc Light: try again; if it happens again, restart Earendel.",
+      text: "Freed 23.7 GB: Arc Heavy. The engine did not unload Arc Light: try again; if it happens again, restart Earendel.",
       again: true,
     });
     expect(freedText({ unloaded: [], not_unloaded: ["Documenti"], freed_gb: 0 }, "en").text).toBe("Memory not freed: the engine did not unload Documents. Try again; if it happens again, restart Earendel.");

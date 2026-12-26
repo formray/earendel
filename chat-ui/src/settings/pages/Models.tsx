@@ -11,18 +11,25 @@ import { LimitRow } from "./Advanced";
 import { ArcGate } from "./ArcGate";
 import { CloudProviders } from "../CloudProviders";
 import { Fallback } from "../FallbackModel";
+import { ModelLogo } from "../ModelLogo";
 import { ModelLibrary } from "../ModelLibrary";
-import { modelName } from "@/ui/modelLabel";
+import { settingsItem } from "../registry";
+import { availableLevel, modelName, modelParts, modelShort } from "@/ui/modelLabel";
 import { useHostRead } from "../host";
 import { autoLabel, parseJobDefaults } from "../jobDefault";
 import type { PageProps } from "./types";
 
 
-export function Models({ sub, title, summary }: PageProps) {
-  const t = useT();
+export function Models({ sub, title, summary, targetItem, visit }: PageProps) {
+  if (sub === 0 || sub === 4) {
+    return (
+      <div className="mx-auto max-w-[720px] pb-10">
+        <ModelLibrary discover={sub === 4} targetItem={targetItem} visit={visit} afterLevels={<Reasoning />} />
+      </div>
+    );
+  }
   return (
-    <Page title={title} summary={sub === 0 ? t("Select a level to filter your library.") : summary}>
-      {(sub === 0 || sub === 4) && <ModelLibrary discover={sub === 4} afterLevels={<Reasoning />} />}
+    <Page title={title} summary={summary}>
       {sub === 1 && <CloudProviders />}
       {sub === 2 && <Subagents />}
       {sub === 3 && <Fallback />}
@@ -43,7 +50,7 @@ function Reasoning() {
       <details className="border-b border-line">
         <summary className="focus-ring cursor-pointer px-4 py-3 text-[13px] font-medium">{t("Reasoning by model")}</summary>
         {list.map((m) => (
-          <Row key={m.id} title={modelName(m)} detail={m.reasoning.length > 0 ? m.reasoning.map((r) => levelName(lang, r)).join(" · ") : t("No reasoning levels")}>
+          <Row key={m.id} title={<span className="flex min-w-0 items-center gap-2 [overflow-wrap:anywhere]"><ModelLogo model={m} size={20} />{modelName(m)}</span>} detail={m.reasoning.length > 0 ? m.reasoning.map((r) => levelName(lang, r)).join(" · ") : t("No reasoning levels")}>
             {m.vision && <Eye size={14} className="text-faint" aria-label={t("sees pictures")} />}
             {m.id === models?.default && <Badge>{t("default")}</Badge>}
           </Row>
@@ -53,7 +60,7 @@ function Reasoning() {
         <Row item="defaultReasoning">
           <Select
             label={t("Default reasoning")}
-            value={s.reasoning_default ?? ""}
+            value={availableLevel(s.reasoning_default, def.reasoning) ?? ""}
             options={[{ id: "", label: t("Auto") }, ...def.reasoning.map((r) => ({ id: r.id, label: levelName(lang, r) }))]}
             onChange={(v) => void saveSettings({ reasoning_default: v || null })}
           />
@@ -64,11 +71,8 @@ function Reasoning() {
 }
 
 const EFFORT: Record<ArcSettings["helper_effort"], string> = { normal: msg("Normal"), off: msg("Off: answers at once"), deep: msg("Deep: thinks more") };
-const JOB_LEVELS = [
-  { id: "auto", label: msg("Automatic (default)") },
-  { id: "spento", label: msg("Off: answers at once") },
-  { id: "acceso", label: msg("On: reasons as much as it needs") },
-];
+/** Job settings store switches directly and named efforts with a prefix. Auto removes the key. */
+const jobValue = (id: string) => id === "spento" || id === "acceso" ? id : `effort:${id}`;
 
 /** One empty list, so a read before the engine lists any gives React the same value each time (a new `[]` per
  *  read is an uncached `useSyncExternalStore` snapshot: extra renders, a possible loop). */
@@ -91,39 +95,56 @@ function Subagents() {
     <ArcGate>
       {(arc, save) => (
         <>
-          <Group footnote={say?.text}>
-            <LimitRow k="max_helpers" value={arc.max_helpers} onChange={(v) => void save({ max_helpers: v }).then(done)} />
-            <LimitRow k="helper_turns" value={arc.helper_turns} onChange={(v) => void save({ helper_turns: v }).then(done)} />
+          <Group footnote={say && <span role={say.problem ? "alert" : "status"} className={say.problem ? "text-warn" : undefined}>{say.text}</span>}>
+            <LimitRow item="maxHelpers" k="max_helpers" value={arc.max_helpers} onChange={(v) => void save({ max_helpers: v }).then(done)} />
+            <LimitRow item="helperTurns" k="helper_turns" value={arc.helper_turns} onChange={(v) => void save({ helper_turns: v }).then(done)} />
             <Row item="helperEffort">
               <Select label={t("How much a subagent thinks")} value={arc.helper_effort} options={HELPER_EFFORTS.map((id) => ({ id, label: t(EFFORT[id]) }))} onChange={(v) => void save({ helper_effort: v }).then(done)} />
             </Row>
           </Group>
-          <Group title={t("How much Arc thinks while it works")}>
-            <Row item="jobThinking" />
-            {models
-              .filter((m) => m.slot && !m.cloud)
-              .map((m) => (
-                <Row key={m.id} title={modelName(m)}>
-                  <Select
-                    label={m.name}
-                    value={arc.job_thinking[m.id] ?? "auto"}
-                    options={[...JOB_LEVELS.map((l) => ({ id: l.id, label: l.id === "auto" ? autoLabel(lang, jobDefaults?.[m.id]) : t(l.label) })), ...extra(arc.job_thinking[m.id])]}
-                    onChange={(v) => {
-                      const next = { ...arc.job_thinking };
-                      if (v === "auto") delete next[m.id];
-                      else next[m.id] = v;
-                      void save({ job_thinking: next }).then(done);
-                    }}
-                  />
-                </Row>
-              ))}
-          </Group>
+          <section data-setting="jobThinking" className="@container rounded-lg data-[found=true]:bg-accent-soft/60">
+            <h2 className="px-1 text-[13px] font-semibold">{t("How much Arc thinks while it works")}</h2>
+            <p className="mt-1 mb-2 px-1 text-[12.5px] text-muted">{t(settingsItem("jobThinking").detail)}</p>
+            <div className="divide-y divide-line/55">
+              {models
+                .filter((m) => m.slot && !m.cloud)
+                .map((m) => {
+                  const saved = arc.job_thinking[m.id]?.replace(/^effort:/, "");
+                  const selected = availableLevel(saved, m.reasoning);
+                  return (
+                    <div key={m.id} className="flex min-h-[60px] flex-col items-start justify-between gap-2 px-1 py-2 @min-[460px]:flex-row @min-[460px]:items-center">
+                      <div className="flex min-w-0 items-center gap-2">
+                        <ModelLogo model={m} />
+                        <div className="min-w-0 [overflow-wrap:anywhere]">
+                          <p className="text-[14px] font-semibold">{modelShort(m)}</p>
+                          <p className="text-[12.5px] text-muted">{modelParts(m).level}</p>
+                        </div>
+                      </div>
+                      <Select
+                        label={m.name}
+                        disabled={!m.reasoning.length}
+                        value={selected ? jobValue(selected) : "auto"}
+                        options={[
+                          { id: "auto", label: autoLabel(lang, jobDefaults?.[m.id]) },
+                          ...m.reasoning.map((l) => ({
+                            id: jobValue(l.id),
+                            label: l.id === "spento" ? t("Off: answers at once") : l.id === "acceso" ? t("On: reasons as much as it needs") : levelName(lang, l),
+                          })),
+                        ]}
+                        onChange={(v) => {
+                          const next = { ...arc.job_thinking };
+                          if (v === "auto") delete next[m.id];
+                          else next[m.id] = v;
+                          void save({ job_thinking: next }).then(done);
+                        }}
+                      />
+                    </div>
+                  );
+                })}
+            </div>
+          </section>
         </>
       )}
     </ArcGate>
   );
 }
-
-/** A named effort saved earlier (`effort:<value>`) stays choosable; the full list comes from `/reasoning`. */
-const extra = (level?: string) => (level?.startsWith("effort:") ? [{ id: level, label: level.slice(7) }] : []);
-

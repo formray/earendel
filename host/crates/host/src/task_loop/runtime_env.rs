@@ -793,7 +793,7 @@ impl NativeEnv {
         // How much Arc thinks while it works: the chat's choice for this job, else the model's
         // (Impostazioni › Modelli), else the measured rules (earendel_core::thinking).
         let chosen = job.inputs.field(Field::Thinking).as_str().map(str::to_string);
-        let think_level = arc.job_level(chosen.as_deref(), &model_name, engine_job_default(&model_name).as_deref());
+        let think_level = arc.job_level_in(chosen.as_deref(), &model_name, &engine_job_row(&model_name));
         job.with_state(|st| st.tl.cfg.think_level = think_level);
         // Builder parts at once: as many as the engine's slots for this model (1 with Ollama), and
         // never more than the person allows (Modelli › Sotto-agenti in parallelo).
@@ -1743,10 +1743,14 @@ pub(crate) fn engine_slots(model: &str) -> (usize, bool) {
     (slots_in(reply.as_deref(), model), memory_limited_in(reply.as_deref(), model))
 }
 
-/// The model's job default in the engine's table (`GET /earendel/reasoning`, earendel_core::thinking
+/// The model's job levels and default in the engine's table (`GET /earendel/reasoning`, earendel_core::thinking
 /// `job_default`); None when the engine does not say (Ollama, an older engine, no answer within
 /// five seconds) and never from the tests (the app's engine may be running on this Mac).
-pub(crate) fn engine_job_default(model: &str) -> Option<String> {
+pub(crate) fn engine_job_row(model: &str) -> Value {
+    job_row(model).unwrap_or_default()
+}
+
+fn job_row(model: &str) -> Option<Value> {
     if cfg!(test) {
         return None;
     }
@@ -1754,7 +1758,7 @@ pub(crate) fn engine_job_default(model: &str) -> Option<String> {
     let request = crate::resident_model::io::HttpRequest::get(format!("{base}/earendel/reasoning"), 5.0);
     let reply = crate::resident_model::io::urlopen(&crate::resident_model::io::Overrides::none(), &request).ok()?;
     let table: Value = serde_json::from_slice(&reply).ok()?;
-    table["models"][model]["job_default"].as_str().map(str::to_string)
+    Some(table["models"][model].clone())
 }
 
 /// The model port's address (the engine's wherever it bound, or Ollama's).

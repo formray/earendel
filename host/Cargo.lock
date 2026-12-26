@@ -706,7 +706,9 @@ dependencies = [
 name = "earendel-chat"
 version = "0.1.0"
 dependencies = [
+ "earendel-address",
  "earendel-chat",
+ "earendel-child",
  "earendel-documents",
  "earendel-sandbox",
  "libc",

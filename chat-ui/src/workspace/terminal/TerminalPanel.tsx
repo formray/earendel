@@ -1,20 +1,32 @@
 import { useEffect, useRef, useState } from "react";
-import { Plus, ShieldCheck, Square, X } from "lucide-react";
+import { AlertTriangle, MessageSquarePlus, Plus, ShieldCheck, Square, X } from "lucide-react";
 import { useT } from "@/i18n/i18n";
 import { cx, IconButton } from "@/kit";
+import { currentRoute, useRoute } from "@/state/route";
 import { useStore } from "@/state/store";
+import { project } from "../api";
+import { latestProjectJob } from "../jobs";
 import { StopArcConfirm } from "../StopArc";
 import { ArcCommands } from "./ArcCommands";
+import { Sessions } from "./Sessions";
+import { addSelection } from "./selection";
 import { attachShell, closeShell, interrupt, openShell } from "./shells";
-import { useShells } from "./tabs";
+import { useShells, type ShellTab } from "./tabs";
 
 /** Today's terminal section: «Arc's commands» first, then the person's shells, with «+» and Stop. */
 export function TerminalPanel() {
   const t = useT();
   const { shells, shown } = useShells();
   const active = shells.find((s) => s.id === shown) ?? null;
-  const conv = useStore((s) => s.conv);
+  const route = useRoute();
+  const conv = useStore((s) => s.conv?.conversation.id === route ? s.conv : null);
+  const chat = conv?.conversation;
+  const latest = active && latestProjectJob(conv);
   const [asking, setAsking] = useState(false);
+  const create = () => {
+    if (currentRoute() !== route || (route && useStore.getState().conv?.conversation.id !== route)) return;
+    void openShell(route);
+  };
 
   // The panel's Stop is a person's shell's Ctrl-C only; Arc's work stops from the chat's own Stop (founder,
   // 2026-12-08: the panel's Stop on «Arc's commands» doubled the chat's, and was too large).
@@ -23,14 +35,15 @@ export function TerminalPanel() {
   return (
     <div className="flex h-full min-h-0 flex-col">
       <div className="flex h-9 shrink-0 items-center gap-1 border-b border-line px-2">
-        <div role="tablist" aria-label={t("Terminals")} className="flex min-w-0 items-center gap-0.5 overflow-hidden">
+        <div role="tablist" aria-label={t("Terminals")} className="flex min-w-0 items-center gap-0.5 overflow-x-auto [scrollbar-width:none]">
           <Tab selected={!active} title={t("Arc's commands")} onSelect={() => useShells.setState({ shown: null })} />
           {shells.map((s) => (
             <Tab
               key={s.id}
               selected={s.id === shown}
-              title={s.ended ? s.title + t(" · ended") : s.title}
-              tooltip={s.fenced ? t("{folder} · Protected level", { folder: s.cwd }) : s.cwd}
+              title={s.ended ? s.title + (s.session ? t(" · disconnected") : t(" · ended")) : s.title}
+              tooltip={s.session ? [s.title, s.session.host, s.session.folder, s.cwd].filter(Boolean).join(" · ") : s.fenced ? t("{folder} · Protected level", { folder: s.cwd }) : s.cwd}
+              detach={!!s.session && !s.ended}
               fenced={s.fenced}
               working={!s.ended}
               onSelect={() => useShells.setState({ shown: s.id })}
@@ -38,9 +51,10 @@ export function TerminalPanel() {
             />
           ))}
         </div>
-        <IconButton label={t("New terminal in the project folder")} onClick={() => void openShell(conv?.conversation.id ?? null)}>
+        <IconButton label={route ? t("New terminal in the project folder") : t("New terminal in the default folder")} disabled={!!route && !chat} onClick={create}>
           <Plus size={15} />
         </IconButton>
+        <Sessions key={JSON.stringify([route, chat?.project])} conversation={chat?.id ?? ""} project={chat?.project ?? ""} />
         <span className="flex-1" />
         {stop && (
           <IconButton label={stop.help} disabled={!stop.enabled} onClick={stop.run}>
@@ -48,6 +62,15 @@ export function TerminalPanel() {
           </IconButton>
         )}
       </div>
+      {active?.cwd && (
+        <ShellFolders key={JSON.stringify([chat?.id, chat?.project, latest?.id, latest?.status])}
+          tab={active} conversation={chat?.id} onNew={create} />
+      )}
+      {active?.session?.kind === "ssh" && !active.ended && (
+        <span className="shrink-0 truncate border-b border-line px-3 py-1 text-[12px] font-medium text-accent">
+          SSH · {active.session.host} · {active.session.folder}
+        </span>
+      )}
       <div className="min-h-0 flex-1">{active ? <ShellView key={active.id} id={active.id} /> : <ArcCommands onStop={() => setAsking(true)} />}</div>
       {asking && conv && (
         <StopArcConfirm conversation={conv.conversation.id} onClose={() => setAsking(false)} />
@@ -56,10 +79,65 @@ export function TerminalPanel() {
   );
 }
 
-function Tab({ selected, title, tooltip, fenced, working, onSelect, onClose }: { selected: boolean; title: string; tooltip?: string; fenced?: boolean; working?: boolean; onSelect: () => void; onClose?: () => void }) {
+/** The PTY's starting folder never follows navigation or a later cd. Resolve the new target
+ * through the same conversation as POST /terminals, including moved chats and worktrees. */
+function ShellFolders({ tab, conversation, onNew }: { tab: ShellTab; conversation?: string; onNew: () => void }) {
   const t = useT();
+  const { cwd } = tab;
+  const [folder, setFolder] = useState<string | null | undefined>(conversation ? undefined : null);
+  useEffect(() => {
+    if (!conversation) return;
+    let live = true;
+    project.info(conversation).then(
+      info => { if (live) setFolder(info.exists && info.dir ? info.dir : info.dir ? "" : null); },
+      () => { if (live) setFolder(""); },
+    );
+    return () => { live = false; };
+  }, [conversation]);
+
+  const differs = !!folder && cwd !== folder;
+  const target = folder === undefined ? t("Loading…") : folder === null ? t("No project") : folder || t("Project folder unavailable");
+  return (
+    <div className="flex shrink-0 flex-wrap items-center gap-x-4 gap-y-1 border-b border-line px-3 py-1 text-[11.5px] text-muted">
+      <div className="flex min-w-0 flex-[1_1_230px] items-center gap-2">
+        <span className={cx("flex shrink-0 items-center gap-1", differs && "font-medium text-warn")}>
+          {differs && <AlertTriangle size={13} aria-hidden />}
+          {differs ? t("Different starting folder") : t("Starting folder")}
+        </span>
+        <span title={cwd} dir="rtl" className="truncate text-left text-ink"><bdi dir="ltr">{cwd}</bdi></span>
+      </div>
+      <div className="flex min-w-0 flex-[1_1_260px] items-center gap-2">
+        <span className="shrink-0">{t("Current project")}</span>
+        <span title={target} dir="rtl" className="truncate text-left text-ink"><bdi dir="ltr">{target}</bdi></span>
+        {differs && (
+          <button type="button" className="ml-auto shrink-0 rounded px-1 text-accent hover:underline" title={folder} onClick={onNew}>
+            {t("New terminal here")}
+          </button>
+        )}
+        {tab.session && !tab.selected && !differs && (
+          <span className="ml-auto shrink-0">{t("⌥ Drag to select")}</span>
+        )}
+        {tab.selected && !differs && (
+          <button type="button" className="focus-ring ml-auto flex shrink-0 items-center gap-1 rounded px-1 font-medium text-accent hover:underline"
+            title={t("Append only this selection to the draft. Nothing is sent.")}
+            onMouseDown={event => event.preventDefault()} onClick={() => addSelection(tab, folder)}>
+            <MessageSquarePlus aria-hidden size={13} />{t("Add to chat")}
+          </button>
+        )}
+      </div>
+    </div>
+  );
+}
+
+function Tab({ selected, title, tooltip, fenced, working, detach, onSelect, onClose }: { selected: boolean; title: string; tooltip?: string; fenced?: boolean; working?: boolean; detach?: boolean; onSelect: () => void; onClose?: () => void }) {
+  const t = useT();
+  const tab = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    if (selected) tab.current?.scrollIntoView?.({ block: "nearest", inline: "nearest" });
+  }, [selected]);
   return (
     <div
+      ref={tab}
       className={cx(
         // A real border, not a 1 px shadow ring: WebKit left light dots at the ring's rounded corners in the dark
         // theme (founder, 2026-12-08).
@@ -75,7 +153,8 @@ function Tab({ selected, title, tooltip, fenced, working, onSelect, onClose }: {
       {onClose && (
         <button
           type="button"
-          aria-label={t("Close {name}", { name: title })}
+          aria-label={detach ? t("Detach {name}", { name: title }) : t("Close {name}", { name: title })}
+          title={detach ? t("Disconnect and leave the session running") : undefined}
           onClick={onClose}
           className="mr-1 inline-flex h-4 w-4 shrink-0 items-center justify-center rounded-chip text-faint opacity-0 group-hover/tab:opacity-100 hover:bg-line hover:text-ink focus-visible:opacity-100"
         >

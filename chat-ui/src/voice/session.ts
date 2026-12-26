@@ -3,7 +3,7 @@ import type { Conversation, Message } from "@/contract";
 import { appLang, translate } from "@/i18n/i18n";
 import { currentPage } from "@/pages/route";
 import { useDraftChoice } from "@/state/choice";
-import { chipsOf, draftKey } from "@/state/drafts";
+import { chipsOf, draftKey, webChoice } from "@/state/drafts";
 import { currentRoute } from "@/state/route";
 import { api, errorText, toast, useStore } from "@/state/store";
 import { submit } from "@/state/submit";
@@ -47,11 +47,11 @@ export function startCall(conversation: Conversation | null) {
       // The composer's last Web toggle may still be waiting for its debounced draft save.
       window.dispatchEvent(new Event(FLUSH_DRAFT_EVENT));
       const key = draftKey(session.conversationId, useDraftChoice.getState().project);
-      const webSearch = chipsOf(key).web ?? useStore.getState().settings?.web_search_default ?? true;
+      const { web: webSearch, webManual } = webChoice(chipsOf(key), useStore.getState().settings?.web_search_default ?? true);
       // The last answer is over for the call: until this one's id is known, nothing is read.
       useCall.setState({ sending: true, answer: null });
       try {
-        const { conversationId, sent } = await submit(chat, { text, webSearch });
+        const { conversationId, sent } = await submit(chat, { text, webSearch, webManual });
         // The reply may arrive after another call has opened, even in the same chat.
         if (useCall.getState().call !== call) return;
         useCall.setState({ conversationId, answer: sent.assistant.id });

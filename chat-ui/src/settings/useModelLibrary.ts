@@ -177,6 +177,7 @@ export function useModelLibrary() {
     models,
     levels,
     machine,
+    previewPrivate: !!catalog.data?.previewPrivate,
     external: catalog.data?.external ?? null,
     say,
     ask,

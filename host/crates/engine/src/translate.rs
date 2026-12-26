@@ -322,7 +322,17 @@ pub fn generate_request_with(body: &Value, defaults: &Map<String, Value>, router
     messages.push(user);
     let mut b = body.clone();
     b["messages"] = Value::Array(messages);
-    chat_request_with(&b, defaults, router_model, control)
+    let (mut out, applied) = chat_request_with(&b, defaults, router_model, control)?;
+    // The setup probe's 16 tokens include reasoning. With mandatory effort
+    // Muse Q8 produced no answer at 16, then stopped at 33 with room for 256.
+    // Only the internal probe may grow. Keep normal callers' exact bounds.
+    if body["think"] == false && crate::facade::readiness_probe(body)
+        && applied.level != thinking::OFF && applied.effort.is_some()
+        && out["max_tokens"].as_i64().is_some_and(|n| n < 256)
+    {
+        out["max_tokens"] = json!(256);
+    }
+    Ok((out, applied))
 }
 
 pub fn embed_request(body: &Value, router_model: &str) -> Result<Value, String> {
@@ -491,6 +501,8 @@ pub struct Stream {
     reasoning: Option<Value>,
     /// Each piece of a tool call as it arrives (`earendel_call`), for the host's internal calls.
     call_progress: bool,
+    /// A named file call received new arguments since the last heartbeat.
+    file_advanced: bool,
 }
 
 impl Stream {
@@ -511,6 +523,7 @@ impl Stream {
             calls_sent: false,
             reasoning: None,
             call_progress: false,
+            file_advanced: false,
         }
     }
 
@@ -596,6 +609,16 @@ impl Stream {
             out.push(self.frame(content, thinking, None, false));
         }
         if let Some(calls) = delta["tool_calls"].as_array() {
+            // Only already announced file calls count. Keep the heartbeat independent
+            // of argument contents and never repeat an update on a silent connection.
+            if self.mode == Mode::Chat && !self.calls_sent {
+                self.file_advanced |= calls.iter().enumerate().any(|(n, delta)| {
+                    let index = delta["index"].as_u64().map(|i| i as usize).unwrap_or(n);
+                    delta["function"]["arguments"].as_str().is_some_and(|s| !s.is_empty())
+                        && self.calls.get(index).is_some_and(|c| c.announced
+                            && matches!(c.name.as_str(), "write_file" | "apply_edit" | "notebook_edit"))
+                });
+            }
             let piece = CallDeltas::add(&mut self.calls, calls);
             if self.call_progress && !piece.is_empty() && self.mode == Mode::Chat {
                 let mut f = self.frame("", "", None, false);
@@ -611,6 +634,7 @@ impl Stream {
                 let mut f = self.frame("", "", None, false);
                 f["earendel_call"] = json!({"index": i, "name": self.calls[i].name, "path": path});
                 self.calls[i].announced = true;
+                self.file_advanced = false;
                 out.push(f);
             }
         }
@@ -624,10 +648,13 @@ impl Stream {
         out
     }
 
-    /// A frame with nothing in it: the engine is still working (reading the prompt, writing a tool
-    /// call's arguments) though it has nothing to send yet. Callers ignore its empty content.
-    pub fn heartbeat(&self) -> Value {
-        self.frame("", "", None, false)
+    /// Content remains empty. A single flag distinguishes new file data from a keepalive.
+    pub fn heartbeat(&mut self) -> Value {
+        let mut frame = self.frame("", "", None, false);
+        if std::mem::take(&mut self.file_advanced) && !self.calls_sent && self.finish.is_none() {
+            frame["earendel_file_advanced"] = json!(true);
+        }
+        frame
     }
 
     /// The answer stopped at its bound (llama-server's "length").

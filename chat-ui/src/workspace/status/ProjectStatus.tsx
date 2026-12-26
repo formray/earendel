@@ -3,6 +3,7 @@ import { Folder } from "lucide-react";
 import { DropdownMenu } from "radix-ui";
 import { onCommand, runCommand } from "@/frame/shell";
 import { useT } from "@/i18n/i18n";
+import { useStore } from "@/state/store";
 import { MenuItem, menuContent, Tip } from "@/kit";
 import { jobUndo } from "../api";
 import type { UndoSource } from "../undo/source";
@@ -18,15 +19,16 @@ export function ProjectStatus() {
   const t = useT();
   const { name, job } = useShownProject();
   const [undoing, setUndoing] = useState<UndoSource | null>(null);
-  const jobId = job?.id;
   useEffect(
     () =>
       onCommand("undo-job", (named) => {
-        const id = named || jobId;
+        const id = named || job?.id;
         if (!id) return false;
-        setUndoing(jobUndo(id));
+        const state = useStore.getState();
+        const target = named ? state.conv?.jobs[id] ?? state.app.jobs[id] : job;
+        setUndoing((current) => current ?? jobUndo(id, target?.project_dir, named));
       }),
-    [jobId],
+    [job],
   );
   const label = t("Chat’s project: undo Arc’s last job");
   return (
@@ -43,7 +45,7 @@ export function ProjectStatus() {
           </Tip>
           <DropdownMenu.Portal>
             <DropdownMenu.Content side="top" align="start" sideOffset={6} aria-label={label} className={menuContent}>
-              <MenuItem disabled={!job || undoing !== null} onSelect={() => job && setUndoing(jobUndo(job.id))}>
+              <MenuItem disabled={!job || undoing !== null} onSelect={() => job && setUndoing(jobUndo(job.id, job.project_dir))}>
                 {t("Undo this job…")}
               </MenuItem>
               <MenuItem onSelect={() => runCommand("open-page", "projects")}>{t("Open Projects")}</MenuItem>

@@ -263,6 +263,14 @@ impl Shell {
             s.error = None;
             s.readiness = None;
         });
+        if let Err(why) = self.prepare_preview() {
+            self.say(&app, gen, setup::page::shell("gave-up", Some(&why)));
+            self.update(&app, |s| {
+                s.phase = Phase::SetupFailed;
+                s.error = Some(why);
+            });
+            return;
+        }
         if !self.skip_setup {
             // Outside a bundle (no setup to run) EARENDEL_SHELL_SETUP_CMD may name a stand-in that
             // prints setup-runner's lines: development only, a bundle always runs its own setup.
@@ -369,6 +377,31 @@ impl Shell {
         }
     }
 
+    /// Never let setup attach to a release engine. A retry or restart may
+    /// find the engine already started by this same preview.
+    fn prepare_preview(&self) -> Result<(), String> {
+        let Some(models) = crate::PREVIEW_MODELS.filter(|p| !p.is_empty()) else { return Ok(()) };
+        let english = self.notices.english();
+        let port = earendel_shell_core::preview::ENGINE_PORT;
+        let ours = self.platform.resources_dir().map(|dir| dir.join("earendel-engine"));
+        let foreign = |exe: &std::path::Path| ours.as_deref() != Some(exe);
+        let occupied = self.platform.listener(port).is_some_and(|(_, exe)| foreign(&exe));
+        // A release may be running on another port. Do not start a second
+        // engine or let setup retire a helper that belongs to another app.
+        let other = std::process::Command::new("/usr/bin/pgrep").args(["-x", "earendel-engine"]).output()
+            .map(|out| String::from_utf8_lossy(&out.stdout).lines().filter_map(|s| s.parse().ok())
+                .any(|pid| self.platform.executable(pid).is_some_and(|exe| foreign(&exe))))
+            .unwrap_or(true);
+        if occupied || other {
+            return Err(if english {
+                format!("Another engine is running or port {port} is busy. Quit the other app and try again.")
+            } else {
+                format!("Un altro motore è attivo o la porta {port} è occupata. Chiudi l’altra app e riprova.")
+            });
+        }
+        earendel_shell_core::preview::prepare(&self.support, std::path::Path::new(models), english)
+    }
+
     /// The bundle's setup; outside a bundle EARENDEL_SHELL_SETUP_CMD may name a stand-in that prints
     /// setup-runner's lines (development only, a bundle always runs its own setup).
     fn setup_command(&self) -> Option<std::process::Command> {
@@ -384,6 +417,7 @@ impl Shell {
     /// `restart(kind)`. Nothing goes to the setup page (the chat is shown; the banner tells); the
     /// failure's own sentence comes back as the reason. Ok(()) when it ended well.
     pub fn restart_setup(&self, engine_only: bool) -> Result<(), Option<String>> {
+        self.prepare_preview().map_err(Some)?;
         let mut pid = self.setup_pid.lock().unwrap();
         if pid.is_some() {
             let english = self.notices.english();

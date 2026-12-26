@@ -32,6 +32,11 @@ describe("cloud providers", () => {
     expect([parseBudget("2,5"), parseBudget("2.50 $"), parseBudget("501"), parseBudget("-1"), parseBudget(""), parseBudget("two")]).toEqual([2.5, 2.5, undefined, undefined, undefined, undefined]);
   });
 
+  it("never turns a misplaced dollar sign or a non-decimal string into a different budget", () => {
+    expect(["$", "2$5", "0x20", "2e2"].map(parseBudget)).toEqual([undefined, undefined, undefined, undefined]);
+    expect(["$ 0", "0,25", " 500 $"].map(parseBudget)).toEqual([0, 0.25, 500]);
+  });
+
   it("says where the ChatGPT account stands and which button signs in", () => {
     expect(accountText(cloud.chatgpt, true, "en")).toBe("Connected as person@example.com. Chats can use your plan: it counts toward the plan’s limit, not the dollar budget.");
     expect(accountText(cloud.chatgpt, false, "en")).toMatch(/Turn on “Use cloud models” to choose them in the chat\.$/);
@@ -79,5 +84,9 @@ describe("cloud providers", () => {
 
   it("takes an endpoint on https, or plain http only on this Mac", () => {
     expect(["https://proxy.example.com", "http://127.0.0.1:1234", "http://localhost:8080", "http://example.com", "ftp://x"].map(addressValid)).toEqual([true, true, true, false, false]);
+    expect(["http://[::1]:8000", "https://proxy.example.com/api", "http://localhost/api"].every(addressValid)).toBe(true);
+    for (const bad of ["http://localhost.example", "http://127.0.0.12", "http://localhost@elsewhere", "http://localhost:90000", "https://", "https:///empty", "https://host?q", "https://host#a", "https://user@host", "https://a b"]) {
+      expect(addressValid(bad), bad).toBe(false);
+    }
   });
 });

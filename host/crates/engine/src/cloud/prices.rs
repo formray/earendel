@@ -1,5 +1,5 @@
 //! The cloud models' prices, verified on the providers' official pages on 2026-11-01 (Anthropic's
-//! Opus 4.5/4.6/4.7 on 2026-11-02) and shipped
+//! Opus 4.5/4.6/4.7 on 2026-11-02, Opus and Sonnet 5.6 on 2026-12-26) and shipped
 //! with the app (final26 point 25: the person never types a model name or a price):
 //! - Anthropic: https://platform.claude.com/docs/en/about-claude/pricing and models/overview (ids);
 //! - OpenAI: https://developers.openai.com/api/docs/pricing (Standard tier);
@@ -34,6 +34,8 @@ pub const VERIFIED_ON: &str = "2026-11-01";
 
 pub const TABLE: &[Known] = &[
     m(A, "claude-fable-5-1", "Claude Fable 5.1", "Il più capace di Anthropic: ragionamento difficile e lavori lunghi.", 10.0, 50.0, None, false),
+    m(A, "claude-opus-5-6", "Claude Opus 5.6", "Per la maggior parte dei lavori: codice e conoscenza.", 4.0, 20.0, None, false),
+    m(A, "claude-sonnet-5-6", "Claude Sonnet 5.6", "Veloce e intelligente insieme.", 2.0, 10.0, None, false),
     m(A, "claude-opus-5-5", "Claude Opus 5.5", "Per la maggior parte dei lavori: codice e conoscenza.", 4.0, 20.0, None, true),
     m(A, "claude-sonnet-5-5", "Claude Sonnet 5.5", "Veloce e intelligente insieme.", 2.0, 10.0, None, false),
     m(A, "claude-haiku-5-5", "Claude Haiku 5.5", "Il più rapido ed economico; 5 volte il prezzo oltre 100.000 token di richiesta.", 0.10, 0.50, Some((100_001, 5.0)), false),
@@ -124,6 +126,38 @@ mod tests {
         assert!(TABLE.iter().all(|k| k.input > 0.0 && k.output >= k.input && !k.label.is_empty() && !k.about.is_empty()));
         let ids: std::collections::HashSet<_> = TABLE.iter().map(|k| (k.provider.id(), k.id)).collect();
         assert_eq!(ids.len(), TABLE.len(), "no model twice");
+    }
+
+    #[test]
+    fn claude_56_offers_use_exact_catalog_prices_and_keep_explicit_choices() {
+        let listed = serde_json::json!({"data":[
+            {"id":"claude-opus-5-6"}, {"id":"claude-sonnet-5-6"},
+            {"id":"claude-opus-5-5"}, {"id":"claude-sonnet-5-6-preview"}
+        ]});
+        let defaults = super::super::config::CloudConfig::default();
+        assert!(!defaults.enabled && !defaults.anthropic.enabled);
+        assert_eq!(defaults.anthropic.models[0].id, "claude-sonnet-5-5");
+        let saved = defaults.merged(&serde_json::json!({"anthropic":{"models":[
+            {"id":"claude-opus-5-5", "label":"Claude Opus 5.5", "input_per_mtok":4, "output_per_mtok":20}
+        ]}})).unwrap();
+        let chosen: Vec<_> = saved.anthropic.models.iter().map(|m| m.id.clone()).collect();
+        assert_eq!(chosen, ["claude-opus-5-5"]);
+        let offers = super::super::connect_rows(A, &listed, &chosen);
+        for (id, label, input, output) in [
+            ("claude-opus-5-6", "Claude Opus 5.6", 4.0, 20.0),
+            ("claude-sonnet-5-6", "Claude Sonnet 5.6", 2.0, 10.0),
+        ] {
+            let offer = offers.iter().find(|r| r["id"] == id).unwrap();
+            assert_eq!(offer["price_known"], true);
+            assert_eq!(offer["label"], label);
+            assert_eq!(offer["chosen"], false);
+            assert_eq!(offer["default"], false);
+            assert_eq!(offer["input_per_mtok"].as_f64(), Some(input));
+            assert_eq!(offer["output_per_mtok"].as_f64(), Some(output));
+            assert_eq!(defaults.anthropic.model(id).unwrap(), &known(A, id).unwrap().price());
+        }
+        assert!(offers.iter().any(|r| r["id"] == "claude-opus-5-5" && r["chosen"] == true && r["default"] == true));
+        assert!(offers.iter().any(|r| r["id"] == "claude-sonnet-5-6-preview" && r["price_known"] == false));
     }
 
     #[test]

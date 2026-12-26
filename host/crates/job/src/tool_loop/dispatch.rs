@@ -114,6 +114,22 @@ impl Job {
         if name == crate::app_use::NAME {
             return Ok((Some(self.use_app(h, arguments, turn).await?), None));
         }
+        if name == dt::COMMAND_STATUS {
+            if let Some(wait) = super::tool_arguments::command_wait(arguments)? {
+                return Ok((Some(self.wait_for_command(h, wait).await), None));
+            }
+            if py::has(arguments, "tail_lines") {
+                let id = py::str_of(get(arguments, "id")).trim().parse::<u64>().unwrap_or_default();
+                let lines = py::str_of(get(arguments, "tail_lines")).trim().parse::<usize>().unwrap_or_default();
+                return Ok((Some(self.command_tail(h, id, lines).await), None));
+            }
+            if py::has(arguments, "send_line") || py::has(arguments, "close_input") {
+                if !own || !self.a().shell || h.workspace.terminal() != "open" || h.cancel.is_set() {
+                    return Ok((Some(Reason::InvalidArguments.with_detail("Only the active owner can send input in the open terminal.")), None));
+                }
+                return Ok((Some(self.command_input(arguments)), None));
+            }
+        }
         let rows = h.workspace.list_files()?;
         // Each path once, in first-seen order, holding its last row (an index, not a scan: a
         // project of thousands of files made this quadratic, 90 ms a call on 6,823 files).
@@ -130,6 +146,12 @@ impl Job {
             }
         }
         let find = |p: &str| index.get(p).map(|&at| paths[at].1.clone());
+        // Binary inputs are absent from the source index. Match the exact path in the
+        // workspace's separate listing, which skips links and restricted names.
+        let find_other = |path: &str| {
+            let rows = h.workspace.list_other_files().ok()?;
+            rows.as_array()?.iter().find(|row| row["path"].as_str() == Some(path)).cloned()
+        };
         let sorted_paths = || {
             let mut v: Vec<String> = paths.iter().map(|(p, _)| p.clone()).collect();
             v.sort();
@@ -139,6 +161,10 @@ impl Job {
         let support = self.with_state(|st| st.support.clone());
         // arguments.get('on', 'current'), read only by run_check and run_command (after delete_file).
         let on = if py::has(arguments, "on") { py::str_of(&arg("on")) } else { "current".to_string() };
+        let interactive = name == "run_command" && py::flag(&arg("interactive"));
+        if interactive && (!own || !py::flag(&arg("background")) || on != "current" || h.workspace.terminal() != "open" || py::has(arguments, "stdin")) {
+            return Ok((Some(Reason::InvalidArguments.with_detail("Interactive input requires background=true on the current project in the open terminal, without stdin.")), None));
+        }
         match name {
             "list_files" => {
                 let files: Vec<Value> = paths
@@ -193,10 +219,17 @@ impl Job {
                     if earendel_sandbox::offline_html::is_library_file(&shown) {
                         return Ok((Some(Reason::NotASource.at_path(&shown, earendel_sandbox::offline_html::DELIVERY_NOTE)), None));
                     }
-                    if let Some(other) = py::list(&h.workspace.list_other_files().unwrap_or(Value::Null)).iter().find(|r| py::str_of(get(r, "path")) == shown) {
+                    if let Some(other) = find_other(&shown) {
+                        if earendel_tables::is_table(&shown) {
+                            if !earendel_sandbox::artifacts::is_chat_input(&shown) {
+                                return Ok((Some(Reason::NotASource.at_path(&shown, "This table is outside the chat inputs. Ask the person to attach it.")), None));
+                            }
+                            let table = self.query_table(h, &shown, true, None).await?;
+                            return Ok((Some(table), None));
+                        }
                         let detail = format!(
                             "{shown} exists ({} bytes) but is not a source read_file shows: it is not UTF-8 text, or larger than {} MiB. Read parts of it with run_command: head -c 2000, sed -n '1,80p', grep -n 'word'.",
-                            get(other, "bytes"),
+                            get(&other, "bytes"),
                             earendel_sandbox::terminal::TOLERANT_MAX_FILE_BYTES >> 20
                         );
                         return Ok((Some(Value::from_iter([("ok", json!(false)), ("reason", Reason::NotASource.value()), ("path", path.clone()), ("detail", s(&detail))])), None));
@@ -372,6 +405,19 @@ impl Job {
                 }
                 Ok((Some(done), None))
             }
+            "run_command" if py::has(arguments, "alongside") => {
+                if !own || !py::flag(&arg("background")) || on != "current" || h.workspace.terminal() != "open" {
+                    return Ok((Some(Reason::InvalidArguments.with_detail("Pairing requires background=true on the current project in the open terminal.")), None));
+                }
+                let Some(peer) = py::str_of(&arg("alongside")).trim().parse::<u64>().ok().filter(|n| *n > 0) else {
+                    return Ok((Some(Reason::InvalidArguments.with_detail("alongside requires a running service's numeric id.")), None));
+                };
+                let stdin = arg("stdin");
+                Ok((Some(self.start_service(h, &py::str_of(&arg("command")), turn, &stdin, Some(peer), interactive).await?), None))
+            }
+            "run_command" if interactive => {
+                Ok((Some(self.start_service(h, &py::str_of(&arg("command")), turn, &Value::Null, None, true).await?), None))
+            }
             "run_command" if py::flag(&arg("background")) => {
                 let stdin = if py::has(arguments, "stdin") { arg("stdin") } else { Value::Null };
                 Ok((Some(self.start_background(h, &py::str_of(&arg("command")), turn, &stdin).await?), None))
@@ -452,8 +498,10 @@ impl Job {
             }
             dt::QUERY_TABLE => {
                 let path = py::str_or_empty(&arg("path"));
-                let listed = find(&path).is_some();
-                Ok((Some(self.query_table(h, &path, &py::str_or_empty(&arg("sql")), &py::str_or_empty(&arg("limit")), listed).await?), None))
+                let listed = find(&path).is_some()
+                    || (earendel_sandbox::artifacts::is_chat_input(&path) && find_other(&path).is_some());
+                let query = (py::str_or_empty(&arg("sql")), py::str_or_empty(&arg("limit")));
+                Ok((Some(self.query_table(h, &path, listed, Some(query)).await?), None))
             }
             dt::VIEW_IMAGE => Ok((Some(self.view_image(h, &py::str_or_empty(&arg("path")), &py::str_or_empty(&arg("question"))).await?), None)),
             "run_check" | "run_command" if !(on == "current" || on == "previous") => {
@@ -479,10 +527,12 @@ impl Job {
                     return Ok((Some(shown), None));
                 }
                 self.progress_event(h, Some("check"), true, vec![("checks_started", self.bump("checks_started"))]);
-                let origin = if own && self.with_state(|st| !st.tl.combined_checks.is_empty()) { "combined" } else { "actor" };
+                let origin = if !own { "helper" } else if self.with_state(|st| !st.tl.combined_checks.is_empty()) { "combined" } else { "actor" };
                 let row = self.run_one_check(h, &check, turn, origin).await?;
                 let what = format!("{} {}", py::str_of(&check["profile"]), py::str_of(&check["path"])).trim().to_string();
-                self.note_ran(&what, &what, &row);
+                if own {
+                    self.note_ran(&what, &what, &row);
+                }
                 Ok((Some(self.check_feedback(h, &check, &row)?), None))
             }
             "run_command" => {
@@ -505,7 +555,7 @@ impl Job {
                 }
                 // The model's own comments are not what ran; a command of comments only is no fact.
                 let ran = dt::without_comments(&command);
-                if !ran.is_empty() {
+                if own && !ran.is_empty() {
                     self.note_ran(&ran_key(&ran), &ran, &shown);
                 }
                 Ok((Some(shown), None))

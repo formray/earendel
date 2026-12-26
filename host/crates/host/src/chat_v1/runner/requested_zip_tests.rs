@@ -1,6 +1,96 @@
 use super::{archive_bytes, handed_over, Archive, Made};
 use serde_json::json;
 
+/// Run a real job from its initial inventory through the sealed payload and the
+/// chat's automatic attachment. The outputs of the command are deterministic.
+#[test]
+fn automatic_zip_includes_new_binary_outputs_but_not_earlier_assets() {
+    use earendel_job::{
+        bridge::block_on,
+        developer_job::{ClassAttrs, Host, Job, Kind},
+        developer_jobs::JobsConfig,
+        job_runner::{PortTransport, RunnerCancel, RustWs},
+    };
+    use std::{fs, io::{Cursor, Read}, os::unix::fs::PermissionsExt};
+    let request = "Build a terminal tool and its binary resources.";
+    let config = earendel_sandbox::HostConfig { python: "/usr/bin/python3".into(), support_dir: None };
+    for (level, existing) in [("protected", false), ("open", true)] {
+        let dir = std::env::temp_dir().join(earendel_job::journal::new_job_id());
+        fs::create_dir(&dir).unwrap();
+        if existing {
+            fs::write(dir.join("unrelated.py"), b"pass").unwrap();
+            fs::write(dir.join("private.dat"), b"\xffprivate").unwrap();
+            fs::create_dir(dir.join("bin")).unwrap();
+            fs::write(dir.join("bin/boot.bin"), b"\xffprevious").unwrap();
+        }
+        let ws = RustWs::open_at(&dir, &config, None, Default::default(), level).unwrap();
+        let host = Host {
+            workspace: &ws, cancel: &RunnerCancel(Default::default()), transport: &PortTransport::new(0),
+            generator: None, reviewer: None, chat: None, notify: None, briefer: None,
+            progress_observer: None, live_sink: None, vision: None, review_v2_generate: None,
+            overrides: Default::default(), connectors: None, engine_probe: None, thinking_supported: None,
+            chat_turn_module: None, chat_turn_default: None, web: None, today: None,
+        };
+        let job = Job::new(Kind { tool_loop: true, review_v2: false }, ClassAttrs::default(), JobsConfig::default(),
+            json!({"request":request,"runtime":"python","role":"development","needs_launch":false,"limit_s":3600}),
+            json!("fixture-model"), serde_json::Value::Null);
+        block_on(job.init(&host, serde_json::Value::Null)).unwrap();
+        job.init_tool_loop(20);
+        job.note_start_files(&host).unwrap();
+        let expected = [
+            ("main.py", b"print('OK')\n".as_slice(), 0o644),
+            ("check", b"#!/bin/sh\nprintf '%s\\n' OK\n", 0o755),
+            ("bin/image.bin", b"\xff\x01\x00\x02", 0o644),
+            ("bin/boot.bin", b"\xfe\xff\xfe\xff", 0o644),
+        ];
+        fs::create_dir_all(dir.join("bin")).unwrap();
+        for (path, data, mode) in expected {
+            fs::write(dir.join(path), data).unwrap();
+            fs::set_permissions(dir.join(path), fs::Permissions::from_mode(mode)).unwrap();
+        }
+        let done = block_on(job.deliver(&host, 2)).unwrap().1.unwrap();
+        fs::write(dir.join("bin/image.bin"), b"changed after sealing").unwrap();
+        let (loose, scope) = handed_over(&dir, &done, &json!({"language":"python"}), request, vec![], false);
+        assert!(loose.is_empty());
+        let (bytes, count) = archive_bytes(&dir, &done, &scope.unwrap()).unwrap();
+        let mut zip = zip::ZipArchive::new(Cursor::new(bytes)).unwrap();
+        assert_eq!(count, expected.len(), "{level} {:?}, changed {}", zip.file_names().collect::<Vec<_>>(), done["changed_files"]);
+        assert_eq!(zip.len(), expected.len());
+        for (path, data, mode) in expected {
+            let mut file = zip.by_name(path).unwrap();
+            let mut body = Vec::new();
+            file.read_to_end(&mut body).unwrap();
+            assert_eq!(body, data, "{path}");
+            assert_eq!(file.unix_mode().unwrap() & 0o777, mode, "{path}");
+        }
+        fs::remove_dir_all(dir).unwrap();
+    }
+}
+
+#[test]
+fn new_binary_assets_do_not_widen_a_download_to_hidden_settings_or_project_memory() {
+    let mut result = source_snapshot(&[
+        ("main.py", b"A"), ("bin/data.bin", b"\xff"), (".env", b"private"), ("ARC.md", b"notes"),
+    ]);
+    result["changed_files"] = json!(["main.py", "bin/data.bin"]);
+    result["added_files"] = result["changed_files"].clone();
+    assert_eq!(super::archive_scope(&result), Archive::Only(vec!["main.py".into(), "bin/data.bin".into()]));
+}
+
+#[test]
+fn a_folded_workspace_zip_is_not_the_only_member_of_the_chat_download() {
+    let task = json!({"language":"python", "delivery":"project_zip"});
+    let mut result = source_snapshot(&[("main.py", b"A"), ("bin/data.bin", b"\xff")]);
+    result["name"] = json!("release.zip");
+    result["project_archive"] = json!("release.zip");
+    result["changed_files"] = json!(["release.zip"]);
+    result["added_files"] = json!(["release.zip"]);
+    let dir = std::path::Path::new(".");
+    let (_, scope) = handed_over(dir, &result, &task, "Package this project as a ZIP.", vec![], false);
+    assert_eq!(scope, Some(Archive::Project));
+    assert_eq!(archive_bytes(dir, &result, &scope.unwrap()).unwrap().1, 2);
+}
+
 #[test]
 fn native_project_carries_the_structured_delivery_choice_to_the_download() {
     // This request deliberately gives the text matcher no English or Italian ZIP cues.

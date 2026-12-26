@@ -56,6 +56,11 @@ impl OllamaHttp {
         })
     }
 
+    /// An idle primer must distinguish a legacy listing from an unavailable engine.
+    pub(super) fn has_model_listing(&mut self) -> bool {
+        self.engine_tags()["models"].is_array()
+    }
+
     /// Identify the queued classifier as part of this answer when the host polls the engine.
     pub fn for_turn(mut self, turn: Option<&str>) -> OllamaHttp {
         self.turn = turn.filter(|id| !id.is_empty()).map(str::to_owned);

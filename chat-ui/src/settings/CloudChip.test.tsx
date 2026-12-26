@@ -1,3 +1,4 @@
+import { useProposalOpener } from "@/state/idleComposer";
 import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { ChatApi } from "@/api/client";
@@ -48,10 +49,28 @@ afterEach(() => {
 });
 
 describe("the status bar's cloud chip", () => {
-  it("says the shown chat stays on the Mac, and why, while cloud models can be chosen", () => {
+  it("distinguishes local chat from the current external agent, scoped to this project", () => {
+    const row = { id:"x",conversation_id:"c1",agent:"claude",task:"Review",mode:"review",status:"running",result:"",started_at:1,finished_at:null,exit_code:null } as const;
+    const feed = { conversation:"c1",project:"p",rows:[row],plans:{},checks:{},waiting:[] };
+    try {
+      useProposalOpener.setState({target:{id:"c1",project:"p",show:vi.fn()},feed});
+      render(<CloudChip />);
+      expect(chip()!.textContent).toBe("Cloud delegation · Claude Code");
+      act(() => useProposalOpener.setState({ feed: { ...feed, rows: [{ ...row, agent: "codex", model: "gpt-6.3-astra" }] } }));
+      expect(chip()!.textContent).toBe("Cloud delegation · Codex · GPT-6.3 Astra");
+      act(() => useProposalOpener.setState({feed:{...feed,project:"other"}}));
+      expect(chip()!.textContent).toBe("On the Mac");
+      act(() => useProposalOpener.setState({feed:{...feed,rows:[{...row,agent:"codex-local"}]}}));
+      expect(chip()!.textContent).toBe("On the Mac");
+    } finally {
+      useProposalOpener.setState({target:null,feed:null});
+    }
+  });
+
+  it("identifies local inference and discloses cloud delegation in the spoken label", () => {
     render(<CloudChip />);
     expect(chip()!.textContent).toBe("On the Mac");
-    expect(chip()!.getAttribute("aria-label")).toBe("On the Mac. This chat stays on the Mac. Choose a cloud model only if you want messages to leave the Mac.");
+    expect(chip()!.getAttribute("aria-label")).toBe("On the Mac. Arc uses a local model. If you approve a cloud delegation, the task and project files may leave your Mac.");
   });
 
   it("names the chat's cloud model with today's budget, and follows the host's status", () => {
@@ -114,7 +133,7 @@ describe("the status bar's cloud chip", () => {
     showing("cloud/anthropic/claude-sonnet-5-5");
     render(<CloudChip />);
     await openMenu();
-    expect(screen.getAllByRole("menuitemradio").map((o) => o.textContent)).toEqual(["On the Mac (Arc, nothing leaves the Mac)"]);
+    expect(screen.getAllByRole("menuitemradio").map((o) => o.textContent)).toEqual(["On the Mac (Arc’s local model)"]);
     expect(screen.getByRole("menu").textContent).toContain("Cloud models cannot be chosen in this chat yet.");
   });
 });

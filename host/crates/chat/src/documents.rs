@@ -128,15 +128,9 @@ pub fn text_for_chat(name: &str, bytes: &[u8]) -> Result<String, String> {
 
 fn attachment_text(name: &str, bytes: &[u8], label_pdf: bool) -> Result<String, String> {
     if let Some(kind) = earendel_documents::Kind::of(name) {
-        let document = match earendel_documents::helper() {
-            Some(program) => earendel_documents::extract_in_child(
-                &program,
-                kind,
-                bytes,
-                &earendel_documents::LIMITS,
-            ),
-            None => earendel_documents::extract_in_thread(kind, bytes, &earendel_documents::LIMITS),
-        }?;
+        // The shared extractor keeps the parser isolated and asks the local
+        // media helper to read scanned pages. Both chat and search need that text.
+        let document = earendel_documents::extract(kind, bytes)?;
         if label_pdf && kind == earendel_documents::Kind::Pdf {
             return Ok(document.pdf_context());
         }

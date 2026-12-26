@@ -23,6 +23,8 @@ rusqlite = { version = "=0.40.0", default-features = false, features = ["bundled
 sqlite-vec = "=0.1.6"
 # Text out of attached documents (PDF, Office, notebooks, mail…) for documents search.
 earendel-documents = { path = "../documents" }
+earendel-address = { path = "../address" }
+earendel-child = { path = "../child" }
 serde.workspace = true
 serde_json.workspace = true
 # The terminal's PTY (openpty, setsid, TIOCSCTTY, TIOCSWINSZ, killpg).

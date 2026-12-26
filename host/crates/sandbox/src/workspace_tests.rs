@@ -1890,6 +1890,27 @@ fn every_listed_library_works_offline() {
     assert!(vitest.ok && vitest.stdout.contains("1 passed"), "{vitest:?}");
 }
 
+#[test]
+fn installed_shellcheck_reports_errors_and_accepts_fixes_in_each_terminal() {
+    use crate::terminal::Terminal;
+    let temp = Temp::new();
+    for level in [Terminal::Protected, Terminal::Strict, Terminal::Open] {
+        let mut ws = open(&temp.0.join(level.backend()));
+        ws.set_terminal(level);
+        if !ws.shell_programs().contains_key("shellcheck") {
+            // Optional host tool. Syntax-only checks have their own test below.
+            return;
+        }
+        // bash -n accepts this, but ShellCheck reports SC2107.
+        ws.write_file("lint.sh", "#!/bin/bash\n[ -n \"$1\" && -n \"$2\" ]\n").unwrap();
+        let report = ws.run("shell_check", "", None, 60.0).unwrap();
+        assert!(!report.ok && (report.stdout.contains("SC2107") || report.stderr.contains("SC2107")), "{level:?}: {report:?}");
+        ws.write_file("lint.sh", "#!/bin/bash\n[ -n \"$1\" ] && [ -n \"$2\" ]\n").unwrap();
+        let checked = ws.run("shell_check", "", None, 60.0).unwrap();
+        assert!(checked.ok, "{level:?}: {checked:?}");
+    }
+}
+
 /// collaudo-unica, 2026-11-25: a request for a bash script had no runtime (it became Python) and
 /// `bash` was not even on run_shell's PATH. `shell_check` checks the syntax of every script (`bash -n`,
 /// `zsh -n` for zsh ones, and shellcheck at error severity when installed); `shell_test` runs the
@@ -2621,6 +2642,35 @@ fn open_admission_with_apple_developer_python() {
 }
 
 #[test]
+fn declared_source_zip_does_not_duplicate_a_project_with_a_verified_build() {
+    use std::os::unix::fs::PermissionsExt;
+    let temp = Temp::new();
+    let mut ws = open(&temp.0);
+    ws.set_terminal(crate::terminal::Terminal::Protected);
+    ws.write_file("main.c", "int main() { return 0; }").unwrap();
+    let mut zip = crate::artifacts::ZipWriter::default();
+    zip.add("main.c", b"int main() { return 0; }", 0o644).unwrap();
+    let zip = zip.finish();
+    let hash = digest(&zip);
+    std::fs::write(temp.0.join("source.zip"), zip).unwrap();
+    let app = temp.0.join("build/app");
+    let bytes = b"\xcf\xfa\xed\xfe\x01\x02";
+    std::fs::write(&app, bytes).unwrap();
+    std::fs::set_permissions(&app, std::fs::Permissions::from_mode(0o755)).unwrap();
+    ws.record_artifact("build/app").unwrap();
+    let (sealed, folded) = ws.export_project_zip(Some(("source.zip", &hash))).unwrap();
+    assert!(folded);
+    let mut zip = zip::ZipArchive::new(std::io::Cursor::new(sealed)).unwrap();
+    assert_eq!(zip.len(), 2);
+    assert!(zip.by_name("main.c").is_ok());
+    let mut rebuilt = Vec::new();
+    zip.by_name("build/app").unwrap().read_to_end(&mut rebuilt).unwrap();
+    assert_eq!(rebuilt, bytes);
+    std::fs::write(temp.0.join("asset.bin"), b"\xffunique").unwrap();
+    assert!(!ws.export_project_zip(Some(("source.zip", &hash))).unwrap().1);
+}
+
+#[test]
 fn a_declared_project_archive_is_folded_only_when_all_other_files_match() {
     let dir = Temp::new();
     let mut ws = open(&dir.0);
@@ -2891,4 +2941,24 @@ fn modern_three_keeps_the_requested_renderer_and_revision_per_page() {
     ws.bring_libraries().unwrap();
     assert!(temp.0.join("vendor/three-r128/three.min.js").is_file());
     assert_eq!(ws.sources().unwrap().len(), 3);
+}
+
+#[test]
+fn explicit_chat_inputs_are_available_to_work_but_not_exported_as_deliveries() {
+    let temp = Temp::new();
+    let mut ws = open(&temp.0.join("project"));
+    ws.write_file("app.py", "print(2)").unwrap();
+    let input = "earendel-inputs-0123456789abcdef0123456789abcdef/data.txt";
+    ws.write_file(input, "confidential").unwrap();
+    ws.write_file("earendel-inputs-example/demo.txt", "a normal source").unwrap();
+    assert_eq!(ws.read_file(input).unwrap(), "confidential");
+    for (prefix, bytes) in [
+        ("", ws.export_zip().unwrap()),
+        ("sources/", ws.export_source_zip("test_failed").unwrap().payload),
+    ] {
+        let rows = zip_rows(&bytes);
+        assert!(rows.iter().any(|r| r.0 == format!("{prefix}app.py")));
+        assert!(rows.iter().any(|r| r.0 == format!("{prefix}earendel-inputs-example/demo.txt")));
+        assert!(!rows.iter().any(|r| r.0.contains("earendel-inputs-0123456789abcdef0123456789abcdef")), "an input became a delivery");
+    }
 }

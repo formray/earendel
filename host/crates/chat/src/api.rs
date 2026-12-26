@@ -2,6 +2,8 @@
 //! tied to a server: the host's own HTTP loop (and `http::serve` in tests) hands a [`Request`] and
 //! writes the [`Reply`].
 
+mod project_actions;
+use project_actions::Action as ProjectAction;
 use crate::attachments;
 use crate::documents;
 use crate::model::*;
@@ -110,6 +112,8 @@ pub fn reason(status: u16) -> &'static str {
 pub(crate) fn from_store(e: StoreError) -> Reply {
     let status = match e.code {
         "not_found" => 404,
+        "unavailable" => 503,
+        "no_project" | "project_changed" | "conflict" => 409,
         "invalid" => 400,
         "id_reused" => 409,
         "busy" => 409,
@@ -655,6 +659,24 @@ impl ChatService {
             }
             (m, ["git", tail @ ..]) if crate::workspace::git::serves(m, tail) => {
                 self.git_route(m, tail, body, q.get("project"), q.get("conversation")).await
+            }
+            ("GET", ["assignments"]) => self.project_action(ProjectAction::Assignments(q.get("conversation_id").unwrap_or("").into(), q.get("project").unwrap_or("").into())).await,
+            ("POST", ["assignments"]) => self.project_action(ProjectAction::Assign(tri!(parse_required(body)))).await,
+            ("POST", ["assignments", "stop"]) => self.project_action(ProjectAction::Stop(tri!(parse_required(body)))).await,
+            ("POST", ["assignments", "apply"]) => self.project_action(ProjectAction::Apply(tri!(parse_required(body)))).await,
+            ("POST", ["assignments", "undo"]) => self.project_action(ProjectAction::Undo(tri!(parse_required(body)))).await,
+            ("GET", ["project-notes"]) => self.project_action(ProjectAction::Notes(q.get("conversation_id").unwrap_or("").into(), q.get("project").unwrap_or("").into())).await,
+            ("POST", ["project-notes"]) => self.project_action(ProjectAction::Add(tri!(parse_required(body)))).await,
+            ("POST", ["project-notes", "remove"]) => self.project_action(ProjectAction::Remove(tri!(parse_required(body)))).await,
+            ("GET", ["terminals", "sessions"]) => {
+                let conversation = q.get("conversation_id").unwrap_or("").to_string();
+                self.terminal_session(crate::terminal::sessions::Action::List { conversation }).await
+            }
+            ("POST", ["terminals", "sessions"]) => {
+                self.terminal_session(crate::terminal::sessions::Action::Open(tri!(parse_required(body)))).await
+            }
+            ("POST", ["terminals", "sessions", "stop"]) => {
+                self.terminal_session(crate::terminal::sessions::Action::Stop(tri!(parse_required(body)))).await
             }
             ("GET", ["terminals"]) => Reply::json(200, &TerminalList { terminals: self.0.terminals.list(q.get("conversation")) }),
             ("POST", ["terminals"]) => {
@@ -1239,6 +1261,8 @@ fn known(segments: &[&str]) -> bool {
             | ["preferences"]
             | ["onboarding"]
             | ["onboarding", "greeting"]
+            | ["assignments"] | ["assignments", "stop" | "apply" | "undo"]
+            | ["project-notes"] | ["project-notes", "remove"]
             | ["terminals"]
             | ["terminals", _]
             | ["terminals", _, "stream" | "input" | "interrupt" | "resize"]

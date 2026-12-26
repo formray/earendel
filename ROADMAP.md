@@ -91,6 +91,14 @@ may be re-based once, with the reason written here, after their first baseline r
 
 ## Now
 
+**26 December 2026 · [Earendel 0.8.0 RC1 for Apple Silicon](docs/releases/0.8.0-rc.1.md)**
+
+Local model comparisons, guided downloads, provider usage and project edits
+are available for testing. Please report issues with the model, available memory
+and steps to reproduce. Leave credentials and private files out of reports.
+
+### Earlier release notes
+
 **0.6.0-rc.20 (2026-12-11, build 7b8151c2c, notarized, merged into main 2026-12-12).** Every chat model reads pictures with
 its own projector (Light reads them for a model without one; Qwen3-VL no longer downloaded); memory and context adapt to
 the Mac (no fixed 256K: the chosen model stays loaded, Light beside it if it fits, the window steps down to 64K and the

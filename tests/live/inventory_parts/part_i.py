@@ -46,9 +46,9 @@ def i002(ctx):
     ctx.d.press("AXButton", "=" + ctx.L("Apri Anthropic"), window=SET)
     time.sleep(0.6)
     closed = cg.g_blob(ctx)
-    note = ctx.L("Anthropic non consente di usarlo in altre app: qui serve la chiave.")
+    note = ctx.L("Le chat di Arc usano una chiave API Anthropic. Per delegare un incarico a Claude Code, accedi separatamente in Terminale → Sessioni.")
     ok = note not in before and note in opened and ctx.L("Chiave API") in opened and note not in closed
-    return cg.g_ok(ctx, ok, "the chevron opens Anthropic's rows (key, Collega, the Claude subscription note) and closes them")
+    return cg.g_ok(ctx, ok, "the chevron opens Anthropic's rows (key, Collega, separate Claude Code login) and closes them")
 
 
 def i003(ctx):

@@ -21,11 +21,14 @@ pub struct Record {
     pub input_tokens: u64,
     pub output_tokens: u64,
     pub cost_usd: f64,
+    pub cost_source: &'static str,
+    /// Exact provider receipt when available (10 billion ticks per dollar for Grok).
+    pub cost_in_usd_ticks: Option<u64>,
     pub request_id: String,
     /// `ok`, `failed_before_answer`, `interrupted` or `refused_by_provider`.
     pub outcome: String,
     pub elapsed_ms: u64,
-    /// The provider reported no usage: tokens and cost are Earendel's prudent estimate (mod.rs).
+    /// Token counts inferred from bytes. The cost may still have its own receipt.
     pub usage_estimated: bool,
 }
 
@@ -37,6 +40,7 @@ impl Record {
             "bytes_out": self.bytes_out, "bytes_in": self.bytes_in,
             "input_tokens": self.input_tokens, "output_tokens": self.output_tokens,
             "cost_usd": self.cost_usd, "request_id": self.request_id,
+            "cost_source": self.cost_source, "cost_in_usd_ticks": self.cost_in_usd_ticks,
             "outcome": self.outcome, "elapsed_ms": self.elapsed_ms, "usage_estimated": self.usage_estimated,
         })
     }

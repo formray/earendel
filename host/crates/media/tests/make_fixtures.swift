@@ -96,6 +96,18 @@ struct Main {
             let dest = CGImageDestinationCreateWithURL(URL(fileURLWithPath: a[2]) as CFURL, UTType.png.identifier as CFString, 1, nil)!
             CGImageDestinationAddImage(dest, picture(a[3], width: 1400, height: 600), nil)
             CGImageDestinationFinalize(dest)
+        case "check-page-margin":
+            // picture() puts the first letter 8% from the left. A PDF drawn at
+            // native point size in the middle of a large canvas loses this mark.
+            let bytes = try Data(contentsOf: URL(fileURLWithPath: a[2]))
+            let source = CGImageSourceCreateWithData(bytes as CFData, nil)!
+            let page = CGImageSourceCreateImageAtIndex(source, 0, nil)!
+            let ctx = CGContext(data: nil, width: 200, height: 280, bitsPerComponent: 8, bytesPerRow: 200,
+                                space: CGColorSpaceCreateDeviceGray(), bitmapInfo: CGImageAlphaInfo.none.rawValue)!
+            ctx.draw(page, in: CGRect(x: 0, y: 0, width: 200, height: 280))
+            let pixels = ctx.data!.assumingMemoryBound(to: UInt8.self)
+            let ink = (0..<280).contains { y in (10..<32).contains { x in pixels[y * 200 + x] < 160 } }
+            if !ink { exit(3) }
         case "scan":
             var box = CGRect(x: 0, y: 0, width: 595, height: 842)
             let ctx = CGContext(URL(fileURLWithPath: a[2]) as CFURL, mediaBox: &box, nil)!

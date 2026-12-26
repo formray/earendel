@@ -14,6 +14,8 @@
 //!   page asks (node_modules included) on a private 127.0.0.1 port, for the app's live preview with console;
 //!   one at a time, replaced by the next, stopped by `POST /earendel/artifacts/live/stop` or after
 //!   [`LIVE_TTL`]
+//! - `POST /earendel/artifacts/{assignment}/delegated/{chat}`: only the local chat can open
+//!   its applied proposal. Serves a static snapshot, never the project or a project server.
 //!
 //! Only the native app reaches them (`capabilities::refusal`): a local Host, no browser Origin or
 //! Sec-Fetch-Site, and a Bearer login; a cookie is never accepted. Project files are model-written:
@@ -36,6 +38,8 @@ use std::os::fd::{FromRawFd, IntoRawFd, OwnedFd};
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
+
+mod service;
 
 pub const ARTIFACTS: &str = "/earendel/artifacts";
 
@@ -632,13 +636,14 @@ fn live_read(root: &Path, relative: &str) -> Option<Vec<u8>> {
 enum Live {
     Files(earendel_sandbox::web::Server),
     Project(super::project_server::ProjectServer),
+    Delegated { key:String, server:super::project_server::ProjectServer, url:String },
 }
 
 impl Live {
     fn stop(self) {
         match self {
             Live::Files(server) => server.stop(),
-            Live::Project(server) => server.stop(),
+            Live::Project(server) | Live::Delegated { server, .. } => server.stop(),
         }
     }
 }
@@ -664,7 +669,7 @@ pub fn stop_live(expired_only: bool) {
 
 /// Whether the live preview now runs the project's own server (its address has no secret segment).
 pub fn live_on_its_server() -> bool {
-    matches!(live_slot().lock().unwrap_or_else(|e| e.into_inner()).as_ref(), Some((Live::Project(_), _)))
+    matches!(live_slot().lock().unwrap_or_else(|e| e.into_inner()).as_ref(), Some((Live::Project(_) | Live::Delegated { .. }, _)))
 }
 
 /// Serves a page's project and gives its address; the previous live preview stops first. A page that
@@ -690,6 +695,25 @@ pub fn start_live_at<'a>(scope: impl Into<Scope<'a>>, id: &str, open: bool) -> R
     // A secret first segment and a Host check (earendel_sandbox::web): another program on this Mac,
     // or a page that rebinds a name to 127.0.0.1, cannot read the project.
     let read: earendel_sandbox::web::Reader = std::sync::Arc::new(move |relative: &str| live_read(&root, relative));
+    serve_page(&page, read)
+}
+
+/// No file lookup after validation and no execution of a server supplied by an agent.
+pub(super) fn start_delegated_live(files: std::collections::BTreeMap<String, String>) -> Result<String, &'static str> {
+    let page = files.keys()
+        .filter(|path| matches!(extension(path).as_str(), "html" | "htm"))
+        .min_by_key(|path| {
+            let name = path.rsplit('/').next().unwrap_or_default();
+            (!matches!(name.to_ascii_lowercase().as_str(), "index.html" | "index.htm"), path.matches('/').count())
+        })
+        .cloned()
+        .ok_or("not_a_page")?;
+    let read: earendel_sandbox::web::Reader = Arc::new(move |relative| files.get(relative).map(|s| s.as_bytes().to_vec()));
+    stop_live(false);
+    serve_page(&page, read)
+}
+
+fn serve_page(page: &str, read: earendel_sandbox::web::Reader) -> Result<String, &'static str> {
     let server = earendel_sandbox::web::Server::start_private(read).map_err(|_| "server_failed")?;
     let encoded: Vec<String> = page.split('/').map(|part| url::form_urlencoded::byte_serialize(part.as_bytes()).collect::<String>().replace('+', "%20")).collect();
     let address = format!("http://127.0.0.1:{}/{}/{}", server.port(), server.prefix(), encoded.join("/"));
@@ -699,7 +723,8 @@ pub fn start_live_at<'a>(scope: impl Into<Scope<'a>>, id: &str, open: bool) -> R
 
 /// The new live preview in the slot, stopped by itself after [`LIVE_TTL`] if nothing replaced it.
 fn keep_live(live: Live) {
-    *live_slot().lock().unwrap_or_else(|e| e.into_inner()) = Some((live, std::time::Instant::now()));
+    let replaced = live_slot().lock().unwrap_or_else(|e| e.into_inner()).replace((live, std::time::Instant::now()));
+    if let Some((old, _)) = replaced { old.stop(); }
     let _ = std::thread::Builder::new().name("live-preview-ttl".into()).spawn(|| {
         std::thread::sleep(LIVE_TTL);
         stop_live(true);
@@ -842,6 +867,32 @@ pub async fn handle_in(host: &Arc<Host>, projects: &Path, desktop: &Path, method
     let Some(account) = super::workspace::account(host, headers, &auth, projects).await? else {
         return writer.write(&reply_json(403, &text(&json!({"reason": "authentication_required"})))).await;
     };
+    let answer = |code: i64, value: Value| reply_json(code, &text(&value));
+    let rest = route.strip_prefix("/earendel/artifacts/").unwrap_or("");
+    if let Some((id, action)) = rest.split_once("/service/") {
+        if !super::identity::chat_session(headers) {
+            return writer.write(&answer(403, json!({"reason":"authentication_required"}))).await;
+        }
+        let (code, data) = service::handle(method, id, action).await?;
+        return writer.write(&answer(code, data)).await;
+    }
+    if let Some((id, chat)) = rest.split_once("/delegated/") {
+        if !super::identity::chat_session(headers) {
+            return writer.write(&answer(403, json!({"reason":"authentication_required"}))).await;
+        }
+        if method != "POST" || !id_ok(id) || !id_ok(chat) {
+            return writer.write(&answer(404, json!({"reason":"not_found"}))).await;
+        }
+        let (id, chat) = (id.to_owned(), chat.to_owned());
+        let opened = blocking(move || {
+            let files = crate::chat_v1::service().and_then(|s| s.delegated_preview(&chat, &id)).ok_or("not_found")?;
+            start_delegated_live(files)
+        }).await?;
+        return writer.write(&match opened {
+            Ok(url) => answer(200, json!({"url":url,"server":false})),
+            Err(reason) => answer(if reason == "server_failed" { 409 } else { 404 }, json!({"reason":reason})),
+        }).await;
+    }
     // The local person's new chat: its delivered jobs (G4). An Open WebUI login has none.
     let chat: Vec<Delivery> = if super::identity::chat_session(headers) && route != "/earendel/artifacts/live/stop" {
         let projects = projects.to_path_buf();
@@ -849,7 +900,6 @@ pub async fn handle_in(host: &Arc<Host>, projects: &Path, desktop: &Path, method
     } else {
         Vec::new()
     };
-    let answer = |code: i64, value: Value| reply_json(code, &text(&value));
     if method == "GET" && route == ARTIFACTS {
         let titles = super::workspace::chat_titles(host, headers, &auth).await?;
         let mut rows = blocking(move || list(Scope { account: &account, chat: &chat })).await?;
@@ -859,7 +909,6 @@ pub async fn handle_in(host: &Arc<Host>, projects: &Path, desktop: &Path, method
         }
         return writer.write(&answer(200, json!({"artifacts": rows}))).await;
     }
-    let rest = route.strip_prefix("/earendel/artifacts/").unwrap_or("");
     stop_live(true);
     if method == "POST" && rest == "live/stop" {
         blocking(|| stop_live(false)).await?;

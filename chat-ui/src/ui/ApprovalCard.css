@@ -1,0 +1,46 @@
+/* The side panel changes the width of the chat independently of the window. */
+.arc-consent, .arc-consent-summary {
+  container: consent / inline-size;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.arc-consent-team {
+  display: grid;
+  align-items: start;
+  grid-template-columns: minmax(150px, 1fr) auto minmax(0, 1.65fr);
+  gap: 10px;
+}
+.arc-consent-team > svg { align-self: center; }
+.arc-consent-team > :only-child {
+  grid-column: 1 / -1;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 0 8px;
+}
+.arc-consent [data-delegation-actions] button {
+  max-width: 100%;
+  white-space: normal;
+  height: auto;
+  min-height: 32px;
+  padding-block: 5px;
+}
+
+@container consent (width < 380px) {
+  .arc-consent-team { grid-template-columns: 1fr; gap: 6px; }
+  .arc-consent-team > svg { display: none; }
+}
+@container consent (width < 342px) {
+  .arc-consent-heading { flex-wrap: wrap; row-gap: 2px; }
+  .arc-consent-heading > span:last-child { margin: 0; padding-inline-start: 26px; flex-basis: 100%; }
+}
+@container consent (width < 292px) {
+  .arc-consent [data-delegation-actions] button { flex-basis: 100%; }
+}
+
+@media (prefers-contrast: more), (forced-colors: active) {
+  .arc-consent, .arc-consent-team, .arc-consent [data-delegation-actions] button { border: 1px solid currentColor; }
+  .arc-consent :is(.text-muted, .text-warn) { color: var(--ink); }
+  .arc-consent button[aria-expanded] { text-decoration: underline; }
+}

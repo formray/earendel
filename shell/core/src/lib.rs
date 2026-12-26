@@ -18,6 +18,7 @@ pub mod http;
 pub mod inventory;
 pub mod page;
 pub mod preferences;
+pub mod preview;
 pub mod cookies;
 pub mod quick_entry;
 pub mod quit;

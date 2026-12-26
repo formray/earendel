@@ -65,6 +65,19 @@ pub(crate) fn open_scratch_policy(project: &std::path::Path) -> String {
     profile
 }
 
+/// Open allows lookups by default. Reserve only the host's synthetic run
+/// names, then allow precisely this service's marker. Its sandbox now passes
+/// both checks in sweep_marker: its own name allowed and a control denied.
+pub(crate) fn open_service_policy(project: &std::path::Path, private: &std::path::Path) -> String {
+    let mut profile = open_scratch_policy(project);
+    profile.push_str(&format!(
+        "(deny mach-lookup (global-name-prefix {}))\n{}\n",
+        quote(crate::policy::RUN_MARKER_PREFIX),
+        crate::policy::run_marker_line(&private.to_string_lossy()),
+    ));
+    profile
+}
+
 impl Terminal {
     /// The setting's value (`terminal_level` in arc-settings.json): "protected", "ask" (protected
     /// here) or "open"; anything else is the default, [`DEFAULT_LEVEL`].

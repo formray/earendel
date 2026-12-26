@@ -6,6 +6,23 @@ use std::sync::Mutex;
 
 pub const SERVICE: &str = "it.formray.earendel.connector";
 
+/// The signed preview shell sets this before starting either of its helpers.
+/// Never let a caller provide an arbitrary Keychain service name.
+pub fn preview() -> bool {
+    std::env::var("EARENDEL_PREVIEW_PROFILE").as_deref() == Ok("080")
+}
+
+fn service(private: bool) -> &'static str {
+    if private { "it.formray.earendel.connector.preview080" } else { SERVICE }
+}
+
+#[test]
+fn preview_credentials_never_share_the_release_service() {
+    assert_eq!(service(false), SERVICE);
+    assert_eq!(service(true), "it.formray.earendel.connector.preview080");
+    assert_ne!(service(true), SERVICE);
+}
+
 pub trait TokenStore: Send + Sync {
     fn get(&self, account: &str) -> Option<String>;
     fn set(&self, account: &str, secret: &str) -> Result<(), String>;
@@ -17,16 +34,16 @@ pub struct Keychain;
 
 impl TokenStore for Keychain {
     fn get(&self, account: &str) -> Option<String> {
-        let bytes = security_framework::passwords::get_generic_password(SERVICE, account).ok()?;
+        let bytes = security_framework::passwords::get_generic_password(service(preview()), account).ok()?;
         String::from_utf8(bytes).ok()
     }
 
     fn set(&self, account: &str, secret: &str) -> Result<(), String> {
-        security_framework::passwords::set_generic_password(SERVICE, account, secret.as_bytes()).map_err(|e| format!("Portachiavi: {e}"))
+        security_framework::passwords::set_generic_password(service(preview()), account, secret.as_bytes()).map_err(|e| format!("Portachiavi: {e}"))
     }
 
     fn delete(&self, account: &str) {
-        let _ = security_framework::passwords::delete_generic_password(SERVICE, account);
+        let _ = security_framework::passwords::delete_generic_password(service(preview()), account);
     }
 }
 

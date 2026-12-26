@@ -20,6 +20,8 @@ pub mod token;
 pub mod voice_log;
 pub mod workspace;
 
+pub use terminal::assignments::connector_bridge::delegate_connector_stdio;
+pub use terminal::assignments::scoped::{DelegateScope, DelegateTools, ASTRA};
 pub use api::{Body, Reply, Request, BASE};
 pub use service::{
     AppLanguage, Ask, ChatService, Config, FencedTerminal, Greeter, JobJournal, JobSink, MemoryLine, Listener, PersonMemory, Runner, Speaker, TerminalFence, TurnEnd, TurnFuture,

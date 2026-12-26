@@ -51,6 +51,16 @@ describe("the reasoning level a turn is sent with", () => {
     expect(sentReasoning({ kind: "chosen", model: model(["none", "max"]) }, "high")).toBeNull();
     expect(sentReasoning({ kind: "default", model: model(["low"]) }, null)).toBeNull();
   });
+  it("sends the minimum available effort for an old Off in a chat that now uses Muse", () => {
+    const muse = model(["low", "medium", "high", "xhigh"]);
+    expect(sentReasoning({ kind: "chosen", model: muse }, "spento")).toBe("low");
+    expect(sentReasoning({ kind: "default", model: muse }, "off")).toBe("low");
+    expect(sentReasoning({ kind: "chosen", model: muse }, "none")).toBe("low");
+    expect(sentReasoning({ kind: "chosen", model: muse }, "medium")).toBe("medium");
+    expect(sentReasoning({ kind: "chosen", model: muse }, null)).toBeNull();
+    expect(sentReasoning({ kind: "chosen", model: { ...muse, cloud: true } }, "spento")).toBeNull();
+    expect(sentReasoning({ kind: "chosen", model: model(["spento", "acceso"]) }, "spento")).toBe("spento");
+  });
   it("is left as chosen where the levels are not known (no list yet, or a cloud model)", () => {
     expect(sentReasoning(null, "high")).toBe("high");
     expect(sentReasoning({ kind: "cloud", id: "cloud/x" }, "high")).toBe("high");

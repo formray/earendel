@@ -13,6 +13,12 @@ const literals = (path: string) => [...read(path).matchAll(/"((?:[^"\\]|\\.)*)"/
 const ENGINE = ["host/crates/engine/src/offers.rs", "host/crates/engine/src/cloud/prices.rs"];
 
 describe("the engine's catalog texts", () => {
+  it("translates every local description even when both tables omitted it", () => {
+    const descriptions = [...read(ENGINE[0]!).matchAll(/about: "([^"]+)"/g)].map((m) => m[1]!);
+    expect(descriptions.length).toBeGreaterThan(30);
+    expect([...new Set(descriptions)].filter((text) => !CATALOG_ENGLISH[text])).toEqual([]);
+  });
+
   it("say in English what today's app says", () => {
     const apart = Object.entries(CATALOG_ENGLISH).filter(([it, en]) => STRINGS.get(it) !== en);
     expect(apart).toEqual([]);

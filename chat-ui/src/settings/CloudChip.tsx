@@ -1,3 +1,5 @@
+import { assignmentName } from "@/state/delegation";
+import { useProposalOpener } from "@/state/idleComposer";
 import { DropdownMenu } from "radix-ui";
 import { Check, CircleArrowOutUpRight, Cloud, Laptop } from "lucide-react";
 import { useLang, useT } from "@/i18n/i18n";
@@ -26,10 +28,15 @@ export function CloudChip() {
   const usable = useStore((st) => st.models?.models);
   const s = parseCloud(useHostStatus((st) => st.status?.cloud));
   const chosen = chosenCloud(s, choice.model);
-  const text = chipText(s, chosen, lang);
+  const assignment = useProposalOpener(({ target, feed }) => {
+    if (!feed || feed.conversation !== route || target?.id !== route || target?.project !== feed.project) return;
+    return feed.rows.find(r => r.conversation_id === route && r.status === "running" && r.agent !== "codex-local");
+  });
+  const external = assignment && !s?.active ? assignmentName(assignment.agent, assignment.model) : null;
+  const text = external ? t("Cloud delegation") + " · " + external : chipText(s, chosen, lang);
   if (!s || !text) return null;
-  const help = chipHelp(s, chosen, lang);
-  const leaving = s.active > 0;
+  const help = external ? t("The agent is working in the cloud. Choosing a chat model does not change this task.") : chipHelp(s, chosen, lang);
+  const leaving = s.active > 0 || !!external;
   const Icon = leaving ? CircleArrowOutUpRight : chosen ? Cloud : Laptop;
   const usage = chosen?.plan ? s.chatgpt?.usageUrl : undefined;
   const choosable = s.enabled && s.models.length > 0;

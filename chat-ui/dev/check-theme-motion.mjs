@@ -2,6 +2,7 @@
 // box, change position, and that both motion preferences stop the renderer.
 export async function checkThemeMotion(page, engine) {
   const orb = page.locator('[data-place="welcome"]');
+  const high = page.getByRole("switch", { name: "High contrast" });
   const dialog = page.getByRole("button", { name: /^Settings/ }).first();
   const open = async () => {
     await dialog.click();
@@ -29,6 +30,11 @@ export async function checkThemeMotion(page, engine) {
   for (const id of ["helix", "caldera"]) {
     await page.emulateMedia({ reducedMotion: "no-preference" });
     await open();
+    // A previous interrupted run can leave high contrast on in the test profile.
+    if (await high.getAttribute("aria-checked") === "true") {
+      await high.click();
+      await page.waitForSelector('html[data-high-contrast="false"]');
+    }
     await select(id);
     await movement(true);
     await page.emulateMedia({ reducedMotion: "reduce" });
@@ -49,9 +55,35 @@ export async function checkThemeMotion(page, engine) {
   if (!await page.locator('button[data-palette="helix"]').isVisible()) {
     await page.getByRole("button", { name: "Theme and color", exact: true }).click();
   }
-  const high = page.getByRole("switch", { name: "High contrast" });
   await high.click();
   await orb.waitFor({ state: "detached" });
+  await page.keyboard.press("Escape");
+  // The text field and its toolbar share a rounded border. A second outline
+  // around just the text used to cross the first row of buttons.
+  const input = page.locator("[data-composer-style] textarea");
+  await input.click();
+  const focus = await input.evaluate((el) => {
+    const frame = getComputedStyle(el.parentElement);
+    return {
+      inner: getComputedStyle(el).outlineStyle,
+      outer: frame.outlineStyle,
+      width: frame.outlineWidth,
+      radius: frame.borderRadius,
+    };
+  });
+  if (focus.inner !== "none" || focus.outer !== "solid" || !(parseFloat(focus.width) > 0) || !parseFloat(focus.radius)) {
+    throw new Error(engine + " incorrect high contrast composer focus " + JSON.stringify(focus));
+  }
+  // WebKit on macOS uses Option-Tab to include buttons in the tab order.
+  await page.keyboard.press(engine === "webkit" && process.platform === "darwin" ? "Alt+Tab" : "Tab");
+  const buttonFocused = await page.evaluate(() => {
+    const el = document.activeElement;
+    const frame = el.closest("[data-composer-frame]");
+    return frame && getComputedStyle(frame).outlineStyle === "none" && el.matches("button:focus-visible")
+      && getComputedStyle(el).outlineStyle === "solid";
+  });
+  if (!buttonFocused) throw new Error(engine + " missing toolbar keyboard focus");
+  await open();
   await high.click();
   await select("earendel");
   await orb.waitFor({ state: "detached" });

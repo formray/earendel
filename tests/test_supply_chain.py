@@ -70,12 +70,18 @@ class Pins(unittest.TestCase):
                        RUSTUP_HOME=os.environ.get('RUSTUP_HOME', str(Path.home() / '.rustup')),
                        CARGO_ENCODED_RUSTFLAGS='-C\x1fdebuginfo=0')
             probe = 'cargo() { printf "%s" "$CARGO_ENCODED_RUSTFLAGS"; }\n'
-            args = subprocess.check_output(['bash', '-eu', '-c', probe + stage], text=True,
-                                           cwd=root, env=env).split('\x1f')
-            self.assertEqual(args[:2], ['-C', 'debuginfo=0'])
-            for local, public in [(home, '/home/build'), (home / '.cargo', '/cargo'),
-                                  (root, '/sources/earendel'), (root / 'shell/target', '/build')]:
-                self.assertIn(f'--remap-path-prefix={local}={public}', args)
+            # A caller may already be building the shell on another volume.
+            # Exercise both the default target and an explicit path containing spaces.
+            env.pop('EARENDEL_SHELL_TARGET_DIR', None)
+            for target in (root / 'shell/target', home / 'external target'):
+                if target != root / 'shell/target':
+                    env['EARENDEL_SHELL_TARGET_DIR'] = str(target)
+                args = subprocess.check_output(['bash', '-eu', '-c', probe + stage], text=True,
+                                               cwd=root, env=env).split('\x1f')
+                self.assertEqual(args[:2], ['-C', 'debuginfo=0'])
+                for local, public in [(home, '/home/build'), (home / '.cargo', '/cargo'),
+                                      (root, '/sources/earendel'), (target, '/build')]:
+                    self.assertIn(f'--remap-path-prefix={local}={public}', args)
 
 
 class ChatLauncher(unittest.TestCase):

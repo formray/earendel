@@ -3,11 +3,13 @@ import { Check, ChevronRight, CircleCheck, CircleDashed, CircleStop, CircleX, Do
 import type { Job, JobCommand, JobCommandOutput, JobCommands, JobStep } from "@/contract";
 import { useLang, useT } from "@/i18n/i18n";
 import { commandStatus } from "@/state/commandStatus";
+import { jobErrorText } from "@/state/restart";
 import { api } from "@/state/store";
 import { Button, cx, Spinner, Tip } from "@/kit";
 import { when } from "../routines/model";
 import type { AgentRow } from "../agents/api";
 import { AgentRowView } from "../agents/AgentRowView";
+import { ActionLog } from "./ActionLog";
 import { foldNotes, foldSteps, type Step } from "./steps";
 import { changeLine, duration, stateLabel, stateOf, type ActivityState } from "./model";
 
@@ -125,7 +127,7 @@ export function JobCard({ job, heading: title, now, density = "regular", command
         )}
         {state === "running" && onStop && <StopButton label={heading} compact={compact} halting={halting.has(job.conversation_id) || job.status === "stopping"} onStop={onStop} />}
       </div>
-      {open && (state === "running" || job.steps.length > 0 || delivered.length > 0 || checks.length > 0 || job.error || commands === "all") && (
+      {open && (state === "running" || job.steps.length > 0 || delivered.length > 0 || checks.length > 0 || job.error || commands === "all" || job.message_id?.trim()) && (
         <ul className={cx("mt-2 space-y-1", compact ? "pl-[22px]" : "pl-[26px]")}>
           {foldNotes(job.steps).map(({ step, times }) => (
             <StepRow key={step.seq} step={step} times={times} />
@@ -146,7 +148,8 @@ export function JobCard({ job, heading: title, now, density = "regular", command
               </span>
             </li>
           ))}
-          {job.error && <li className="text-[12.5px] text-bad">{job.error}</li>}
+          {job.error && <li className="text-[12.5px] text-bad">{jobErrorText(job.error, t)}</li>}
+          {job.message_id?.trim() && <ActionLog key={`${job.id}:${job.message_id}`} messageId={job.message_id} />}
         </ul>
       )}
       {helpers.length > 0 && (

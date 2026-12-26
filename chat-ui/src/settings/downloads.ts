@@ -209,7 +209,7 @@ export type Level = {
 };
 
 const LEVELS = [
-  { role: "light", title: "Arc Light", usual: "fast, routes requests" },
+  { role: "light", title: "Arc Light", usual: "small models for everyday tasks" },
   { role: "medium", title: "Arc Medium", usual: "jobs and long chats" },
   { role: "heavy", title: "Arc Heavy", usual: "the largest, hard jobs" },
 ] as const;

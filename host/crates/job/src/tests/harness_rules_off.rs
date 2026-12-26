@@ -214,3 +214,76 @@ fn all_off_from_the_environment_value_turns_every_family_off() {
 }
 
 
+
+#[test]
+fn refused_long_write_keeps_creation_available_for_unrelated_files() {
+    use crate::harness_rules::{Family, Rules};
+    let long: String = (1..=400).map(|i| format!("const line{i} = {i};\n")).collect();
+    for (rules, source, refused) in [
+        (Rules::ALL_ON, long.as_str(), true),
+        (rules_without(Family::EditRefusals), long.as_str(), false),
+        (Rules::ALL_ON, "const line7 = 7;\n", false),
+    ] {
+        let ws = MemWs::with(&[("app.js", source)]);
+        let cancel = Flag::default();
+        let chat = Script::new(vec![
+            turn(vec![call("write_file", json!({"path":"app.js","content":source.replace("= 7;", "= 70;")}))]),
+            turn(vec![call("write_file", json!({"path":"more.js","content":"const ok = true;\n"}))]),
+            turn(vec![call("apply_edit", json!({"path":"app.js","old":"const line7 = 7;","new":"const line7 = 71;"}))]),
+        ]);
+        let h = host(&ws, &cancel, Some(&chat), None, None);
+        let job = tool_job(contract("node"));
+        with_rules(&job, rules);
+        block(job.init(&h, Value::Null)).unwrap();
+        job.init_tool_loop(3);
+        block(job.run_tool_loop(&h)).unwrap();
+        let menus = chat.tools.lock().unwrap();
+        let offered = |i: usize, tool: &str| tool_names(&menus[i]).iter().any(|name| name == tool);
+        assert!(offered(0, "write_file"));
+        assert!(offered(1, "apply_edit") && offered(1, "read_file"));
+        assert!(offered(1, "write_file"), "a refusal on app.js must not hide creation of more.js");
+        assert_eq!(h.workspace.read_file(&s("more.js")).unwrap(), s("const ok = true;\n"));
+        assert!(offered(2, "write_file"));
+        if refused {
+            assert_eq!(h.workspace.read_file(&s("app.js")).unwrap(), s(&source.replace("= 7;", "= 71;")));
+        }
+    }
+}
+
+/// Distinct shell reads used to reset idle_turns indefinitely on an unchanged project.
+#[test]
+fn inspection_streak_guides_an_edit_without_blocking_other_work() {
+    use crate::harness_rules::{Family, Rules};
+    let read = |i| turn(vec![call("run_command", json!({"command": format!("sed -n '{i}p' main.py")}))]);
+    let reads = || (1..=7).map(read).collect::<Vec<_>>();
+    let ws = || MemWs::with(&[("main.py", "print(1)\n")]);
+    let (_, seen, history) = run_with(Rules::ALL_ON, &ws(), reads());
+    assert_eq!(seen.len(), 7);
+    assert!(seen[6].to_string().contains("inspection turns"), "six distinct reads should surface the lack of edits");
+    assert_eq!(history.iter().filter(|r| r["phase"] == "inspection_streak").count(), 1);
+    assert!(!history.iter().any(|r| r["phase"] == "no_progress"));
+    let (_, seen, _) = run_with(rules_without(Family::HostNotes), &ws(), reads());
+    assert!(!seen[6].to_string().contains("inspection turns"));
+    for action in [
+        call("write_file", json!({"path":"second.py", "content":"print(2)\n"})),
+        call("run_command", json!({"command":"python3 main.py"})),
+    ] {
+        let mut replies = reads();
+        replies[4] = turn(vec![action]);
+        let (_, seen, _) = run_with(Rules::ALL_ON, &ws(), replies);
+        assert!(!seen[6].to_string().contains("inspection turns"));
+    }
+
+    let ws = ws();
+    *ws.shell.lock().unwrap() = Some(json!({"ok":true,"exit_code":0,"stdout":"1\n","stderr":""}));
+    let cancel = Flag::default();
+    let chat = Script::new(reads());
+    let h = host(&ws, &cancel, Some(&chat), None, None);
+    let mut terms = contract("python");
+    terms["source_readonly"] = json!(true);
+    let job = tool_job(terms);
+    block(job.init(&h, Value::Null)).unwrap();
+    job.init_tool_loop(7);
+    block(job.run_tool_loop(&h)).unwrap();
+    assert!(!chat.seen.lock().unwrap().iter().any(|v| v.to_string().contains("inspection turns")));
+}

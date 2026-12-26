@@ -1,5 +1,7 @@
 import { useEffect, useState, type ReactNode } from "react";
 import { useT } from "@/i18n/i18n";
+import { laneHome, laneSlug } from "@/state/lanes";
+import { projectIdOfDir } from "@/state/projects";
 import { Button, cx, Dialog, Spinner } from "@/kit";
 import { DiffView } from "../changes/DiffView";
 import { restored } from "../store";
@@ -14,7 +16,14 @@ type Step =
   | { kind: "earlier"; review: Review; through: string }
   | { kind: "working" }
   /** `redo`: the job just undone, which «Redo» puts back; `refused`: the host's refusal, put in words when shown. */
-  | { kind: "result"; text?: string; refused?: { status: number } & Refusal; redo?: string; heading?: string };
+  | { kind: "result"; text?: string; refused?: { status: number } & Refusal; redo?: { job: string; project: string }; heading?: string };
+
+// The journal identifies an imported project's worktree without the owner's directory.
+function matchesFolder(folder: string, project: string) {
+  const id = projectIdOfDir(folder);
+  const home = laneHome(id);
+  return id === project || (!!home && !!id && project === `${home}/.worktrees/${laneSlug(id)}`);
+}
 
 /**
  * «Undo this job…» (UndoJob.swift): the review first, with every file and its diff; then undo, or
@@ -50,18 +59,18 @@ export function UndoDialog({ source, onClose }: { source: UndoSource; onClose: (
       const text = done ?? t("Undo failed (HTTP {status}). The runtime did not confirm the result.", { status: 200 });
       // The box says what happened (C1): one job undone, or several back to the one picked.
       const heading = done ? ((r.undone?.length ?? 1) > 1 ? t("Jobs undone") : t("Job undone")) : undefined;
-      setStep({ kind: "result", text, redo: o.through_job_id ? undefined : job, heading });
+      setStep({ kind: "result", text, redo: done && !o.through_job_id ? { job, project: review.project_id } : undefined, heading });
     } catch (e) {
       setStep({ kind: "result", refused: refusalOf(e) });
     }
   };
 
-  const redo = async (job: string, projectId?: string) => {
+  const redo = async (job: string, projectId: string) => {
     setStep({ kind: "working" });
     try {
       const r = await source.redo(job);
       restored();
-      const done = undoRedone(t, r, job, projectId ?? r.project_id);
+      const done = undoRedone(t, r, job, projectId);
       setStep({ kind: "result", text: done ?? t("There is no undo to redo: open Undo again to see the state."), heading: done ? t("Job redone") : undefined });
     } catch (e) {
       setStep({ kind: "result", refused: refusalOf(e) });
@@ -87,7 +96,7 @@ export function UndoDialog({ source, onClose }: { source: UndoSource; onClose: (
         footer: (
           <>
             {step.redo && (
-              <Button variant="quiet" onClick={() => void redo(step.redo!)}>
+              <Button variant="quiet" onClick={() => void redo(step.redo!.job, step.redo!.project)}>
                 {t("Redo")}
               </Button>
             )}
@@ -129,7 +138,44 @@ export function UndoDialog({ source, onClose }: { source: UndoSource; onClose: (
       };
     }
     const review = step.review;
-    const plan = undoPlan(t, review);
+    const selected = source.selectedJob;
+    if (source.folder && !matchesFolder(source.folder, review.project_id)) {
+      return {
+        title: t("This job cannot be undone from here"),
+        text: t("The review belongs to another project. No files have been changed."),
+        footer: <Button onClick={onClose}>{t("Close")}</Button>,
+      };
+    }
+    // Review is folder-wide. Never substitute its latest job for a card the person picked.
+    const selectedRedo = selected && selected === review.redo?.job_id;
+    if (selected && selected !== review.job_id && !selectedRedo) {
+      const history = review.history ?? [];
+      const index = history.findIndex((j) => j.job_id === selected);
+      if (index < 1 || history[0]?.job_id !== review.job_id) {
+        return {
+          title: t("This job cannot be undone from here"),
+          text: t("This job is outside the available history. No files have been changed."),
+          footer: <Button onClick={onClose}>{t("Close")}</Button>,
+        };
+      }
+      return {
+        title: t("Newer jobs changed this project"),
+        text: t("Undoing the selected job also undoes every newer job in this folder. Review the list before confirming."),
+        body: (
+          <div className="space-y-2 text-small [overflow-wrap:anywhere]">
+            <p>{t("Selected job · {job}", { job: jobTitle(t, history[index]!) })}</p>
+            <p>{t("Latest job · {job}", { job: jobTitle(t, history[0]!) })}</p>
+          </div>
+        ),
+        footer: <>
+          <Button variant="quiet" onClick={onClose}>{t("Cancel")}</Button>
+          <Button variant="primary" onClick={() => setStep({ kind: "earlier", review, through: selected })}>
+            {t("Review {n} jobs…", { n: index + 1 })}
+          </Button>
+        </>,
+      };
+    }
+    const plan = undoPlan(t, selectedRedo ? { ...review, job_id: null } : review);
     const earlier = (review.history?.length ?? 0) > 1;
     return {
       title: plan.kind === "nothing" ? t("Undo this job") : plan.title,
@@ -160,8 +206,18 @@ export function UndoDialog({ source, onClose }: { source: UndoSource; onClose: (
     };
   })();
 
+  const review = step.kind === "review" || step.kind === "earlier" ? step.review : null;
+  const folder = source.folder ?? review?.project_id;
+  const jobId = step.kind === "earlier" ? step.through : source.selectedJob ?? review?.job_id ?? review?.redo?.job_id;
   return (
     <Dialog tall width={640} title={shown.title} description={shown.text} footer={shown.footer} onClose={onClose}>
+      {review && folder && (
+        <div className="mb-3 rounded-control bg-panel px-3 py-2 text-caption text-muted [overflow-wrap:anywhere]">
+          <div>{t("Project folder")}</div>
+          <code className="text-ink">{folder}</code>
+          {jobId && <div>{t("Job ID · {id}", { id: jobId })}</div>}
+        </div>
+      )}
       {shown.body}
     </Dialog>
   );

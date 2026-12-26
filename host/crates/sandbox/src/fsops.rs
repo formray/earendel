@@ -177,6 +177,11 @@ impl Root {
     /// `_bytes(relative, internal, limit)`: the bytes of a regular file with one link, at most
     /// `limit` of them (`file_too_large` beyond), `file_not_found` when the last piece is missing.
     pub fn bytes(&self, relative: &str, internal: bool, limit: usize) -> Result<Vec<u8>, FsError> {
+        self.bytes_with_executable(relative, internal, limit).map(|(bytes, _)| bytes)
+    }
+
+    /// Read the owner execute bit from the same no-follow descriptor as the bytes.
+    pub(crate) fn bytes_with_executable(&self, relative: &str, internal: bool, limit: usize) -> Result<(Vec<u8>, bool), FsError> {
         self.parent(relative, false, internal, |parent, name| {
             let flags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC;
             let fd = match rustix::fs::openat(parent, name, flags, Mode::empty()) {
@@ -211,7 +216,7 @@ impl Root {
             if payload.len() > limit {
                 return Err(Failure::Workspace(WorkspaceError::FileTooLarge));
             }
-            Ok(payload)
+            Ok((payload, info.st_mode & 0o100 != 0))
         })
     }
 

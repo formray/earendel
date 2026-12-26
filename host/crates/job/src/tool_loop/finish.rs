@@ -48,21 +48,28 @@ impl Job {
     /// project's ARC.md): what the delivery is about (rc.18 walk 2026-12-10: a window app added beside an
     /// earlier job's page was delivered as that page). Every file when the job's start was not noted.
     pub fn changed_files(&self, h: &Host<'_>) -> JR<Vec<String>> {
-        let start = self.with_state(|st| st.tl.start_hashes.clone());
-        let now = tool_policy::file_hashes(&h.workspace.list_files()?);
-        Ok(now.iter()
-            .filter(|(path, hash)| start.get(*path) != Some(*hash))
-            .map(|(path, _)| path.clone())
-            .filter(|p| !p.starts_with("build/") && !p.starts_with("target/") && p != earendel_core::developer_memory::FILE)
-            .collect())
+        // Use the journal's complete listing. list_files alone misses binary outputs
+        // and large files, which the chat then mistakes for an earlier job's assets.
+        let now = crate::journal::manifest_of(h.workspace)?;
+        Ok(self.with_state(|st| now.into_iter()
+            .filter(|(p, hash)| !p.starts_with("build/") && !p.starts_with("target/")
+                && !earendel_sandbox::artifacts::is_chat_input(p)
+                && st.tl.start_hashes.get(p).or_else(|| st.tl.start_other_hashes.get(p)) != Some(hash))
+            .map(|(p, _)| p)
+            .collect()))
     }
 
     /// Of [`Self::changed_files`], those the project did not have when the job started: a file this job
     /// added, not one an earlier job left and this one changed (the chat hands over this job's files and
     /// never the earlier ones, rc.18 b15 walk 2026-12-10).
     pub fn added_files(&self, h: &Host<'_>) -> JR<Vec<String>> {
-        let had = self.with_state(|st| st.tl.start_files.clone());
-        Ok(self.changed_files(h)?.into_iter().filter(|p| !had.contains(p)).collect())
+        Ok(self.additions(&self.changed_files(h)?))
+    }
+
+    fn additions(&self, changed: &[String]) -> Vec<String> {
+        self.with_state(|st| changed.iter()
+            .filter(|p| !st.tl.start_files.contains(*p) && !st.tl.start_other_hashes.contains_key(*p))
+            .cloned().collect())
     }
 
     /// The project's own Python tests, run as they are: each file loaded from its folder with the
@@ -599,8 +606,14 @@ impl Job {
         }
         // What this job made or changed, which the delivery card is about (rc.18 walk 2026-12-10).
         if self.with_state(|st| st.tl.start_state.is_some()) {
-            final_["changed_files"] = json!(self.changed_files(h)?);
-            final_["added_files"] = json!(self.added_files(h)?);
+            let changed = self.changed_files(h)?;
+            let updated_outputs = self.with_state(|st| changed.iter()
+                .filter(|p| st.tl.start_other_hashes.contains_key(*p)).collect::<Vec<_>>());
+            if !updated_outputs.is_empty() {
+                final_["updated_outputs"] = json!(updated_outputs);
+            }
+            final_["added_files"] = json!(self.additions(&changed));
+            final_["changed_files"] = json!(changed);
         }
         // The job's own mode, which the chat's text follows: a run-only contract on an empty project
         // made files (run_only()).

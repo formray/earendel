@@ -80,6 +80,7 @@ export const SETUP_LINES: Readonly<Record<string, string>> = {
   "Lascia questa finestra aperta.": "Leave this window open.",
   "Uso un modello alla volta per contenere la memoria.": "I use one model at a time to keep memory in check.",
   "La chat è pronta.": "The chat is ready.",
+  "Per lasciare libera la memoria, caricherò il modello alla prima richiesta.": "To keep memory free, I’ll load the model on your first request.",
   "Ho aperto la chat nel browser. Puoi chiudere questa finestra.": "I opened the chat in the browser. You can close this window.",
   "La chat ora gira dentro l'app e Docker non serve più: apri Earendel senza EARENDEL_CHAT=docker.": "The chat now runs inside the app and Docker is no longer needed: open Earendel without EARENDEL_CHAT=docker.",
   "EARENDEL_CHAT può valere solo native.": "EARENDEL_CHAT can only be native.",

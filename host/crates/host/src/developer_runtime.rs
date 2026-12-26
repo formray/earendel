@@ -1957,13 +1957,17 @@ fn delivery_parts_quoting(contract: &Value, desktop_name: Option<&str>, example:
     // router's «graphical» read as «un'app con finestra»): a page and no window bundle is a web page.
     let bundled = root.as_deref().and_then(window_bundle).is_some();
     let delivered_page = has_page && !packaged_window && !bundled;
-    if delivered_page || (!window && !served_fenced && (has_page || py::dget(contract, Field::Role.name())?.as_str() == Some("frontend"))) {
+    // Keep an old page out of a command-line delivery even if the request
+    // mentioned the frontend. A run and a known change set outweigh a route.
+    let ran_and_printed = example.get("service") != Some(&json!(true))
+        && (example.get("printed") == Some(&json!(true)) || example.get("output").and_then(Value::as_str).is_some_and(|o| !o.is_empty()));
+    let printed_program = made.as_ref().is_some_and(|files| !files.is_empty()) && ran_and_printed;
+    let inferred_page = !printed_program && py::dget(contract, Field::Role.name())?.as_str() == Some("frontend");
+    if delivered_page || (!window && !served_fenced && (has_page || inferred_page)) {
         return Ok((tr("È una pagina web: si apre da sola nel browser accanto alla chat; «Apri» la riapre, e la trovi anche in Artifacts.").to_string(), Vec::new()));
     }
     let swift_sources = open && window && root.as_ref().and_then(|r| std::fs::read_dir(r).ok()).is_some_and(|entries|
         entries.flatten().any(|e| e.path().extension().is_some_and(|ext| ext == "swift") && e.file_type().is_ok_and(|t| t.is_file())));
-    let ran_and_printed = example.get("service") != Some(&json!(true))
-        && (example.get("printed") == Some(&json!(true)) || example.get("output").and_then(Value::as_str).is_some_and(|o| !o.is_empty()));
     let kind = if window {
         tr("un’app con finestra")
     } else {
@@ -1974,7 +1978,7 @@ fn delivery_parts_quoting(contract: &Value, desktop_name: Option<&str>, example:
             // backend (rc.18 walk 2026-12-09: the folder «Registri server» made a log counter «un servizio»).
             Some("backend") if !ran_and_printed => tr("un servizio"),
             Some("backend") => tr("un programma da riga di comando"),
-            Some("frontend") => tr("un sito"),
+            Some("frontend") if !printed_program => tr("un sito"),
             // Whatever role the router gave it (rc.18 gate 2: «a little terminal tool» read as «un progetto»).
             _ if ran_and_printed || contract[Field::Request.name()].as_str().is_some_and(earendel_core::developer_intent::requests_cli) => tr("un programma da riga di comando"),
             _ => tr("un progetto"),

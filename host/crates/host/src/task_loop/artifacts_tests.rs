@@ -223,6 +223,8 @@ fn the_routes_serve_the_signed_in_accounts_artifacts_with_chat_titles() {
     assert_eq!(body, json!({"saved": true, "name": "index.html", "path": desktop.join("index.html").to_string_lossy()}));
     assert_eq!(ask(&host, &projects, &desktop, "GET", "/earendel/artifacts/zz/content").0, 404);
     assert_eq!(ask(&host, &projects, &desktop, "GET", &format!("/earendel/artifacts/{id}/other")).0, 404);
+    // A legacy Open WebUI login cannot open any private delegation.
+    assert_eq!(ask(&host, &projects, &desktop, "POST", &format!("/earendel/artifacts/{id}/delegated/{id}")).0, 403);
 
     signed_in.store(false, std::sync::atomic::Ordering::SeqCst);
     assert_eq!(ask(&host, &projects, &desktop, "GET", ARTIFACTS).0, 403, "only the local account sees its artifacts");
@@ -351,6 +353,27 @@ fn live_get(url: &str, path: &str) -> Option<String> {
     let mut answer = Vec::new();
     stream.read_to_end(&mut answer).ok()?;
     Some(String::from_utf8_lossy(&answer).into_owned())
+}
+
+#[test]
+fn a_delegated_preview_only_serves_the_static_snapshot_at_a_private_address() {
+    let _turn = live_turn();
+    assert!(start_delegated_live(Default::default()).is_err());
+    let url = start_delegated_live(std::collections::BTreeMap::from([
+        ("app.js".into(), "42".into()),
+        ("about.html".into(), "about".into()),
+        ("index.html".into(), "<h1>Hi</h1>".into()),
+    ])).unwrap();
+    assert!(url.starts_with("http://127.0.0.1:") && url.ends_with("/index.html"), "{url}");
+    assert_eq!(url.split('/').nth(3).unwrap().len(), 32);
+    assert!(!live_on_its_server());
+    assert!(live_get(&url, "/index.html").unwrap().ends_with("<h1>Hi</h1>"));
+    assert!(live_get(&url, "/app.js").unwrap().ends_with("42"));
+    for path in ["/private.txt", "/../index.html", "/.earendel/credentials"] {
+        assert!(live_get(&url, path).unwrap().starts_with("HTTP/1.1 404"));
+    }
+    stop_live(false);
+    assert!(live_get(&url, "/index.html").is_none());
 }
 
 #[test]

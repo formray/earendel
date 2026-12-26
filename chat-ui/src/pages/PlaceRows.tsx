@@ -28,7 +28,7 @@ function Place({ name, label, icon, keys }: { name: string; label: string; icon:
       type="button"
       aria-current={open ? "page" : undefined}
       onClick={() => openPage(name)}
-      className={cx("flex w-full items-center gap-2 rounded-lg px-2 py-(--row-y) text-[13px] hover:bg-raised", open ? "bg-raised font-medium text-ink" : "text-muted hover:text-ink")}
+      className={cx("flex w-full items-center gap-2 rounded-lg px-2 py-(--row-y) leading-[18px] text-[13px] hover:bg-raised", open ? "bg-raised font-medium text-ink" : "text-muted hover:text-ink")}
     >
       {icon}
       {label}
@@ -41,7 +41,7 @@ export function PlaceRows() {
   const t = useT();
   if (!PLACES.length) return null;
   return (
-    <div className="space-y-0.5 px-2 pb-2">
+    <div className="space-y-px px-2 pb-1">
       {PLACES.map((p) => (
         <Place key={p.name} name={p.name} label={t(p.label)} icon={p.icon} />
       ))}

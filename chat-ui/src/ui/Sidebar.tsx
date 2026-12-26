@@ -127,8 +127,8 @@ export function Sidebar({ onSearch, onSettings, onHide }: { onSearch: () => void
           </IconButton>
         </div>
       </div>
-      <div className="px-2 pb-2">
-        <button type="button" onClick={newChatHere} className="flex w-full items-center gap-2 rounded-lg px-2 py-(--row-y) text-[13.5px] font-medium hover:bg-raised">
+      <div className="px-2 pb-1">
+        <button type="button" onClick={newChatHere} className="flex w-full items-center gap-2 rounded-lg px-2 py-(--row-y) leading-[18px] text-[13.5px] font-medium hover:bg-raised">
           <SquarePen size={16} className="text-accent" />
           {t("New chat")}
           {newKeys && <span className="ml-auto text-[11px] text-faint">{newKeys}</span>}
@@ -189,12 +189,12 @@ export function Sidebar({ onSearch, onSettings, onHide }: { onSearch: () => void
           <p className="px-2 py-3 text-[12.5px] text-faint">{t("No chat matches the list's filter.")}</p>
         )}
       </div>
-      <div className="space-y-0.5 border-t border-line p-2">
-        <button type="button" onClick={() => onSettings("archived")} className="flex w-full items-center gap-2 rounded-lg px-2 py-(--row-y) text-[13px] text-muted hover:bg-raised hover:text-ink">
+      <div className="space-y-px border-t border-line px-2 py-1">
+        <button type="button" onClick={() => onSettings("archived")} className="flex w-full items-center gap-2 rounded-lg px-2 py-(--row-y) leading-[18px] text-[13px] text-muted hover:bg-raised hover:text-ink">
           <Archive size={15} />
           {t("Archived chats")}
         </button>
-        <button type="button" onClick={() => onSettings()} className="flex w-full items-center gap-2 rounded-lg px-2 py-(--row-y) text-[13px] text-muted hover:bg-raised hover:text-ink">
+        <button type="button" onClick={() => onSettings()} className="flex w-full items-center gap-2 rounded-lg px-2 py-(--row-y) leading-[18px] text-[13px] text-muted hover:bg-raised hover:text-ink">
           <SettingsIcon size={15} />
           {t("Settings")}
           {settingsKeys && <span className="ml-auto text-[11px] text-faint">{settingsKeys}</span>}
@@ -297,7 +297,7 @@ export const resetFolded = () => useFolded.setState({ folded: {} });
 function Section({ label, fold, count, action, children }: { label: string; fold: string; count: number; action?: React.ReactNode; children: React.ReactNode }) {
   const folded = useFolded((s) => !!s.folded[fold]);
   return (
-    <div className="mt-3 first:mt-1">
+    <div className="mt-1.5 first:mt-0.5">
       <div className="flex h-7 items-center gap-1">
         <button
           type="button"
@@ -381,7 +381,7 @@ export function Row({ c }: { c: Conversation }) {
       ) : (
         <a
           href={`#/c/${c.id}`}
-          className={cx("flex min-w-0 flex-1 items-center gap-2 px-2 py-(--row-y) text-[13px] select-none", unread && "font-semibold")}
+          className={cx("flex min-w-0 flex-1 items-center gap-2 px-2 py-(--row-y) leading-[18px] text-[13px] select-none", unread && "font-semibold")}
           onDoubleClick={startEditing}
           onClick={(e) => {
             // ⇧-click pins or unpins, as in today's sidebar (⌥-click too).

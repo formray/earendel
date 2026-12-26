@@ -39,15 +39,20 @@ export function ChatGPTAccountRow({
   const text = failed ?? accountText(a, cloudOn, lang);
   const problem = !!failed || accountProblem(a);
   return (
-    <Row title={t("Account")} detail={problem ? undefined : text} say={problem ? { text, problem } : null}>
+    <Row title={t("Account")} detail={problem ? undefined : text} say={problem ? { text, problem } : null}
+      below={
+        <div className="flex flex-wrap items-center gap-2">
+          {isConnected && <Button onClick={() => open(a!.usageUrl)}>{t("Manage usage")}</Button>}
+          {isConnected && (
+            <Button disabled={busy} onClick={() => setAsking(true)}>
+              {t("Disconnect")}
+            </Button>
+          )}
+          {a?.state !== "connected" && <SignInButton a={a} busy={busy} onSignIn={onSignIn} />}
+        </div>
+      }
+    >
       {isConnected && <Badge tone="ok">{t("Connected")}</Badge>}
-      {isConnected && <Button onClick={() => open(a!.usageUrl)}>{t("Manage usage")}</Button>}
-      {isConnected && (
-        <Button disabled={busy} onClick={() => setAsking(true)}>
-          {t("Disconnect")}
-        </Button>
-      )}
-      {a?.state !== "connected" && <SignInButton a={a} busy={busy} onSignIn={onSignIn} />}
       {asking && (
         <ConfirmDialog
           title={t("Disconnect ChatGPT?")}

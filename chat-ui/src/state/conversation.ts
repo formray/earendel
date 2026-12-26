@@ -11,6 +11,8 @@ export type ConvState = {
   corrections: Record<string, string>;
   /** assistant message id → when its turn started (\`turn.started\`'s time): a queued answer waited before. */
   started: Record<string, number>;
+  /** Timestamps belong to progress events. Loading a snapshot is not progress. */
+  progressAt?: Record<string, number>;
   /** One active answer per conversation. A hint never adds a transcript part. */
   preparingFile?: string;
   seq: number;
@@ -129,6 +131,7 @@ export function applyEvent(state: ConvState, e: ChatEvent): Applied {
       if (e.data.updates?.length) next.corrections = { ...state.corrections, ...answeredCorrections([e.data]) };
       return { state: next };
     case "job.progress":
+      next.progressAt = { ...state.progressAt, [e.data.job_id]: e.at };
       return withJob(state, next, e.data.job_id, (j) => ({ ...j, progress: e.data.progress }));
     case "job.update": {
       const { job_id, update } = e.data;

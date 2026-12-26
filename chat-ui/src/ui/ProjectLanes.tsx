@@ -52,7 +52,7 @@ export function ProjectLanes({ project, items, renderRows }: { project: ProjectI
   if (!lanes.length) return null;
   const target = homeBranch(project, trees);
   return (
-    <div data-slot="project-lanes" className="flex flex-col gap-[3px]">
+    <div data-slot="project-lanes" className="flex flex-col gap-0.5">
       {lanes.map((l) => (
         <LaneRow key={l.id} lane={l.id} tree={l.tree} target={target} items={chats[l.id] ?? []} renderRows={renderRows} />
       ))}
@@ -84,7 +84,7 @@ function LaneRow({ lane, tree, target, items, renderRows }: { lane: string; tree
         }}
         className="group/lane flex items-center rounded-lg hover:bg-raised"
       >
-        <button type="button" aria-expanded={open} onClick={() => toggleProject(lane)} title={tree?.path ? `${name}\n${tree.path}` : name} className="flex min-w-0 flex-1 items-center gap-1.5 py-(--row-y) pr-1 pl-2 text-left text-[12.5px] text-muted hover:text-ink">
+        <button type="button" aria-expanded={open} onClick={() => toggleProject(lane)} title={tree?.path ? `${name}\n${tree.path}` : name} className="flex min-w-0 flex-1 items-center gap-1.5 py-(--row-y) leading-[18px] pr-1 pl-2 text-left text-[12.5px] text-muted hover:text-ink">
           <GitBranch size={13} className={cx("shrink-0", gone ? "text-faint" : "text-ok")} aria-hidden />
           <LaneLabel label={name} />
         </button>

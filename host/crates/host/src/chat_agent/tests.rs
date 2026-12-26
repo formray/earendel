@@ -721,10 +721,24 @@ fn fake_engine(mode: &str, connections: usize) -> String {
 }
 
 pub(super) fn fake_engine_protocol(mode: &str, connections: usize, compact: bool) -> String {
-    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    let port = listener.local_addr().unwrap().port();
     let tags = format!(r#"{{"models":[{{"name":"qwen3.6:35b-coding","model":"qwen3.6:35b-coding","size":1}}],"memory_mode":"{mode}","compact_router":{compact}}}"#);
     let ps = r#"{"models":[{"name":"qwen3.6:35b-coding","model":"qwen3.6:35b-coding","expires_at":"2318-01-01T00:00:00.000000000Z"}]}"#.to_string();
+    fake_model_listing(tags, ps, connections)
+}
+
+#[test]
+fn an_unavailable_model_listing_is_not_permission_to_load_a_classifier() {
+    let empty = r#"{"models":[]}"#.to_string();
+    for tags in ["not JSON", "null", r#"{"error":"unavailable"}"#] {
+        assert!(!router_may_prime_at(&fake_model_listing(tags.to_owned(), empty.clone(), 2)), "{tags}");
+    }
+    // A real legacy listing is still valid even without a memory_mode field.
+    assert!(router_may_prime_at(&fake_model_listing(r#"{"models":[]}"#.into(), empty, 2)));
+}
+
+fn fake_model_listing(tags: String, ps: String, connections: usize) -> String {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
     std::thread::spawn(move || {
         for _ in 0..connections {
             let Ok((mut client, _)) = listener.accept() else { return };

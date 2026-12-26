@@ -2,7 +2,7 @@ import { displayModel } from "@/modelSlots";
 import { useCallback, useEffect, useLayoutEffect, useRef, useState, type SetStateAction } from "react";
 import { createStore, useStore as useQueue, type StoreApi } from "zustand";
 import { DropdownMenu } from "radix-ui";
-import { ArrowUp, BookUser, Wrench, Box, Check, ChevronDown, Cloud, Database, Download, Eye, FileCode2, FileText, FileUp, Folder, Globe, Laptop, Link2, Loader2, MessagesSquare, Paperclip, Plus, Square, X } from "lucide-react";
+import { ArrowUp, BookMarked, BookUser, SendHorizontal, Wrench, Box, Check, ChevronDown, ChevronRight, Cloud, Database, Download, Eye, FileCode2, FileText, FileUp, Folder, Globe, Laptop, Link2, Link2Off, Loader2, MessagesSquare, Paperclip, Plus, Square, X } from "lucide-react";
 import type { Attachment, Conversation, ModelChoice, ToolEntry } from "@/contract";
 import { ApiError, newId } from "@/api/client";
 import { LEVEL_HINT, levelName, useLang, useT } from "@/i18n/i18n";
@@ -10,8 +10,9 @@ import { isRunning } from "@/state/app";
 import { choose, useDraftChoice, type Choice } from "@/state/choice";
 import { chatProject, newChatIn, refreshProjects, useHostProjects } from "@/state/projects";
 import { CheckDraft } from "@/state/checkDraft";
-import { chipsOf, draftKey, draftOf, NO_SELECTION, saveChips, saveDraft, type DraftRef, type DraftSkill, type Selection } from "@/state/drafts";
+import { chipsOf, draftKey, draftOf, NO_SELECTION, saveChips, saveDraft, webChoice, type DraftRef, type DraftSkill, type Selection } from "@/state/drafts";
 import { rememberSkillNames } from "@/state/skills";
+import { OPEN_EXAMPLES, TryArc } from "./TryArc";
 import { onModelChange } from "@/state/selection";
 import { atQuery, replaceAt, throttle, type AtQuery } from "@/state/mention";
 import { fillTags, promptFields, replaceTrigger, replaceVariables, triggerQuery, type PromptItem, type Trigger } from "@/state/commands";
@@ -21,11 +22,11 @@ import { runCommand } from "@/frame/shell";
 import { LivePill } from "./LivePill";
 import { CommandMenu, type CommandPick } from "./CommandMenu";
 import { StatusPanel } from "./StatusPanel";
-import { navigate, watchSelection } from "@/state/route";
+import { navigate, useRoute, watchSelection } from "@/state/route";
 import { visibleBranch } from "@/state/tree";
 import { submit } from "@/state/submit";
-import { useIdleComposer } from "@/state/idleComposer";
-import { turnModel, type TurnModel } from "@/state/turnModel";
+import { useDraftAppender, useIdleComposer, useProposalOpener } from "@/state/idleComposer";
+import { sentReasoning, turnModel, type TurnModel } from "@/state/turnModel";
 import { windowId } from "@/state/windowId";
 import { api, CLIENT_ID, errorText, refreshModels, rememberAttachment, toast, useStore } from "@/state/store";
 import { Button, cx, Dialog, lockedWidth, menuContent, menuItem, MenuItem, Tip } from "@/kit";
@@ -44,6 +45,7 @@ import { COMPOSER_FOCUS_EVENT, focusAtEnd } from "./composerFocus";
 import { ensureTemporaryId, FLUSH_DRAFT_EVENT, isTemporary, movePendingDraft, setTemporary, useTemporary } from "@/state/temporary";
 import { modelName, modelParts, modelShort, nearestLevel, type NamedModel } from "./modelLabel";
 import { ProjectMenu } from "./ProjectMenu";
+import { Assignments, ProjectNotes, type ProjectAction } from "./ProjectActions";
 import { CodingRow } from "@/workspace/git/CodingRow";
 import { folderKey, refreshStatus } from "@/workspace/git/store";
 import { chatId } from "@/state/lanes";
@@ -58,6 +60,9 @@ const activeCircle = cx(toggleCircle, "border-accent/25 bg-accent-soft text-acce
 const readyFiles = (files: Pending[]) => files.flatMap((f) =>
   f.status === "ready" && f.id ? [{ id: f.id, name: f.name, size: f.size }] : [],
 );
+
+const localDraftModel = (m?: ModelChoice) =>
+  m?.available && m.slot && !m.cloud && !m.base && !m.id.startsWith("cloud/") ? m : null;
 
 // A file can finish while its composer is unmounted. Keep just the in-flight queue available
 // to the same draft on return, and persist the host's ids when the last upload finishes.
@@ -128,7 +133,7 @@ function DraftComposer({ conversation, storage }: { conversation: Conversation |
   const style = useComposerStyle();
   const running = useStore((s) => (id ? isRunning(s.app, id) || Object.values(s.conv?.messages ?? {}).some((m) => m.status === "running" || m.status === "queued") : false));
   const [text, setText] = useState(() => draftOf(storage));
-  const checkDraft = useRef<CheckDraft | null>(null);
+  const [checkDraft, setCheckDraft] = useState<CheckDraft | null>(null);
   // A draft keeps its uploaded files and references with its text, so leaving the chat loses nothing.
   const [refs, setRefs] = useState<Ref[]>(() => chipsOf(storage).refs);
   // The skills named with «$» (1.37.0): today's composer keeps them in the tab's draft, not in the chat.
@@ -139,11 +144,13 @@ function DraftComposer({ conversation, storage }: { conversation: Conversation |
   const hasFolders = useStore((s) => supports(s.system?.protocol, "knowledge_folders"));
   // Web search, from the chat's draft when it has one, else the person's default (today's webSearchEnabled).
   const webDefault = settings?.web_search_default ?? true;
-  const [web, setWeb] = useState<boolean>(() => chipsOf(storage).web ?? webDefault);
+  const [{ web, webManual }, setWeb] = useState(() => webChoice(chipsOf(storage), webDefault));
+  const savedWeb = webManual || web !== webDefault ? { web, webManual } : {};
   // Arc's tools for the next send (1.53.0): null while the person keeps the defaults.
   const hasTools = useStore((s) => supports(s.system?.protocol, "tools_menu"));
   const tools = useTools((s) => s.tools);
   const [toolIds, setToolIds] = useState<string[] | null>(null);
+  const [connectorsOff, setConnectorsOff] = useState(false);
   useEffect(() => {
     if (hasTools) loadTools();
   }, [hasTools]);
@@ -169,6 +176,7 @@ function DraftComposer({ conversation, storage }: { conversation: Conversation |
   const [trig, setTrig] = useState<Trigger | null>(null);
   const commandKeys = useRef<((e: React.KeyboardEvent) => boolean) | null>(null);
   const [modelOpen, setModelOpen] = useState(false);
+  const [examplesOpen, setExamplesOpen] = useState(false);
   // Fork and Status need a chat with messages (today's history.currentId); Fork also a host that forks.
   const hasMessages = useStore((s) => !!id && s.conv?.conversation.id === id && Object.keys(s.conv.messages).length > 0);
   // A temporary chat is not forked (it would be saved: the host answers 400, protocol §4.7).
@@ -201,6 +209,39 @@ function DraftComposer({ conversation, storage }: { conversation: Conversation |
   const use = turnModel(models, model);
   // A chat's project is the one it names (the sidebar's `chatProject`).
   const project = conversation ? chatProject(conversation) : draftConv.project;
+  const [panel, setPanel] = useState<ProjectAction | null>(null);
+  const route = useRoute();
+  const scope = id && route === id && project && !temporary && !conversation?.archived ? { conversation: id, project } : null;
+  if (panel && panel.project !== scope?.project) setPanel(null);
+  const activeProject = scope?.project;
+  useEffect(() => {
+    if (!activeProject || !id || inCall) return;
+    const target = { id, project: activeProject, show: (assignment: string) => setPanel({ kind: "delegate", project: activeProject, assignment }) };
+    useProposalOpener.setState({ target });
+    return () => {
+      if (useProposalOpener.getState().target === target) useProposalOpener.setState({ target: null, feed: null });
+    };
+  }, [activeProject, id, inCall]);
+  const selected = models?.models.find((m) => m.id === (model ?? models.default));
+  // The host lists installed models before the composer mounts. Restore once per draft, without
+  // running the picker's Web defaults or writing this choice into the window's last-model setting.
+  const [restored] = useState(() => {
+    if (id || temporaryOn || !text.trim()) return null;
+    const saved = chipsOf(storage).localModel;
+    if (!saved) return null;
+    const local = localDraftModel(models?.models.find((m) => m.id === saved.id));
+    if (!local || local.name !== saved.name || (local.quant ?? null) !== saved.quant) return null;
+    return { model: local.id, reasoning: local.reasoning.find((l) => l.id === saved.reasoning)?.id ?? null };
+  });
+  useLayoutEffect(() => {
+    if (!restored) return;
+    const before = useDraftChoice.getState();
+    useDraftChoice.setState(restored);
+    return () => {
+      // Leaving for another project can keep the same new-chat URL. Leave its default intact.
+      if (useDraftChoice.getState().model === restored.model) useDraftChoice.setState({ model: before.model, reasoning: before.reasoning });
+    };
+  }, [restored]);
   // The coding row's folder (Hermes' status stack): read again when a job here ends and when the window comes back.
   const gitKey = folderKey({ project: project ?? undefined, conversation: id ?? undefined });
   useEffect(() => {
@@ -216,13 +257,15 @@ function DraftComposer({ conversation, storage }: { conversation: Conversation |
   // when the composer goes (another chat, a new chat's address); a send empties it. Unlike today's, it outlives
   // the window and keeps a text of any length.
   const writeDraft = (key = storage) => {
+    const local = !id && !temporaryOn && text.trim() && model && localDraftModel(selected);
     saveDraft(key, text);
     saveChips(key, {
       files: readyFiles(files),
       refs,
       skills,
       ...(chosen ? { selection: chosen } : {}),
-      ...(web !== webDefault ? { web } : {}),
+      ...savedWeb,
+      ...(local ? { localModel: { id: local.id, name: local.name, quant: local.quant ?? null, reasoning } } : {}),
     });
   };
   const pendingDraft = useRef<(() => void) | null>(null);
@@ -296,7 +339,7 @@ function DraftComposer({ conversation, storage }: { conversation: Conversation |
   useEffect(() => {
     const on = (e: Event) => {
       const next = (e as CustomEvent<string>).detail;
-      checkDraft.current = e instanceof CheckDraft ? e : null;
+      setCheckDraft(e instanceof CheckDraft ? e : null);
       setText(next);
       const el = area.current;
       if (!el) return;
@@ -317,20 +360,48 @@ function DraftComposer({ conversation, storage }: { conversation: Conversation |
   const setChoice = (patch: Partial<Choice>) => choose(conversation, patch);
 
   const uploading = files.some((f) => f.status === "uploading");
-  const canSend = !!text.trim() && !uploading && !sending;
+  // The host may start project work from this message. Never silently omit a failed upload.
+  const missingInput = files.some((f) => f.status === "failed");
+  const canSend = !!text.trim() && !uploading && !sending && !missingInput;
   const varFields = useChatVariableFields(conversation, model ?? models?.default ?? null);
   const [varsOpen, setVarsOpen] = useState(false);
   const draftVars = useDraftVariables((s) => s.values);
+
+  // Terminal and agent output can only be quoted in this live composer. Keep the latest keystrokes
+  // and chips, and never turn a reviewed check into a different request.
+  useLayoutEffect(() => {
+    if (!id || sending || inCall || checkDraft || promptForm || varsOpen || conversation?.archived) return;
+    const target = {
+      id, project,
+      append(block: string) {
+        setAt(null);
+        setTrig(null);
+        setText(current => current ? current + "\n\n" + block : block);
+        requestAnimationFrame(() => focusAtEnd(area.current));
+      },
+    };
+    useDraftAppender.setState({ target });
+    return () => {
+      if (useDraftAppender.getState().target === target) useDraftAppender.setState({ target: null });
+    };
+  }, [id, project, sending, inCall, checkDraft, promptForm, varsOpen, conversation?.archived]);
+
+  useEffect(() => {
+    if (conversation || temporary || inCall) return;
+    const open = () => setExamplesOpen(true);
+    window.addEventListener(OPEN_EXAMPLES, open);
+    return () => window.removeEventListener(OPEN_EXAMPLES, open);
+  }, [conversation, temporary, inCall]);
 
   const idle = !running && !sending && !inCall && !text && !files.length && !refs.length && !skills.length && !promptForm && !varsOpen;
   useLayoutEffect(() => {
     if (!conversation || !idle) return;
     const sender = {
       id: conversation.id,
-      async send(text: string, parentId: string) {
+      async send(text: string, parentId: string, projectJob?: boolean) {
         setSending(true);
         try {
-          await submit(conversation, { text, parentId, webSearch: web, toolIds: hasTools && tools ? sentIds(tools, toolIds) : null });
+          await submit(conversation, { text, parentId, projectJob, webSearch: web, toolIds: hasTools && tools ? (connectorsOff ? toolIds : sentIds(tools, toolIds)) : null });
         } finally {
           setSending(false);
         }
@@ -340,13 +411,13 @@ function DraftComposer({ conversation, storage }: { conversation: Conversation |
     return () => {
       if (useIdleComposer.getState().sender === sender) useIdleComposer.setState({ sender: null });
     };
-  }, [conversation, idle, web, hasTools, tools, toolIds]);
+  }, [conversation, idle, web, hasTools, tools, toolIds, connectorsOff]);
 
   const send = async () => {
     if (!canSend) return;
     // Today's rule: with no value and no default in any field, or a required one empty, the form comes first.
     if (varFields.length && formOf(varFields, valuesFor(conversation)).waits) return setVarsOpen(true);
-    const check = checkDraft.current;
+    const check = checkDraft;
     const reviewed = check && check.detail === text && !files.length && !refs.length && !skills.length;
     if (reviewed && (check.origin.chat !== id || check.origin.project !== project ||
       check.origin.parent !== conversation?.current_message_id)) {
@@ -363,7 +434,7 @@ function DraftComposer({ conversation, storage }: { conversation: Conversation |
     // What is stored is what is being sent; a refused send writes it back.
     saveDraft(storage, "");
     // A saved chat may unmount before this request returns. Its Web choice survives the send.
-    saveChips(storage, { files: [], refs: [], ...(id && web !== webDefault ? { web } : {}) });
+    saveChips(storage, { files: [], refs: [], ...(id ? savedWeb : {}) });
     try {
       await submit(conversation, {
         text,
@@ -372,9 +443,10 @@ function DraftComposer({ conversation, storage }: { conversation: Conversation |
         references: refs.map(sentRef),
         skills: hasSkills ? skills.map((k) => k.id) : [],
         webSearch: reviewed ? false : web,
-        toolIds: hasTools && tools ? sentIds(tools, toolIds) : null,
+        webManual,
+        toolIds: hasTools && tools ? (connectorsOff ? toolIds : sentIds(tools, toolIds)) : null,
       });
-      if (checkDraft.current === check) checkDraft.current = null;
+      if (check) setCheckDraft((current) => current === check ? null : current);
     } catch (e) {
       // A newer draft may have replaced this one during the request.
       if ((id || (stillSelected() && useDraftChoice.getState().project === project)) && !area.current?.value) {
@@ -515,16 +587,15 @@ function DraftComposer({ conversation, storage }: { conversation: Conversation |
     setChoice({ project: next });
   };
   const projectMenu = <ProjectMenu project={project} fixed={!!conversation} onChange={pickProject} />;
+  const pickModel = (m: string | null) => {
+    setChoice({ model: m, reasoning: carried(m) });
+    const next = onModelChange(models?.models, m, chosen ?? NO_SELECTION);
+    setChosen(next.selection);
+    if (!webManual && next.web !== undefined) setWeb({ web: next.web, webManual: false });
+  };
   const modelMenus = (
     <>
-      <ModelMenu open={modelOpen} onOpenChange={setModelOpen} models={models?.models ?? []} fallback={models?.default ?? null} value={model} use={use} onChange={(m) => {
-          setChoice({ model: m, reasoning: carried(m) });
-          // Today's setDefaults on a model change: the new model's tools, skills, filters and web search.
-          const next = onModelChange(models?.models, m, chosen ?? NO_SELECTION);
-          setChosen(next.selection);
-          if (next.web !== undefined) setWeb(next.web);
-        }}
-      />
+      <ModelMenu open={modelOpen} onOpenChange={setModelOpen} models={models?.models ?? []} fallback={models?.default ?? null} value={model} use={use} onChange={pickModel} />
       <LevelMenu use={use} value={reasoning} onChange={(r) => setChoice({ reasoning: r })} />
     </>
   );
@@ -536,11 +607,30 @@ function DraftComposer({ conversation, storage }: { conversation: Conversation |
     );
   return (
     <div className="mx-auto w-full px-4 pb-4" style={{ maxWidth: lockedWidth(width) }} data-composer-style={style}>
+      {examplesOpen && !conversation && !temporary && (
+        <TryArc models={models?.models ?? []} selected={selected} idle={idle}
+          onClose={() => setExamplesOpen(false)}
+          onUse={(next, prompt) => {
+            if (!idle) return;
+            pickModel(next);
+            setWeb({ web: false, webManual: true });
+            setText(prompt);
+            setExamplesOpen(false);
+            requestAnimationFrame(() => focusAtEnd(area.current));
+          }}
+        />
+      )}
       {statusFor && statusFor === id && hasMessages && <StatusPanel conversationId={id} onClose={() => setStatusFor(null)} />}
       <LivePill conversationId={id ?? null} />
+      {scope && <Assignments key={"agent:" + scope.conversation + ":" + scope.project} {...scope} open={panel?.kind === "delegate"}
+        assignment={panel?.assignment}
+        localModel={selected?.available && selected.slot && !selected.cloud && !selected.base ? selected : null}
+        show={assignment => setPanel({ kind: "delegate", project: scope.project, assignment })} close={() => setPanel(null)} />}
+      {scope && panel?.kind === "notes" && <ProjectNotes key={"notes:" + scope.project} {...scope} memory={memory}
+        close={() => setPanel(null)} />}
       {/* Settings › Appearance › Project selector: Codex's strip above the box, on this Mac. */}
       {style === "codex" && (
-        <div className="mx-3 -mb-2.5 flex items-center gap-3 rounded-t-[14px] bg-panel px-3 pt-1.5 pb-3.5 text-[12.5px] text-muted">
+        <div className="mx-3 -mb-2.5 flex flex-wrap items-center gap-x-3 gap-y-1 rounded-t-[14px] bg-panel px-3 pt-1.5 pb-3.5 text-[12.5px] text-muted">
           <span className="inline-flex shrink-0 items-center gap-1.5">
             <Laptop size={14} />
             {t("This Mac")}
@@ -549,9 +639,10 @@ function DraftComposer({ conversation, storage }: { conversation: Conversation |
         </div>
       )}
       {/* Files dropped here reach addFiles through the view's own drop handler (FILES_EVENT), once. */}
-      <div data-temporary={temporary || undefined} className={cx("relative rounded-2xl border border-line bg-raised shadow-sm focus-within:border-accent/60", temporary && "border-dashed")}>
+      <div data-composer-frame="" data-temporary={temporary || undefined} className={cx("relative rounded-2xl border border-line bg-raised shadow-sm focus-within:border-accent/60", temporary && "border-dashed")}>
         {/* The folder's branch and changes, with its git menu (a new worktree opens a new chat working in it). */}
         <CodingRow project={project ?? undefined} conversation={id ?? undefined} onOpenWorktree={(p) => newChatIn(chatId(p))} />
+        {missingInput && <p role="alert" className="px-3 pt-2 text-[12.5px] text-bad">{t("Remove failed attachments before sending. You can then attach them again.")}</p>}
         {(files.length > 0 || refs.length > 0 || skills.length > 0) && (
           <div className="flex flex-wrap gap-1.5 px-3 pt-2.5">
             {files.map((f) => (
@@ -607,7 +698,7 @@ function DraftComposer({ conversation, storage }: { conversation: Conversation |
           ref={area}
           value={text}
           onChange={(e) => {
-            checkDraft.current = null;
+            setCheckDraft(null);
             setText(e.target.value);
             ping();
             setAt(id ? atQuery(e.target.value, e.target.selectionStart) : null);
@@ -647,16 +738,24 @@ function DraftComposer({ conversation, storage }: { conversation: Conversation |
           data-gramm="false"
           className="block max-h-80 min-h-[52px] w-full resize-none bg-transparent px-4 pt-3.5 pb-1 text-[14.5px] leading-relaxed outline-none placeholder:text-faint"
         />
-        <div className="flex items-center gap-1 px-2 pb-2">
+        <div className="@container flex items-center gap-1 px-2 pb-2">
           <PlusMenu
+            projectAction={scope ? kind => setPanel({ kind, project: scope.project }) : null}
             memory={hasMemory ? { on: memory, set: (on) => setMemory(conversation, on) } : null}
-            tools={hasTools && tools?.length ? { list: tools, on: toolsOn(tools, toolIds), cloud: use?.kind === "cloud" || (use?.kind === "chosen" && !!use.model.cloud), set: (tid, on) => setToolIds(toggled(tools, toolIds, tid, on)) } : null} onFiles={addFiles} onAttached={(a) => setFiles((x) => [...x, { key: a.id, name: a.name, size: a.size, status: "ready", id: a.id }])} onRef={(r) => setRefs((x) => (x.some((y) => refKey(y) === refKey(r)) ? x : [...x, r]))} conversationId={id} />
+            tools={hasTools && tools?.length ? { list: tools, on: toolsOn(tools, toolIds),
+              mode: toolsOn(tools, toolIds).includes("earendel-connettori") ? "on"
+                : connectorsOff || sentIds(tools, toolIds) !== null ? "off" : "named",
+              namedAllowed: sentIds(tools, toggled(tools, toolIds, "earendel-connettori", false)) === null, cloud: use?.kind === "cloud" || (use?.kind === "chosen" && !!use.model.cloud), set: (tid, on) => {
+              // An explicit opt-out must survive the round trip back to the default menu.
+              if (tid === "earendel-connettori") setConnectorsOff(!on);
+              setToolIds(toggled(tools, toolIds, tid, on === true));
+            } } : null} onFiles={addFiles} onAttached={(a) => setFiles((x) => [...x, { key: a.id, name: a.name, size: a.size, status: "ready", id: a.id }])} onRef={(r) => setRefs((x) => (x.some((y) => refKey(y) === refKey(r)) ? x : [...x, r]))} conversationId={id} />
           <Tip text={web ? t("Web search is on for this message") : t("Web search is off")}>
             <button
               type="button"
               aria-pressed={web}
               aria-label={t("Web search")}
-              onClick={() => setWeb(!web)}
+              onClick={() => setWeb({ web: !web, webManual: true })}
               className={web ? activeCircle : cx(toggleCircle, "border-transparent text-muted hover:bg-panel")}
             >
               <Globe size={15} />
@@ -734,17 +833,38 @@ function DraftComposer({ conversation, storage }: { conversation: Conversation |
       </div>
       {/* Claude's row below the box: the project on the left, the model and its reasoning on the right. */}
       {style === "claude" && (
-        <div className="flex items-center gap-1 px-1 pt-1">
+        <div className="flex flex-wrap items-center gap-1 px-1 pt-1">
           {projectMenu}
           {/* The model's name gives way before its level: the level and the chevron always fit (7.5rem, «· Automatico»). */}
-          <div className="ml-auto flex min-w-30 items-center gap-1">{modelMenus}</div>
+          <div className="ml-auto flex min-w-30 flex-1 items-center justify-end gap-1">{modelMenus}</div>
         </div>
       )}
     </div>
   );
 }
 
+type ComposerTools = { list: ToolEntry[]; on: string[]; mode: "off" | "named" | "on"; namedAllowed: boolean; cloud: boolean; set: (id: string, on: boolean | "named") => void };
+
+function ConnectorChoices({ tools }: { tools: ComposerTools }) {
+  const t = useT();
+  const choices = [
+    { id: "named", label: t("Named apps only") },
+    { id: "on", label: t("All enabled connectors") },
+    { id: "off", label: t("Off|connectors") },
+  ];
+  return <>
+    <DropdownMenu.RadioGroup value={tools.mode} onValueChange={v => tools.set("earendel-connettori", v === "named" ? "named" : v === "on")}>
+      {choices.map(({ id, label }) => <DropdownMenu.RadioItem key={id} value={id}
+        disabled={id === "named" && !tools.namedAllowed} className={cx(menuItem, "data-disabled:opacity-50")}>
+        <span className="w-4"><DropdownMenu.ItemIndicator><Check size={14}/></DropdownMenu.ItemIndicator></span>{label}
+      </DropdownMenu.RadioItem>)}
+    </DropdownMenu.RadioGroup>
+    {!tools.namedAllowed && <DropdownMenu.Label className="max-w-60 px-2 py-1 text-[12px] text-muted">{t("Named apps require the default selection of other tools.")}</DropdownMenu.Label>}
+  </>;
+}
+
 function PlusMenu({
+  projectAction,
   memory,
   tools,
   onFiles,
@@ -752,9 +872,10 @@ function PlusMenu({
   onRef,
   conversationId,
 }: {
+  projectAction: ((kind: ProjectAction["kind"]) => void) | null;
   memory: { on: boolean; set: (on: boolean) => void } | null;
   /** Arc's tools (1.53.0): a tool that reads what stays on this Mac is greyed on a cloud model. */
-  tools: { list: ToolEntry[]; on: string[]; cloud: boolean; set: (id: string, on: boolean) => void } | null;
+  tools: ComposerTools | null;
   onFiles: (f: FileList) => void;
   onAttached: (a: Attachment) => void;
   onRef: (r: Ref) => void;
@@ -763,6 +884,8 @@ function PlusMenu({
   const t = useT();
   const input = useRef<HTMLInputElement>(null);
   const [dialog, setDialog] = useState<null | "url" | "chat">(null);
+  const add = useRef<HTMLButtonElement>(null);
+  const offTrigger = useRef<HTMLButtonElement>(null);
   const [open, setOpen] = useState(false);
   useEffect(() => {
     const field = input.current!;
@@ -798,9 +921,9 @@ function PlusMenu({
         }}
       />
       <DropdownMenu.Root open={open} onOpenChange={setOpen}>
-        <Tip text={t("Add files, a web page or another chat")}>
+        <Tip text={projectAction ? t("Attachments, delegation and project memory") : t("Add files, a web page or another chat")}>
           <DropdownMenu.Trigger asChild>
-            <button type="button" aria-label={t("Add")} className="inline-flex h-8 w-8 items-center justify-center rounded-lg text-muted hover:bg-panel hover:text-ink">
+            <button ref={add} type="button" aria-label={t("Add")} className="inline-flex h-8 w-8 items-center justify-center rounded-lg text-muted hover:bg-panel hover:text-ink">
               <Plus size={17} />
             </button>
           </DropdownMenu.Trigger>
@@ -819,6 +942,15 @@ function PlusMenu({
               <MessagesSquare size={15} />
               {t("Reference another chat")}
             </MenuItem>
+            {projectAction && <>
+              <DropdownMenu.Separator className="my-1 h-px bg-line" />
+              <MenuItem onSelect={() => projectAction("delegate")}>
+                <SendHorizontal size={15} />{t("Delegate")}
+              </MenuItem>
+              <MenuItem onSelect={() => projectAction("notes")}>
+                <BookMarked size={15} />{t("Project memory")}
+              </MenuItem>
+            </>}
             {memory && (
               <>
                 <DropdownMenu.Separator className="my-1 h-px bg-line" />
@@ -836,6 +968,20 @@ function PlusMenu({
                 {tools.list.map((tool) => {
                   const off = tools.cloud && tool.local_only;
                   const on = tools.on.includes(tool.id) && !off;
+                  if (tool.id === "earendel-connettori" && !off) {
+                    return <DropdownMenu.Sub key={tool.id}>
+                      <DropdownMenu.SubTrigger className={menuItem}>
+                        <Wrench size={15} /><span className="flex-1">{tool.name}</span>
+                        <span className="text-[12px] text-muted">{tools.mode === "named" ? t("Named apps only") : tools.mode === "on" ? t("On") : t("Off|connectors")}</span>
+                        <ChevronRight size={14} aria-hidden />
+                      </DropdownMenu.SubTrigger>
+                      <DropdownMenu.Portal>
+                        <DropdownMenu.SubContent className={menuContent} sideOffset={4} collisionPadding={10}>
+                          <ConnectorChoices tools={tools} />
+                        </DropdownMenu.SubContent>
+                      </DropdownMenu.Portal>
+                    </DropdownMenu.Sub>;
+                  }
                   return (
                     <DropdownMenu.CheckboxItem
                       key={tool.id}
@@ -857,6 +1003,29 @@ function PlusMenu({
           </DropdownMenu.Content>
         </DropdownMenu.Portal>
       </DropdownMenu.Root>
+      {tools && !tools.cloud && tools.mode === "off" && tools.list.some(tool => tool.id === "earendel-connettori") && (
+        <DropdownMenu.Root>
+          <Tip text={t("Connectors off")}>
+            <DropdownMenu.Trigger asChild>
+              <button type="button" ref={offTrigger} aria-label={t("Connectors off")}
+                className="inline-flex h-8 shrink-0 items-center justify-center gap-1.5 rounded-full bg-panel px-2.5 text-[12px] font-medium text-muted hover:text-ink">
+                <Link2Off size={14} aria-hidden />
+                <span className="hidden @[420px]:inline">{t("Connectors off")}</span>
+              </button>
+            </DropdownMenu.Trigger>
+          </Tip>
+          <DropdownMenu.Portal>
+            <DropdownMenu.Content side="top" align="start" sideOffset={6} collisionPadding={10} className={menuContent}
+              onCloseAutoFocus={e => {
+                if (!add.current || offTrigger.current) return;
+                e.preventDefault();
+                add.current.focus();
+              }}>
+              <ConnectorChoices tools={tools} />
+            </DropdownMenu.Content>
+          </DropdownMenu.Portal>
+        </DropdownMenu.Root>
+      )}
       {dialog === "url" && <UrlDialog conversationId={conversationId} onAttached={onAttached} onClose={() => setDialog(null)} />}
       {dialog === "chat" && <ChatPicker exclude={conversationId} onPick={(r) => { onRef(r); setDialog(null); }} onClose={() => setDialog(null)} />}
     </>
@@ -1061,10 +1230,9 @@ function levelHint(id: string, isDefault: boolean, top: boolean, t: ReturnType<t
  * The level beside the model in the composer (6c, rc.1 4.14; 0.5 shows «High» there): the one chosen for the chat;
  * else the person's default; else the level the model's chat holds (0.5.0 chat_default); else Automatic.
  */
-function useLevelName(model: ModelChoice, value: string | null) {
+function useLevelName(model: ModelChoice, value: string | null, personDefault: string | null) {
   const t = useT();
   const lang = useLang();
-  const personDefault = useStore((x) => x.settings?.reasoning_default ?? null);
   const table = useHostRead("/reasoning", readJobDefaults);
   const picked = model.reasoning.find((l) => l.id === value) ?? model.reasoning.find((l) => l.id === personDefault);
   const chat = table.data?.chat[model.id];
@@ -1095,18 +1263,18 @@ const AUTO = "__auto__";
  * travels in the turn's body as before. A model with no levels has no button.
  */
 function LevelMenu({ use, value, onChange }: { use: TurnModel | null; value: string | null; onChange: (r: string | null) => void }) {
+  const personDefault = useStore((x) => x.settings?.reasoning_default ?? null);
   // The model whose levels the button offers: the one the turn answers with.
   const model = use?.kind === "chosen" || use?.kind === "default" ? (use.model ?? undefined) : undefined;
   if (!model || !model.reasoning.length) return null;
-  return <Levels model={model} value={value} onChange={onChange} />;
+  return <Levels model={model} value={sentReasoning(use, value)} personDefault={sentReasoning(use, personDefault)} onChange={onChange} />;
 }
 
-function Levels({ model, value, onChange }: { model: ModelChoice; value: string | null; onChange: (r: string | null) => void }) {
+function Levels({ model, value, personDefault, onChange }: { model: ModelChoice; value: string | null; personDefault: string | null; onChange: (r: string | null) => void }) {
   const t = useT();
   const lang = useLang();
-  const personDefault = useStore((x) => x.settings?.reasoning_default ?? null);
   const table = useHostRead("/reasoning", readJobDefaults);
-  const name = useLevelName(model, value);
+  const name = useLevelName(model, value, personDefault);
   const levels = model.reasoning;
   const jobLevel = table.data?.job[model.id];
   // 0.5.0: some models' chat holds a level of its own instead of adapting (thinking.rs chat_default).

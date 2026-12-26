@@ -341,3 +341,32 @@ fn a_keyframe_is_read_by_the_loaded_model_that_reads_pictures() {
     assert_eq!(seeing_model(&tags, &ps(&["qwen3-vl:8b"])).as_deref(), Some("qwen3.5:9b"));
     assert_eq!(seeing_model(&json!({"models": [{"name": "qwen3-vl:8b"}]}), &ps(&["qwen3-vl:8b"])), None);
 }
+
+#[test]
+fn pdf_preview_is_bounded_selects_one_real_page_and_rejects_unknown_pages() {
+    let (helper, maker) = tools();
+    let dir = scratch("pdf-page");
+    let file = dir.join("pages.pdf");
+    run(maker.to_str().unwrap(), &["scan".as_ref(), file.as_os_str(), "Page 1|First".as_ref(), "Page 2|Last".as_ref()]);
+    let render = |n: &str| {
+        let out = std::process::Command::new(helper).arg("pdf-page").arg(&file).arg(n).output().unwrap();
+        serde_json::from_slice::<Value>(&out.stdout).unwrap()
+    };
+    let first = render("1");
+    assert_eq!(first["pages"], 2, "{:?}", first["error"]);
+    assert_eq!(first["page"], 1);
+    let png = first["png"].as_str().unwrap();
+    assert!(png.starts_with("iVBORw0KGgo") && png.len() < 16 * 1024 * 1024);
+    use base64::Engine as _;
+    let bitmap = dir.join("first.png");
+    std::fs::write(&bitmap, base64::engine::general_purpose::STANDARD.decode(png).unwrap()).unwrap();
+    run(maker.to_str().unwrap(), &["check-page-margin".as_ref(), bitmap.as_os_str()]);
+    let second = render("2");
+    assert_eq!(second["page"], 2);
+    assert_ne!(first["png"], second["png"]);
+    for bad in ["0","3","-1"] {
+        assert!(render(bad)["error"].is_string());
+    }
+    std::fs::write(&file, b"not a PDF").unwrap();
+    assert!(render("1")["error"].is_string());
+}

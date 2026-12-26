@@ -1,0 +1,132 @@
+/* Only the delegation panel. The dialog owns scrolling, the title and the footer. */
+.delegation-controls {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: flex-end;
+  width: 100%;
+  gap: 6px;
+}
+
+.delegation-tasks {
+  container-type: inline-size;
+  font-size: 13px;
+  line-height: 1.45;
+  overflow-wrap: anywhere;
+}
+
+.delegation-tasks > li + li {
+  border-top: 1px solid var(--line);
+  margin-top: 14px;
+  padding-top: 14px;
+}
+
+.delegation-task > p { margin: 4px 0 8px; }
+.delegation-task > :is(section, div:not(.delegation-progress)) { margin-top: 10px; }
+
+.delegation-progress {
+  display: grid;
+  grid-template-columns: 34px minmax(0, 1fr) auto;
+  align-items: start;
+  gap: 12px 10px;
+  margin-bottom: 12px;
+}
+
+.delegation-progress h3 {
+  font-size: 15px;
+  font-weight: 600;
+  line-height: 1.35;
+  text-wrap: pretty;
+}
+
+.delegation-icon {
+  display: grid;
+  place-items: center;
+  width: 34px;
+  height: 34px;
+  background: var(--accent-soft);
+  color: var(--accent);
+  border-radius: 50%;
+}
+
+.delegation-actor, .delegation-meta {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 2px 12px;
+  font-variant-numeric: tabular-nums;
+  color: var(--muted);
+  font-size: 12px;
+}
+
+.delegation-actor:not(:empty) { margin-top: 4px; }
+.delegation-actor strong { color: var(--ink); font-size: 13px; font-weight: 500; }
+.delegation-event { grid-column: 2 / -1; margin-top: -5px; }
+.delegation-event > span { font-size: 13px; text-wrap: pretty; }
+.delegation-event > span > span:first-child:not(.text-warn) { color: var(--ink); }
+.delegation-event [aria-live="off"] { display: inline-block; }
+.delegation-next {
+  grid-column: 1 / -1;
+  display: grid;
+  grid-template-columns: 34px minmax(0, 1fr);
+  gap: 10px;
+  align-items: center;
+  color: var(--muted);
+}
+.delegation-next > svg { justify-self: center; }
+
+.delegation-disclosure > summary {
+  display: grid;
+  grid-template-columns: 34px minmax(0, 1fr) 14px;
+  align-items: center;
+  gap: 10px;
+  min-height: 34px;
+  padding: 6px 9px 6px 0;
+  border-radius: 7px;
+  list-style: none;
+  cursor: pointer;
+  color: var(--muted);
+  font-weight: 500;
+}
+
+.delegation-disclosure > summary::-webkit-details-marker { display: none; }
+.delegation-disclosure > summary > svg:first-child { justify-self: center; }
+.delegation-disclosure > summary:is(:hover, :focus-visible) {
+  background: var(--panel);
+  color: var(--ink);
+}
+.delegation-disclosure[open] > summary > svg:last-child { transform: rotate(90deg); }
+.delegation-history { padding-inline-start: 16px; }
+.delegation-detail, .delegation-request {
+  margin: 2px 9px 10px;
+  user-select: text;
+}
+.delegation-detail > * + * { margin-top: 6px; }
+.delegation-request { white-space: pre-wrap; line-height: 1.55; }
+
+/* Keep the proposal's file comparisons in one list, without a frame per file. */
+.delegation-task > section > details {
+  border: none;
+  margin-block: 0;
+  background: var(--panel);
+}
+.delegation-task > section > details + details { margin-top: 2px; }
+.delegation-task > section > details + :not(details) { margin-top: 10px; }
+.delegation-task > section > details > summary { min-height: 34px; }
+.delegation-task > section > details > summary:hover { color: var(--accent); }
+.delegation-task > section > details > summary bdi { min-width: 0; }
+.delegation-task > section > details > summary span { max-width: 42%; }
+.delegation-task > section > details > summary + div { border-color: var(--line); }
+.delegation-controls button, .delegation-task button {
+  max-width: 100%;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+
+@container (width < 340px) {
+  .delegation-progress { grid-template-columns: minmax(0, 1fr) auto; gap: 8px; }
+  .delegation-icon { display: none; }
+  .delegation-event { grid-column: 1 / -1; margin: 0; }
+  .delegation-next { grid-template-columns: 16px minmax(0, 1fr); gap: 6px; }
+  .delegation-task button { height: auto; min-height: 28px; padding-block: 4px; }
+}

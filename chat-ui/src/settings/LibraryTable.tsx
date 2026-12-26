@@ -1,96 +1,253 @@
-import type { ReactNode } from "react";
+import { useId, useState, type ReactNode } from "react";
 import { Popover } from "radix-ui";
-import { ArrowDownCircle, Check, CircleCheck, CircleX, Cpu, Ellipsis, ExternalLink, HardDrive, HardDriveDownload, Info, Layers, Trash2, TriangleAlert, Unplug, Zap } from "lucide-react";
-import { useLang, useT } from "@/i18n/i18n";
+import { ArrowDown, ArrowUp, ArrowDownCircle, Check, ChevronRight, CircleCheck, CircleX, Ellipsis, ExternalLink, HardDrive, HardDriveDownload, Info, Trash2, TriangleAlert, Unplug } from "lucide-react";
+import { msg, useLang, useT } from "@/i18n/i18n";
 import { cx, IconButton, Menu, menuContent, MenuItem } from "@/kit";
+import { shortQuant } from "@/ui/modelLabel";
+import { profileFor } from "./lightProfiles";
+import { ModelSources } from "./LightAdvice";
+import { catalogSpec, type Sort, type Spec } from "./comparison";
+import type { RenderFiles } from "./FindModels";
 import { catalogText } from "./catalogText";
 import { Meter } from "./controls";
-import { actionTitle, badges, contextNow, contextNowIfLess, downloading, target, fits, METRICS, metric, offerState, onExternalDisk, pairing, reason, ROLES, compatible, levelName, unplugged, type LibraryModel } from "./library";
+import { ModelLogo } from "./ModelLogo";
+import { actionTitle, badges, contextNow, downloading, target, fits, METRICS, metric, offerState, onExternalDisk, pairing, quantization, reason, recommended, ROLES, compatible, levelName, unplugged, type LibraryModel } from "./library";
 import { openLink } from "./shell";
-import { size } from "./units";
+import { memory, size } from "./units";
 import type { LibraryActions } from "./useModelLibrary";
-
-// The models of one level as a table (LocalModelLibrary.swift `group`): name with its details, which level
-// uses it or «Use as», RAM, disk, context, quantisation, and the local copy with its one action.
-
-const ICON: Record<string, typeof Zap> = { Light: Zap, Medium: Layers, Heavy: Cpu };
 
 export type RowState = { selected: Record<string, string>; onDisk: Set<string>; inMemory: Set<string> };
 
-// Column widths (px). The model's column takes the rest, never under MODEL_MIN: below that the table scrolls sideways
-// (rc.20, 2026-12-11: at 1024 px the names were cut and «does not fit now» took three lines; at 800 px the model's
-// column was gone). The sum fits the widest Settings window, so there it never scrolls: the table's box measured 718 px
-// there (rc.20 gate, 1440 px), not the page's 736. A long name wraps in its column instead of being cut.
-const COLUMN = { role: 132, metric: 62, context: 84, local: 172 };
-const MODEL_MIN = 144;
-const MIN_WIDTH = MODEL_MIN + COLUMN.role + COLUMN.local + METRICS.reduce((sum, m) => sum + (m.id === "context" ? COLUMN.context : COLUMN.metric), 0);
+type CompactProps = { role: string; state: RowState; actions: LibraryActions; external?: boolean; defaultExpanded?: boolean };
 
-export function LibraryGroup({ role, models, titled, state, actions, external = false }: { role: string; models: LibraryModel[]; titled: boolean; state: RowState; actions: LibraryActions; external?: boolean }) {
+export function CompactLibrary({ models, ...props }: CompactProps & { models: LibraryModel[] }) {
+  return (
+    <ul aria-label={props.role} className="divide-y divide-line/55">
+      {models.map((m) => <CompactRow key={m.id} model={m} {...props} />)}
+    </ul>
+  );
+}
+
+// Short task descriptions are editorial hints. Hardware, supported inputs and
+// the exact format still come from the file in the catalog.
+const activities: Record<string, string> = {
+  "Inkling 2 Mini": msg("Documents and long chats"),
+  "Qwen3.8 27B": msg("Multi-step questions"),
+  "Qwen3.6 27B": msg("Analysis and drafting"),
+  "Gemma 4 26B-A4B": msg("Fast responses and image reading"),
+  "Gemma 4 12B": msg("Reading images and long texts"),
+  "Magistral Small 2509": msg("Reasoning over text"),
+  "Qwen4 35B-A3B": msg("Code and complex projects"),
+  "Qwen3.6 35B-A3B MTP": msg("Code and screenshots"),
+  "Qwen3.6 35B-A3B": msg("Text and code"),
+  "Muse Glimmer 1.5 30B": msg("Code and tool use"),
+  "Granite 4.2 30B": msg("Long documents and multi-step questions"),
+  "GLM-4.7-Flash": msg("Working with long texts"),
+  "Qwen3-Coder 30B-A3B": msg("Writing and debugging code"),
+  "Ling-3.2-air": msg("Documents and tool use"),
+  "gpt-oss-120b": msg("Reasoning and code"),
+  "Flint 40B": msg("Text analysis"),
+};
+
+function CompactRow({ model, role, state, actions, external = false, defaultExpanded = false }: CompactProps & { model: LibraryModel }) {
   const t = useT();
   const lang = useLang();
-  const Icon = ICON[role] ?? Cpu;
+  const [open, setOpen] = useState(defaultExpanded);
+  const id = useId();
+  const offer = model.offer;
+  const selected = state.selected[role] === model.id;
+  const onDisk = state.onDisk.has(model.id);
+  const quant = quantization(model);
+  const format = quant === "Q4_K_M" ? "Q4" : shortQuant(quant);
+  const suffix = [quant, format].find((q) => q && model.name.endsWith(` ${q}`));
+  const name = suffix ? model.name.slice(0, -suffix.length - 1) : model.name;
+  const profile = model.role === "Light" ? profileFor(name, quant) : undefined;
+  const use = t(profile?.use ?? activities[name] ?? (role === "Heavy" ? "Demanding tasks" : role === "Medium" ? "Jobs and long chats" : "Everyday tasks"));
+  const transfer = !offer?.publisher && downloading(offer);
+  const queued = !offer?.publisher && offer?.download?.state === "queued";
+  const disconnected = unplugged(model);
+  const ready = offer?.installed ? !!offer.path : !!offer?.arcLevel && !offer.publisher;
+  const downloadable = offer && !offer.publisher && !onDisk && !offer.installed && !offer.arcLevel && compatible(model);
+  const local = <LocalCopy model={model} state={state} actions={actions} external={external} compact />;
+  const command = (label: string, run: () => void) => (
+    <button type="button" aria-describedby={`${id}-name`} className="focus-ring min-h-[34px] min-w-[76px] rounded-[10px] bg-panel px-3 py-1 font-medium hover:bg-line" onClick={run}>
+      {label}
+    </button>
+  );
+  // The publisher flow opens its own consent dialog and measures the file before assignment.
+  // It must never enter the catalog download, cancellation or removal routes.
+  let primary: ReactNode;
+  if (transfer) primary = local;
+  else if (queued) primary = t("Queued");
+  else if (disconnected) primary = <span className="text-warn">{t("Disk not connected")}</span>;
+  else if (!compatible(model)) primary = <span className="text-warn">{t("Incompatible")}</span>;
+  else if (offer?.publisher && offer.publisherState !== "ready") {
+    primary = offer.publisherState
+      ? t(offer.publisherState === "pending" ? "Downloading…" : offer.publisherState === "error" ? "Check failed" : "Checking…")
+      : command(t("Review file"), () => actions.select(model));
+  } else if (selected && onDisk) {
+    primary = <span className="inline-flex items-center gap-1 font-medium text-accent"><Check size={16} aria-hidden />{t("Selected")}</span>;
+  } else if (offer && ready) {
+    const level = levelName(target(offer));
+    primary = command(level === role ? t("Use") : t("Use as {level}", { level }), () => actions.select(model));
+  } else if (downloadable) primary = command(t("Download"), () => actions.download(model));
+  else primary = <span className="text-muted">{t(onDisk ? "On disk" : "Unavailable")}</span>;
+
   return (
-    <section aria-label={role}>
-      {titled && (
-        <h3 className="mb-2 flex items-center gap-1.5 px-1 text-[13px] font-semibold">
-          <Icon size={13} className="text-muted" aria-hidden />
-          {role}
-          <span className="font-normal text-muted tabular-nums">{models.length}</span>
-        </h3>
-      )}
-      <div className="overflow-x-auto rounded-xl border border-line">
-      <table className="w-full table-fixed bg-raised text-[12.5px]" style={{ minWidth: MIN_WIDTH }}>
-        <thead className="bg-panel/60 text-left text-[12px] text-muted">
-          <tr>
-            <th className="px-3.5 py-2 font-semibold">{t("Model")}</th>
-            <th className="py-2 font-semibold" style={{ width: COLUMN.role }}>
-              {t("Role")}
-            </th>
-            {METRICS.map((m) => (
-              <th key={m.id} className="py-2 font-semibold" style={{ width: m.id === "context" ? COLUMN.context : COLUMN.metric }}>
-                {t(m.title)}
-              </th>
+    <li data-model-id={model.id} data-light-file={role === "Light" ? offer?.sha256 : undefined} tabIndex={-1}
+      className="text-[12.5px] focus:bg-accent-soft/50 focus:outline-none focus-visible:ring-1 focus-visible:ring-inset focus-visible:ring-accent">
+      <div className="flex items-center gap-3">
+        <button type="button" aria-label={`${t("Model details")}: ${name}${format ? ` ${format}` : ""}`} aria-describedby={`${id}-use`}
+          aria-expanded={open} aria-controls={open ? id : undefined} onClick={() => setOpen(!open)}
+          className="focus-ring flex min-h-[60px] min-w-0 flex-1 items-center gap-2 rounded-lg px-1 py-2 text-left hover:bg-panel">
+          <ModelLogo model={model} />
+          <span className="min-w-0 flex-1">
+            <span id={`${id}-name`} className="flex flex-wrap items-baseline gap-x-1">
+              <span className="text-[14px] font-semibold [overflow-wrap:anywhere]">{name}</span>
+              {format && <span className="text-[11.5px] text-muted"> {format}</span>}
+            </span>
+            <span id={`${id}-use`} className="block text-muted [overflow-wrap:anywhere]">{use}</span>
+          </span>
+          <ChevronRight size={16} aria-hidden className={cx("shrink-0 text-muted", open && "rotate-90")} />
+        </button>
+        <div className="flex min-w-[76px] max-w-[45%] justify-center text-center">{primary}</div>
+      </div>
+      {model.note && <p role="status" className={cx("px-1 pb-2", model.note.problem ? "text-warn" : "text-ok")}>{model.note.text}</p>}
+      {offer?.download?.state === "failed" && <p role="status" className="px-1 pb-2 text-warn">{offerState(offer, null, lang)}</p>}
+      {open && (
+        <div id={id} className="space-y-3 px-1 pb-4 leading-relaxed [overflow-wrap:anywhere]">
+          <dl className="grid grid-cols-2 gap-2 rounded-lg bg-panel px-3 py-2 sm:grid-cols-4">
+            {METRICS.map((x) => (
+              <div key={x.id}>
+                <dt className="text-[11.5px] text-muted">{t(x.title)}</dt>
+                <dd className="font-medium tabular-nums">{metric(model, x.id, lang)}</dd>
+              </div>
             ))}
-            <th className="py-2 pr-3.5 font-semibold" style={{ width: COLUMN.local }}>
-              {t("Local copy")}
-            </th>
+          </dl>
+          {!transfer && !queued && !disconnected && (
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              {local}
+              {downloadable && !selected && <Assignment model={model} state={state} select={actions.select} />}
+            </div>
+          )}
+          {selected && offer?.inUse && !offer.arcLevel && levelName(offer.role) === role && (
+            <button type="button" className="focus-ring rounded text-accent hover:underline" onClick={() => void actions.reset(offer.role)}>
+              {t("Back to Arc’s model")}
+            </button>
+          )}
+          {role === "Light" && recommended(offer) && fits(model) === true &&
+            <p className="font-medium text-accent">{t("Recommended for this Mac|file")}</p>}
+          <div><ModelDetails model={model} inline /></div>
+        </div>
+      )}
+    </li>
+  );
+}
+
+// The remaining width belongs to the name. A narrow Settings panel scrolls inside
+// the table, so Q4 and Q8 files with long titles are always distinguishable.
+const columns = [
+  ["name", msg("Model"), 0], ["ram", "RAM", 94], ["disk", msg("Disk"), 88],
+  ["context", msg("Context"), 90], ["images", msg("Images"), 92],
+] as const;
+const minWidth = 188 + columns.reduce((n, [, , width]) => n + width, 0);
+
+type GroupProps = CompactProps & {
+  models: LibraryModel[];
+  titled: boolean;
+  specs?: Spec[];
+  sort?: Sort;
+  onSort?: (next: Sort) => void;
+  renderFiles?: RenderFiles;
+  assigned?: Record<string, string>;
+};
+
+export function LibraryGroup({ role, models, titled, specs = models.map(catalogSpec), sort, onSort, ...props }: GroupProps) {
+  const t = useT();
+  return (
+    <div className="overflow-x-auto">
+      <table className="w-full table-fixed border-collapse text-center text-[12.5px] tabular-nums" style={{ minWidth }} aria-label={role || t("All levels")}>
+        <thead className="bg-panel/70 text-muted">
+          <tr>
+            {columns.map(([key, text, width]) => {
+              const active = sort?.key === key;
+              const asc = (key !== "images" && key !== "context") !== !!sort?.reverse;
+              return <th key={key} scope="col" style={width ? { width } : undefined} aria-sort={active ? asc ? "ascending" : "descending" : undefined}>
+                <button type="button" className={cx("focus-ring flex min-h-9 w-full items-center gap-1 font-medium hover:text-ink",
+                  key === "name" ? "justify-start pl-2" : "justify-center", key === "images" && "pr-4", active && "text-accent")}
+                  onClick={() => onSort?.({ key, reverse: active && !sort?.reverse })}>
+                  {t(text)}{active && (asc ? <ArrowUp size={13} aria-hidden /> : <ArrowDown size={13} aria-hidden />)}
+                </button>
+              </th>;
+            })}
           </tr>
         </thead>
-        <tbody>
-          {models.map((m) => (
-            <tr key={m.id} className="border-t border-line align-top">
-              <td className="px-3.5 py-2.5">
-                <div className="flex min-w-0 items-center gap-1">
-                  <span className="min-w-0 break-words font-semibold" title={m.name}>
-                    {m.name}
-                  </span>
-                  <ModelInfo model={m} />
-                </div>
-                {m.note && <p className={cx("mt-1 text-[12px]", m.note.problem ? "text-warn" : "text-ok")}>{m.note.text}</p>}
-                {m.offer?.download?.state === "failed" && <p className="mt-1 text-[12px] text-warn">{offerState(m.offer, null, lang)}</p>}
-              </td>
-              <td className="py-2.5">
-                <Assignment model={m} state={state} select={actions.select} />
-              </td>
-              {METRICS.map((x) => (
-                <td key={x.id} className="py-2.5 tabular-nums">
-                  {metric(m, x.id, lang)}
-                  {x.id === "context" && contextNowIfLess(m, lang) && (
-                    <span className="block pr-1 text-[11px] leading-tight text-muted" title={t("If you choose it now")}>
-                      {contextNowIfLess(m, lang)}
-                    </span>
-                  )}
-                </td>
-              ))}
-              <td className="py-2.5 pr-3.5">
-                <LocalCopy model={m} state={state} actions={actions} external={external} />
-              </td>
-            </tr>
-          ))}
-        </tbody>
+        {specs.map(spec => <ComparisonRow key={spec.id} spec={spec} role={role} titled={titled} {...props} />)}
       </table>
-      </div>
-    </section>
+    </div>
+  );
+}
+
+function ComparisonRow({ spec, role, titled, state, actions, external, renderFiles, assigned }: Omit<GroupProps, "models"> & { spec: Spec }) {
+  const t = useT();
+  const lang = useLang();
+  const [open, setOpen] = useState(false);
+  const id = useId();
+  const { model, file, name, quant, ram, estimated, disk, context, images, fit } = spec;
+  const level = role || model?.role;
+  const current = model ? state.selected[level!] === model.id
+    : Object.entries(assigned ?? {}).some(([k, path]) => (!role || levelName(k) === role) && path === file.path);
+  const offer = model?.offer;
+  const label = [name, quant].filter(Boolean).join(" ");
+  const status = fit === false ? t("Incompatible") : model && unplugged(model) ? t("Disk not connected")
+    : spec.unavailable ? t("Check failed") : current ? t("Selected") : file ? (file.added ? t("On disk") : "Hugging Face")
+    : model && state.inMemory.has(model.id) ? t("In memory") : spec.suggested ? t("Recommended for this Mac|file")
+    : state.onDisk.has(spec.id) ? t("On disk") : undefined;
+  return (
+    <tbody data-model-id={spec.id} className="border-b border-line/70">
+      {/* WebKit can stretch a positioned pseudo-element on a table row over the headers. */}
+      <tr className="cursor-pointer hover:bg-panel/60 focus-within:bg-panel/60"
+        onClick={event => {
+          if (!(event.target as Element).closest("button")) setOpen(v => !v);
+        }}>
+        <td className="py-2.5 text-left">
+          <button type="button" aria-expanded={open} aria-controls={open ? id : undefined}
+            aria-label={t("Model details") + ": " + label}
+            className="focus-ring flex min-h-[48px] w-full items-center gap-2 pl-2 text-left"
+            onClick={() => setOpen(!open)}>
+            <ModelLogo model={{ name }} size={20} />
+            <span className="min-w-0">
+              <span className="block break-words text-[13.5px] font-semibold [overflow-wrap:anywhere]">{name}</span>
+              <span className="mt-0.5 flex flex-wrap items-baseline gap-x-1.5 break-words text-[11.5px] text-muted">
+                {quant && <span>{quant}</span>}
+                {titled && model && <span>{model.role}</span>}
+                {status && <span className={cx((current || spec.suggested) && "text-accent", (spec.unavailable || fit === false) && "text-warn")}>{status}</span>}
+              </span>
+            </span>
+          </button>
+        </td>
+        <td>{ram ? (estimated ? "≈" : "") + memory(ram, lang) : "—"}</td>
+        <td>{disk ? size(disk, lang) : "—"}</td>
+        <td>{context ? Math.floor(context / 1024) + "K" : "—"}</td>
+        <td><span className="flex items-center pr-1"><span className="flex flex-1 items-center justify-center gap-1 text-muted">
+          {images == null ? "—" : images ? <span className="inline-flex items-center gap-1 text-accent"><Check size={13} aria-hidden />{t("Yes")}</span> : t("No")}
+        </span><ChevronRight aria-hidden size={15} className={cx("text-muted", open && "rotate-90")} /></span></td>
+      </tr>
+      {open && <tr id={id}><td colSpan={columns.length} className="pb-3 text-left">
+        <div className="space-y-2 rounded-lg bg-panel px-4 py-3 leading-relaxed [overflow-wrap:anywhere]">
+          {model ? <>
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <Assignment model={model} state={state} select={actions.select} />
+              <LocalCopy model={model} state={state} actions={actions} external={!!external} />
+            </div>
+            <ModelDetails model={model} inline />
+            {offer?.file && <p className="text-[11.5px] text-muted">{offer.file}</p>}
+            {model.note && <p role="status" className={model.note.problem ? "text-warn" : "text-ok"}>{model.note.text}</p>}
+            {offer?.download?.state === "failed" && <p role="status" className="text-warn">{offerState(offer, null, lang)}</p>}
+          </> : renderFiles?.([file], role || undefined)}
+        </div>
+      </td></tr>}
+    </tbody>
   );
 }
 
@@ -112,7 +269,11 @@ function Assignment({ model, state, select }: { model: LibraryModel; state: RowS
       </Explain>
     );
   const offer = model.offer;
-  if (!offer || downloading(offer)) return null;
+  if (!offer || downloading(offer) || unplugged(model) || offer.download?.state === "queued") return null;
+  if (offer.publisher && offer.publisherState !== "ready") {
+    if (offer.publisherState) return <span className="text-muted">{t(offer.publisherState === "pending" ? "Downloading…" : offer.publisherState === "error" ? "Check failed" : "Checking…")}</span>;
+    return <button type="button" className="focus-ring h-6 rounded-full border border-edge px-2.5 text-[11.5px] font-medium hover:bg-panel" onClick={() => select(model)}>{t("Review file")}</button>;
+  }
   return (
     <button
       type="button"
@@ -137,10 +298,19 @@ function CompatibilityMark() {
 }
 
 /** `external`: the external models folder is set and its disk plugged in (a download may go there). */
-function LocalCopy({ model, state, actions, external }: { model: LibraryModel; state: RowState; actions: LibraryActions; external: boolean }) {
+function LocalCopy({ model, state, actions, external, compact }: { model: LibraryModel; state: RowState; actions: LibraryActions; external: boolean; compact?: boolean }) {
   const t = useT();
   const lang = useLang();
   const offer = model.offer;
+  if (offer?.publisher) {
+    const { repo, revision } = offer.publisher;
+    return (
+      <div className="text-muted">
+        <span>{t(offer.installed ? "On disk" : "Not downloaded")}</span>
+        <button type="button" className="focus-ring block text-[11.5px] text-accent hover:underline" onClick={() => openLink(`https://huggingface.co/${repo}/tree/${revision}`)}>Hugging Face ↗</button>
+      </div>
+    );
+  }
   const transfer = offer?.download;
   if (offer && transfer && downloading(offer))
     return (
@@ -176,12 +346,12 @@ function LocalCopy({ model, state, actions, external }: { model: LibraryModel; s
         <span className="text-muted">{t("Not downloaded")}</span>
       )}
       <span className="ml-auto flex items-center">
-        {offer && onDisk && !offer.arcLevel && offer.path && offer.location !== "external" && (
+        {offer && onDisk && !offer.borrowed && !offer.arcLevel && offer.path && offer.location !== "external" && (
           <IconButton label={t(offer.disk === "external" ? "Remove from the external disk" : "Remove from the Mac")} onClick={() => actions.remove(model)}>
             <Trash2 size={14} />
           </IconButton>
         )}
-        {offer && onDisk && offer.installed && offer.path && (
+        {offer && onDisk && offer.installed && offer.path && (!compact || compatible(model)) && (
           <Menu
             align="end"
             label={t("Use for another level…")}
@@ -198,7 +368,7 @@ function LocalCopy({ model, state, actions, external }: { model: LibraryModel; s
             ))}
           </Menu>
         )}
-        {offer && !onDisk && !offer.disconnected && compatible(model) && (
+        {!compact && offer && !onDisk && !offer.disconnected && compatible(model) && (
           <IconButton label={t("Download")} onClick={() => actions.download(model)}>
             <ArrowDownCircle size={14} />
           </IconButton>
@@ -214,7 +384,7 @@ function LocalCopy({ model, state, actions, external }: { model: LibraryModel; s
 }
 
 /** The model's details: what it is, whether it fits, the pairing, its facts, the rankings link. */
-function ModelInfo({ model }: { model: LibraryModel }) {
+function ModelDetails({ model, inline }: { model: LibraryModel; inline?: boolean }) {
   const t = useT();
   const lang = useLang();
   const offer = model.offer;
@@ -223,10 +393,10 @@ function ModelInfo({ model }: { model: LibraryModel }) {
   const fit = fits(model);
   const facts = offer ? badges(offer, lang).filter((b) => b.tone === "plain" && b.text !== offer.license) : [];
   return (
-    <Explain trigger={<Info size={13} aria-hidden />} label={`${t("Model details")}: ${model.name}`} icon>
-      <p className="text-[14px] font-semibold">{model.name}</p>
-      {about && <p className="mt-1">{about}</p>}
-      <div className="my-2 h-px bg-line" />
+    <>
+      {!inline && <p className="flex items-center gap-2 text-[14px] font-semibold"><ModelLogo model={model} />{model.name}</p>}
+      {about && (!inline || !/^I?Q\d\w*( · MTP)?$/.test(about)) && <p className="mt-1">{about}</p>}
+      <div className="my-2 h-px bg-line/60" />
       {fit !== undefined && (
         <p className={cx("flex items-center gap-1.5", fit ? "text-accent" : "text-warn")}>
           {fit ? <CircleCheck size={13} aria-hidden /> : <TriangleAlert size={13} aria-hidden />}
@@ -240,12 +410,15 @@ function ModelInfo({ model }: { model: LibraryModel }) {
       {offer?.params && <Fact name={t("Parameters")} value={catalogText(offer.params, lang)} />}
       {offer?.license && <Fact name={t("License")} value={offer.license} />}
       {model.choice?.isDefault && <p className="mt-1 font-semibold">{t("Default")}</p>}
+      {model.role === "Light" && <div className="mt-2 border-t border-line pt-2">
+        <ModelSources name={catalogSpec(model).name} quant={quantization(model)} />
+      </div>}
       <button type="button" onClick={() => openLink("https://artificialanalysis.ai/models")} className="focus-ring mt-2 inline-flex items-center gap-1 rounded text-accent hover:underline">
         <ExternalLink size={12} aria-hidden />
-        {t("Artificial Analysis model rankings")}
+        {t("External benchmarks · Artificial Analysis")}
       </button>
-      {model.note && <p className="mt-1 text-warn">{model.note.text}</p>}
-    </Explain>
+      {!inline && model.note && <p className="mt-1 text-warn">{model.note.text}</p>}
+    </>
   );
 }
 
@@ -264,7 +437,7 @@ function Explain({ trigger, label, icon, children }: { trigger: ReactNode; label
         {trigger}
       </Popover.Trigger>
       <Popover.Portal>
-        <Popover.Content side="bottom" align="start" sideOffset={4} className={cx(menuContent, "w-[300px] p-4 text-[12.5px] leading-relaxed")}>
+        <Popover.Content side="bottom" align="start" sideOffset={4} collisionPadding={8} className={cx(menuContent, "max-h-[var(--radix-popover-content-available-height)] w-[300px] max-w-[calc(100vw-16px)] overflow-y-auto p-4 text-[12.5px] leading-relaxed")}>
           {children}
         </Popover.Content>
       </Popover.Portal>

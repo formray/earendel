@@ -67,6 +67,7 @@ pub fn call(sink: &TurnSink, args: &Value, asked: &mut usize) -> (bool, String) 
         reason: None,
         outside_sandbox: None,
         text: None,
+        delegation: None,
     };
     let answer = earendel_job::bridge::block_on(sink.ask(ask)).ok().flatten();
     (true, result(&options, answer.as_ref()).to_string())

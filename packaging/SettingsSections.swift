@@ -184,7 +184,7 @@ func localModelRows(_ downloads: DownloadsStatus?) -> [LocalModelRow] {
     // The founder's slots (AGENTS.md §9), as the levels' blocks below say them (defect 9).
     // The working level is the one the engine works on (live test 2026-11-29: Medium said «livello di
     // lavoro su 64 GB» while the engine worked on Heavy).
-    let rows = [("light", "Arc Light", L("veloce, smista le richieste")),
+    let rows = [("light", "Arc Light", L("modelli compatti per le attività quotidiane")),
                 ("medium", "Arc Medium", L("lavori e chat lunghe")),
                 ("heavy", "Arc Heavy", L("il più grande, lavori difficili"))]
     return rows.map { role, title, usual in
@@ -656,6 +656,9 @@ struct ModelChoice: Equatable {
 }
 
 struct ModelOffer: Equatable {
+    let estimatedGB: Double?
+    let referenceWindow: Int?
+    let quant: String?
     var role: String
     var name: String
     var about: String
@@ -697,6 +700,9 @@ struct ModelOffer: Equatable {
               let file = value["file"] as? String else { return nil }
         self.role = role
         self.name = name
+        estimatedGB = (value["need_gb"] as? NSNumber)?.doubleValue
+        referenceWindow = (value["context"] as? NSNumber)?.intValue
+        quant = value["quant"] as? String
         about = value["about"] as? String ?? ""
         self.file = file
         size = (value["size_bytes"] as? NSNumber)?.int64Value ?? 0

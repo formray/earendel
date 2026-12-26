@@ -9,6 +9,7 @@ import { gb, memory } from "./units";
 export const MACHINE_PATH = "/machine";
 
 export type Machine = {
+  chip?: string;
   memoryGB?: number;
   budgetGB?: number;
   availableGB?: number;
@@ -19,6 +20,7 @@ export type Machine = {
   /** Levels given another file with «Use as» (level → its path). */
   changed: Record<string, string>;
   diskFreeGB?: number;
+  hfDiskFreeGB?: number;
   /** The models folder, whose free space `diskFreeGB` is, is on an external disk. */
   diskExternal?: boolean;
   swapUsedGB?: number;
@@ -35,6 +37,7 @@ export function parseMachine(v: unknown): Machine | null {
     if (role && file && !(role in changed)) changed[role] = file;
   }
   return {
+    chip: str(o.chip),
     memoryGB: num(o.memory_gb),
     budgetGB: num(o.budget_gb),
     availableGB: num(o.available_gb),
@@ -46,6 +49,7 @@ export function parseMachine(v: unknown): Machine | null {
     runtime: str(o.runtime),
     changed,
     diskFreeGB: num(o.disk_free_gb),
+    ...(num(o.hf_disk_free_gb) !== undefined ? { hfDiskFreeGB: num(o.hf_disk_free_gb) } : {}),
     diskExternal: str(o.models_disk) === "external",
     swapUsedGB: num(o.swap_used_gb),
     swapTotalGB: num(o.swap_total_gb),
@@ -66,7 +70,7 @@ export type Fact = { icon: "memory" | "models" | "free" | "disk"; text: string }
 export function machineFacts(m: Machine, lang: Lang): Fact[] {
   const out: Fact[] = [];
   if (m.memoryGB !== undefined) out.push({ icon: "memory", text: translate(lang, "{gb} of memory", { gb: memory(m.memoryGB, lang) }) });
-  out.push({ icon: "models", text: m.loaded.length ? translate(lang, "In use by models {gb}", { gb: memory(m.usedGB, lang) }) : translate(lang, "No model loaded") });
+  out.push({ icon: "models", text: m.loaded.length ? translate(lang, "In use by models {gb}", { gb: memory(m.usedGB, lang) }) : translate(lang, "No local model in RAM") });
   const free = freeGB(m);
   if (free !== undefined) out.push({ icon: "free", text: translate(lang, "Free now {gb}", { gb: memory(free, lang) }) });
   // The free space of the disk the models are on: say so when that is an external disk, not the Mac's.

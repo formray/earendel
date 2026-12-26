@@ -45,6 +45,8 @@ pub struct FacadeConfig {
     pub reaper_interval: Duration,
     /// Where `/api/pull` downloads from; empty turns downloads off.
     pub registry: String,
+    /// An isolated preview shares its models with the release.
+    pub read_only_models: bool,
     /// How long a load waits while the router lists nothing loading (it accepted the load and
     /// never started it). A model the router is loading is waited for however long it takes.
     pub load_timeout: Duration,
@@ -190,6 +192,7 @@ impl FacadeConfig {
             keep_alive_default: Some(Duration::from_secs(300)),
             reaper_interval: Duration::from_secs(5),
             registry: crate::REGISTRY.into(),
+            read_only_models: false,
             load_timeout: Duration::from_secs(900),
             status: None,
             on_models_changed: None,
@@ -253,6 +256,12 @@ struct Keep {
     last_used: Option<Instant>,
 }
 
+struct AppliedModel {
+    turn: String,
+    identity: Value,
+    reported: Option<crate::cloud::ReportedModel>,
+}
+
 struct Inner {
     cfg: FacadeConfig,
     /// The catalog as it is now: `cfg.catalog`, with the levels «Usa per» changed since the start
@@ -280,6 +289,9 @@ struct Inner {
     chosen_level: Mutex<Option<String>>,
     /// A kept model whose reload failed is not tried again before this.
     rewarm_after: Mutex<HashMap<String, Instant>>,
+    /// A manual release stops speculative loads for this engine session until
+    /// an actual model request is admitted. Elapsed time is never user intent.
+    idle_released: AtomicBool,
     /// Slots each model (router id) has now: the catalog's, or fewer chosen at its last load.
     slots_now: Mutex<HashMap<String, u32>>,
     /// The smaller window (and its GB at one slot) each model's preset says now, chosen at its last load
@@ -334,7 +346,7 @@ struct Inner {
     light_leave_retry: Mutex<Option<Instant>>,
     meta: Mutex<HashMap<std::path::PathBuf, Option<Map<String, Value>>>>,
     /// The answering model and optional reasoning level, keyed by the assistant message ID.
-    applied: Mutex<std::collections::VecDeque<(String, Value)>>,
+    applied: Mutex<std::collections::VecDeque<AppliedModel>>,
     /// Models that load without `mlock` since a load with it failed.
     mlock_dropped: Mutex<std::collections::HashSet<String>>,
     /// Swap used (GB) as the reaper read it, within [`FacadeConfig::swap_window`].
@@ -403,6 +415,7 @@ impl Facade {
             keep: Mutex::new(HashMap::new()),
             chosen_level: Mutex::new(None),
             rewarm_after: Mutex::new(HashMap::new()),
+            idle_released: AtomicBool::new(false),
             slots_now: Mutex::new(HashMap::new()),
             window_now: Mutex::new(HashMap::new()),
             window_untold: Mutex::new(HashMap::new()),
@@ -1840,6 +1853,8 @@ fn rewarm(inner: &Inner) {
     if inner.cfg.memory_budget_gb.is_none() && inner.cfg.available_memory.is_none() {
         return;
     }
+    let paused = || inner.idle_released.load(Ordering::SeqCst);
+    if paused() { return; }
     {
         // Nothing kept: no need to ask the router (a voice-only engine has none to answer).
         let keep = inner.keep.lock().unwrap_or_else(|e| e.into_inner());
@@ -1857,6 +1872,8 @@ fn rewarm(inner: &Inner) {
         return;
     }
     let _one = inner.room.lock().unwrap_or_else(|e| e.into_inner());
+    // The operator may have released memory while this tick waited for room.
+    if paused() { return; }
     if inner.keep.lock().unwrap_or_else(|e| e.into_inner()).values().any(|k| k.inflight > 0) {
         return;
     }
@@ -1878,6 +1895,10 @@ fn rewarm(inner: &Inner) {
     }
 }
 
+/// Separate user demand from speculative work and background indexing.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum LoadSource { Demand, Speculative, Embedding }
+
 /// Marks a request on `id`; the guard sets the deadline when the request ends.
 struct InFlight<'a> {
     inner: &'a Inner,
@@ -1886,18 +1907,14 @@ struct InFlight<'a> {
 }
 
 impl<'a> InFlight<'a> {
-    fn new(inner: &'a Inner, id: &str, requested: &Value) -> Result<InFlight<'a>, String> {
-        InFlight::enter(inner, id, requested, false)
-    }
-
     /// A preload: the person asked for this model, so it may send Heavy away ([`make_room`]).
     fn preload(inner: &'a Inner, id: &str, requested: &Value) -> Result<InFlight<'a>, String> {
-        InFlight::enter(inner, id, requested, true)
+        InFlight::enter(inner, id, requested, true, LoadSource::Demand)
     }
 
     /// Err when a model sent away to make room for `id` did not leave ([`make_room`]): nothing is
     /// marked, and the caller must not use `id` (the router would load it beside that model).
-    fn enter(inner: &'a Inner, id: &str, requested: &Value, explicit: bool) -> Result<InFlight<'a>, String> {
+    fn enter(inner: &'a Inner, id: &str, requested: &Value, explicit: bool, source: LoadSource) -> Result<InFlight<'a>, String> {
         wait_for_step_down(inner, id);
         touch_jobs(inner);
         let (fresh, used_before) = {
@@ -1909,8 +1926,13 @@ impl<'a> InFlight<'a> {
         };
         {
             let _one = inner.room.lock().unwrap_or_else(|e| e.into_inner());
-            choose_slots(inner, id);
-            if let Err(why) = make_room(inner, id, explicit) {
+            let admit = if source == LoadSource::Speculative && inner.idle_released.load(Ordering::SeqCst) {
+                Err("memory released by user".into())
+            } else {
+                choose_slots(inner, id);
+                make_room(inner, id, explicit)
+            };
+            if let Err(why) = admit {
                 eprintln!("[earendel-engine] {id} not used: {why}");
                 // The mark undone as it was: no deadline set, no keep left for a model never used.
                 let mut keep = inner.keep.lock().unwrap_or_else(|e| e.into_inner());
@@ -1924,6 +1946,9 @@ impl<'a> InFlight<'a> {
                     }
                 }
                 return Err(why);
+            }
+            if source == LoadSource::Demand {
+                inner.idle_released.store(false, Ordering::SeqCst);
             }
             // The router loads it with this request if it is not loaded.
             inner.unloaded_at.lock().unwrap_or_else(|e| e.into_inner()).remove(id);
@@ -2234,10 +2259,10 @@ fn answer_turn(body: &Value) -> Option<&str> {
 }
 
 /// Keep the answering model and its applied level when known (the last 200 turns).
-fn remember_applied(inner: &Inner, turn: &str, record: &Value) {
+fn remember_applied(inner: &Inner, turn: &str, identity: Value, reported: Option<crate::cloud::ReportedModel>) {
     let mut list = inner.applied.lock().unwrap_or_else(|e| e.into_inner());
-    list.retain(|(t, _)| t != turn);
-    list.push_back((turn.to_string(), record.clone()));
+    list.retain(|row| row.turn != turn);
+    list.push_back(AppliedModel { turn: turn.into(), identity, reported });
     while list.len() > 200 {
         list.pop_front();
     }
@@ -2247,7 +2272,13 @@ fn remember_applied(inner: &Inner, turn: &str, record: &Value) {
 fn applied_for(inner: &Inner, query: &str) -> Value {
     let wanted: Vec<&str> = query.split('&').filter_map(|kv| kv.strip_prefix("turn=")).flat_map(|v| v.split(',')).filter(|t| !t.is_empty()).take(100).collect();
     let list = inner.applied.lock().unwrap_or_else(|e| e.into_inner());
-    let found: Map<String, Value> = list.iter().filter(|(t, _)| wanted.contains(&t.as_str())).map(|(t, v)| (t.clone(), v.clone())).collect();
+    let found: Map<String, Value> = list.iter().filter(|row| wanted.contains(&row.turn.as_str())).map(|row| {
+        let mut identity = row.identity.clone();
+        if let Some(model) = row.reported.as_ref().and_then(|slot| slot.get()) {
+            identity["provider_model"] = json!(model);
+        }
+        (row.turn.clone(), identity)
+    }).collect();
     json!({"turns": found})
 }
 
@@ -2679,10 +2710,14 @@ fn message_shapes(request: &Value) -> String {
         .join(" ")
 }
 
-fn upstream_error(status: u16, body: &[u8]) -> Response {
+fn upstream_error(status: u16, body: &[u8], probe: Option<&Entry>) -> Response {
     let v: Value = serde_json::from_slice(body).unwrap_or(Value::Null);
     let msg = v["error"]["message"].as_str().or_else(|| v["error"].as_str()).map(str::to_string).unwrap_or_else(|| String::from_utf8_lossy(body).to_string());
-    Response::error(if status == 400 || status == 404 { status } else { 500 }, &msg)
+    let status = if status == 400 || status == 404 { status } else { 500 };
+    match probe {
+        Some(entry) => Response::json(status, &json!({"error":msg, "probe_model":level_and_model(entry)})),
+        None => Response::error(status, &msg),
+    }
 }
 
 /// `/api/chat` and `/api/generate`.
@@ -2706,10 +2741,15 @@ fn complete(inner: &Arc<Inner>, body: Value, mode: Mode, peer: Option<Arc<std::n
                 eprintln!("[earendel-engine] cloud: {name} refused: the request did not come from Earendel");
                 return Response::error(403, tr("i modelli cloud rispondono solo a Earendel: questa richiesta non porta la chiave di Earendel, quindi niente è uscito dal Mac"));
             }
-            if job_request(&body) {
+            // The native chat uses the job tool loop for ordinary messages too.
+            // Only a signed-in chat call with its own receipt and no project
+            // binding uses the person's model selection as consent. Keep the
+            // cloud pass above and require a hold for all developer jobs.
+            let project = job_request(&body) && !person_chat(mode, &body);
+            if project {
                 prune_cloud_holds(inner);
             }
-            if job_request(&body) && !cloud.job_in_force(&name) {
+            if project && !cloud.job_in_force(&name) {
                 eprintln!("[earendel-engine] cloud: {name} refused: no job on it holds its estimate");
                 return Response::error(403, tr("nessun lavoro di Earendel su questo modello cloud è in corso con il consenso per il progetto, quindi niente è uscito dal Mac"));
             }
@@ -2722,6 +2762,8 @@ fn complete(inner: &Arc<Inner>, body: Value, mode: Mode, peer: Option<Arc<std::n
     if !name.starts_with(crate::cloud::PREFIX) {
         return complete_local(inner, body, mode, peer, None);
     }
+    let reported = (name.starts_with(crate::cloud::chatgpt::PREFIX) && answer_turn(&body).is_some())
+        .then(crate::cloud::ReportedModel::default);
     let mut dispatch = crate::cloud::PayloadDispatch::NotAttempted;
     let started = match &inner.cfg.cloud {
         Some(cloud) => {
@@ -2730,16 +2772,28 @@ fn complete(inner: &Arc<Inner>, body: Value, mode: Mode, peer: Option<Arc<std::n
             if mode == Mode::Chat && answer_now(&mut sent, true) {
                 eprintln!("[earendel-engine] {name} answers without another tool round");
             }
-            cloud.start_tracked(&name, &sent, mode, &mut dispatch)
+            cloud.start_tracked(&name, &sent, mode, &mut dispatch, reported.clone())
         }
         None => Err(tr("i modelli cloud non sono disponibili in questo motore").to_string()),
     };
     match started {
         Ok((response, identity)) => {
             if let Some(turn) = answer_turn(&body) {
-                remember_applied(inner, turn, &identity);
+                remember_applied(inner, turn, identity, reported);
             }
             response
+        }
+        Err(_) if person_chat(mode, &body) => {
+            let code = dispatch.chat_error();
+            eprintln!("[earendel-engine] cloud chat stopped: {code}");
+            Response::error(409, code)
+        }
+        // A paid job must carry the same stable refusal code as a direct
+        // chat. Keep subscription-specific reasons on their existing path.
+        Err(_) if job_request(&body) && !name.starts_with("cloud/chatgpt/") => {
+            let code = dispatch.chat_error();
+            eprintln!("[earendel-engine] cloud job stopped: {code}");
+            Response::error(409, code)
         }
         Err(why) if job_request(&body) || selected_router(&body) => {
             eprintln!("[earendel-engine] request for {name} stopped: {why}");
@@ -2763,8 +2817,16 @@ pub const MAX_TOOL_ROUNDS: usize = earendel_host::chat_server::CHAT_TOOL_ROUNDS_
 /// A request of a developer job's tool loop (the job crate's [`earendel_job::ollama::JOB_MARK`]):
 /// one long turn of tool calls, whose tools are never taken away. The mark stays in the engine:
 /// the requests built for llama-server and the cloud providers carry only the fields they name.
+pub(crate) fn readiness_probe(body: &Value) -> bool {
+    internal_call(body) && !job_request(body) && body["prompt"] == earendel_host::resident_model::TOUCH_PROMPT
+}
+
 fn job_request(body: &Value) -> bool {
     body[earendel_job::ollama::JOB_MARK] == json!(true)
+}
+
+fn person_chat(mode: Mode, body: &Value) -> bool {
+    mode == Mode::Chat && native_chat(body) && body["earendel_job_chat"].is_null() && answer_turn(body).is_some()
 }
 
 fn native_chat(body: &Value) -> bool {
@@ -3123,6 +3185,10 @@ fn run_local(inner: &Arc<Inner>, body: Value, mode: Mode, peer: Option<Arc<std::
     let auto_stand_in = native_chat(&body) && body["options"][earendel_host::chat_v1::AUTO_STAND_IN] == true;
     let unloading = empty && matches!(keep_alive(&body["keep_alive"]), Some(Some(d)) if d.is_zero());
     let mut deferred = false;
+    // Do not let a queued chat primer pick a level or displace another model.
+    if mode == Mode::Chat && crate::prewarm::is_prewarm(&body) && inner.idle_released.load(Ordering::SeqCst) {
+        return text_answer(&name, mode, &body, "");
+    }
     if let (Some(p), false) = (plan(inner), unloading) {
         let _one = inner.room.lock().unwrap_or_else(|e| e.into_inner());
         let models = router_models(inner).unwrap_or_default();
@@ -3346,7 +3412,7 @@ fn run_local(inner: &Arc<Inner>, body: Value, mode: Mode, peer: Option<Arc<std::
     // Bounded by the facade (no bound of the caller's): a cut answer says so.
     let bounded_here = translate::default_cap(&body, &r.params);
     let say_cut = bounded_here && body["format"].is_null();
-    let guard = match InFlight::enter(inner, &id, &body["keep_alive"], explicit && id == r.entry.router_id()) {
+    let guard = match InFlight::enter(inner, &id, &body["keep_alive"], explicit && id == r.entry.router_id(), LoadSource::Demand) {
         Ok(g) => g,
         Err(why) => return Response::error(503, &why),
     };
@@ -3406,6 +3472,9 @@ fn run_local(inner: &Arc<Inner>, body: Value, mode: Mode, peer: Option<Arc<std::
     let simple = request["messages"].as_array().is_some_and(|list| list.len() <= 16 && list.iter().all(|m| m["content"].is_string()))
         && request["tools"].as_array().is_none_or(|list| list.len() <= 32)
         && r.entry.file.is_none();
+    // A readiness check can ask for Light after it yielded. Only the engine
+    // knows which model actually received the prompt, including at preflight.
+    let probe = (mode == Mode::Generate && readiness_probe(&body)).then_some(&r.entry);
     if let Err(error) = prompt_room(r.entry.ctx, simple.then_some(payload.len()), reply, || {
         let fail = |e: std::io::Error| Response::error(500, &format!("llama-server: {e}"));
         let sent = router_send(inner, "POST", "/v1/chat/completions/input_tokens", Some(payload.as_bytes())).map_err(fail)?;
@@ -3414,7 +3483,7 @@ fn run_local(inner: &Arc<Inner>, body: Value, mode: Mode, peer: Option<Arc<std::
         let status = up.status;
         let bytes = up.read_all().map_err(fail)?;
         if status != 200 {
-            return Err(upstream_error(status, &bytes));
+            return Err(upstream_error(status, &bytes, probe));
         }
         serde_json::from_slice::<Value>(&bytes).ok().and_then(|v| v["input_tokens"].as_u64())
             .ok_or_else(|| Response::error(502, "llama-server: missing input_tokens"))
@@ -3472,7 +3541,7 @@ fn run_local(inner: &Arc<Inner>, body: Value, mode: Mode, peer: Option<Arc<std::
                 // never their text, so the next one can be read.
                 eprintln!("[earendel-engine] {id}: the chat template refused the request; messages: {}", message_shapes(&request));
             }
-            return upstream_error(status, &b);
+            return upstream_error(status, &b, probe);
         }
         break (watch, up);
     };
@@ -3481,7 +3550,7 @@ fn run_local(inner: &Arc<Inner>, body: Value, mode: Mode, peer: Option<Arc<std::
         record["id"] = json!(r.entry.name);
         record["slot"] = json!(r.entry.role.label());
         record["quant"] = json!(entry_quantization(&r.entry));
-        remember_applied(inner, turn, &record);
+        remember_applied(inner, turn, record, None);
     }
     if !streaming {
         let stalled = |guard: InFlight| {
@@ -3884,7 +3953,7 @@ fn prewarm_local(inner: &Arc<Inner>, name: &str, id: &str, body: &Value, request
     }
     let waited = asked.elapsed().as_secs_f64();
     eprintln!("[earendel-engine] prewarm {id}: starts reading after {waited:.1} s waiting for the engine");
-    let guard = match InFlight::new(inner, id, &body["keep_alive"]) {
+    let guard = match InFlight::enter(inner, id, &body["keep_alive"], false, LoadSource::Speculative) {
         Ok(g) => g,
         Err(why) => return done(&format!("not read ahead: {why}")),
     };
@@ -4007,7 +4076,7 @@ impl Relay {
             Relay::Direct(s) => s.push(v),
         }
     }
-    fn heartbeat(&self) -> String {
+    fn heartbeat(&mut self) -> String {
         match self {
             Relay::Ollama(s, _) => format!("{}\n", s.heartbeat()),
             Relay::Direct(s) => s.heartbeat(),
@@ -4157,7 +4226,7 @@ fn embed(inner: &Inner, body: &Value, legacy: bool) -> Response {
         Ok(v) => v,
         Err(e) => return Response::error(400, &e),
     };
-    let _guard = match InFlight::new(inner, &id, &body["keep_alive"]) {
+    let _guard = match InFlight::enter(inner, &id, &body["keep_alive"], false, LoadSource::Embedding) {
         Ok(g) => g,
         Err(why) => return Response::error(503, &why),
     };
@@ -4181,7 +4250,7 @@ fn embed(inner: &Inner, body: &Value, legacy: bool) -> Response {
             Ok(v) => Response::json(200, &translate::embed_response(&v, name, legacy)),
             Err(e) => Response::error(500, &e.to_string()),
         },
-        Ok((status, b)) => upstream_error(status, &b),
+        Ok((status, b)) => upstream_error(status, &b, None),
         Err(e) => Response::error(500, &e),
     }
 }
@@ -4573,7 +4642,7 @@ fn background(inner: &Arc<Inner>, stop: &AtomicBool) {
                     eprintln!("[earendel-engine] {} downloaded; it loads once it fits in the memory available", e.name);
                 } else if inner.cfg.warm_after_download.contains(&e.name) {
                     let id = e.router_id();
-                    match InFlight::new(inner, &id, &json!(-1)) {
+                    match InFlight::enter(inner, &id, &json!(-1), false, LoadSource::Speculative) {
                         Ok(guard) => {
                             if let Err(err) = load(inner, &id) {
                                 eprintln!("[earendel-engine] {} downloaded, not loaded: {err}", e.name);
@@ -4823,7 +4892,10 @@ fn apply_pending(inner: &Inner) {
         if level_using(inner, &path).is_some() {
             continue;
         }
-        match crate::offer_downloads::remove(&inner.cfg.store.own, &path, &protected_model_files(inner)) {
+        // A queued removal must keep the same isolation as the original request.
+        let result = removal_root(inner, &path).ok_or_else(|| preview_read_only().to_owned())
+            .and_then(|root| crate::offer_downloads::remove(&root, &path, &protected_model_files(inner)));
+        match result {
             Ok(freed) => eprintln!("[earendel-engine] removed {} ({:.1} GB)", path.display(), freed as f64 / 1e9),
             Err(why) => eprintln!("[earendel-engine] {} not removed: {why}", path.display()),
         }
@@ -4863,7 +4935,8 @@ fn protected_model_files(inner: &Inner) -> std::collections::HashSet<std::path::
 /// when free, after the work in progress otherwise), then the file is deleted.
 fn remove_model(inner: &Inner, body: &Value) -> Result<Value, String> {
     let gguf = std::path::PathBuf::from(body["gguf"].as_str().ok_or(tr("serve il percorso del modello"))?);
-    let file = crate::offer_downloads::removable(&inner.cfg.store.own, &gguf, &protected_model_files(inner))?;
+    let models = removal_root(inner, &gguf).ok_or_else(|| preview_read_only().to_owned())?;
+    let file = crate::offer_downloads::removable(&models, &gguf, &protected_model_files(inner))?;
     let bytes = std::fs::metadata(&file).map(|m| m.len()).unwrap_or(0);
     let mut role = None;
     if let Some(r) = level_using(inner, &file) {
@@ -4877,8 +4950,25 @@ fn remove_model(inner: &Inner, body: &Value) -> Result<Value, String> {
             return Ok(json!({"removed": false, "waiting": true, "role": role, "bytes": bytes}));
         }
     }
-    let freed = crate::offer_downloads::remove(&inner.cfg.store.own, &file, &protected_model_files(inner))?;
+    let freed = crate::offer_downloads::remove(&models, &file, &protected_model_files(inner))?;
     Ok(json!({"removed": true, "freed_bytes": freed, "role": role}))
+}
+
+/// The processor does not change while the engine is running. Cache a missing reading too.
+fn mac_chip() -> Option<&'static str> {
+    if !cfg!(target_os = "macos") {
+        return None;
+    }
+    static CHIP: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+    CHIP.get_or_init(|| {
+        let output = std::process::Command::new("/usr/sbin/sysctl").args(["-n", "machdep.cpu.brand_string"]).output().ok()?;
+        if !output.status.success() {
+            return None;
+        }
+        let name = String::from_utf8(output.stdout).ok()?;
+        let name = name.trim();
+        (!name.is_empty()).then(|| name.to_owned())
+    }).as_deref()
 }
 
 /// «Questo Mac» (Impostazioni › Fornitori › Arc): the Mac's memory, what all models together may
@@ -4899,7 +4989,7 @@ fn machine(inner: &Inner) -> Value {
         let gb = entry.map(|e| crate::catalog::entry_memory_gb(e, slots)).unwrap_or_else(|| crate::catalog::memory_gb(*r, slots));
         json!({"role": r.as_str(), "label": r.label(), "gb": gb, "slots": slots, "file": entry.and_then(|e| e.file.as_ref()).map(|f| f.gguf.clone())})
     }).collect();
-    json!({
+    let mut info = json!({
         "memory_gb": memory_gb,
         "budget_gb": inner.cfg.memory_budget_gb,
         // The engine's own reading (the counters its budget uses), less what the loaded models take
@@ -4915,9 +5005,16 @@ fn machine(inner: &Inner) -> Value {
         "roles": roles,
         "runtime": format!("llama.cpp {}", crate::LLAMA_CPP_RELEASE),
         "disk_free_gb": disk_free_gb(&inner.cfg.store.own),
+        "hf_disk_free_gb": if inner.cfg.read_only_models {
+            preview_downloads(inner).and_then(|d| disk_free_gb(&d))
+        } else { disk_free_gb(&inner.cfg.store.own) },
         // The free space above is the models folder's disk: «external» when that is not the Mac's own.
         "models_disk": if inner.cfg.store.own_on_external_disk() { "external" } else { "mac" },
-    })
+    });
+    if let Some(chip) = mac_chip() {
+        info["chip"] = Value::from(chip);
+    }
+    info
 }
 
 /// «Arc Heavy (Qwen3.6 35B-A3B)»: a level named with its model, as a person reads it.
@@ -4985,7 +5082,7 @@ fn memory_stand_in(inner: &Inner, cat: &Catalog, router: &[(String, String)], na
 }
 
 /// `GET /earendel/downloads`: every pinned model's state for the setup screen and the bar.
-fn downloads_status(inner: &Inner, job_model: Option<&str>) -> Response {
+fn downloads_status(inner: &Inner, job_model: Option<&str>, startup: bool) -> Response {
     let router = router_models(inner).unwrap_or_default();
     let loaded: Vec<&str> = router.iter().filter(|(_, st)| st == "loaded").map(|(id, _)| id.as_str()).collect();
     let on = !inner.cfg.registry.is_empty();
@@ -5080,6 +5177,20 @@ fn downloads_status(inner: &Inner, job_model: Option<&str>) -> Response {
         if job_model == Some(name) { job.clone() } else { memory_stand_in(inner, &cat, &router, name) }
     }).filter(|advice| models.iter().any(|m| m["name"] == advice["model"] && m["state"] == "loaded"));
     let mut status = json!({"working": working, "downloads_on": on, "paused": inner.cfg.downloads.paused(), "updated_at": now, "active": inner.cfg.downloads.active(), "models": models});
+    // Only setup asks for this reading. Frequent UI polls must not spawn vm_stat.
+    // Avoid evicting apps for a cold, unrequested load. Explicit turns still
+    // use normal admission and can select a smaller context as before.
+    if startup {
+        let defer = inner.idle_released.load(Ordering::SeqCst) || working.as_deref().and_then(|name| cat.find(name)).is_some_and(|e| {
+            if loaded.contains(&e.router_id().as_str()) || runs_on_cpu(inner, e) { return false; }
+            let free = inner.cfg.reclaimable_memory.as_ref().and_then(|read| read())
+                .map(|r| crate::memory::beside_loaded_weights(r, loaded_weights_gb(inner)))
+                .or_else(|| available_now(inner));
+            let cost = crate::catalog::entry_memory_gb(e, 1);
+            free.is_some_and(|gb| gb < cost + crate::catalog::AVAILABLE_MARGIN_GB)
+        });
+        status["defer_startup_load"] = json!(defer);
+    }
     if let Some(actor) = auto {
         status["auto_stand_in"] = actor;
     }
@@ -5091,8 +5202,12 @@ fn downloads_status(inner: &Inner, job_model: Option<&str>) -> Response {
 
 /// `POST /earendel/models/unload-idle`: every loaded model without a running request leaves memory
 /// (Verifica Earendel's «Libera memoria», when it found too little free). Kept models come back on
-/// their next request, not before [`UNLOAD_IDLE_HOLD`].
+/// their next request. Waiting alone never cancels the release.
 fn unload_idle(inner: &Inner) -> Value {
+    // Serialize the snapshot with the last stages of a background load.
+    // A user can also ask to keep memory free while no model fits yet.
+    let _one = inner.room.lock().unwrap_or_else(|e| e.into_inner());
+    inner.idle_released.store(true, Ordering::SeqCst);
     let Ok(models) = router_models(inner) else { return json!({"unloaded": [], "not_unloaded": [], "freed_gb": 0.0}) };
     let idle: Vec<String> = {
         let keep = inner.keep.lock().unwrap_or_else(|e| e.into_inner());
@@ -5102,21 +5217,17 @@ fn unload_idle(inner: &Inner) -> Value {
     let (mut names, mut refused) = (vec![], vec![]);
     for id in &idle {
         let label = catalog_now(inner).entries.iter().find(|e| e.router_id() == *id).map(|e| e.role.label().to_string()).unwrap_or_else(|| id.clone());
-        // Only what left is counted freed and held back; a refusal is listed and in engine.log.
+        // Only what left is counted freed. A refusal is listed and in engine.log.
         if unload(inner, id).is_err() {
             refused.push(label);
             continue;
         }
         eprintln!("[earendel-engine] {id} unloaded on request: memory for the person's work");
         freed += memory_of(inner, id).unwrap_or(0.0);
-        inner.rewarm_after.lock().unwrap_or_else(|e| e.into_inner()).insert(id.clone(), Instant::now() + UNLOAD_IDLE_HOLD);
         names.push(label);
     }
     json!({"unloaded": names, "not_unloaded": refused, "freed_gb": (freed * 10.0_f64).round() / 10.0})
 }
-
-/// After «Libera memoria», kept models wait this long (or a request) before they load again.
-const UNLOAD_IDLE_HOLD: Duration = Duration::from_secs(15 * 60);
 
 /// `/v1/*` (OpenAI-compatible clients): the model name rewritten to the router's id. A generation is
 /// streamed from llama-server whatever the caller asked (a whole answer is gathered here), with its
@@ -5164,7 +5275,7 @@ fn passthrough(inner: &Arc<Inner>, req: &Request) -> Response {
             }
         }
     }
-    let guard = match id.as_ref().map(|i| InFlight::new(inner, i, &Value::Null)).transpose() {
+    let guard = match id.as_ref().map(|i| InFlight::enter(inner, i, &Value::Null, false, LoadSource::Demand)).transpose() {
         Ok(g) => g,
         Err(why) => return Response::error(503, &why),
     };
@@ -5411,9 +5522,108 @@ fn from_earendel(inner: &Inner, req: &Request) -> bool {
     inner.cfg.cloud.as_ref().is_some_and(|c| c.from_earendel(req.header(earendel_address::CLOUD_PASS_HEADER)) || c.from_earendel(bearer))
 }
 
+/// The manual catalog and alias operations can write even with automatic
+/// downloads disabled. Role selection itself only writes private settings.
+fn writes_models(method: &str, path: &str) -> bool {
+    matches!((method, path),
+        ("DELETE", "/api/delete") |
+        ("POST", "/api/copy" | "/api/pull" | "/earendel/models/download" | "/earendel/models/remove" | "/earendel/models/external"))
+}
+
+#[test]
+fn preview_blocks_model_mutations_and_keeps_catalog_and_selection() {
+    for path in ["/api/copy", "/api/pull", "/earendel/models/download", "/earendel/models/remove", "/earendel/models/external"] {
+        assert!(writes_models("POST", path));
+    }
+    assert!(writes_models("DELETE", "/api/delete"));
+    assert!(!writes_models("GET", "/earendel/models/catalog"));
+    assert!(!writes_models("POST", "/earendel/models/use"));
+    assert!(!writes_models("POST", "/api/chat"));
+}
+
+fn preview_read_only() -> &'static str {
+    pick("L’anteprima usa i modelli su disco in sola lettura.", "The preview uses installed models in read-only mode.")
+}
+
+/// The preview's settings live under its isolated support directory. Never
+/// fall back to the borrowed store, even after a pending role change.
+fn preview_root(inner: &Inner, name: &str) -> Option<std::path::PathBuf> {
+    if !inner.cfg.read_only_models { return None; }
+    let support = inner.cfg.settings_file.as_deref()?.parent()?;
+    if !support.is_absolute() || support.is_symlink() { return None; }
+    let root = support.canonicalize().ok()?.join(name);
+    if root.is_symlink() || root.join("offers").is_symlink() { return None; }
+    let store = &inner.cfg.store;
+    for shared in [Some(&store.own), store.ollama.as_ref(), store.external().dir.as_ref()].into_iter().flatten() {
+        let shared = shared.canonicalize().unwrap_or_else(|_| shared.clone());
+        if root.starts_with(&shared) || shared.starts_with(&root) { return None; }
+    }
+    Some(root)
+}
+
+fn preview_downloads(inner: &Inner) -> Option<std::path::PathBuf> {
+    preview_root(inner, "preview-downloads")
+}
+
+fn preview_catalog(inner: &Inner) -> Option<std::path::PathBuf> {
+    preview_root(inner, "preview-catalog")
+}
+
+fn removal_root(inner: &Inner, file: &std::path::Path) -> Option<std::path::PathBuf> {
+    if !inner.cfg.read_only_models { return Some(inner.cfg.store.own.clone()); }
+    if !file.is_absolute() || file.canonicalize().ok()? != file { return None; }
+    if let Some(root) = preview_downloads(inner).filter(|r| file.starts_with(r.join("offers"))) {
+        return (file.with_extension("gguf.selection.json").is_file()
+            && crate::offer_downloads::found_private(&root).iter().any(|row| row["path"].as_str() == file.to_str())).then_some(root);
+    }
+    let root = preview_catalog(inner).filter(|r| file.starts_with(r.join("offers")))?;
+    let offer = crate::offers::OFFERS.iter().find(|o| file.file_name().and_then(|f| f.to_str()) == Some(o.file))?;
+    (crate::offer_downloads::private_offer_safe(&root, offer)
+        && crate::offer_downloads::installed(&root, offer).is_some_and(|(path, _)| path == file)).then_some(root)
+}
+
+/// A separate path to the *private* store. No preview mutation reaches
+/// the normal handlers for pulls, aliases, levels, catalog or external disks.
+fn preview_model_write(inner: &Arc<Inner>, req: &Request) -> Response {
+    let denied = || Response::error(403, preview_read_only());
+    if req.method != "POST" || !matches!(req.path(), "/earendel/models/download" | "/earendel/models/remove")
+        || !inner.cfg.cloud.as_ref().is_some_and(|c| c.admin(req.header(crate::cloud::ADMIN_HEADER))) {
+        return denied();
+    }
+    let body = match parse(req) { Ok(v) => v, Err(resp) => return resp };
+    let result = if req.path() == "/earendel/models/download" {
+        if !body["file"].is_string() || !body["role"].is_null()
+            || !body["model"].is_null() || (!body["external"].is_null() && body["external"] != false) {
+            return denied();
+        }
+        if body["repo"].is_string() {
+            let Some(root) = preview_downloads(inner) else { return denied() };
+            inner.offer_downloads.start_found(&body, &root, &inner.cfg.offers_base)
+        } else {
+            let Some(root) = preview_catalog(inner) else { return denied() };
+            let Some(offer) = crate::offers::OFFERS.iter().find(|o| body["file"] == o.file) else { return denied() };
+            if !body["repo"].is_null() || !crate::offer_downloads::private_offer_safe(&root, offer) { return denied(); }
+            // Only the pinned, explicitly selected catalog blobs. The registry
+            // stays disabled for pulls, startup repairs and role downloads.
+            inner.offer_downloads.start(offer.file, &root, &inner.cfg.offers_base, crate::REGISTRY)
+        }
+    } else {
+        let Some(file) = body["gguf"].as_str().map(std::path::Path::new) else { return denied() };
+        if removal_root(inner, file).is_none() { return denied(); }
+        remove_model(inner, &body)
+    };
+    match result {
+        Ok(v) => Response::json(200, &v),
+        Err(e) => Response::error(400, &e),
+    }
+}
+
 fn handle(inner: &Arc<Inner>, req: Request) -> Response {
     if !allowed(&req) {
         return Response::error(403, "forbidden: this address serves only Earendel on this Mac");
+    }
+    if inner.cfg.read_only_models && writes_models(&req.method, req.path()) {
+        return preview_model_write(inner, &req);
     }
     if req.path().starts_with("/v1/audio/") {
         return audio(inner, &req);
@@ -5491,7 +5701,8 @@ fn handle(inner: &Arc<Inner>, req: Request) -> Response {
         }
         ("GET", "/earendel/downloads") => {
             let requested = req.target.split_once('?').and_then(|(_, q)| earendel_host::task_loop::web::parse_qs_get(q, "job_model"));
-            downloads_status(inner, requested.as_ref().and_then(|names| names.first()).map(String::as_str))
+            let startup = req.target.split_once('?').is_some_and(|(_, query)| query == "startup=1");
+            downloads_status(inner, requested.as_ref().and_then(|names| names.first()).map(String::as_str), startup)
         }
         ("GET", "/earendel/reasoning") => Response::json(200, &reasoning_table(inner)),
         ("GET", "/earendel/reasoning/applied") => Response::json(200, &applied_for(inner, req.target.split_once('?').map_or("", |(_, q)| q))),
@@ -5509,6 +5720,8 @@ fn handle(inner: &Arc<Inner>, req: Request) -> Response {
         ("GET", "/earendel/models/catalog") => {
             let own = |role: Role| catalog_now(inner).entries.iter().find(|e| e.role == role).and_then(|e| inner.cfg.store.resolve(e).ok()).map(|r| r.size);
             let mut v = crate::offers::catalog_for(inner.cfg.memory_budget_gb, &own, inner.cfg.one_model);
+            let private = preview_catalog(inner);
+            if inner.cfg.read_only_models { v["preview_private"] = json!(true); }
             // Settings › Models: every catalog model for this Mac, most capable first (catalog.rs `choices`).
             let pinned = Catalog::pinned();
             let mut choices = pinned.choices(inner.cfg.memory_budget_gb);
@@ -5528,6 +5741,7 @@ fn handle(inner: &Arc<Inner>, req: Request) -> Response {
                 let found = inner.cfg.store.resolve(e).ok();
                 row["on_disk"] = json!(found.is_some());
                 if let Some(r) = found {
+                    if inner.cfg.read_only_models { row["borrowed"] = json!(true); }
                     row["path"] = json!(r.model);
                     row["location"] = json!(inner.cfg.store.location(&r.model));
                     row["disk"] = json!(inner.cfg.store.disk(&r.model));
@@ -5548,7 +5762,10 @@ fn handle(inner: &Arc<Inner>, req: Request) -> Response {
                 for row in rows {
                     let Some(offer) = crate::offers::OFFERS.iter().find(|o| row["file"] == o.file) else { continue };
                     let external = inner.cfg.store.external().dir.filter(|d| d.is_dir());
-                    let done = crate::offer_downloads::installed(&inner.cfg.store.own, offer)
+                    let local = private.as_ref().and_then(|d| crate::offer_downloads::installed(d, offer)
+                        .filter(|_| crate::offer_downloads::private_offer_safe(d, offer)));
+                    let private_copy = local.is_some();
+                    let done = local.or_else(|| crate::offer_downloads::installed(&inner.cfg.store.own, offer))
                         .or_else(|| external.as_ref().and_then(|d| crate::offer_downloads::installed(d, offer)));
                     row["installed"] = json!(done.is_some());
                     if let Some((model, mmproj)) = &done {
@@ -5561,13 +5778,14 @@ fn handle(inner: &Arc<Inner>, req: Request) -> Response {
                     row["in_use"] = json!(catalog_now(inner).entries.iter().any(|e| e.file.as_ref().is_some_and(|f| done.as_ref().is_some_and(|(m, _)| *m == f.gguf))));
                     // Arc's own model for the level, in its own file: on the Mac, nothing to download;
                     // in use while «Usa per» has not given the level another file.
-                    let own = inner.base.entries.iter().find(|e| offer.is_model_of(e));
+                    let own = inner.base.entries.iter().find(|e| !private_copy && offer.is_model_of(e));
                     if let Some(e) = own {
                         if inner.cfg.store.disconnected(e) {
                             row["disconnected"] = json!(true);
                         }
                     }
                     if let Some(at) = done.as_ref().map(|(m, _)| m.clone()).or_else(|| own.and_then(|e| inner.cfg.store.resolve(e).ok()).map(|r| r.model)) {
+                        if inner.cfg.read_only_models { row["borrowed"] = json!(!private_copy); }
                         row["location"] = json!(inner.cfg.store.location(&at));
                         row["disk"] = json!(inner.cfg.store.disk(&at));
                     }
@@ -5609,7 +5827,14 @@ fn handle(inner: &Arc<Inner>, req: Request) -> Response {
             // Read progress before walking the store. A download finishing between the two
             // reads may cause one extra poll, but cannot leave a finished file undiscovered.
             let transfers = inner.offer_downloads.found_transfers();
-            Response::json(200, &json!({"found": crate::offer_downloads::found(&inner.cfg.store.own), "transfers": transfers}))
+            let mut found = crate::offer_downloads::found(&inner.cfg.store.own);
+            if inner.cfg.read_only_models {
+                for row in &mut found { row["borrowed"] = json!(true); }
+            }
+            if let Some(root) = preview_downloads(inner) {
+                found.extend(crate::offer_downloads::found_private(&root));
+            }
+            Response::json(200, &json!({"found": found, "transfers": transfers}))
         }
         ("POST", "/earendel/models/unload-idle") => Response::json(200, &unload_idle(inner)),
         ("POST", "/earendel/models/inspect") => {
@@ -5744,7 +5969,7 @@ fn handle(inner: &Arc<Inner>, req: Request) -> Response {
             None => Response::json(200, &json!({"enabled": false, "available": false})),
         },
         ("POST", "/earendel/cloud/config") | ("POST", "/earendel/cloud/key") | ("POST", "/earendel/cloud/connect") | ("POST", "/earendel/cloud/chatgpt/connect") | ("POST", "/earendel/cloud/chatgpt/disconnect")
-        | ("POST", "/earendel/cloud/job") | ("POST", "/earendel/cloud/job/release") => {
+        | ("POST", "/earendel/cloud/chatgpt/diagnose") | ("POST", "/earendel/cloud/job") | ("POST", "/earendel/cloud/job/release") => {
             let Some(cloud) = &inner.cfg.cloud else { return Response::error(404, "cloud gate not available") };
             if !cloud.admin(req.header(crate::cloud::ADMIN_HEADER)) {
                 return Response::error(403, "forbidden: Earendel's settings only");
@@ -5754,6 +5979,7 @@ fn handle(inner: &Arc<Inner>, req: Request) -> Response {
                 "/earendel/cloud/connect" => cloud.connect(&body),
                 "/earendel/cloud/chatgpt/connect" => cloud.chatgpt_connect(),
                 "/earendel/cloud/chatgpt/disconnect" => cloud.chatgpt_disconnect(),
+                "/earendel/cloud/chatgpt/diagnose" => return Response::json(200, &cloud.chatgpt().diagnose(cloud, &body)),
                 // A developer job's hold (design docs/design/cloud-tools.md §4): 409 says why it stays local.
                 "/earendel/cloud/job" => return match cloud.job_hold(&body) {
                     Ok(v) => Response::json(200, &v),

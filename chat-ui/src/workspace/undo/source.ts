@@ -8,6 +8,9 @@ export type UndoOptions = { skip_changed?: boolean; through_job_id?: string };
  * the Projects page (the host's `/earendel/projects/review*`). Make one per dialog, not per render.
  */
 export type UndoSource = {
+  /** A card or visible diff targets a particular job. A project menu reviews the folder's latest changes. */
+  selectedJob?: string;
+  folder?: string;
   review(): Promise<Review>;
   /** Undoes `job` (the newest the review showed), or every job back to `through_job_id`. */
   undo(job: string, o: UndoOptions): Promise<RestoreResult>;

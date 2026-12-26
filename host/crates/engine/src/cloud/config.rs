@@ -3,8 +3,8 @@
 //! defaults, and the defaults are **off** (design docs/design/cloud-models.md §5 rule 1).
 //!
 //! Prices are the providers' own, in US dollars per million tokens, because that is how they bill.
-//! Anthropic's come from Anthropic's model table of 2026-10-06 (Claude Opus 5.5 $4 / $20, Claude
-//! Sonnet 5.5 $2 / $10, Claude Haiku 5.5 $0.10 / $0.50 up to 100K prompt tokens); OpenAI ships with
+//! Anthropic's come from its model table (Claude Opus 5.5 and 5.6 $4 / $20, Claude
+//! Sonnet 5.5 and 5.6 $2 / $10, Claude Haiku 5.5 $0.10 / $0.50 up to 100K prompt tokens); OpenAI ships with
 //! no model, the person adds the ones they use with their prices. A model without both prices is
 //! never called, so the budget always holds.
 
@@ -150,6 +150,8 @@ impl Default for CloudConfig {
                     ModelPrice::new("claude-opus-5-5", "Claude Opus 5.5", Some(4.0), Some(20.0)),
                     // Five times for prompts over 100,000 tokens (platform.claude.com pricing, 2026-11-01).
                     ModelPrice::new("claude-haiku-5-5", "Claude Haiku 5.5", Some(0.10), Some(0.50)).long(100_001, 5.0),
+                    ModelPrice::new("claude-opus-5-6", "Claude Opus 5.6", Some(4.0), Some(20.0)),
+                    ModelPrice::new("claude-sonnet-5-6", "Claude Sonnet 5.6", Some(2.0), Some(10.0)),
                 ],
             },
             openai: ProviderConfig { enabled: false, base_url: Provider::OpenAI.default_base().into(), models: vec![] },
@@ -180,11 +182,22 @@ pub fn base_url_ok(url: &str) -> bool {
     match url.strip_prefix("http://") {
         Some(rest) => {
             let host = rest.split('/').next().unwrap_or("");
-            let name = host.rsplit_once(':').map(|(h, _)| h).unwrap_or(host);
+            // A bracketed IPv6 host without a port still contains colons.
+            let name = if host.ends_with(']') { host } else { host.rsplit_once(':').map(|(h, _)| h).unwrap_or(host) };
             matches!(name, "127.0.0.1" | "localhost" | "[::1]")
         }
         None => false,
     }
+}
+
+#[test]
+fn custom_endpoint_accepts_ipv6_loopback_with_or_without_a_port() {
+    assert!(base_url_ok("http://[::1]"));
+    assert!(base_url_ok("http://[::1]/api"));
+    assert!(base_url_ok("http://[::1]:8000"));
+    assert!(!base_url_ok("http://[::2]"));
+    assert!(!base_url_ok("http://[::1].example"));
+    assert!(!base_url_ok("http://[::1]@example.com"));
 }
 
 impl CloudConfig {

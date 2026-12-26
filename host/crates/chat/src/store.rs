@@ -217,6 +217,79 @@ const MIGRATIONS: &[&str] = &[
     // ([`backfill_projects`]) writes, once, the project the sidebar and the runner inferred from a
     // chat's newest job, for the chats that name none.
     "",
+    // 13: native model calls and file UI receipts only. No chat text or paths.
+    // Temporary chats get the same table in memory. Deleting a chat erases its receipts.
+    r#"
+    CREATE TABLE IF NOT EXISTS turn_observations (
+        message_id TEXT NOT NULL REFERENCES messages(id) ON DELETE CASCADE,
+        at INTEGER NOT NULL, kind TEXT NOT NULL, name TEXT, outcome TEXT NOT NULL,
+        duration_ms INTEGER, requested TEXT);
+    CREATE INDEX IF NOT EXISTS turn_observations_message ON turn_observations(message_id);
+    "#,
+    // 14: private project notes and external agent assignments. A note keeps its
+    // original workspace even if the person later moves its source conversation.
+    r#"
+    CREATE TABLE IF NOT EXISTS project_notes (
+        id TEXT PRIMARY KEY, workspace TEXT NOT NULL,
+        conversation_id TEXT NOT NULL REFERENCES conversations(id) ON DELETE CASCADE,
+        text TEXT NOT NULL, created_at INTEGER NOT NULL);
+    CREATE INDEX IF NOT EXISTS project_notes_workspace ON project_notes(workspace, created_at);
+    CREATE INDEX IF NOT EXISTS project_notes_origin ON project_notes(conversation_id);
+    CREATE TABLE IF NOT EXISTS external_assignments (
+        id TEXT PRIMARY KEY, conversation_id TEXT NOT NULL REFERENCES conversations(id) ON DELETE CASCADE,
+        workspace TEXT NOT NULL, agent TEXT NOT NULL, model TEXT, task TEXT NOT NULL, status TEXT NOT NULL,
+        result TEXT NOT NULL DEFAULT '', started_at INTEGER NOT NULL, finished_at INTEGER, exit_code INTEGER);
+    CREATE INDEX IF NOT EXISTS external_assignments_history ON external_assignments(conversation_id, workspace, started_at);
+    "#,
+    // 15: a proposed change and its explicit second opinions. Old reviews
+    // need no backfill. The two opt-in history indexes contain no file text.
+    r#"
+    CREATE TABLE IF NOT EXISTS external_changes (
+        assignment_id TEXT PRIMARY KEY REFERENCES external_assignments(id) ON DELETE CASCADE,
+        mode TEXT NOT NULL, source_id TEXT, proposal TEXT, manifest TEXT);
+    CREATE TABLE IF NOT EXISTS external_review_plans (
+        assignment_id TEXT PRIMARY KEY REFERENCES external_changes(assignment_id) ON DELETE CASCADE,
+        reviewer TEXT NOT NULL);
+    CREATE TABLE IF NOT EXISTS project_job_memory (
+        job_id TEXT PRIMARY KEY REFERENCES jobs(id) ON DELETE CASCADE,
+        conversation_id TEXT NOT NULL REFERENCES conversations(id) ON DELETE CASCADE,
+        workspace TEXT NOT NULL, started_at INTEGER NOT NULL);
+    CREATE INDEX IF NOT EXISTS project_job_memory_workspace ON project_job_memory(workspace, started_at);
+    CREATE TABLE IF NOT EXISTS project_edit_memory (
+        assignment_id TEXT PRIMARY KEY REFERENCES external_changes(assignment_id) ON DELETE CASCADE,
+        conversation_id TEXT NOT NULL REFERENCES conversations(id) ON DELETE CASCADE,
+        workspace TEXT NOT NULL, applied_at INTEGER NOT NULL);
+    CREATE INDEX IF NOT EXISTS project_edit_memory_workspace ON project_edit_memory(workspace, applied_at);
+    "#,
+    // 16: only newly authorized plans carry a project identity and can be
+    // resumed. Legacy choices remain visible without granting a new send.
+    r#"
+    CREATE TABLE IF NOT EXISTS external_review_dispatch (
+        assignment_id TEXT PRIMARY KEY REFERENCES external_review_plans(assignment_id) ON DELETE CASCADE,
+        project TEXT NOT NULL, state TEXT NOT NULL, recovered INTEGER NOT NULL DEFAULT 0,
+        review_id TEXT);
+    CREATE INDEX IF NOT EXISTS external_changes_source ON external_changes(source_id);
+    CREATE TABLE IF NOT EXISTS external_checks (
+        assignment_id TEXT PRIMARY KEY REFERENCES external_changes(assignment_id) ON DELETE CASCADE,
+        status TEXT NOT NULL, exit_code INTEGER, checked_at INTEGER NOT NULL,
+        details TEXT NOT NULL, fingerprint TEXT NOT NULL);
+    CREATE TABLE IF NOT EXISTS project_decision_memory (
+        message_id TEXT PRIMARY KEY REFERENCES messages(id) ON DELETE CASCADE,
+        conversation_id TEXT NOT NULL REFERENCES conversations(id) ON DELETE CASCADE,
+        workspace TEXT NOT NULL, created_at INTEGER NOT NULL);
+    CREATE INDEX IF NOT EXISTS project_decision_memory_workspace ON project_decision_memory(workspace, created_at);
+    "#,
+    // 17: the one optional repair and its independent recheck. Old authorizations
+    // grant no right to send a review back to the editor.
+    r#"
+    CREATE TABLE IF NOT EXISTS external_repair_cycles (
+        root_id TEXT PRIMARY KEY REFERENCES external_review_dispatch(assignment_id) ON DELETE CASCADE,
+        state TEXT NOT NULL CHECK(state IN ('waiting','queued','launched','done','blocked')),
+        revision_id TEXT UNIQUE REFERENCES external_changes(assignment_id) ON DELETE CASCADE);
+    CREATE TABLE IF NOT EXISTS external_review_verdicts (
+        review_id TEXT PRIMARY KEY REFERENCES external_changes(assignment_id) ON DELETE CASCADE,
+        verdict TEXT NOT NULL CHECK(verdict IN ('clear','changes_requested','unknown')));
+    "#,
 ];
 
 /// The migrations whose step is Rust, not SQL.

@@ -82,10 +82,10 @@ function ProjectEngine() {
 }
 
 /** One limit with its range and usual value (today's number field, as a list of its steps). */
-export function LimitRow({ k, value, onChange }: { k: LimitKey; value: number; onChange: (v: number) => void }) {
+export function LimitRow({ k, value, onChange, item }: { k: LimitKey; value: number; onChange: (v: number) => void; item?: string }) {
   const t = useT();
   return (
-    <Row title={t(LIMIT_TITLE[k])} detail={t("From {min} to {max}. Usually {n}.", { min: LIMITS[k].min, max: LIMITS[k].max, n: LIMITS[k].standard })}>
+    <Row item={item} title={t(LIMIT_TITLE[k])} detail={t("From {min} to {max}. Usually {n}.", { min: LIMITS[k].min, max: LIMITS[k].max, n: LIMITS[k].standard })}>
       <Select label={t(LIMIT_TITLE[k])} value={value} options={steps(k).map((n) => ({ id: n, label: String(n) }))} onChange={onChange} />
     </Row>
   );

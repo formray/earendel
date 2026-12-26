@@ -164,6 +164,13 @@ pub trait Callable {
 
 /// A background command's handle.
 pub trait Background: Send + Sync {
+    fn submit_line(&self, _line: &str) -> bool { false }
+    fn close_input(&self) -> bool { false }
+    /// Explicit local inspection, run on a blocking thread for listener discovery.
+    fn console_tail(&self, limit: usize) -> (Vec<u8>, usize, Vec<u16>) {
+        let (bytes, end, _) = self.bytes_since(0);
+        (bytes[bytes.len().saturating_sub(limit)..].to_vec(), end, Vec::new())
+    }
     /// What it printed after the first `from` bytes: (text, the next `from`, bytes no longer kept).
     fn output_since(&self, from: usize) -> (String, usize, usize);
     /// The same as raw bytes: the offsets count bytes, and text decoded lossily is longer than the
@@ -254,6 +261,10 @@ pub trait Workspace {
     /// Every file the journal follows (sources and other files) as path → sha256, from one walk;
     /// None when this workspace has no faster way than `list_files` and `list_other_files`.
     fn manifest(&self) -> JR<Option<std::collections::BTreeMap<String, String>>> {
+        Ok(None)
+    }
+    /// Only Open can opt into a live input pipe. Never fall back to a normal start.
+    fn start_interactive_shell(&self, _line: &str, _timeout: f64) -> JR<Option<std::sync::Arc<dyn Background>>> {
         Ok(None)
     }
     /// A shell line started in the background (docs/design/tool-parity.md G4): it runs in the

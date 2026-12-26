@@ -28,6 +28,7 @@ bundle-notice	ts-rs-MIT.txt	0.7.0-rc.8	MIT	Resources/licenses	62e018f8aef726faf4
 bundle-notice	voice-NOTICE.txt	alpha	as provided	Resources/licenses	f2148cc8d0a6c0fed2fd12c52057204bcb83c239220a98dbdfbd475d8018d283.txt	licenses/voice-NOTICE.txt
 bundle-notice	whisper.cpp-MIT.txt	alpha	as provided	Resources/licenses	94f29bbed6a22c35b992c5c6ebf0e7c92f13b836b90f36f461c9cf2f0f1d010d.txt	licenses/whisper.cpp-MIT.txt
 bundle-notice	zip-MIT.txt	alpha	as provided	Resources/licenses	58545fed1565e42d687aecec6897d35c6d37ccb71479a137c0deb2203e125c79.txt	licenses/zip-MIT.txt
+bundled	@lobehub/icons-static-svg	1.107.0	MIT	https://registry.npmjs.org/@lobehub/icons-static-svg/-/icons-static-svg-1.107.0.tgz	add9d7531d1b21646317a8958e38fc727506fa39d24bdecb44154d943c82753a.txt	chat-ui/licenses/lobe-icons-MIT.txt
 bundled	CodeMirror 6	view 6.40.0, state 6.6.0, language 6.12.2 (all packages and versions in the notice; packaging/code-editor/package-lock.json)	MIT	scripts/licenses	679cfd68de728a65a10de4e0b27057025b44315252fb0d86b459dfee68ad874c.txt	licenses/codemirror-6-MIT.txt
 bundled	FFmpeg (OpenCV)	7.1.1_3	GPL-3.0-or-later	https://raw.githubusercontent.com/FFmpeg/FFmpeg/n7.1.1/COPYING.GPLv3	8ceb4b9ee5adedde47b31e975c1d90c73ad27b6b165a1dcd80c7c545eb65b903.txt	-
 bundled	Hermes Agent	see shipped notice	MIT	scripts/licenses	821556e6336796450ab852d375117b48a4887e71d255794fd6318d99982a5ab6.txt	licenses/hermes-agent-MIT.txt

@@ -13,7 +13,8 @@
 //!
 //! The index follows its sources incrementally: a chat is reread only when its `updated_at`
 //! changed, a journal only when its size or modification time changed, and what disappeared
-//! from a source leaves the index. A search never rereads what did not change.
+//! from a source leaves the index. Native project searches use a separate in-memory index
+//! populated only from the conversations and exchanges authorized at the time of the request.
 //!
 //! Who reads it:
 //! - Arc, through the `cerca_sessioni` tool of the host's MCP endpoint for the chat
@@ -187,6 +188,10 @@ impl Index {
         db.busy_timeout(Duration::from_secs(10)).map_err(|e| e.to_string())?;
         db.pragma_update(None, "journal_mode", "WAL").map_err(|e| e.to_string())?;
         db.pragma_update(None, "synchronous", "NORMAL").map_err(|e| e.to_string())?;
+        Self::from_connection(db)
+    }
+
+    fn from_connection(db: Connection) -> Result<Index, String> {
         let version: i64 = db.query_row("PRAGMA user_version", [], |r| r.get(0)).map_err(|e| e.to_string())?;
         if version != SCHEMA {
             db.execute_batch("DROP TABLE IF EXISTS parts_fts; DROP TABLE IF EXISTS parts; DROP TABLE IF EXISTS docs;").map_err(|e| e.to_string())?;
@@ -225,7 +230,7 @@ impl Index {
         let (mut imported, mut covered) = (HashMap::new(), HashSet::new());
         if sources.chat_db.is_file() && sources.chat_owner.clone().unwrap_or_else(crate::task_loop::identity::local_id) == user {
             match open_native(&sources.chat_db) {
-                Ok(native) => imported = refresh_native(&tx, &native, user, &known, &routine_chats, &mut seen, &mut done)?,
+                Ok(native) => imported = refresh_native(&tx, &native, user, &known, &routine_chats, &mut seen, &mut done, None)?,
                 Err(error) => {
                     // Unreadable now (not gone): its conversations stay found as they were.
                     eprintln!("[earendel-host] session search: the chat's store: {error}");
@@ -478,6 +483,7 @@ fn open_native(path: &Path) -> Result<Connection, String> {
 
 /// The new chat's conversations (its store, only read). Returns the Open WebUI chats imported into
 /// it, with when their copy here last changed (ms), so an imported chat is one session.
+#[allow(clippy::too_many_arguments)]
 fn refresh_native(
     tx: &Connection,
     native: &Connection,
@@ -486,13 +492,17 @@ fn refresh_native(
     routines: &HashSet<String>,
     seen: &mut HashSet<String>,
     done: &mut Refreshed,
+    scope: Option<&ProjectSearch<'_>>,
 ) -> Result<HashMap<String, i64>, String> {
     let mut list = native
-        .prepare("SELECT id, title, updated_at, archived, current_message_id, imported_source, imported_id FROM conversations")
+        .prepare("SELECT id, title, updated_at, archived, current_message_id, imported_source, imported_id
+                  FROM conversations WHERE ?1 IS NULL OR
+                  (project=?1 AND personal_memory=1 AND id!=?2 AND (?3 IS NULL OR id=?3))")
         .map_err(|e| e.to_string())?;
     type Row = (String, String, i64, bool, Option<String>, Option<String>, Option<String>);
     let rows: Vec<Row> = list
-        .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?)))
+        .query_map(params![scope.map(|s| s.project), scope.map(|s| s.asker), scope.and_then(|s| s.session)],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?)))
         .map_err(|e| e.to_string())?
         .collect::<Result<_, _>>()
         .map_err(|e| e.to_string())?;
@@ -500,7 +510,11 @@ fn refresh_native(
         .prepare("SELECT id, parent_id, role, parts FROM messages WHERE conversation_id = ?1 ORDER BY created_at, rowid")
         .map_err(|e| e.to_string())?;
     let mut imported = HashMap::new();
-    for (id, title, updated, archived, current, source, source_id) in rows {
+    let hidden = scope.map(|s| s.hidden_questions(native)).transpose().map_err(|e| e.to_string())?.unwrap_or_default();
+    for (id, mut title, updated, archived, current, source, source_id) in rows {
+        if scope.is_some_and(|s| !s.enabled(&id, source_id.as_deref())) {
+            continue;
+        }
         if let (Some(earendel_chat::import::SOURCE), Some(source_id)) = (source.as_deref(), source_id) {
             imported.insert(source_id, updated);
         }
@@ -512,12 +526,28 @@ fn refresh_native(
         if old.is_some_and(|(_, s)| *s == stamp) {
             continue;
         }
-        let messages: Vec<(String, Option<String>, String, String)> = read
+        let mut messages: Vec<(String, Option<String>, String, String)> = read
             .query_map([&id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
             .map_err(|e| e.to_string())?
             .collect::<Result<_, _>>()
             .map_err(|e| e.to_string())?;
+        if scope.is_some() && current.as_ref().is_none_or(|head| !messages.iter().any(|m| &m.0 == head)) {
+            continue; // Do not fall back to reading every branch.
+        }
+        if let Some(questions) = hidden.get(&id) {
+            // Auto-titles can quote a private exchange. Preserve the parent links
+            // so that unrelated messages on the displayed branch remain available.
+            title.clear();
+            for (mid, parent, role, body) in &mut messages {
+                if questions.contains(mid.as_str()) || (role.as_str() == "assistant" && parent.as_ref().is_some_and(|p| questions.contains(p))) {
+                    body.clear();
+                }
+            }
+        }
         let parts = native_parts(&messages, current.as_deref());
+        if scope.is_some() && parts.is_empty() {
+            continue;
+        }
         let title = Some(one_line(&title)).filter(|t| !t.is_empty()).unwrap_or_else(|| "Sessione senza titolo".into());
         let doc = Doc {
             key: &key,
@@ -1130,17 +1160,109 @@ pub fn mcp(sources: &Sources, method: &str, body: &[u8], user: Option<&str>, cha
 
 /// `cerca_sessioni`'s answer for `user` asking from `chat`.
 pub fn call(sources: &Sources, user: &str, chat: Option<&str>, arguments: &Value) -> Result<String, String> {
+    call_in(sources, user, chat, None, arguments)
+}
+
+/// Retain the native turn's project even if the person moved the chat or
+/// the source became unavailable while the model was choosing its tools.
+pub(crate) fn native_call(
+    sources: &Sources,
+    user: &str,
+    chat: &earendel_chat::model::Conversation,
+    arguments: &Value,
+) -> Result<String, String> {
+    if !chat.personal_memory || (chat.temporary && chat.project.is_some()) {
+        return Err("session memory unavailable".into());
+    }
+    call_in(sources, user, Some(&chat.id), chat.project.as_deref(), arguments)
+}
+
+struct ProjectSearch<'a> {
+    project: &'a str,
+    asker: &'a str,
+    session: Option<&'a str>,
+    profile: PathBuf,
+}
+
+impl ProjectSearch<'_> {
+    fn enabled(&self, id: &str, imported: Option<&str>) -> bool {
+        crate::personal_memory::chat_enabled(&self.profile, id)
+            && imported.is_none_or(|old| crate::personal_memory::chat_enabled(&self.profile, old))
+    }
+
+    /// A memory card is attached to the assistant's reply, not to the question.
+    /// Use the same read snapshot as the messages, even for direct id lookups.
+    fn hidden_questions(&self, db: &Connection) -> rusqlite::Result<HashMap<String, HashSet<String>>> {
+        let mut stmt = db.prepare(
+            "SELECT c.id, reply.parent_id FROM approvals a
+             JOIN conversations c ON c.id=a.conversation_id
+             JOIN messages reply ON reply.id=json_extract(a.data,'$.message_id')
+                 AND reply.conversation_id=c.id AND reply.role='assistant'
+             WHERE c.project=?1 AND c.personal_memory=1 AND c.id!=?2 AND (?3 IS NULL OR c.id=?3)
+               AND json_extract(a.data,'$.kind')='memory'
+               AND (a.status!='answered' OR json_type(a.data,'$.answer.allow') IS NOT 'true')",
+        )?;
+        let mut hidden: HashMap<String, HashSet<String>> = HashMap::new();
+        let mut rows = stmt.query(params![self.project, self.asker, self.session])?;
+        while let Some(row) = rows.next()? {
+            hidden.entry(row.get(0)?).or_default().insert(row.get(1)?);
+        }
+        Ok(hidden)
+    }
+}
+
+/// A project search has its own short-lived index. Restrict its inputs
+/// before ranking or opening a session by id. The global index (including
+/// jobs, Open WebUI originals and stale cached copies) is never consulted.
+fn project_index(sources: &Sources, user: &str, chat: &str, expected: Option<&str>, session: Option<&str>) -> Result<Option<Index>, String> {
+    let unavailable = || "project session search unavailable".to_string();
+    let unbound = || if expected.is_some() { Err(unavailable()) } else { Ok(None) };
+    if !sources.chat_db.is_file() || sources.chat_owner.clone().unwrap_or_else(crate::task_loop::identity::local_id) != user {
+        return unbound();
+    }
+    let mut db = open_native(&sources.chat_db)?;
+    let snapshot = db.transaction().map_err(|e| e.to_string())?;
+    let origin = snapshot
+        .query_row("SELECT project, personal_memory, imported_id FROM conversations WHERE id=?1", [chat], |r| {
+            Ok((r.get::<_, Option<String>>(0)?, r.get::<_, bool>(1)?, r.get::<_, Option<String>>(2)?))
+        })
+        .optional()
+        .map_err(|e| e.to_string())?;
+    let Some((Some(project), enabled, imported)) = origin else { return unbound() };
+    if !enabled
+        || expected.is_some_and(|name| name != project)
+        || crate::chat_v1::runner::named_folder(&sources.projects, &account_of(user), Some(&project)).is_none()
+    {
+        return Err(unavailable());
+    }
+    let profile = crate::personal_memory::path_for_key(&sources.memory, &crate::personal_memory::key(user)).ok_or_else(unavailable)?;
+    let scope = ProjectSearch { project: &project, asker: chat, session, profile };
+    if !scope.enabled(chat, imported.as_deref()) {
+        return Err(unavailable());
+    }
+    let index = Index::from_connection(Connection::open_in_memory().map_err(|e| e.to_string())?)?;
+    refresh_native(&index.db, &snapshot, user, &HashMap::new(), &HashSet::new(), &mut HashSet::new(), &mut Refreshed::default(), Some(&scope))?;
+    Ok(Some(index))
+}
+
+fn call_in(sources: &Sources, user: &str, chat: Option<&str>, expected: Option<&str>, arguments: &Value) -> Result<String, String> {
     let session = arguments["sessione"].as_str().map(str::trim).filter(|s| !s.is_empty()).map(str::to_string);
     let query = arguments["query"].as_str().unwrap_or("").to_string();
     let limit = arguments["limite"].as_u64().map_or(DEFAULT_SESSIONS, |n| (n as usize).clamp(1, MAX_SESSIONS));
-    with_index(sources, user, |index| match &session {
+    let answer = |index: &Index| match &session {
         Some(id) => Ok(match index.session(user, id)? {
             Some(found) => session_text(&found),
             None => trf!("Nessuna sessione con id {}.", id),
         }),
         None if words_of(&query).is_empty() => Ok(tr("Scrivi le parole da cercare (query).").into()),
         None => Ok(results_text(&query, &index.search(user, &query, limit, true, chat)?)),
-    })
+    };
+    if let Some(chat) = chat {
+        if let Some(index) = project_index(sources, user, chat, expected, session.as_deref())? {
+            return answer(&index);
+        }
+    }
+    with_index(sources, user, answer)
 }
 
 /// The sidebar's search for `user`.

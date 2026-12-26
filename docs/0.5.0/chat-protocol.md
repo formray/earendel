@@ -1,6 +1,6 @@
 # Earendel chat protocol, version 1
 
-Status: **1.66.0**, 2026-12-21. The contract between the Rust host and every chat client (the 0.5.0 web
+Status: **1.67.0**, 2026-12-22. The contract between the Rust host and every chat client (the 0.5.0 web
 chat, the Tauri shell, `curl`, tests). The host is the single source of truth: a client keeps no state
 the host cannot give back. TypeScript types are generated from the Rust types and committed under
 [`contract/chat/v1/`](../../contract/chat/v1/); where this text and the generated types disagree, the
@@ -18,7 +18,7 @@ Implementation: crate `earendel-chat` ([`host/crates/chat`](../../host/crates/ch
   clients have moved.
 - Clients must ignore unknown fields and unknown event types, and must treat an unknown `status` or
   `kind` value as "other" rather than fail.
-- `GET /system` and the stream's `hello` event carry `protocol` (`"1.66.0"`).
+- `GET /system` and the stream's `hello` event carry `protocol` (`"1.67.0"`).
 
 ## 1. Transport
 
@@ -1145,6 +1145,12 @@ at a time with `POST /voice/speak` and stops reading when the person speaks over
 
 ## 12. Changes
 
+- 1.67.0 (2026-12-22) adds optional `tools.project_job` to an initial message send.
+  True starts work in the conversation’s project, creating one if none is selected.
+  It stages only local uploads on this message. Workspace, temporary and busy chats do
+  not support this action. Existing project permissions, cloud approval and terminal
+  settings still apply. The flag is not replayed for subsequent sends, edits, retries
+  or automatic restart. Older clients omit it and retain normal chat routing.
 - 1.66.0 (2026-12-21) adds the optional `Job.updates` and `job.update` for replies during
   native project jobs. The event and snapshot represent the same ordered list.
 

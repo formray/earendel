@@ -1,7 +1,8 @@
-import { useState } from "react";
-import { ChevronDown, ChevronUp, RefreshCw } from "lucide-react";
+import { type ReactNode, useId, useState } from "react";
+import { ChevronRight, RefreshCw } from "lucide-react";
 import { useLang, useT } from "@/i18n/i18n";
-import { Badge, Button, Tabs } from "@/kit";
+import { Badge, Button, cx, Tabs } from "@/kit";
+import { ModelLogo } from "./ModelLogo";
 import { modelNotes } from "./modelNotes";
 import type { Say } from "./controls";
 import { hostSend } from "./host";
@@ -11,9 +12,9 @@ import { parseRanking, rankedGroups, saveRanking, type PopularRepo, type Ranking
 import { RepoFilesPane, type FileActions } from "./RepoFilesPane";
 
 const bands = [
-  { id: "light", label: "Light · < 8B" },
-  { id: "medium", label: "Medium · 8B – < 30B" },
-  { id: "heavy", label: "Heavy · ≥ 30B" },
+  { id: "light", label: "Light", hint: "< 8B" },
+  { id: "medium", label: "Medium", hint: "8B – < 30B" },
+  { id: "heavy", label: "Heavy", hint: "≥ 30B" },
 ];
 
 function Experiment({ model, band }: { model: PopularRepo; band: string }) {
@@ -32,11 +33,11 @@ type Props = {
   mine: Mine[];
   onUse: (row: Mine, role: Role) => void;
   actions: FileActions;
-  assignment?: { path: string; say: Say };
+  assignment?: { path: string; say: Say; pending?: boolean };
 };
 
 /** The same local files and level controls are available from the ranking and manual search. */
-export function RepositoryCopies({ local, onUse, assignment }: Pick<Props, "onUse" | "assignment"> & { local: Mine[] }) {
+function RepositoryCopies({ local, onUse, assignment }: Pick<Props, "onUse" | "assignment"> & { local: Mine[] }) {
   const t = useT();
   const lang = useLang();
   return (
@@ -46,16 +47,78 @@ export function RepositoryCopies({ local, onUse, assignment }: Pick<Props, "onUs
           <p className="break-all font-medium" title={m.path}>{t("On the Mac")} · {m.file}</p>
           <div className="flex flex-wrap items-center gap-1.5">
             {m.measure ? measureBadges(m.measure, lang).map((b) => <Badge key={b.text} tone={b.tone}>{b.text}</Badge>) : mineDetail(m, lang)}
+          </div>
+          <div className="flex flex-wrap items-center gap-1.5">
             {fitsRoles(m.measure).map((role) => (
-              <Button key={role} size="sm" onClick={() => onUse(m, role)}>{t("Use for {level}", { level: levelName(role) })}</Button>
+              <Button key={role} size="sm" disabled={assignment?.pending} onClick={() => onUse(m, role)}>{t("Use for {level}", { level: levelName(role) })}</Button>
             ))}
           </div>
           {assignment?.path === m.path && assignment.say && (
-            <p role="status" className={assignment.say.problem ? "text-warn" : "text-ok"}>{assignment.say.text}</p>
+            <p role="status" className={assignment.pending ? "text-muted" : assignment.say.problem ? "text-warn" : "text-ok"}>{assignment.say.text}</p>
           )}
         </div>
       ))}
     </>
+  );
+}
+
+type RepositoryProps = Pick<Props, "onUse" | "assignment" | "actions" | "mine"> & {
+  repo: string;
+  rank?: number;
+  lead?: number;
+  model?: PopularRepo;
+  open: boolean;
+  onToggle: () => void;
+  children: ReactNode;
+};
+
+/** Keep the family mark distinct from the account that supplies these exact files. */
+export function RepositoryRow({ repo, rank, lead, model, open, onToggle, children, mine, onUse, assignment, actions }: RepositoryProps) {
+  const t = useT();
+  const lang = useLang();
+  const id = useId();
+  const note = modelNotes.get(repo);
+  const [publisher, slug] = repo.split("/") as [string, string];
+  const title = note?.name ?? slug.replace(/-GGUF$/i, "").replace(/[-_]/g, " ");
+  const local = mine.filter((m) => m.repo === repo);
+  return (
+    <article aria-label={repo} className="@container text-[12.5px]">
+      <button type="button" aria-expanded={open} aria-controls={open ? id : undefined}
+        aria-label={rank ? t("View files · {repo}", { repo }) : t("File…")}
+        aria-describedby={id + "-summary"} onClick={onToggle}
+        className="focus-ring flex min-h-[60px] w-full items-center gap-2 rounded-lg px-1 py-3 text-left transition-colors hover:bg-panel">
+        {rank && <span className="w-4 shrink-0 text-center font-medium text-muted tabular-nums">{rank}</span>}
+        <ModelLogo model={{ name: note?.name ?? repo }} repo={repo} />
+        <span id={id + "-summary"} className="min-w-0 flex-1 [overflow-wrap:anywhere]">
+          <span className="flex flex-col gap-x-3 gap-y-0.5 @min-[475px]:flex-row @min-[475px]:items-baseline">
+            <span className="mr-auto flex min-w-0 flex-wrap items-baseline gap-x-2">
+              <span className="text-[14px] font-semibold">{rank ? title : repo}</span>
+              {rank && <span className="text-[12px] text-muted" aria-label={t("Published by {publisher}", { publisher })}>{publisher}</span>}
+            </span>
+            {model && <span className="shrink-0 text-[12px] font-medium text-muted tabular-nums">
+              {t("{n} downloads", { n: model.downloads.toLocaleString(lang) })}
+            </span>}
+          </span>
+          <span className="mt-0.5 block leading-snug text-muted">
+            {model && !note && <>
+              {model.kind && <><span>{model.kind === "text-generation" ? t("Text generation") : t("Images and text")}</span> · </>}
+              {model.architecture && <><span>{model.architecture}</span> · </>}
+            </>}
+            {children}
+          </span>
+          {open && lead !== undefined && lead > 0 && <span className="mt-1 block text-[12px] text-muted">
+            {t("{n} more downloads than second place", { n: lead.toLocaleString(lang) })}
+          </span>}
+        </span>
+        <ChevronRight size={16} aria-hidden className={cx("shrink-0 text-muted motion-safe:transition-transform", open && "rotate-90")} />
+      </button>
+      {open && <div id={id} className="pb-3">
+        <RepoFilesPane local={local} repo={repo} model={model} actions={actions} />
+      </div>}
+      {local.length > 0 && <div className="space-y-2 pb-3 @min-[475px]:pl-9">
+        <RepositoryCopies local={local} onUse={onUse} assignment={assignment} />
+      </div>}
+    </article>
   );
 }
 
@@ -77,19 +140,19 @@ export function PopularModels({ ranking, onRanking, band, onBand, mine, onUse, a
     setState("idle");
   };
   return (
-    <section data-setting="popularModels" className="space-y-3">
-      <div className="flex items-center justify-between gap-3">
-        <div className="min-w-0">
-          <h2 className="text-[15px] font-semibold">{t("Most downloaded in the last 30 days")}</h2>
-          {ranking && <p className="mt-1 text-[12px] text-muted">{t("Updated {date}", { date: new Date(ranking.updated).toLocaleString(lang, { dateStyle: "medium", timeStyle: "short" }) })}</p>}
+    <section data-setting="popularModels" className="space-y-3 rounded-lg data-[found=true]:bg-accent-soft/60">
+      <Tabs compact value={tier} options={bands} onChange={(v) => { onBand(bands.findIndex((b) => b.id === v)); setExpanded(""); }} label={t("Reported GGUF parameters")} />
+      <div className="flex flex-wrap items-center justify-between gap-x-3 gap-y-1 px-1">
+        <h2 className="text-[13px] font-semibold">{t("Most downloaded in the last 30 days")}</h2>
+        <div className="flex items-center gap-2">
+          {ranking && <span className="text-[12px] text-muted">{t("Updated {date}", { date: new Date(ranking.updated).toLocaleString(lang, { dateStyle: "medium", timeStyle: "short" }) })}</span>}
+          <Button size="sm" variant={ranking ? "quiet" : "plain"} aria-label={t("Refresh ranking")} disabled={state === "loading"} onClick={() => void refresh()}>
+            <RefreshCw size={13} className={state === "loading" ? "motion-safe:animate-spin" : ""} aria-hidden />
+            {state === "loading" ? t("Updating…") : t("Refresh")}
+          </Button>
         </div>
-        <Button size="sm" aria-label={t("Refresh ranking")} disabled={state === "loading"} onClick={() => void refresh()}>
-          <RefreshCw size={13} aria-hidden />
-          {state === "loading" ? t("Updating…") : t("Refresh")}
-        </Button>
       </div>
       {state === "error" && <p role="alert" className="text-[13px] text-warn">{t("Could not update the ranking. Try again when online.")}</p>}
-      <Tabs value={tier} options={bands} onChange={(v) => { onBand(bands.findIndex((b) => b.id === v)); setExpanded(""); }} label={t("Reported GGUF parameters")} />
       {!ranking ? (
         <div className="rounded-xl border border-line bg-raised p-5 text-[13px]">
           <p className="font-medium">{t("Refresh to fetch the list. The last successful update stays available offline.")}</p>
@@ -97,47 +160,23 @@ export function PopularModels({ ranking, onRanking, band, onBand, mine, onUse, a
         </div>
       ) : (
         <>
-          <p className="text-[12.5px] text-muted">{t("All variants count toward the ranking. Check quality and speed on your Mac.")}</p>
-          <div className="divide-y divide-line rounded-xl border border-line bg-raised">
+          <div className="divide-y divide-line/55 border-t border-line/55">
             {!rows?.length && <p className="p-4 text-[13px]">{t("No results in this size range.")}</p>}
             {rows?.map((r, i) => {
               const note = modelNotes.get(r.repo);
-              const publisher = r.repo.split("/")[0]!;
-              const open = expanded === r.repo;
-              const Toggle = open ? ChevronUp : ChevronDown;
-              const lead = i === 0 && rows[1] ? r.downloads - rows[1].downloads : 0;
-              const local = mine.filter((m) => m.repo === r.repo);
               return (
-                <article key={r.repo} aria-label={r.repo} className="relative space-y-2 py-4 pr-4 pl-11">
-                  <div className="flex items-start gap-3">
-                    <div className="min-w-0 flex-1">
-                      <h3 title={r.repo} className="flex flex-wrap items-baseline gap-x-2 gap-y-0.5 text-[14px] font-semibold [overflow-wrap:anywhere]">
-                        {note ? <>
-                          <span className="absolute left-3.5 flex size-5 items-center justify-center rounded-md bg-panel text-[12px] text-muted tabular-nums">{i + 1}</span>
-                          <span>{note.name}</span>
-                          <span className="text-[12px] font-normal text-muted" aria-label={t("Published by {publisher}", { publisher })}>{publisher}</span>
-                        </> : `${i + 1}. ${r.repo}`}
-                      </h3>
-                      <div className="mt-1 flex flex-wrap items-center gap-x-3 gap-y-0.5 text-[12px] text-muted">
-                        <span className="font-medium tabular-nums">{t("{n} downloads", { n: r.downloads.toLocaleString(lang) })}</span>
-                        {!note && r.kind && <span>· {r.kind === "text-generation" ? t("Text generation") : t("Images and text")}</span>}
-                        {!note && r.architecture && <span>{r.architecture}</span>}
-                        {lead > 0 && <span className="font-medium text-accent">{t("{n} more downloads than second place", { n: lead.toLocaleString(lang) })}</span>}
-                      </div>
-                    </div>
-                    <Button size="sm" className="min-w-[94px]" aria-expanded={open} aria-label={t("View files · {repo}", { repo: r.repo })} onClick={() => setExpanded(open ? "" : r.repo)}>
-                      {open ? t("Hide files") : t("View files")} <Toggle size={13} aria-hidden />
-                    </Button>
-                  </div>
-                  <p className="text-[13px] leading-relaxed text-ink/85">{note ? t(note.detail) : <Experiment model={r} band={tier} />}</p>
-                  <RepositoryCopies local={local} onUse={onUse} assignment={assignment} />
-                  {open && <RepoFilesPane repo={r.repo} model={r} actions={actions} />}
-                </article>
+                <RepositoryRow key={r.repo} repo={r.repo} rank={i + 1} model={r}
+                  lead={i === 0 && rows[1] ? r.downloads - rows[1].downloads : undefined}
+                  open={expanded === r.repo} onToggle={() => setExpanded(expanded === r.repo ? "" : r.repo)}
+                  mine={mine} onUse={onUse} assignment={assignment} actions={actions}>
+                  {note ? t(note.detail) : <Experiment model={r} band={tier} />}
+                </RepositoryRow>
               );
             })}
           </div>
-          <details className="text-[12.5px] leading-relaxed text-muted">
+          <details className="px-1 text-[12.5px] leading-relaxed text-muted">
             <summary className="focus-ring cursor-pointer font-medium">{t("About this ranking")}</summary>
+            <p className="mt-1">{t("All variants count toward the ranking. Check quality and speed on your Mac.")}</p>
             <p className="mt-1">{t("Up to five chat repositories per band from the top 100 GGUF downloads. We omit conflicting size reports. These are ideas to try, not benchmark results.")} {t("The notes summarize the publishers’ model cards and suggest comparisons. Earendel measures fit after download.")}</p>
           </details>
         </>

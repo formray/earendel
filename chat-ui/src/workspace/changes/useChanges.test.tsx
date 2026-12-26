@@ -31,6 +31,20 @@ describe("Changes of the shown chat's last job (G2 1.21.0)", () => {
     await waitFor(() => expect(result.current.kind).toBe("rows"));
   });
 
+  it("only requests changes in the assigned folder after a move", async () => {
+    const request = vi.fn(() => Promise.resolve({ project_id: "chat/garden", files: [], job_id: null }));
+    const garden = { ...job, id: "garden-job", project_dir: "/p/chat/garden", started_at: 0 };
+    useStore.setState({
+      api: { request } as unknown as ChatApi,
+      conv: fromSnapshot({ conversation: { ...conversation, project: "chat/garden" }, messages: [], jobs: [job, garden], approvals: [], seq: 1 }),
+    });
+    const result = renderHook(() => useChanges(() => "Old request")).result;
+    await waitFor(() => expect(result.current.kind).toBe("rows"));
+    expect(request).toHaveBeenCalledWith("GET", "/jobs/garden-job/review");
+    expect(request).not.toHaveBeenCalledWith("GET", "/jobs/j1/review");
+    expect(result.current).toMatchObject({ request: "" });
+  });
+
   it("says the job is gone when the host does not know it (404 job_not_found)", async () => {
     const result = refusing(new ApiError(404, "job_not_found", "no such job"));
     await waitFor(() => expect(result.current).toEqual({ kind: "message", text: "This job is no longer available in Earendel." }));

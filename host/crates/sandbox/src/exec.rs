@@ -279,6 +279,9 @@ impl std::fmt::Debug for Event {
 pub struct Live {
     tail: std::collections::VecDeque<u8>,
     seen: usize,
+    process_group: Option<i32>,
+    input_requested: bool,
+    input: Option<OwnedFd>,
 }
 
 pub type LiveOutput = Arc<Mutex<Live>>;
@@ -287,6 +290,52 @@ impl Live {
     /// What is kept of a run's output for reading in parts (audit 2026-11-29: 64 KiB, so a long build
     /// log could not be read in full). A ring buffer: dropping the oldest bytes moves nothing else.
     pub const KEEP: usize = 4 * 1024 * 1024;
+
+    /// Opt in before starting one Open command. A supplied stdin takes precedence.
+    pub fn enable_input(&mut self) {
+        if self.process_group.is_none() {
+            self.input_requested = true;
+        }
+    }
+
+    /// A single nonblocking write below PIPE_BUF: the whole line or no bytes.
+    pub fn submit_line(&mut self, line: &str) -> io::Result<()> {
+        const LIMIT: usize = 480;
+        const _: () = assert!(LIMIT < libc::PIPE_BUF);
+        if line.len() > LIMIT || line.chars().any(|c| c.is_control() || matches!(c, '\u{2028}' | '\u{2029}')) {
+            return Err(io::Error::from(io::ErrorKind::InvalidInput));
+        }
+        let writer = self.input.as_ref().ok_or(io::ErrorKind::NotConnected)?;
+        let mut bytes = [b'\n'; LIMIT + 1];
+        bytes[..line.len()].copy_from_slice(line.as_bytes());
+        match rustix::io::write(writer, &bytes[..=line.len()]) {
+            Ok(n) if n == line.len() + 1 => Ok(()),
+            Ok(_) => Err(io::Error::from(io::ErrorKind::WriteZero)),
+            Err(error) => {
+                if error == Errno::PIPE {
+                    self.close_input();
+                }
+                Err(error.into())
+            }
+        }
+    }
+
+    /// Drop the only writer to signal EOF. A close racing startup also cancels the opt-in.
+    pub fn close_input(&mut self) -> bool {
+        self.input_requested = false;
+        self.input.take().is_some()
+    }
+
+    /// Only while the runner owns this command. Never use a saved group to stop a process.
+    pub fn process_group(&self) -> Option<i32> {
+        self.process_group
+    }
+
+    /// Snapshot a bounded tail, with its absolute end in the stream. No read cursor moves.
+    pub fn tail_bytes(&self, limit: usize) -> (Vec<u8>, usize) {
+        let start = self.tail.len().saturating_sub(limit);
+        (self.tail.range(start..).copied().collect(), self.seen)
+    }
 
     pub fn push(&mut self, chunk: &[u8]) {
         self.seen += chunk.len();
@@ -732,6 +781,11 @@ impl Sandbox {
             .map_err(ExecError::Policy)?;
         let policy_path = self.root.path().join(&relative);
         let result = self.run(&mut request, &policy_path);
+        if let Some(live) = &request.live {
+            let mut live = live.lock().unwrap_or_else(|e| e.into_inner());
+            live.process_group = None;
+            live.close_input();
+        }
         let result = result.map(|mut outcome| {
             if stopped(&request) {
                 outcome.ok = false;
@@ -789,6 +843,9 @@ impl Sandbox {
             test_ports.hand_over();
         }
         let sandbox_exec = if request.open { "/usr/bin/sandbox-exec".to_owned() } else { self.host.tools.sandbox_exec.clone().unwrap_or_default() };
+        // Only the open shell's managed command runners own service groups.
+        // Ordinary app launches and checks retain their original lifetime.
+        let service = request.open && request.live.is_some() && request.path.is_some();
         let mut argv = if request.open {
             let tmp = format!("{}/", path_text(&request.private.join("tmp")));
             for name in ["TMPDIR", "TMP", "TEMP"] {
@@ -797,7 +854,13 @@ impl Sandbox {
             // Apply to children and project tests too. Never retry unrestricted
             // if the system refuses this policy. Pass the text directly so a
             // process in the workspace cannot replace it before exec.
-            vec![sandbox_exec.clone(), "-p".into(), crate::terminal::open_scratch_policy(self.root.path())]
+            let profile = if service {
+                request.policy = crate::terminal::open_service_policy(self.root.path(), &request.private);
+                request.policy.clone()
+            } else {
+                crate::terminal::open_scratch_policy(self.root.path())
+            };
+            vec![sandbox_exec.clone(), "-p".into(), profile]
         } else {
             vec![
                 sandbox_exec.clone(),
@@ -810,6 +873,18 @@ impl Sandbox {
             .cwd
             .clone()
             .unwrap_or_else(|| self.root.path().to_path_buf());
+        let marker = policy::policy_marker(&request.policy);
+        let prepared = if service {
+            let Some(name) = marker.as_deref() else {
+                return Ok(unavailable(result, "missing service marker".into()));
+            };
+            match crate::live::prepare_service(name, &self.host.root) {
+                Ok(run) => Some(run),
+                Err(error) => return Ok(unavailable(result, format!("service ledger: {error}"))),
+            }
+        } else {
+            None
+        };
         let child = match Child::start(&sandbox_exec, &argv, &environment, &cwd, request) {
             Ok(child) => child,
             Err(StartError::Value) => return Err(ExecError::Value),
@@ -821,12 +896,19 @@ impl Sandbox {
             waiter,
             io: drains,
         } = child;
+        if let Some(live) = &request.live {
+            live.lock().unwrap_or_else(|e| e.into_inner()).process_group = Some(pid.as_raw_nonzero().get());
+        }
         // D10 (M1): this run's processes are found by the marker of its profile, whatever group,
         // session or directory they moved to; swept on every way out, before the caller releases
         // test ports or leases.
-        let marker = policy::policy_marker(&request.policy);
         // Held until this run ends, so a Quit or the next start after a crash ends it too.
-        let _live = marker.as_deref().map(|m| crate::live::enter(m, pid.as_raw_nonzero().get(), &self.host.root));
+        let _live = if let Some(run) = prepared {
+            run.started(pid.as_raw_nonzero().get());
+            Some(run)
+        } else {
+            marker.as_deref().map(|m| crate::live::enter(m, pid.as_raw_nonzero().get(), &self.host.root))
+        };
         let sweep_run = || {
             if let Some(marker) = marker.as_deref() {
                 sweep::sweep_marker(marker);
@@ -1167,15 +1249,17 @@ impl Child {
         let (out_r, out_w) = cloexec_pipe().map_err(os)?;
         let (err_r, err_w) = cloexec_pipe().map_err(os)?;
         let (wake_r, wake_w) = cloexec_pipe().map_err(os)?;
-        let input = match &request.stdin {
-            Some(bytes) => {
-                let (in_r, in_w) = cloexec_pipe().map_err(os)?;
-                ffi::no_sigpipe(in_w.as_fd()).map_err(os)?;
-                rustix::fs::fcntl_setfl(&in_w, rustix::fs::OFlags::NONBLOCK)
-                    .map_err(|e| os(e.into()))?;
-                Some((in_r, in_w, bytes.clone()))
-            }
-            None => None,
+        let interactive = request.live.as_ref().filter(|live| {
+            request.open && request.stdin.is_none() && live.lock().unwrap_or_else(|e| e.into_inner()).input_requested
+        });
+        let input = if request.stdin.is_some() || interactive.is_some() {
+            let (in_r, in_w) = cloexec_pipe().map_err(os)?;
+            ffi::no_sigpipe(in_w.as_fd()).map_err(os)?;
+            rustix::fs::fcntl_setfl(&in_w, rustix::fs::OFlags::NONBLOCK)
+                .map_err(|e| os(e.into()))?;
+            Some((in_r, in_w))
+        } else {
+            None
         };
         let cpu = cpu_limit(request.timeout);
         let spawned = ffi::spawn(&ffi::Spawn {
@@ -1184,7 +1268,7 @@ impl Child {
             envp: &envp,
             cwd: Some(&directory),
             stdin: match &input {
-                Some((in_r, _, _)) => ffi::Stdin::Fd(in_r.as_fd()),
+                Some((in_r, _)) => ffi::Stdin::Fd(in_r.as_fd()),
                 None => ffi::Stdin::DevNull,
             },
             stdout: out_w.as_fd(),
@@ -1203,9 +1287,17 @@ impl Child {
         let raw = spawned.map_err(os)?;
         drop(out_w);
         drop(err_w);
-        let input = input.map(|(in_r, in_w, bytes)| {
+        let input = input.and_then(|(in_r, in_w)| {
             drop(in_r);
-            (in_w, bytes)
+            if let Some(live) = interactive {
+                let mut live = live.lock().unwrap_or_else(|e| e.into_inner());
+                if live.input_requested {
+                    live.input = Some(in_w);
+                }
+                None
+            } else {
+                request.stdin.clone().map(|bytes| (in_w, bytes))
+            }
         });
         let pid = Pid::from_raw(raw).ok_or_else(|| StartError::Os("start: pid 0".into()))?;
         let wake = Arc::new(Wake::default());

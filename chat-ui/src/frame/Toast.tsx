@@ -1,4 +1,5 @@
 import { useEffect } from "react";
+import { finishDownload } from "@/ui/fileObservation";
 import { useT } from "@/i18n/i18n";
 import { toast, useStore } from "@/state/store";
 
@@ -7,7 +8,8 @@ export function Toast() {
   const t = useT();
   useEffect(() => {
     const downloaded = (event: Event) => {
-      const success = (event as CustomEvent<{ success?: boolean }>).detail?.success;
+      const { success, url } = (event as CustomEvent<{ success?: boolean; url?: string }>).detail ?? {};
+      if (typeof success === "boolean") finishDownload(url, success);
       if (typeof success === "boolean") toast(success ? t("Saved in Downloads") : t("Download failed"));
     };
     window.addEventListener("earendel:download", downloaded);

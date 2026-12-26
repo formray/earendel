@@ -249,9 +249,26 @@ pub fn too_old(protocol: Option<&str>, english: bool) -> String {
     }
 }
 
+/// The private preview deliberately clears inherited EARENDEL_* variables.
+/// Accept a trusted OpenSSH config only as the leading launch option. An
+/// incomplete option must still reach the host for rejection, never fall
+/// through to the account's default SSH settings.
+pub fn ssh_config(mut args: impl Iterator<Item = std::ffi::OsString>) -> Option<std::ffi::OsString> {
+    (args.next()? == "--earendel-ssh-config").then(|| args.next().unwrap_or_default())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ssh_config_is_explicit_and_never_derived_from_a_project_or_url() {
+        let parse = |values: &[&str]| ssh_config(values.iter().map(std::ffi::OsString::from));
+        assert_eq!(parse(&[]), None);
+        assert_eq!(parse(&["earendel://open", "--earendel-ssh-config", "project"]), None);
+        assert_eq!(parse(&["--earendel-ssh-config"]), Some("".into()));
+        assert_eq!(parse(&["--earendel-ssh-config", "/home/test config", "--earendel-preview-background"]), Some("/home/test config".into()));
+    }
 
     #[test]
     fn the_key_is_trusted_only_on_a_host_that_knows_it() {

@@ -45,7 +45,7 @@ export function deliveredPageId(openUrl: string | null | undefined): string | nu
 let latestOpen = 0;
 
 /** Files must resolve the selected project's page before it can request a live preview. */
-type PageLookup = { resolve: () => Promise<string | undefined>; current: () => boolean };
+type PageLookup = { delegated?: true; resolve: () => Promise<string | undefined>; current: () => boolean };
 
 /**
  * The host serves the page from a snapshot on a private loopback port (`POST /earendel/artifacts/{id}/live`,
@@ -67,7 +67,10 @@ export async function openDeliveredPage(source: string | PageLookup, path?: stri
     if (!current()) return;
     if (!id || !/^[0-9a-f]{32}$/.test(id)) throw new Error("not a delivered page");
     // `server`: the page runs on the project's own server, started for it (1.54.x), with no secret segment.
-    const { url, server } = await api().host().request<{ url?: string; server?: boolean }>("POST", `/artifacts/${id}/live`);
+    const delegated = typeof source !== "string" && source.delegated;
+    if (delegated && (!chat || !/^[0-9a-f]{32}$/.test(chat))) throw new Error("invalid chat");
+    const route = delegated ? `/artifacts/${id}/delegated/${chat}` : `/artifacts/${id}/live`;
+    const { url, server } = await api().host().request<{ url?: string; server?: boolean }>("POST", route);
     replacedLive(); // the host's one live page is now this one, not Artifacts' preview
     if (!current()) return;
     const page = url ? new URL(url) : null;

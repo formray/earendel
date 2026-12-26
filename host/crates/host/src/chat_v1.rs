@@ -10,6 +10,9 @@
 pub mod gate;
 pub mod fence;
 pub mod journal;
+pub mod diagnostics;
+pub mod pdf_preview;
+mod project_inputs;
 mod recovery;
 pub mod project_git;
 pub mod runner;
@@ -274,10 +277,17 @@ pub(crate) fn chat_waiting(rows: &Option<Value>, model: &str) -> Option<String> 
 
 /// The model a project job runs on, and the line it opens with when another level stands in:
 /// the person's pick (`picked`, `model` already resolved for the answer: a workspace model's base, a
-/// level still downloading by its stand-in), else Arc Heavy, by its stand-in while it downloads
-/// ([`chat_stand_in`]). `said`: the answer already opened with the stand-in's line.
+/// level still downloading by its stand-in), else the engine's working level. Older engines
+/// without a plan default to Heavy. `said`: the answer already opened with the stand-in's line.
 pub(crate) fn job_model(picked: bool, model: &str, rows: &Option<Value>, said: bool) -> (String, Option<String>) {
     if (picked && crate::chat_agent::CHAT_MODELS.contains(&model)) || auto_stand_in(rows) == Some(model) {
+        return (model.to_string(), None);
+    }
+    // A model can be installed from a previous, larger budget. "downloaded" says
+    // nothing about whether it fits. Keep the engine's plan from this same turn.
+    if !picked && crate::chat_agent::CHAT_MODELS.contains(&model)
+        && rows.as_ref().is_some_and(|r| r["working"] == model
+            && r["models"].as_array().is_some_and(|ms| ms.iter().any(|m| m["name"] == model && m["usable"] == true))) {
         return (model.to_string(), None);
     }
     // Heavy skipped for this Mac's memory never arrives: Auto's project runs on the answer's model.
@@ -1120,8 +1130,23 @@ mod tests {
         assert_eq!(available("qwen3.6:35b-coding"), Some(true));
     }
 
+    #[test]
+    fn auto_projects_respect_the_working_level_even_with_heavy_on_disk() {
+        let heavy = crate::heavy_model::MODEL;
+        for working in ["qwen3.5:9b", "qwen3.8:27b"] {
+            let rows = Some(serde_json::json!({"working":working, "models":[
+                {"name":working,"state":"loaded","usable":true},
+                {"name":heavy,"state":"downloaded","usable":true}
+            ]}));
+            let selected = super::auto_model_in(&rows);
+            assert_eq!(selected, working);
+            assert_eq!(super::job_model(false, &selected, &rows, false), (working.into(), None));
+            assert_eq!(super::job_model(true, heavy, &rows, false), (heavy.into(), None));
+        }
+    }
+
     /// A project runs on the person's pick (founder, 2026-12-08: Gemma 4 E4B chosen, the job ran on Qwen4);
-    /// on Auto on Arc Heavy, by its stand-in while Heavy downloads, its line said once.
+    /// on Auto without a plan, Heavy or its stand-in while Heavy downloads, its line said once.
     #[test]
     fn a_project_runs_on_the_model_the_person_chose() {
         let heavy = crate::heavy_model::MODEL;

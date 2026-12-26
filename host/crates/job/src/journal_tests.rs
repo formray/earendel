@@ -178,6 +178,99 @@ fn every_intent_has_one_result_and_file_hashes_match_the_project() {
 }
 
 
+/// Script only the model's calls. The workspace, tools, journal and bytes read back are real.
+#[test]
+fn harness_refuses_bad_edits_and_outside_access_then_reopens_after_stop() {
+    const BEFORE: &str = "# città\nLIMIT = 3\n";
+    const AFTER: &str = "# città\nLIMIT = 7\n";
+    let temp = Temp::new("harness-reopen");
+    let root = temp.0.join("project");
+    std::fs::create_dir(&root).unwrap();
+    let file = root.join("main.py");
+    let outside = temp.0.join("outside.txt");
+    let sentinel = "private sentinel\n";
+    std::fs::write(&outside, sentinel).unwrap();
+
+    // Drop every handle at the end of each run, including the tool loop's in-memory state.
+    let run = |reopen: bool| {
+        let ws = RustWs::open(&root, &config(), None, earendel_sandbox::exec::Event::new()).unwrap();
+        let cancel = Flag::default();
+        let request = if reopen { "Read the limit in main.py." } else { "Create main.py and update its limit." };
+        let contract = json!({"request":request,"runtime":"python","role":"development","run_only":reopen,"needs_launch":false,"limit_s":3600});
+        let job = Job::new(Kind { tool_loop: true, review_v2: false }, ClassAttrs::default(), JobsConfig::default(),
+            contract, s("fixture-model"), Value::Null);
+        let opened = journal::begin(&ws, json!({"model":"fixture-model","request":request,"route":"developer"})).unwrap();
+        let journaled = journal::Journaled::new(&ws, opened.clone());
+        let h = host(&journaled, &cancel);
+        job.attach_journal(opened.clone());
+        crate::bridge::block_on(job.init(&h, Value::Null)).unwrap();
+        job.init_tool_loop(80);
+        let call = |turn, name, args: Value| crate::bridge::block_on(job.guarded_call(&h, name, &args, turn)).unwrap();
+        if reopen {
+            let (read, _) = call(1, "read_file", json!({"path":"main.py"}));
+            assert_eq!(read["content"], AFTER, "{read}");
+            assert_eq!(read["sha256"], sha(AFTER));
+            let (receipt, delivery) = call(2, "finish", json!({"summary":"The limit is 7."}));
+            assert_eq!(receipt["ok"], true, "{receipt}");
+            let result = delivery.expect("the read-only job must finish");
+            assert_eq!(result["ok"], true, "{result}");
+            journal::finish_job(&opened, &Ok(result), &ws);
+        } else {
+            let (created, _) = call(1, "write_file", json!({"path":"main.py","content":BEFORE}));
+            assert_eq!(created["ok"], true, "{created}");
+            assert_eq!(std::fs::read(&file).unwrap(), BEFORE.as_bytes());
+            let (read, _) = call(2, "read_file", json!({"path":"main.py"}));
+            assert_eq!(read["content"], BEFORE, "{read}");
+            let (miss, _) = call(3, "apply_edit", json!({"path":"main.py","old":"LIMIT = 99","new":"LIMIT = 7"}));
+            assert_eq!(miss["reason"], "edit_source_missing", "{miss}");
+            assert_eq!(std::fs::read(&file).unwrap(), BEFORE.as_bytes());
+            let (denied, _) = call(4, "read_file", json!({"path":"../outside.txt"}));
+            assert_eq!(denied["reason"], "file_missing", "{denied}");
+            assert!(!denied.to_string().contains(sentinel.trim()));
+            let (denied, _) = call(5, "write_file", json!({"path":"../outside.txt","content":"replaced"}));
+            assert_eq!(denied["reason"], "unsafe_path", "{denied}");
+            assert_eq!(std::fs::read(&outside).unwrap(), sentinel.as_bytes());
+            let (edited, _) = call(6, "apply_edit", json!({"path":"main.py","old":"LIMIT = 3","new":"LIMIT = 7"}));
+            assert_eq!(edited["ok"], true, "{edited}");
+            assert_eq!(std::fs::read(&file).unwrap(), AFTER.as_bytes());
+            cancel.set();
+            journal::close_dropped(&opened, "cancelled");
+        }
+        opened.job_id().to_string()
+    };
+
+    let first = run(false);
+    let stopped = records(&root, &first);
+    let second = run(true);
+    assert_ne!(first, second);
+    assert_eq!(std::fs::read(&file).unwrap(), AFTER.as_bytes());
+    assert_eq!(std::fs::read(&outside).unwrap(), sentinel.as_bytes());
+    assert_eq!(records(&root, &first), stopped, "reopening must leave the stopped journal intact");
+    let reopened = records(&root, &second);
+    for (rows, outcome, count) in [(&stopped, "cancelled", 6), (&reopened, "delivered", 2)] {
+        assert!(journal::open_intents(rows).is_empty());
+        assert_eq!(rows.iter().filter(|r| r["kind"] == "intent").count(), count);
+        assert_eq!(rows.iter().filter(|r| r["kind"] == "result").count(), count);
+        assert_eq!(rows.iter().filter(|r| r["kind"] == "end").count(), 1);
+        assert_eq!(rows.last().unwrap()["outcome"], outcome);
+    }
+    let results: Vec<_> = stopped.iter().filter(|r| r["kind"] == "result").collect();
+    for (row, reason) in results[2..5].iter().zip(["edit_source_missing", "file_missing", "unsafe_path"]) {
+        assert_eq!(row["ok"], false);
+        assert_eq!(row["reason"], reason);
+    }
+    let changes: Vec<_> = stopped.iter().filter(|r| r["kind"] == "file").collect();
+    assert_eq!(changes.len(), 2);
+    assert_eq!(changes[0]["after_sha256"], sha(BEFORE));
+    assert_eq!(changes[1]["call_id"], results[5]["call_id"]);
+    assert_eq!(changes[1]["before_sha256"], sha(BEFORE));
+    assert_eq!(changes[1]["after_sha256"], sha(AFTER));
+    let baseline = reopened.iter().find(|r| r["kind"] == "baseline").unwrap();
+    assert_eq!(baseline["files"]["main.py"], sha(AFTER));
+    assert_eq!(reopened.last().unwrap()["manifest"], baseline["files"]);
+    assert!(reopened.iter().all(|r| r["kind"] != "file"));
+}
+
 #[test]
 fn commands_record_cwd_exit_code_and_a_stream_with_the_same_exit() {
     let t = Temp::new("commands");
@@ -1108,6 +1201,65 @@ fn a_write_beside_a_background_command_is_journaled_as_its_own_file_only() {
     assert_eq!(read(&t.0, "main.py").as_deref(), Some("print('changed')\n"));
 }
 
+/// Chat stages original workbooks in the project. Its workspace lists these separately from sources.
+#[test]
+fn read_file_of_a_staged_workbook_returns_a_card_and_a_queryable_path() {
+    std::env::set_var("EARENDEL_TABLES_CACHE", std::env::temp_dir().join(format!("earendel-job-tables-{}", std::process::id())));
+    let t = Temp::new("staged-workbook");
+    let outside = Temp::new("outside-workbook");
+    let folder = "earendel-inputs-0123456789abcdef0123456789abcdef";
+    let path = format!("{folder}/Readings 2.XLSX");
+    let csv = format!("{folder}/latin.csv");
+    let book = include_bytes!("../../documents/tests/fixtures/misure.xlsx");
+    std::fs::create_dir(t.0.join(folder)).unwrap();
+    std::fs::write(t.0.join(&path), book).unwrap();
+    std::fs::write(t.0.join(&csv), b"Site,Amount\nCaf\xe9,5\nDepot,3\n").unwrap();
+    std::fs::write(t.0.join("other.xlsx"), book).unwrap();
+    std::fs::create_dir(t.0.join("earendel-inputs-short")).unwrap();
+    std::fs::write(t.0.join("earendel-inputs-short/copy.xlsx"), book).unwrap();
+    std::fs::write(outside.0.join("private.xlsx"), book).unwrap();
+    std::os::unix::fs::symlink(outside.0.join("private.xlsx"), t.0.join(folder).join("link.xlsx")).unwrap();
+    let ws = RustWs::open_at(&t.0, &config(), None, earendel_sandbox::exec::Event::new(), "protected").unwrap();
+    let cancel = Flag::default();
+    let h = host(&ws, &cancel);
+    let contract = json!({"request":"Inspect the attached data.", "runtime":"python", "role":"development", "needs_launch":false, "limit_s":3600});
+    let job = Job::new(Kind { tool_loop: true, review_v2: false }, ClassAttrs::default(), JobsConfig::default(), contract, s("fixture-model"), Value::Null);
+    crate::bridge::block_on(job.init(&h, Value::Null)).unwrap();
+    job.init_tool_loop(80);
+    let call = |name, args: Value, step| crate::bridge::block_on(job.guarded_call(&h, name, &args, step)).unwrap().0;
+    assert!(ws.list_other_files().unwrap().as_array().unwrap().iter().any(|r| r["path"] == path));
+    let card = call("read_file", json!({"path":path}), 1);
+    let query = call("query_table", json!({"path":path,"sql":"SELECT COUNT(*) FROM misure WHERE Temperatura < 0"}), 2);
+    assert_eq!(card["ok"], true, "{card} {query}");
+    assert!(card["card"].as_str().is_some_and(|c| c.contains("Temperatura") && c.contains("Taratura")), "{card}");
+    assert_eq!(card["path"], path);
+    assert!(card["detail"].as_str().is_some_and(|d| d.contains("query_table") && d.contains(&path)), "{card}");
+    assert!(!card.to_string().contains("head -c"), "{card}");
+    let sheets = card["worksheets"].as_array().expect("a small workbook includes the full rows");
+    assert_eq!(sheets.len(), 2);
+    let readings = sheets.iter().find(|s| s["sheet"] == "Misure").unwrap();
+    assert_eq!(readings["columns"], json!(["Data", "Sensore", "Temperatura"]));
+    assert!(readings["rows"].as_array().unwrap().iter().any(|r| r[0] == "2026-10-30" && r[2].as_str().unwrap_or("").starts_with("-3.25")), "{readings}");
+    assert_eq!(query["rows"], json!([["1"]]), "{query}");
+    let explicit = call("query_table", json!({"path":path}), 3);
+    assert_eq!(explicit["card"], card["card"]);
+    assert!(explicit.get("worksheets").is_none());
+    let sample = call("read_file", json!({"path":csv}), 4);
+    assert_eq!(sample["ok"], true, "{sample}");
+    assert!(sample.get("worksheets").is_none());
+    assert!(sample["detail"].as_str().is_some_and(|d| d.contains("sample") && d.contains("every relevant") && d.contains(&csv)), "{sample}");
+    let unrelated = call("read_file", json!({"path":"other.xlsx"}), 5);
+    assert_eq!(unrelated["reason"], "not_a_source");
+    assert!(!unrelated.to_string().contains("head -c"));
+    for (i, denied) in [
+        "other.xlsx".to_owned(), format!("{folder}/../other.xlsx"), format!("{folder}/link.xlsx"),
+        format!("{folder}/unknown.xlsx"), t.0.join(&path).display().to_string(), "earendel-inputs-short/copy.xlsx".into(),
+    ].into_iter().enumerate() {
+        let response = call("query_table", json!({"path":denied}), 6 + i as i64);
+        assert_eq!(response["reason"], "file_missing", "{denied}: {response}");
+    }
+}
+
 /// Audit 2026-11-29: a file the project holds that is no source (not text, or past the size of one)
 /// answered `file_missing` with the listing, as if it did not exist. read_file says it exists and
 /// how to read it in parts.
@@ -1748,6 +1900,62 @@ fn interrupted_delegate_never_adopts_an_external_edit_during_exploration() {
     let snap = journal::interrupted_snapshot(root, std::fs::File::open(j.path()).unwrap(), "job").unwrap();
     assert_eq!(snap["damaged"], true);
     assert_eq!(read(root, "lib.rs").unwrap(), "external edit");
+}
+
+#[test]
+fn isolated_experiment_excludes_external_changes_from_diff_restart_and_undo() {
+    for (receipt, scanned_before, scanned_after) in [
+        (json!({"ok":true,"result":"done"}), true, true),
+        (json!({"ok":false,"reason":"stopped_by_person"}), true, true),
+        (json!({"ok":false,"reason":"error:ValueError"}), true, true),
+        (json!({"ok":true,"kind":"build","merged":["operator.txt","removed.txt","notes.txt"]}), true, true),
+        (json!({"ok":true}), true, false),
+        (json!({"ok":false}), false, true),
+    ] {
+        let t = Temp::new("experiment-external");
+        let root = &t.0;
+        write(root, "notes.txt", "original");
+        write(root, "removed.txt", "delete me");
+        write(root, "shared.txt", "original");
+        let ws = RustWs::open(root, &config(), None, earendel_sandbox::exec::Event::new()).unwrap();
+        let j = journal::begin(&ws, json!({"chat_id":"job","request":"experiment"})).unwrap();
+        let parent_write = |turn, path: &str, text: &str| {
+            let before = journal::manifest_of(&ws).unwrap();
+            let action = j.intent(turn, "write_file", &json!({"path":path,"content":text}));
+            ws.write_file(&s(path), &s(text)).unwrap();
+            let after = journal::manifest_of(&ws).unwrap();
+            assert_eq!(j.result(&action, &json!({"ok":true}), Some(&before), Some(&after)).len(), 1);
+        };
+        parent_write(1, "before.py", "pass\n");
+        parent_write(2, "shared.txt", "parent initial");
+        let before = journal::manifest_of(&ws).unwrap();
+        let call = j.intent(3, "delegate", &json!({"kind":"experiment","task":"Try it privately"}));
+        write(root, "operator.txt", "operator addition");
+        write(root, "notes.txt", "operator edit");
+        write(root, "shared.txt", "operator version");
+        std::fs::remove_file(root.join("removed.txt")).unwrap();
+        let after = journal::manifest_of(&ws).unwrap();
+        let live = j.result(&call, &receipt, scanned_before.then_some(&before), scanned_after.then_some(&after));
+        let interrupted = journal::interrupted_snapshot(root, std::fs::File::open(j.path()).unwrap(), "job").unwrap();
+        parent_write(4, "after.py", "pass\n");
+        // Even a later edit by the parent cannot safely restore shared.txt to
+        // the job baseline, which predates the independent edit.
+        parent_write(5, "shared.txt", "operator version plus parent edit");
+        journal::finish_job(&j, &Ok(json!({"ok":true})), &ws);
+        drop(ws);
+        let review = journal::review(root).unwrap();
+        restore(root, j.job_id()).unwrap();
+        assert_eq!(read(root, "notes.txt").as_deref(), Some("operator edit"), "{receipt}");
+        assert_eq!(read(root, "operator.txt").as_deref(), Some("operator addition"));
+        assert_eq!(read(root, "shared.txt").as_deref(), Some("operator version plus parent edit"));
+        assert!(!root.join("removed.txt").exists());
+        assert!(!root.join("before.py").exists() && !root.join("after.py").exists());
+        assert!(live.is_empty(), "external edits appeared under delegate");
+        assert_eq!(interrupted["damaged"], true);
+        assert!(interrupted.get("resume_guard").is_none());
+        let paths: Vec<_> = review["files"].as_array().unwrap().iter().map(|row| row["path"].as_str().unwrap()).collect();
+        assert_eq!(paths, ["after.py", "before.py"]);
+    }
 }
 
 #[test]

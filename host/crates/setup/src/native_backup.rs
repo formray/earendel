@@ -102,7 +102,8 @@ pub enum LeftOut {
 
 /// What the host keeps in the support folder and the backup leaves out on purpose, with why. A
 /// test fails when the code (the crates, the Swift app, mac-setup.sh) names one that is in neither list.
-pub const NOT_COPIED: [(&str, LeftOut, &str); 51] = [
+pub const NOT_COPIED: [(&str, LeftOut, &str); 52] = [
+    ("codex-local", LeftOut::ThisMac, "the private local Codex CLI profile stays on this Mac and is recreated on demand"),
     ("backup.key", LeftOut::Backup, "the archive's own key: it never travels inside the archive"),
     ("backup.lock", LeftOut::Backup, "the running backup's lock"),
     ("backups", LeftOut::Backup, "the archives themselves"),

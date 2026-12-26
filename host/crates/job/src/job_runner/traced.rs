@@ -48,6 +48,9 @@ impl Workspace for Traced<'_> {
     fn has(&self, name: &str) -> bool {
         self.inner.has(name)
     }
+    fn start_interactive_shell(&self, line: &str, timeout: f64) -> JR<Option<std::sync::Arc<dyn crate::jobs_host::Background>>> {
+        self.inner.start_interactive_shell(line, timeout)
+    }
     fn start_shell(&self, line: &str, timeout: f64, stdin: Option<Vec<u8>>) -> JR<Option<std::sync::Arc<dyn crate::jobs_host::Background>>> {
         self.inner.start_shell(line, timeout, stdin)
     }

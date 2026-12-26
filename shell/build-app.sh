@@ -11,6 +11,9 @@
 #   EARENDEL_HOST_BIN_DIR=<dir>  replaces earendel-{host,migrate,engine,setup,documents} and optional voice/bin/earendel-tts in the copied
 #   Resources (and re-signs them), e.g. a release build of a newer host than the source app's.
 #   EARENDEL_CHAT_UI_DIST=<dir>  the built web chat (chat-ui/dist), copied to Resources/chat-ui.
+#   EARENDEL_SHELL_TARGET_DIR=<absolute path>  override shell/target independently of the host.
+#   EARENDEL_PREVIEW_MODELS_DIR=<absolute path>  private 0.8 build. Give it its own identity,
+#   profile, preferences and Keychain services, using the existing models without automatic downloads.
 # Then: notarize with scripts/notarize-mac-app.sh <dist> (it works on <dist>/Earendel.app).
 set -euo pipefail
 cd "$(dirname "$0")/.."
@@ -40,11 +43,21 @@ fi
 [ -f "$SOURCE_APP/Contents/Resources/mac-setup.sh" ] || { echo "No Resources/mac-setup.sh in $SOURCE_APP." >&2; exit 1; }
 
 # The shell: release, UI embedded (custom-protocol), its own target folder.
+SHELL_TARGET="${EARENDEL_SHELL_TARGET_DIR:-$ROOT/shell/target}"
+[[ "$SHELL_TARGET" = /* ]] || { echo "Use an absolute EARENDEL_SHELL_TARGET_DIR." >&2; exit 1; }
+BUNDLE_ID=com.formray.earendel.shell
+if [ -n "${EARENDEL_PREVIEW_MODELS_DIR:-}" ]; then
+  [[ "$EARENDEL_PREVIEW_MODELS_DIR" = /* && -d "$EARENDEL_PREVIEW_MODELS_DIR/offers" ]] || {
+    echo "The preview needs an existing absolute models directory." >&2; exit 1;
+  }
+  BUNDLE_ID=com.formray.earendel.preview080
+fi
 (
   source scripts/release-paths.sh
-  earendel_release_paths "$ROOT/shell/target"
+  earendel_release_paths "$SHELL_TARGET"
   cd shell
-  CARGO_TARGET_DIR="$ROOT/shell/target" MACOSX_DEPLOYMENT_TARGET=14.0 \
+  export TAURI_CONFIG="{\"identifier\":\"$BUNDLE_ID\"}"
+  CARGO_TARGET_DIR="$SHELL_TARGET" MACOSX_DEPLOYMENT_TARGET=14.0 \
     cargo build --release --locked -p earendel-shell --features custom-protocol
 )
 
@@ -54,6 +67,14 @@ APP="$BUILD/Earendel.app"
 mkdir -p "$APP/Contents/MacOS"
 # ditto keeps the inner signatures, symlinks and extended attributes of the signed Resources.
 ditto "$SOURCE_APP/Contents/Resources" "$APP/Contents/Resources"
+# A resource donor can predate the native PDF reader. Build its companion
+# from this checkout, just as scripts/build-mac-app.sh does for a fresh stage.
+if [ -n "${EARENDEL_SHELL_RESOURCES_FROM:-}" ]; then
+  xcrun swiftc -O -parse-as-library -target arm64-apple-macosx13.0 \
+    -o "$BUILD/earendel-media" host/crates/media/swift/earendel-media.swift
+  cp "$BUILD/earendel-media" "$APP/Contents/Resources/earendel-media"
+  codesign --force --timestamp --options runtime --sign "$IDENTITY" "$APP/Contents/Resources/earendel-media"
+fi
 # Direct, embedded cua-driver has no AppKit loop for a cursor overlay.
 # Keep the visual helper beside its host and sign it before the outer bundle.
 pointer="$APP/Contents/Resources/earendel-pointer"
@@ -83,13 +104,22 @@ if [ -n "${EARENDEL_CHAT_UI_DIST:-}" ]; then
   rm -rf "$APP/Contents/Resources/chat-ui"
   ditto "$EARENDEL_CHAT_UI_DIST" "$APP/Contents/Resources/chat-ui"
 fi
-cp shell/target/release/earendel-shell "$APP/Contents/MacOS/Earendel"
+if [ -n "${EARENDEL_PREVIEW_MODELS_DIR:-}" ]; then
+  # Refuse stale helpers from a reused release bundle. They would consult
+  # the release's Keychain service despite the separate profile.
+  for pair in "earendel-host:connector" "earendel-engine:cloud"; do
+    LC_ALL=C grep -aqF "it.formray.earendel.${pair#*:}.preview080" "$APP/Contents/Resources/${pair%:*}" || {
+      echo "Rebuild ${pair%:*} with preview support." >&2; exit 1;
+    }
+  done
+fi
+cp "$SHELL_TARGET/release/earendel-shell" "$APP/Contents/MacOS/Earendel"
 chmod 755 "$APP/Contents/MacOS/Earendel"
 # The Swift app's Info.plist (localizations, ATS for 127.0.0.1, microphone text, macOS 14) with the
 # shell's own identifier, so both apps can sit side by side.
-sed "s/VERSION_PLACEHOLDER/${VERSION}/g; s#<string>com.formray.earendel</string>#<string>com.formray.earendel.shell</string>#" \
+sed "s/VERSION_PLACEHOLDER/${VERSION}/g; s#<string>com.formray.earendel</string>#<string>${BUNDLE_ID}</string>#" \
   packaging/Info.plist > "$APP/Contents/Info.plist"
-/usr/libexec/PlistBuddy -c "Print :CFBundleIdentifier" "$APP/Contents/Info.plist" | grep -qx com.formray.earendel.shell
+/usr/libexec/PlistBuddy -c "Print :CFBundleIdentifier" "$APP/Contents/Info.plist" | grep -Fxq "$BUNDLE_ID"
 printf 'APPL????' > "$APP/Contents/PkgInfo"
 
 codesign --force --timestamp --options runtime --entitlements packaging/Earendel.entitlements --sign "$IDENTITY" "$APP"

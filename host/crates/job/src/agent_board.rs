@@ -13,14 +13,16 @@
 //! the account that owns it.
 
 use crate::refusals::Reason;
-use crate::jobs_host::monotonic;
+use crate::jobs_host::{monotonic, Background};
 use pycompat::text;
 use serde_json::{json, Value};
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard, Weak};
 use tokio::sync::Notify;
+
+mod console;
 
 /// Boards kept after their job ended (the panel lists the session's finished agents).
 pub const KEEP: usize = 12;
@@ -89,6 +91,9 @@ struct Row {
     last_step: Value,
     summary: String,
     stop_asked: bool,
+    /// The builder has committed to handing back its files. Until close()
+    /// publishes the outcome the row stays visible but cannot accept a Stop.
+    handing_back: bool,
     checkpoint: std::sync::Weak<crate::journal::Journal>,
     wake: Arc<Notify>,
 }
@@ -106,9 +111,14 @@ impl Row {
             last_step: Value::Null,
             summary: String::new(),
             stop_asked: false,
+            handing_back: false,
             checkpoint: std::sync::Weak::new(),
             wake: Arc::new(Notify::new()),
         }
+    }
+
+    fn stoppable(&self) -> bool {
+        !self.status.ended() && !self.stop_asked && !self.handing_back
     }
 
     fn view(&self, now: f64, kind: Option<&str>) -> Value {
@@ -124,12 +134,45 @@ impl Row {
             "elapsed_ms": (elapsed * 1000.0).round() as i64,
             "last_step": self.last_step,
             "summary": self.summary,
-            "stoppable": !self.status.ended() && !self.stop_asked,
+            "stoppable": self.stoppable(),
         });
         if self.stop_asked && !self.status.ended() {
             out["status_text"] = json!(earendel_i18n::pick("Mi fermo\u{2026}", "Stopping\u{2026}"));
         }
         out
+    }
+}
+
+/// The job owns the process and its output. Its board can outlive both.
+#[derive(Debug, Clone)]
+struct CommandRow {
+    id: String,
+    number: u64,
+    started: f64,
+    handle: Weak<dyn Background>,
+    stop_asked: bool,
+}
+
+impl CommandRow {
+    fn view(&self, now: f64) -> Option<Value> {
+        let handle = self.handle.upgrade()?;
+        if handle.finished().is_some() {
+            return None;
+        }
+        let label = earendel_i18n::pick("Comando", "Command");
+        let status = if self.stop_asked {
+            earendel_i18n::pick("Arresto in corso…", "Stopping…")
+        } else {
+            earendel_i18n::pick("In esecuzione", "Running")
+        };
+        Some(json!({
+            "id": self.id,
+            "role_text": format!("{label} #{}", self.number),
+            "status": "working",
+            "status_text": status,
+            "elapsed_ms": ((now - self.started).max(0.0) * 1000.0).round() as i64,
+            "stoppable": !self.stop_asked,
+        }))
     }
 }
 
@@ -139,6 +182,7 @@ struct Inner {
     chat_id: Option<String>,
     job: Row,
     agents: Vec<Row>,
+    commands: Vec<CommandRow>,
     /// The subagent that is working now: the tool loop's calls are its steps.
     /// The subagents working now. While any works, the tool loop's calls are theirs: each records
     /// its own steps ([`Agent::step`]), since several builders can work at the same time.
@@ -153,7 +197,7 @@ pub struct Board {
 
 impl Default for Board {
     fn default() -> Board {
-        Board { inner: Mutex::new(Inner { root: None, chat_id: None, job: Row::new(new_id("j"), "", "", "", Status::Queued), agents: Vec::new(), active: Vec::new() }) }
+        Board { inner: Mutex::new(Inner { root: None, chat_id: None, job: Row::new(new_id("j"), "", "", "", Status::Queued), agents: Vec::new(), commands: Vec::new(), active: Vec::new() }) }
     }
 }
 
@@ -179,6 +223,17 @@ pub struct Agent {
 }
 
 impl Agent {
+    /// Serialize the last cancellation point with Board::stop. The caller
+    /// performs all filesystem operations after releasing the board lock.
+    pub(crate) fn begin_handoff(&self) -> bool {
+        let mut b = self.board.lock();
+        let Some(row) = b.agents.iter_mut().find(|r| r.id == self.id && r.stoppable()) else {
+            return false;
+        };
+        row.handing_back = true;
+        true
+    }
+
     /// Serialize the opening of a private checkpoint with the panel's Stop.
     /// The board outlives the job, so never keep its journal open here.
     pub(crate) fn checkpoint(&self, journal: &Arc<crate::journal::Journal>, copy: &str) {
@@ -293,6 +348,7 @@ impl Board {
             row.ended = ended;
         }
         b.active.clear();
+        b.commands.clear();
     }
 
     /// What the job says it is doing now (its live step line).
@@ -322,11 +378,37 @@ impl Board {
         agent
     }
 
-    /// The panel's stop of one subagent.
+    /// Only a live background run has a panel control. The local number is for
+    /// command_status, while the panel needs a distinct id across jobs.
+    pub fn command(&self, number: u64, started: f64, handle: Weak<dyn Background>) {
+        let id = format!("cmd-{}", crate::journal::new_job_id());
+        let mut b = self.lock();
+        if !b.job.status.ended() {
+            b.commands.push(CommandRow { id, number, started, handle, stop_asked: false });
+        }
+    }
+
+    /// The panel's stop of one subagent or one command.
     pub fn stop(&self, id: &str) -> Stop {
         let mut b = self.lock();
+        if let Some(row) = b.commands.iter_mut().find(|r| r.id == id) {
+            if row.stop_asked {
+                return Stop::AlreadyEnded;
+            }
+            row.stop_asked = true;
+            let handle = row.handle.upgrade();
+            drop(b);
+            // A journaled handle may do file I/O on completion. Never hold the
+            // board mutex across a call into the runner.
+            let Some(handle) = handle else { return Stop::AlreadyEnded };
+            if handle.finished().is_some() {
+                return Stop::AlreadyEnded;
+            }
+            handle.stop();
+            return Stop::Asked;
+        }
         let Some(row) = b.agents.iter_mut().find(|r| r.id == id) else { return Stop::Unknown };
-        if row.status.ended() || row.stop_asked {
+        if !row.stoppable() {
             return Stop::AlreadyEnded;
         }
         let revoked = row.checkpoint.upgrade().is_none_or(|journal| journal.builder_stopped());
@@ -337,7 +419,24 @@ impl Board {
     }
 
     pub fn has_agent(&self, id: &str) -> bool {
-        self.lock().agents.iter().any(|r| r.id == id)
+        let b = self.lock();
+        b.agents.iter().any(|r| r.id == id) || b.commands.iter().any(|r| r.id == id)
+    }
+
+    /// Read on demand without touching the model's cursor or consuming the
+    /// final report. The regular board snapshot never includes this output.
+    pub fn command_output(&self, id: &str) -> Option<Value> {
+        let handle = self.lock().commands.iter().find(|r| r.id == id)?.handle.upgrade()?;
+        let (bytes, end, ports) = handle.console_tail(16 * 1024);
+        let truncated = end > bytes.len();
+        let (output, redacted) = console::display(&bytes, truncated);
+        let result = handle.finished();
+        let running = result.is_none();
+        let exit_code = result.as_ref().and_then(|v| v["exit_code"].as_i64());
+        Some(json!({
+            "id": id, "output": output, "truncated": truncated, "redacted": redacted,
+            "running": running, "exit_code": exit_code, "ports": if running { ports } else { Vec::new() }
+        }))
     }
 
     pub fn root(&self) -> Option<PathBuf> {
@@ -359,6 +458,17 @@ impl Board {
         let mut job = b.job.view(now, None);
         job["chat_id"] = json!(b.chat_id);
         job["agents"] = Value::Array(b.agents.iter().map(|r| r.view(now, Some(&r.kind))).collect());
+        let commands = b.commands.clone();
+        drop(b);
+        let mut live = Vec::new();
+        for row in commands {
+            if let Some(view) = row.view(now) {
+                live.push(view);
+            } else {
+                self.lock().commands.retain(|r| r.id != row.id);
+            }
+        }
+        job["commands"] = Value::Array(live);
         job
     }
 }
@@ -417,6 +527,27 @@ mod tests {
         assert_eq!((tree["agents"][0]["status"].clone(), tree["agents"][0]["summary"].clone()), (json!("done"), json!("In main.py, riga 3.")));
         assert_eq!(tree["last_step"]["target"], "main.py", "after the subagent, steps are the job's again");
         assert_eq!(tree["agents"][0]["stoppable"], false);
+    }
+
+    #[test]
+    fn a_builder_handoff_and_a_panel_stop_are_mutually_exclusive() {
+        let board = Arc::new(Board::default());
+        let stopped = board.open("build", "first", "m");
+        stopped.working();
+        assert_eq!(board.stop(&stopped.id), Stop::Asked);
+        assert!(!stopped.begin_handoff());
+
+        let committing = board.open("build", "second", "m");
+        committing.working();
+        assert!(committing.begin_handoff());
+        assert!(!committing.begin_handoff());
+        assert_eq!(board.stop(&committing.id), Stop::AlreadyEnded);
+        assert!(!committing.stop_asked());
+        let row = &board.snapshot(monotonic())["agents"][1];
+        assert_eq!(row["stoppable"], false);
+        assert_eq!(row["status"], "working", "publish the actual outcome only after the writes");
+        committing.close(Err("write failed"));
+        assert_eq!(board.snapshot(monotonic())["agents"][1]["status"], "failed");
     }
 
     #[test]

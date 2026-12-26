@@ -1965,6 +1965,18 @@ fn verification_host(stops: &Arc<Mutex<Vec<String>>>) -> Arc<Host> {
 }
 
 #[test]
+fn cloud_history_rejects_anonymous_and_webui_admin_without_an_upstream_request() {
+    let (host, calls) = host_with(&scratch("cloud-history"), quiet_services(), Box::new(|_| {
+        ok(200, br#"{"id":"alice","role":"admin"}"#)
+    }));
+    for token in [None, Some("alice")] {
+        let answer = native(&host, "GET", "/earendel/cloud/history", token, WINDOW_A);
+        assert!(answer.starts_with("HTTP/1.1 403"), "{answer}");
+    }
+    assert!(lock(&calls).is_empty());
+}
+
+#[test]
 fn test_verification_status_is_shown_only_to_the_account_that_started_it() {
     let host = verification_host(&Arc::new(Mutex::new(Vec::new())));
     let alice = native(&host, "GET", "/earendel/verification", Some("alice"), WINDOW_A);

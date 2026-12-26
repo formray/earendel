@@ -28,6 +28,9 @@ export type CloudState = {
   budget: number;
   spent: number;
   calls: number;
+  providerCalls?: number;
+  estimatedCalls?: number;
+  calculatedCalls?: number;
   /** Requests out to a provider now: data is leaving the Mac. */
   active: number;
   models: CloudChoice[];
@@ -45,6 +48,8 @@ export function parseAccount(v: unknown): ChatGPTAccount | undefined {
   return { state, email: str(o.email) || undefined, error: str(o.error), usageUrl: url?.startsWith("https://") ? url : "https://chatgpt.com/settings/usage", limitReached: num(o.limit_reached_at) !== undefined };
 }
 
+const callCount = (v: unknown) => typeof v === "number" && Number.isSafeInteger(v) && v >= 0 ? v : undefined;
+
 /** The state, or null when the answer is not the cloud's (no `providers`). */
 export function parseCloud(v: unknown): CloudState | null {
   const o = obj(v);
@@ -55,7 +60,10 @@ export function parseCloud(v: unknown): CloudState | null {
     enabled: bool(o.enabled) ?? false,
     budget: num(o.daily_budget_usd) ?? 0,
     spent: num(today.spent_usd) ?? 0,
-    calls: num(today.calls) ?? 0,
+    calls: callCount(today.calls) ?? 0,
+    providerCalls: callCount(today.provider_calls),
+    estimatedCalls: callCount(today.estimated_calls),
+    calculatedCalls: callCount(today.calculated_calls),
     active: num(o.active) ?? 0,
     models: arr(o.models).flatMap((m) => {
       const x = obj(m);
@@ -81,12 +89,26 @@ export const connected = (a?: ChatGPTAccount) => a?.state === "connected" || a?.
 /** A provider is ready once its key (or, for an endpoint, its address) is saved. */
 export const ready = (p?: CloudProvider) => (p?.id === "custom" ? !!p.baseUrl : !!p?.hasKey);
 
-/** «2.00 $» (the providers bill in dollars), in the interface's numbers. */
-export const dollars = (v: number, lang: Lang) => `${new Intl.NumberFormat(lang, { minimumFractionDigits: 2, maximumFractionDigits: 2 }).format(Math.max(0, v))} $`;
+/** Settings show fractional cents. Compact amounts keep two decimals unless that would hide a tiny charge. */
+export function dollars(v: number, lang: Lang, precise = false) {
+  const format = new Intl.NumberFormat(lang, { minimumFractionDigits: 2, maximumFractionDigits: precise || v < 0.01 ? 10 : 2 });
+  return v > 0 && v < 1e-9 ? `< ${format.format(1e-9)} $` : `${format.format(Math.max(0, v))} $`;
+}
+
+/** API spend only. Older engines do not identify how the amount was obtained. */
+export function spendingSource(s: CloudState, lang: Lang) {
+  if (s.spent <= 0) return undefined;
+  if (s.estimatedCalls === undefined || s.calculatedCalls === undefined) return translate(lang, msg("Source unverified"));
+  if (s.estimatedCalls > 0) return translate(lang, msg("Includes estimates"));
+  if (s.calculatedCalls > 0 && s.providerCalls) return translate(lang, msg("Provider charges and token costs"));
+  if (s.calculatedCalls > 0) return translate(lang, msg("Calculated from tokens"));
+  return translate(lang, msg("Reported by the provider"));
+}
 
 /** «Today 0.12 $ of 2.00 $ · 3 requests». */
 export function budgetLine(s: CloudState, lang: Lang) {
-  const today = translate(lang, msg("Today {spent} of {budget}"), { spent: dollars(s.spent, lang), budget: dollars(s.budget, lang) });
+  const spent = dollars(s.spent, lang, true);
+  const today = translate(lang, msg("Today {spent} of {budget}"), { spent, budget: dollars(s.budget, lang) });
   return s.calls === 1 ? translate(lang, msg("{today} · 1 request"), { today }) : translate(lang, msg("{today} · {n} requests"), { today, n: s.calls });
 }
 
@@ -97,8 +119,10 @@ export const BUDGETS = [1, 5, 20];
 
 /** A budget typed by the person («2», «2,5», «2.50 $»), 0 to 500 dollars. */
 export function parseBudget(text: string): number | undefined {
-  const v = Number(text.replace("$", "").trim().replace(",", "."));
-  return text.trim() && Number.isFinite(v) && v >= 0 && v <= 500 ? v : undefined;
+  const amount = text.trim().replace(/^\$\s*|\s*\$$/, "");
+  if (!/^(?:\d+(?:[.,]\d*)?|[.,]\d+)$/.test(amount)) return undefined;
+  const v = Number(amount.replace(",", "."));
+  return v <= 500 ? v : undefined;
 }
 
 /** The ChatGPT account's line (chatgptRowText). */
@@ -198,7 +222,19 @@ export function offerLine(o: CloudOffer, lang: Lang) {
 export const chosenModels = (offers: CloudOffer[]) => offers.filter((o) => o.chosen).map((o) => ({ id: o.id, label: o.label }));
 
 /** The address of one's own endpoint: https, or plain http only on this Mac. */
-export const addressValid = (url: string) => ["https://", "http://127.0.0.1", "http://localhost", "http://[::1]"].some((p) => url.startsWith(p));
+export function addressValid(url: string): boolean {
+  if (/[\s@?#\\]/.test(url) || !/^https?:\/\/[^/]/.test(url)) return false;
+  try {
+    const parsed = new URL(url);
+    // Check the literal host too. URL normalises alternate forms like 127.1 which the engine rejects.
+    return parsed.protocol === "https:" || loopbackAddress(url);
+  } catch {
+    return false;
+  }
+}
+
+/** Only the configured first hop is known. A local service can forward requests. */
+export const loopbackAddress = (url: string) => /^https?:\/\/(?:127\.0\.0\.1|localhost|\[::1\])(?::\d+)?(?:\/|$)/.test(url);
 
 /** Where a key is created, per provider (today's cloudKeyPages). */
 export const KEY_PAGES: Partial<Record<ProviderId, string>> = {

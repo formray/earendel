@@ -140,6 +140,7 @@ impl ChatService {
             tools: Some(ToolChoice {
                 web_search: Some(false),
                 ids: Some(vec![]),
+                project_job: None,
             }),
             ..Default::default()
         };

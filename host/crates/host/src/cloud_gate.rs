@@ -24,6 +24,8 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 pub const ROUTE: &str = "/earendel/cloud";
+/// A Mac-wide record, dispatched only by the native session gate, never by `answer_in`.
+pub const HISTORY: &str = "/earendel/cloud/history";
 pub const CONFIG: &str = "/earendel/cloud/config";
 pub const KEY: &str = "/earendel/cloud/key";
 /// «Collega» (final26 point 25): the engine asks the provider which models the key can use.
@@ -94,6 +96,91 @@ pub fn cloud_name_ok(name: &str) -> bool {
 /// Under test isolation the founder's real support folder is never read or written.
 fn refused(dir: &Path) -> bool {
     crate::resident_model::io::test_isolation() && crate::resident_model::io::in_real_support(dir)
+}
+
+/// Project the engine's private log onto a closed response schema. No raw fields or
+/// free-form strings (request IDs, errors, message content) pass through to Settings.
+fn history_entry(row: &Value) -> Option<Value> {
+    let provider = row["provider"].as_str()?;
+    let outcome = row["outcome"].as_str()?;
+    let model = row["model"].as_str()?;
+    if !matches!(provider, "anthropic" | "xai" | "openai" | "custom" | "chatgpt")
+        || !matches!(outcome, "ok" | "failed_before_answer" | "interrupted" | "refused_by_provider")
+        || !(1..=80).contains(&model.len())
+        || !model.bytes().all(|c| c.is_ascii_alphanumeric() || matches!(c, b'.' | b'-' | b'_' | b':'))
+        || ["sk-", "xai-", "bearer:", "req_", "req-"].iter().any(|p| model.to_ascii_lowercase().starts_with(*p))
+    {
+        return None;
+    }
+    let estimated = row.get("usage_estimated").map_or(Some(false), Value::as_bool)?;
+    let source = row.get("cost_source").map_or(Some(""), Value::as_str)?;
+    let source = match source {
+        "" | "unknown" => if estimated { "estimated" } else { "unknown" },
+        "provider" | "calculated" | "estimated" | "plan" | "none" => source,
+        _ => return None,
+    };
+    let source = if outcome == "failed_before_answer" { "none" }
+        else if provider == "chatgpt" { "plan" } else { source };
+    let cost = row["cost_usd"].as_f64().filter(|x| x.is_finite() && *x >= 0.0)?;
+    Some(json!({
+        "t": row["t"].as_u64()?, "provider":provider, "model":model, "outcome":outcome,
+        "input_tokens":row["input_tokens"].as_u64()?, "output_tokens":row["output_tokens"].as_u64()?,
+        "cost_usd":cost, "cost_source":source, "usage_estimated":estimated, "elapsed_ms":row["elapsed_ms"].as_u64()?,
+    }))
+}
+
+/// Read a bounded tail of each regular log, newest first. The fixed names are resolved
+/// against the open support folder so rotation and symlinks cannot redirect the read.
+pub(crate) fn history(dir: &Path, method: &str) -> (i64, Value) {
+    use rustix::fs::{open, openat, Mode, OFlags};
+    use std::io::{Seek, SeekFrom};
+    use std::os::unix::fs::MetadataExt;
+    const LIMIT: usize = 30;
+    const TAIL: u64 = 256 * 1024;
+    if method != "GET" {
+        return (405, json!({}));
+    }
+    if refused(dir) {
+        return (403, json!({}));
+    }
+    let flags = OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NOFOLLOW | OFlags::NONBLOCK;
+    let Ok(parent) = open(dir, flags | OFlags::DIRECTORY, Mode::empty()) else {
+        return (200, json!({"records":[]}));
+    };
+    let mut records = Vec::new();
+    let mut previous = None;
+    for name in ["cloud-egress.jsonl", "cloud-egress.1.jsonl"] {
+        let Ok(fd) = openat(&parent, name, flags, Mode::empty()) else { continue };
+        let mut file = std::fs::File::from(fd);
+        let Ok(meta) = file.metadata() else { continue };
+        if !meta.is_file() || meta.nlink() != 1 || meta.mode() & 0o022 != 0
+            || meta.uid() != rustix::process::geteuid().as_raw() || previous == Some((meta.dev(), meta.ino())) {
+            continue;
+        }
+        previous = Some((meta.dev(), meta.ino()));
+        let start = meta.len().saturating_sub(TAIL);
+        let mut bytes = Vec::new();
+        if file.seek(SeekFrom::Start(start)).is_err() || file.take(TAIL).read_to_end(&mut bytes).is_err() {
+            continue;
+        }
+        let mut lines = bytes.split(|&b| b == b'\n');
+        if start > 0 {
+            lines.next(); // The first line may have been cut by the seek.
+        }
+        for line in lines.rev().filter(|l| !l.is_empty() && l.len() <= 16 * 1024) {
+            let Ok(row) = serde_json::from_slice::<Value>(line) else { continue };
+            if let Some(record) = history_entry(&row) {
+                records.push(record);
+                if records.len() == LIMIT {
+                    break;
+                }
+            }
+        }
+        if records.len() == LIMIT {
+            break;
+        }
+    }
+    (200, json!({"records":records}))
 }
 
 pub fn load_choices(dir: &Path, account: &str) -> BTreeMap<String, String> {
@@ -663,6 +750,61 @@ mod tests {
         let _ = std::fs::remove_dir_all(&d);
         std::fs::create_dir_all(&d).unwrap();
         d
+    }
+
+    #[test]
+    fn cloud_history_projects_only_safe_fields_and_classifies_old_records() {
+        let dir = scratch("history");
+        let mut row = json!({"t": 41, "provider":"xai", "model":"grok-4.3", "outcome":"ok",
+            "input_tokens":11, "output_tokens":4, "cost_usd":0.001, "elapsed_ms":201, "usage_estimated":false});
+        let expected = { let mut v = row.clone(); v["cost_source"] = json!("provider"); v };
+        row["request_id"] = json!("private");
+        row["key"] = json!("private");
+        row["message"] = json!("private");
+        row["cost_source"] = json!("provider");
+        assert_eq!(history_entry(&row), Some(expected));
+        row.as_object_mut().unwrap().remove("cost_source");
+        assert_eq!(history_entry(&row).unwrap()["cost_source"], "unknown");
+        row["usage_estimated"] = json!(true);
+        assert_eq!(history_entry(&row).unwrap()["cost_source"], "estimated");
+        row["provider"] = json!("chatgpt");
+        assert_eq!(history_entry(&row).unwrap()["cost_source"], "plan");
+        row["outcome"] = json!("failed_before_answer");
+        assert_eq!(history_entry(&row).unwrap()["cost_source"], "none");
+        for (k, bad) in [("model", json!("bad/slash")), ("model", json!("sk-test-secret")),
+                         ("outcome", json!("private")), ("provider", json!("unknown")),
+                         ("input_tokens", json!(-10)), ("cost_usd", json!(-0.2)), ("cost_source", json!("private"))] {
+            let mut invalid = row.clone();
+            invalid[k] = bad;
+            assert!(history_entry(&invalid).is_none(), "{k}");
+        }
+        assert_eq!(history(&dir, "POST").0, 405);
+        assert_eq!(history(&dir, "GET"), (200, json!({"records":[]})));
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0);
+        assert_eq!(answer_in(&dir, None, &account_key("admin"), "GET", HISTORY, b"").0, 404);
+    }
+
+    #[test]
+    fn cloud_history_tails_rotated_files_newest_first_and_skips_links_and_bad_lines() {
+        let dir = scratch("rotated-history");
+        let rows = |range: std::ops::Range<u64>| range.map(|t| format!("{}\n", json!({"t":t, "provider":"anthropic",
+            "model":"claude-haiku-5-5", "outcome":"ok", "cost_source":"calculated", "usage_estimated":false,
+            "elapsed_ms":42, "input_tokens":40, "output_tokens":8, "cost_usd":0.005}))).collect::<String>();
+        let live = dir.join("cloud-egress.jsonl");
+        let old = dir.join("cloud-egress.1.jsonl");
+        std::fs::write(&old, rows(1..32)).unwrap();
+        std::fs::write(&live, format!("{}\nbad json\n{}", rows(32..34), rows(34..36))).unwrap();
+        let (code, v) = history(&dir, "GET");
+        assert_eq!(code, 200);
+        let records = v["records"].as_array().unwrap();
+        assert_eq!(records.iter().map(|r| r["t"].as_u64().unwrap()).collect::<Vec<_>>(), (6..36).rev().collect::<Vec<_>>());
+        assert!(records.iter().all(|r| r["cost_source"] == "calculated"));
+        std::fs::rename(&live, dir.join("other")).unwrap();
+        std::os::unix::fs::symlink(dir.join("other"), &live).unwrap();
+        assert_eq!(history(&dir, "GET").1["records"][0]["t"], 31);
+        std::fs::rename(&old, dir.join("other-rotated")).unwrap();
+        std::os::unix::fs::symlink(dir.join("other-rotated"), &old).unwrap();
+        assert_eq!(history(&dir, "GET").1, json!({"records":[]}));
     }
 
     #[test]

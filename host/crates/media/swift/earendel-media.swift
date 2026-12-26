@@ -4,6 +4,7 @@
 //   earendel-media audio <file> <out.wav> <max_s>   16 kHz mono 16-bit WAV of the first audio track
 //   earendel-media frames <file> <dir> <max>        keyframes at scene changes, JPEG, {"frames": [{"t", "path"}]}
 //   earendel-media ocr <image>                      {"pages": [{"page": 1, "text"}]}
+//   earendel-media pdf-page <pdf> <page>           render one 1-based page as a bounded PNG
 //   earendel-media ocr-pdf <pdf> <pages>            pages "1,4,5" (1-based) rendered and read
 //
 // AVFoundation, Vision and PDFKit only: nothing to download, nothing leaves the Mac. One JSON object
@@ -219,6 +220,39 @@ func ocrPDF(_ path: String, _ list: String, level: VNRequestTextRecognitionLevel
     return ["pages": pages, "count": document.pageCount]
 }
 
+/// A web view may finish loading an iframe without ever painting its PDF.
+/// Render just the requested page with the system reader in this child process.
+func pdfPage(_ path: String, _ number: Int) throws -> [String: Any] {
+    guard number > 0, let document = PDFDocument(url: URL(fileURLWithPath: path)),
+          !document.isLocked, number <= document.pageCount,
+          let page = document.page(at: number - 1), let ref = page.pageRef else { throw Failure(reason: "unreadable") }
+    let box = ref.getBoxRect(.cropBox)
+    guard box.width.isFinite, box.height.isFinite, box.width > 0, box.height > 0 else { throw Failure(reason: "unreadable") }
+    let rotated = ref.rotationAngle % 180 != 0
+    let longest = max(box.width, box.height)
+    let w = max(1, Int((rotated ? box.height : box.width) / longest * 1800))
+    let h = max(1, Int((rotated ? box.width : box.height) / longest * 1800))
+    guard let ctx = CGContext(data: nil, width: w, height: h, bitsPerComponent: 8, bytesPerRow: 0,
+                              space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue)
+    else { throw Failure(reason: "unreadable") }
+    let bounds = CGRect(x: 0, y: 0, width: w, height: h)
+    ctx.setFillColor(CGColor(red: 1, green: 1, blue: 1, alpha: 1))
+    ctx.fill(bounds)
+    // getDrawingTransform can shrink a page but won't enlarge a small
+    // point-space page to fill this Retina bitmap. Scale the context first.
+    let points = CGRect(x: 0, y: 0, width: rotated ? box.height : box.width, height: rotated ? box.width : box.height)
+    ctx.scaleBy(x: CGFloat(w) / points.width, y: CGFloat(h) / points.height)
+    ctx.concatenate(ref.getDrawingTransform(.cropBox, rect: points, rotate: 0, preserveAspectRatio: true))
+    ctx.drawPDFPage(ref)
+    let bytes = NSMutableData()
+    guard let image = ctx.makeImage(),
+          let dst = CGImageDestinationCreateWithData(bytes, UTType.png.identifier as CFString, 1, nil)
+    else { throw Failure(reason: "unreadable") }
+    CGImageDestinationAddImage(dst, image, nil)
+    guard CGImageDestinationFinalize(dst) else { throw Failure(reason: "unreadable") }
+    return ["ok": true, "page": number, "pages": document.pageCount, "png": bytes.base64EncodedString(options: [])]
+}
+
 @main
 struct Main {
     static func main() async {
@@ -232,6 +266,7 @@ struct Main {
             case "audio": result = try await audio(arg(2), arg(3), Double(arg(4)) ?? 0)
             case "frames": result = try await frames(arg(2), arg(3), Int(arg(4)) ?? 8)
             case "ocr": result = try ocrImage(arg(2), level: arg(3) == "fast" ? .fast : .accurate)
+            case "pdf-page": result = try pdfPage(arg(2), Int(arg(3)) ?? 0)
             case "ocr-pdf": result = try ocrPDF(arg(2), arg(3), level: arg(4) == "fast" ? .fast : .accurate)
             default: throw Failure(reason: "unknown_command")
             }

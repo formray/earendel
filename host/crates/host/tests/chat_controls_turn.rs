@@ -176,6 +176,9 @@ async fn the_controls_reach_every_call_of_the_turn() {
     assert!(at_prompt < at_note, "the notes follow the prompt: {first}");
     assert_eq!(system(&rounds[1]), first, "the second call has the same system message");
     assert_eq!(rounds[1]["options"], rounds[0]["options"], "and the same options");
+    let ids = rounds.iter().map(|r| r["earendel_job_answer"].as_str().expect("call receipt")).collect::<Vec<_>>();
+    assert!(ids.iter().all(|id| !id.is_empty()));
+    assert_ne!(ids[0], ids[1], "the two observations refer to different model calls");
     assert_eq!(rounds[1]["options"]["temperature"], json!(0.15));
 
     // Cleared: back to the request without Controls.

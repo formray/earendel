@@ -135,6 +135,9 @@ impl Host {
         for (k, v) in host::host_env(&input) {
             cmd.env(k, v);
         }
+        if let Some(path) = host::ssh_config(std::env::args_os().skip(1)) {
+            cmd.env("EARENDEL_SSH_CONFIG", path);
+        }
         cmd.stdin(Stdio::null()).stdout(log).stderr(err);
         let read = key_pipe(self.key.bytes())?;
         // SAFETY: only async-signal-safe calls between fork and exec (setsid, fcntl, dup2).

@@ -1,14 +1,17 @@
-import { useEffect, useState } from "react";
+import { useEffect, useState, type ReactNode } from "react";
+import { RefreshCw } from "lucide-react";
 import { AlertDialog } from "radix-ui";
 import { useLang, useT } from "@/i18n/i18n";
 import { Button, Notice, Select, Switch } from "@/kit";
 import { ChatGPTAccountRow, SignInButton } from "./ChatGPTAccount";
-import { BUDGETS, budgetFraction, budgetLine, CLOUD_PATH, connected, dollars, parseBudget, parseCloud, providerLine, ready, type CloudState, type ProviderId } from "./cloud";
+import { accountProblem, BUDGETS, budgetFraction, budgetLine, CLOUD_PATH, dollars, parseBudget, parseCloud, providerLine, ready, spendingSource, type CloudState, type ProviderId } from "./cloud";
+import { CloudHistory } from "./CloudHistory";
 import { Group, HostMissing, Meter, Row, type Say } from "./controls";
 import { hostSend, useHostRead } from "./host";
 import { KeyProvider, type CloudWrite } from "./KeyProvider";
 import { pref, setPref } from "./prefs";
 import { ProviderCard } from "./ProviderCard";
+import { settingsItem } from "./registry";
 import { openLink } from "./shell";
 
 const KEYED: { id: ProviderId; title: string }[] = [
@@ -18,8 +21,17 @@ const KEYED: { id: ProviderId; title: string }[] = [
 ];
 const OTHER = -1;
 
+function ProviderList({ title, detail, children }: { title: string; detail: string; children: ReactNode }) {
+  return (
+    <section>
+      <h2 className="px-1 text-[13px] font-semibold">{title}</h2>
+      <p className="mt-1 mb-2 px-1 text-[12.5px] text-muted">{detail}</p>
+      <div className="divide-y divide-line/55">{children}</div>
+    </section>
+  );
+}
 
-/** Models › Cloud providers (today's ProvidersPage): the gate and the budget, then one card per provider. */
+/** The cloud switch governs Arc chats. The API budget and external CLI accounts are separate. */
 export function CloudProviders() {
   const t = useT();
   const lang = useLang();
@@ -28,6 +40,7 @@ export function CloudProviders() {
   const [latest, setLatest] = useState<{ on?: CloudState | null; s?: CloudState }>({});
   const s = latest.on === read.data && latest.s ? latest.s : read.data;
   const [say, setSay] = useState<Say>(null);
+  const [budgetSay, setBudgetSay] = useState<Say>(null);
   const [openCard, setOpenCard] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const [accountFailed, setAccountFailed] = useState<string>();
@@ -48,9 +61,33 @@ export function CloudProviders() {
     return () => clearInterval(id);
   }, [account, reload]);
 
+  // The meter is local to this Mac. Re-read it after another window used
+  // a provider and when the engine starts a new day, without polling keys.
+  useEffect(() => {
+    if (busy || read.missing || account === "connecting") return;
+    let timer: number;
+    const schedule = () => {
+      const now = new Date();
+      const midnight = new Date(now.getFullYear(), now.getMonth(), now.getDate() + 1);
+      timer = window.setTimeout(refresh, midnight.getTime() - now.getTime() + 150);
+    };
+    function refresh() {
+      window.clearTimeout(timer);
+      reload();
+      schedule();
+    }
+    schedule();
+    window.addEventListener("focus", refresh);
+    return () => {
+      window.removeEventListener("focus", refresh);
+      window.clearTimeout(timer);
+    };
+  }, [busy, read.missing, account, reload]);
+
   const onOff = (st: CloudState) => (st.enabled ? t("Cloud models: on.") : t("Cloud models: off."));
-  const master = (st?: CloudState) => (st?.enabled ? t("On: each chat can choose a cloud model in the model picker, in the “In the cloud” group.") : t("Off: everything stays on the Mac until you turn them on."));
+  const master = (st: CloudState) => (st.enabled ? t("On: each chat can choose a cloud model in the model picker, in the “In the cloud” group.") : t("Arc chats use local models while cloud models are off."));
   const write: CloudWrite = async (path, body, done) => {
+    const report = "daily_budget_usd" in body ? setBudgetSay : setSay;
     setBusy(true);
     const r = await hostSend("POST", path, body);
     setBusy(false);
@@ -58,10 +95,10 @@ export function CloudProviders() {
     if (next) {
       setLatest({ on: read.data, s: next });
       // Without words of its own the row's description, already showing the new state, says it (as today).
-      setSay(done ? { text: `${done} ${onOff(next)}` } : null);
+      report(done ? { text: "daily_budget_usd" in body ? done : `${done} ${onOff(next)}` } : null);
       return true;
     }
-    setSay({ text: t("Not saved: {error}", { error: r.ok ? t("error {code}", { code: 200 }) : r.reason }), problem: true });
+    report({ text: t("Not saved: {error}", { error: r.ok ? t("error {code}", { code: 200 }) : r.reason }), problem: true });
     reload();
     return false;
   };
@@ -84,7 +121,7 @@ export function CloudProviders() {
   const provider = (id: ProviderId) => s.providers.find((p) => p.id === id);
   const saveBudget = () => {
     const value = parseBudget(other ?? dollars(s.budget, lang).replace(" $", ""));
-    if (value === undefined) return setSay({ text: t("Write a budget from 0 to 500 dollars, for example 2 or 2.50."), problem: true });
+    if (value === undefined) return setBudgetSay({ text: t("Write a budget from 0 to 500 dollars, for example 2 or 2.50."), problem: true });
     void write("/cloud/config", { daily_budget_usd: value }, t("Budget saved.")).then((ok) => ok && setOther(null));
   };
   const pickBudget = (i: number) => {
@@ -95,7 +132,11 @@ export function CloudProviders() {
   const card = (id: string) => ({ open: openCard === id, onOpen: (o: boolean) => setOpenCard(o ? id : null) });
   const activeSwitch = (id: ProviderId, label: string) => {
     const p = provider(id);
-    if (!ready(p)) return openCard === id ? undefined : <Button onClick={() => setOpenCard(id)}>{id === "custom" ? t("Set up") : t("Connect")}</Button>;
+    if (!ready(p)) return openCard === id ? undefined : (
+      <button type="button" className="focus-ring min-h-[34px] min-w-[76px] rounded-[10px] bg-panel px-3 py-1 font-medium hover:bg-line" onClick={() => setOpenCard(id)}>
+        {id === "custom" ? t("Set up") : t("Connect")}
+      </button>
+    );
     return (
       <Switch
         label={t("{name} on", { name: label })}
@@ -110,46 +151,29 @@ export function CloudProviders() {
     setWelcome(false);
   };
   const a = s.chatgpt;
+  const accountLine = () => {
+    if (!a) return t("Not available with this model engine.");
+    if (account === "plan_disabled") return t("Plan access required");
+    if (account === "connecting") return t("Connecting in the browser…");
+    if (account !== "connected") return t("Not connected");
+    if (a.limitReached) return t("ChatGPT usage limit reached");
+    return t("Connected") + (a.email ? ` · ${a.email}` : "");
+  };
   return (
     <>
-      <Group title={t("Cloud")} footnote={t("Once the budget is spent, cloud chats answer with Arc on the Mac until tomorrow.")}>
-        <Row item="cloud" title={t("Use cloud models")} detail={master(s)} say={say}>
+      <Group>
+        <Row item="cloudModels" detail={master(s)} say={say}>
           <Switch label={t("Use cloud models")} checked={s.enabled} disabled={busy} onChange={(on) => void write("/cloud/config", { enabled: on })} />
         </Row>
-        <Row title={t("Daily budget")} detail={budgetLine(s, lang)}>
-          <Select
-            label={t("Daily budget")}
-            value={choice}
-            options={[...BUDGETS.map((b, i) => ({ id: i, label: t("{amount} a day", { amount: dollars(b, lang) }) })), { id: OTHER, label: t("Other…") }]}
-            onChange={pickBudget}
-          />
-          {choice === OTHER && (
-            <>
-              <input
-                value={other ?? dollars(s.budget, lang).replace(" $", "")}
-                aria-label={t("Daily budget in dollars")}
-                onChange={(e) => setOther(e.target.value)}
-                onKeyDown={(e) => e.key === "Enter" && saveBudget()}
-                className="w-20 rounded-md border border-edge bg-raised px-2 py-1 text-right text-[13px] focus-visible:outline-2 focus-visible:outline-accent"
-              />
-              <Button variant="primary" onClick={saveBudget}>
-                {t("Save")}
-              </Button>
-            </>
-          )}
-        </Row>
-        <Row title={t("Spent today")}>
-          <Meter fraction={budgetFraction(s)} label={t("Spent today")} />
-        </Row>
       </Group>
-      <Group title={t("Providers")}>
+      <ProviderList title={t("Subscription for Arc chats")} detail={t(settingsItem("accounts").detail)}>
         <ProviderCard
           id="chatgpt"
           title="ChatGPT"
           chip={t("Plus/Pro plan")}
-          line={connected(a) ? t("Connected") + (a?.email ? ` · ${a.email}` : "") : account === "connecting" ? t("Connecting in the browser…") : t("Not connected")}
-          problem={account === "needs_sign_in" || !!a?.limitReached}
-          action={account === "connected" ? undefined : <SignInButton a={a} busy={busy} onSignIn={() => void accountCall("/cloud/chatgpt/connect")} />}
+          line={accountFailed ?? accountLine()}
+          problem={!!accountFailed || accountProblem(a)}
+          action={account === "connected" || openCard === "chatgpt" ? undefined : <SignInButton a={a} busy={busy} onSignIn={() => void accountCall("/cloud/chatgpt/connect")} />}
           {...card("chatgpt")}
         >
           <ChatGPTAccountRow
@@ -162,11 +186,45 @@ export function CloudProviders() {
             open={openLink}
           />
         </ProviderCard>
+      </ProviderList>
+      <ProviderList title={t("API access for Arc chats")} detail={t("The daily budget covers API calls on this Mac. Subscription usage is separate.")}>
         {[...KEYED, { id: "custom" as const, title: t("Compatible endpoint") }].map(({ id, title }) => (
-          <ProviderCard key={id} id={id} title={title} chip={id === "custom" ? undefined : t("API key")} line={providerLine(provider(id), id, s.enabled, lang)} action={activeSwitch(id, title)} {...card(id)}>
-            <KeyProvider id={id} label={title} p={provider(id)} write={write} open={openLink} />
+          <ProviderCard key={id} id={id} title={title} chip={id === "custom" ? t("Optional key") : t("API key")} line={providerLine(provider(id), id, s.enabled, lang)} action={activeSwitch(id, title)} {...card(id)}>
+            <KeyProvider id={id} label={title} p={provider(id)} write={write} open={openLink} busy={busy} />
           </ProviderCard>
         ))}
+        <Row item="cloud" detail={budgetLine(s, lang)} say={budgetSay} below={choice === OTHER && (
+          <div className="flex flex-wrap items-center justify-end gap-2">
+            <input
+              value={other ?? dollars(s.budget, lang).replace(" $", "")}
+              aria-label={t("Daily budget in dollars")}
+              disabled={busy}
+              onChange={(e) => { setBudgetSay(null); setOther(e.target.value); }}
+              onKeyDown={(e) => e.key === "Enter" && saveBudget()}
+              className="w-20 rounded-md border border-edge bg-raised px-2 py-1 text-right text-[13px] focus-visible:outline-2 focus-visible:outline-accent"
+            />
+            <Button variant="primary" disabled={busy} onClick={saveBudget}>{t("Save")}</Button>
+          </div>
+        )}>
+          <Select
+            label={t("Daily budget")}
+            disabled={busy}
+            value={choice}
+            options={[...BUDGETS.map((b, i) => ({ id: i, label: t("{amount} a day", { amount: dollars(b, lang) }) })), { id: OTHER, label: t("Other…") }]}
+            onChange={pickBudget}
+          />
+        </Row>
+        <Row title={t("Spent today")} detail={spendingSource(s, lang)}>
+          <Meter fraction={budgetFraction(s)} label={t("Spent today")} />
+          <button type="button" className="focus-ring rounded-md p-1.5 text-muted hover:bg-panel hover:text-ink" aria-label={t("Refresh spending")} title={t("Refresh spending")} disabled={busy} onClick={reload}>
+            <RefreshCw size={14} aria-hidden />
+          </button>
+        </Row>
+        <CloudHistory state={s} />
+      </ProviderList>
+      <Group title={t("External agents")} footnote={t("Arc keeps its chat model. Each online agent uses its own account and may incur charges.")}>
+        <Row item="externalAgents" />
+        <Row title={t("To use Grok as Arc’s model, enter an xAI API key. For individual tasks, sign in to Grok Build and choose + → Delegate.")} />
       </Group>
       {welcome && (
         <AlertDialog.Root open onOpenChange={(o) => !o && understood()}>

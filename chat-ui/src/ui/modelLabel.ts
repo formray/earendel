@@ -49,18 +49,31 @@ export function answerModel(id: string, models: ModelChoice[] | undefined): stri
 
 const OFF = "spento";
 const ON = "acceso";
+const isOff = (id: string) => [OFF, "off", "none", "false"].includes(id);
+
+/** A saved local level can outlive the model in a slot. The engine lists efforts lowest first.
+ * When reasoning is mandatory, its first effort is the closest available level to Off. */
+export function availableLevel(id: string | null | undefined, levels: ReasoningLevel[]): string | null {
+  if (!id) return null;
+  if (levels.some((level) => level.id === id)) return id;
+  if (!isOff(id)) return null;
+  const off = levels.find((level) => isOff(level.id));
+  if (off) return off.id;
+  const first = levels[0]?.id;
+  return first && first !== ON && first !== "on" ? first : null;
+}
 
 /**
  * The chat's reasoning level carried to the model chosen next, by the host's rule (`thinking::nearest`,
  * contract 1.25.0 §3.8): the levels are each model's own. The same id when the new model has it; off stays off
- * where the model can be turned off; else the level at the same share of the way among the thinking ones
+ * where possible and goes to the minimum otherwise; other efforts keep their position on the scale
  * (Qwen3.8 27B `xhigh` → Inkling 2 Mini `max`, `low` → a switch-only model's `acceso`); else automatic (null).
  */
 export function nearestLevel(id: string | null, from: ReasoningLevel[], to: ReasoningLevel[]): string | null {
   if (id == null) return null;
   const target = to.map((l) => l.id);
   if (target.includes(id)) return id;
-  if (id === OFF) return null;
+  if (isOff(id)) return availableLevel(id, to);
   // On, carried to a model with named efforts: it decides per message.
   if (id === ON) return null;
   const thinking = target.filter((x) => x !== OFF);

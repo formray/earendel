@@ -10,7 +10,8 @@
 //! `part_check_failed` with the check's output, `merge_conflict` with the paths, or the reason the
 //! builder stopped. A part that is not merged is not thrown away (2026-11-29): the files the builder
 //! wrote inside its part, and nobody changed in the project meanwhile, are left in the project and
-//! named in `kept`, so Arc finishes from them. The copy is removed either way.
+//! named in `kept`, so Arc finishes from them. An accepted Stop withholds both
+//! merges and unfinished drafts. The copy is removed either way.
 //!
 //! Several build calls in one turn run at the same time, up to the job's `parallel` cap, which the
 //! host sets from the engine's free slots and memory ([`run_bounded`], tool_loop.rs).
@@ -32,7 +33,7 @@ use std::task::Poll;
 /// A builder's turns, or the helpers' steps from Settings when the person set more. No wall clock: a
 /// builder is bounded by its turns, its conversation and the person's Stop, never by time (founder,
 /// 2026-11-29: no time cap cuts a slow model; a fixed 30 minutes, then an hour, forced a part to report
-/// on a 10 tokens/s model). What a builder wrote when it stops stays in the project.
+/// on a 10 tokens/s model). A builder that runs out of budget can leave drafts.
 pub const BUILD_TURNS: i64 = 24;
 /// A builder reads and writes a part's code: twice an explorer's conversation, for a 64K context;
 /// it grows with the served context and never exceeds Arc's own view (`Subagent::budget`).
@@ -299,7 +300,7 @@ pub fn parts_note_for(brief: &Value, host_builds: bool) -> Option<String> {
 }
 
 /// `files` of a workspace: path to content.
-fn snapshot(ws: &dyn Workspace) -> JR<BTreeMap<String, Value>> {
+pub(crate) fn snapshot(ws: &dyn Workspace) -> JR<BTreeMap<String, Value>> {
     let mut out = BTreeMap::new();
     for row in py::list(&ws.list_files()?) {
         let path = py::idx(row, "path")?.clone();
@@ -310,7 +311,7 @@ fn snapshot(ws: &dyn Workspace) -> JR<BTreeMap<String, Value>> {
 
 /// The sources of a workspace: path to the SHA-256 of their content, as its listing gives it (a
 /// file is read again only when it changed). Two of them compare like two [`snapshot`]s.
-fn digests(ws: &dyn Workspace) -> JR<BTreeMap<String, Value>> {
+pub(crate) fn digests(ws: &dyn Workspace) -> JR<BTreeMap<String, Value>> {
     let mut out = BTreeMap::new();
     for row in py::list(&ws.list_files()?) {
         out.insert(py::str_of(py::idx(row, "path")?), py::idx(row, "sha256")?.clone());
@@ -324,7 +325,7 @@ fn contents<'p>(ws: &dyn Workspace, paths: impl IntoIterator<Item = &'p String>)
 }
 
 /// The same collaborators on another workspace.
-fn on<'b>(h: &'b Host<'b>, workspace: &'b dyn Workspace) -> Host<'b> {
+pub(crate) fn on<'b>(h: &'b Host<'b>, workspace: &'b dyn Workspace) -> Host<'b> {
     Host {
         workspace,
         cancel: h.cancel,
@@ -624,6 +625,12 @@ async fn build_in_copy(
     let checked = match run.checked.take() {
         Some(checked) => checked,
         None => {
+            if h.cancel.is_set() {
+                return Err(JobError::cancelled());
+            }
+            if agent.stop_asked() {
+                return Ok((with_copy(user_stopped(job, h), &how), turns));
+            }
             agent.step(name, &arguments, job.journal().map(|j| j.last_seq() + 1));
             job.call_tool_for_helper(&child, name, &arguments, turn).await?.0.unwrap_or(Value::Null)
         }
@@ -643,6 +650,15 @@ async fn build_in_copy(
     let missing: Vec<_> = part.files.iter().filter(|path| coordinated && !final_files.contains_key(*path)).collect();
     let check_ok = checked.get("ok") == Some(&json!(true));
     let check = json!({"call": name, "arguments": arguments, "ok": check_ok, "exit_code": get(&checked, "exit_code")});
+    // Both report paths can wait on a private check. A panel Stop accepted
+    // during that wait or the final reads must also veto the failed-check
+    // path, which otherwise leaves unfinished files in the parent project.
+    if h.cancel.is_set() {
+        return Err(JobError::cancelled());
+    }
+    if !agent.begin_handoff() {
+        return Ok((with_copy(user_stopped(job, h), &how), turns));
+    }
     // Merge: a reported part whose check passed, with nothing outside it and only files nobody changed
     // in the project since the copy was taken.
     if reported && check_ok && missing.is_empty() && changes.outside.is_empty() && changes.conflicts.is_empty() {

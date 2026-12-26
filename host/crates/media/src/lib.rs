@@ -229,6 +229,16 @@ pub fn ocr_pdf(path: &Path, pages: &[usize]) -> Result<Vec<(usize, String)>, Str
     Ok(v["pages"].as_array().into_iter().flatten().filter_map(|p| Some((p["page"].as_u64()? as usize, p["text"].as_str()?.to_string()))).collect())
 }
 
+/// A bounded snapshot for the native viewer. Never run a PDF parser in the host.
+pub fn pdf_page(path: &Path, page: u32) -> Result<Value, String> {
+    let v = run(&["pdf-page".as_ref(), path.as_os_str(), page.to_string().as_ref()], 30)?;
+    if v["ok"] != true || v["page"] != page || v["pages"].as_u64().unwrap_or(0) < u64::from(page)
+        || !v["png"].as_str().is_some_and(|s| s.starts_with("iVBORw0KGgo")) {
+        return Err("unreadable".into());
+    }
+    Ok(json!({"ok":true,"page":page,"pages":v["pages"],"png":v["png"]}))
+}
+
 /// [`ocr_pdf`] of a PDF held in memory (written to a private temporary file for the helper).
 pub fn ocr_pdf_bytes(bytes: &[u8], pages: &[usize]) -> Result<Vec<(usize, String)>, String> {
     let work = Work::new()?;

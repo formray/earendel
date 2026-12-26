@@ -21,6 +21,7 @@ pub struct Progress {
     pub done: u64,
     pub total: u64,
     pub error: Option<String>,
+    pub projector: Option<String>,
 }
 
 #[derive(Default)]
@@ -55,13 +56,27 @@ pub fn split_parts(path: &Path) -> Option<(Vec<PathBuf>, u32)> {
     Some(((1..=count).map(|i| path.with_file_name(format!("{stem}-{i:05}-of-{count:05}.gguf"))).collect(), index))
 }
 
-// Persist the intended pairing before any model bytes can become visible. The same
-// receipts used by installed() must then match for *both* files, including on restart.
-// Only absence of the selection file means an older download.
-fn selected_projector(model: &Path, projectors: &[&Path]) -> Option<Option<PathBuf>> {
+// Split sets use their own directory. A missing manifest here means a transfer
+// is incomplete, never an old download. Detect changes since verification
+// without rehashing tens of GB on each /found poll. Retry rehashes every part.
+const SPLIT_PREFIX: &str = ".split-";
+
+fn file_stamp(path: &Path) -> std::io::Result<Value> {
+    let meta = std::fs::symlink_metadata(path)?;
+    if !meta.is_file() { return Err(std::io::Error::other("expected regular file")); }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        Ok(json!([meta.ino(), meta.ctime(), meta.ctime_nsec(), meta.mtime(), meta.mtime_nsec()]))
+    }
+    #[cfg(not(unix))]
+    Ok(json!(meta.modified()?))
+}
+
+fn selected_projector(model: &Path, projectors: &[&Path], split_dir: bool) -> Option<Option<PathBuf>> {
     let bytes = match std::fs::read(model.with_extension("gguf.selection.json")) {
         Ok(bytes) => bytes,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+        Err(e) if !split_dir && e.kind() == std::io::ErrorKind::NotFound => {
             return Some(match projectors { [only] => Some(only.to_path_buf()), _ => None });
         }
         Err(_) => return None,
@@ -70,8 +85,15 @@ fn selected_projector(model: &Path, projectors: &[&Path]) -> Option<Option<PathB
     let matches = |p: &Path, spec: &Value| {
         p.file_name().and_then(|n| n.to_str()) == spec["file"].as_str()
             && spec["size"].as_u64().zip(spec["sha256"].as_str()).is_some_and(|(size, sha)| receipt_matches(p, size, sha))
+            && (!split_dir || file_stamp(p).is_ok_and(|stamp| stamp == spec["stamp"]))
     };
-    if !matches(model, &choice["model"]) { return None; }
+    if split_dir {
+        let (paths, index) = split_parts(model)?;
+        let specs = choice["parts"].as_array()?;
+        if index != 1 || paths.len() != specs.len() || !paths.iter().zip(specs).all(|(p, spec)| matches(p, spec)) {
+            return None;
+        }
+    } else if !matches(model, &choice["model"]) { return None; }
     match choice.get("projector")? {
         Value::Null => Some(None),
         spec => projectors.iter().find(|p| matches(p, spec)).map(|p| Some(p.to_path_buf())),
@@ -84,22 +106,48 @@ pub fn found(models: &Path) -> Vec<Value> {
     let pinned = crate::catalog::Catalog::pinned();
     let catalog: HashSet<PathBuf> = OFFERS.iter().map(|o| folder(models, o).join(o.file))
         .chain(pinned.entries.iter().chain(pinned.alternatives.iter()).flat_map(|e| e.hf_files()).map(|f| f.path(models))).collect();
+    found_excluding(models, &catalog)
+}
+
+/// This store contains only manual downloads. Even files named like catalog
+/// entries are separate copies, not the shared files shown in catalog rows.
+pub(crate) fn found_private(models: &Path) -> Vec<Value> {
+    found_excluding(models, &HashSet::new())
+}
+
+fn found_excluding(models: &Path, catalog: &HashSet<PathBuf>) -> Vec<Value> {
     let mut out = Vec::new();
     let Ok(dirs) = std::fs::read_dir(models.join("offers")) else { return out };
-    for dir in dirs.flatten().map(|d| d.path()).filter(|p| p.is_dir()) {
-        let verified = |p: &Path| p.extension().is_some_and(|e| e == "gguf") && p.with_extension("gguf.sha256").exists();
-        let files: Vec<PathBuf> = std::fs::read_dir(&dir).into_iter().flatten().flatten().map(|e| e.path()).filter(|p| verified(p)).collect();
-        let name = |p: &PathBuf| p.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
-        let projectors: Vec<_> = files.iter().filter(|p| name(p).to_ascii_lowercase().contains("mmproj")).map(PathBuf::as_path).collect();
-        // A model's separate MTP head is not a model (measuring one crashed llama-server, 2026-11-29).
-        let head = |p: &PathBuf| crate::gguf::is_mtp_head(p).unwrap_or(false);
-        // A split model is one row, its first part, with the bytes of every part (bug060 A2).
-        let later_part = |p: &PathBuf| split_parts(p).is_some_and(|(_, i)| i > 1);
-        let bytes = |p: &PathBuf| split_parts(p).map_or_else(|| vec![p.clone()], |(all, _)| all).iter().map(|q| std::fs::metadata(q).map(|m| m.len()).unwrap_or(0)).sum::<u64>();
-        for f in files.iter().filter(|p| !name(p).to_ascii_lowercase().contains("mmproj") && !catalog.contains(*p) && !later_part(p) && !head(p)) {
-            let Some(projector) = selected_projector(f, &projectors) else { continue };
-            let repo = dir.file_name().map(|n| n.to_string_lossy().replacen("--", "/", 1)).unwrap_or_default();
-            out.push(json!({"repo": repo, "file": name(f), "path": f, "mmproj_path": projector, "size_bytes": bytes(f)}));
+    for entry in dirs.flatten().filter(|e| e.file_type().is_ok_and(|t| t.is_dir())) {
+        let dir = entry.path();
+        let repo = entry.file_name().to_string_lossy().replacen("--", "/", 1);
+        let mut scan = |folder: &Path, split_dir: bool| {
+            let verified = |p: &Path| p.extension().is_some_and(|e| e == "gguf") && p.is_file() && p.with_extension("gguf.sha256").is_file();
+            let files: Vec<PathBuf> = std::fs::read_dir(folder).into_iter().flatten().flatten().map(|e| e.path()).filter(|p| verified(p)).collect();
+            let name = |p: &PathBuf| p.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+            let projectors: Vec<_> = files.iter().filter(|p| name(p).to_ascii_lowercase().contains("mmproj")).map(PathBuf::as_path).collect();
+            for f in &files {
+                let lower = name(f).to_ascii_lowercase();
+                if lower.contains("mmproj") || crate::model_search::auxiliary(&lower) || catalog.contains(f) { continue; }
+                let bytes = match split_parts(f) {
+                    Some((parts, 1)) if parts.iter().all(|p| verified(p)) => parts.iter().map(|q| std::fs::metadata(q).map(|m| m.len()).unwrap_or(0)).sum(),
+                    Some(_) => continue,
+                    None if split_dir => continue,
+                    None => std::fs::metadata(f).map(|m| m.len()).unwrap_or(0),
+                };
+                if crate::gguf::is_mtp_head(f).unwrap_or(false) { continue; }
+                let Some(projector) = selected_projector(f, &projectors, split_dir) else { continue };
+                let sha = std::fs::read_to_string(f.with_extension("gguf.sha256")).ok()
+                    .map(|s| s.trim().to_ascii_lowercase())
+                    .filter(|s| s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit()));
+                out.push(json!({"repo": repo, "file": name(f), "path": f, "mmproj_path": projector, "size_bytes": bytes, "sha256": sha}));
+            }
+        };
+        scan(&dir, false);
+        for child in std::fs::read_dir(&dir).into_iter().flatten().flatten() {
+            if child.file_type().is_ok_and(|t| t.is_dir()) && child.file_name().to_string_lossy().starts_with(SPLIT_PREFIX) {
+                scan(&child.path(), true);
+            }
         }
     }
     out
@@ -112,7 +160,7 @@ pub fn removable(models: &Path, gguf: &Path, protected: &HashSet<PathBuf>) -> Re
     let file = gguf.canonicalize().map_err(|_| earendel_i18n::tr("il file non c'è più").to_string())?;
     let name = file.file_name().map(|n| n.to_string_lossy().to_ascii_lowercase()).unwrap_or_default();
     let inside = file.parent().is_some_and(|dir| dir != root && dir.starts_with(&root));
-    if !inside || !name.ends_with(".gguf") || name.contains("mmproj") {
+    if !inside || !name.ends_with(".gguf") || name.contains("mmproj") || split_parts(&file).is_some_and(|(_, index)| index != 1) {
         return Err(earendel_i18n::tr("Earendel rimuove solo i modelli che ha scaricato nella sua cartella").into());
     }
     if protected.contains(&file) {
@@ -294,11 +342,74 @@ fn is_found_key(key: &str) -> bool {
     key.split('/').nth(2).is_some()
 }
 
-fn record_selection(dir: &Path, parts: &[(String, String, u64, String)]) -> std::io::Result<()> {
-    let spec = |(_, name, size, sha): &(String, String, u64, String)| {
-        json!({"file": Path::new(name).file_name().and_then(|n| n.to_str()), "size": size, "sha256": sha})
+type DownloadPart = (String, String, u64, String);
+
+// Valid paths are repository-relative URL segments. A shard set must be the
+// complete, ordered series at the exact same remote path as the first part.
+fn found_part(v: &Value, projector: bool) -> Result<(String, u64, String), String> {
+    let bad = earendel_i18n::tr("file, dimensione o impronta non validi");
+    let name = v["file"].as_str().ok_or(bad)?;
+    let lower = name.to_ascii_lowercase();
+    if name.len() > 1024 || !name.ends_with(".gguf") || name.contains("..")
+        || name.split('/').any(|s| s.is_empty() || s.len() > 220 || s.starts_with('.') ||
+            !s.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_')))
+        || crate::model_search::auxiliary(&lower) || lower.rsplit('/').next().is_some_and(|s| s.contains("mmproj")) != projector {
+        return Err(bad.into());
+    }
+    let sha = v["sha256"].as_str().filter(|s| s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit())).ok_or(bad)?;
+    let size = v["size_bytes"].as_u64().filter(|n| *n > 0).ok_or(bad)?;
+    Ok((name.into(), size, sha.to_ascii_lowercase()))
+}
+
+fn looks_split(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    let file = lower.rsplit('/').next().unwrap_or(&lower).trim_end_matches(".gguf");
+    file.rsplit_once("-of-").is_some_and(|(head, count)| {
+        let digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+        digits(count) || head.rsplit_once('-').is_some_and(|(_, index)| digits(index))
+    })
+}
+
+// Never resume a partial file or overwrite a receipt through a link. The
+// preview's writable tree must not provide a path into the shared store.
+fn unlinked_target(file: &Path) -> bool {
+    let meta = match std::fs::symlink_metadata(file) {
+        Ok(meta) => meta,
+        Err(e) => return e.kind() == std::io::ErrorKind::NotFound,
     };
-    let choice = json!({"model": spec(&parts[0]), "projector": parts.get(1).map(spec)});
+    #[cfg(unix)]
+    if std::os::unix::fs::MetadataExt::nlink(&meta) != 1 { return false; }
+    meta.is_file()
+}
+
+fn safe_destination(file: &Path) -> bool {
+    ["gguf", "gguf.sha256", "gguf.part", "gguf.selection.tmp", "gguf.selection.json"]
+        .iter().all(|ext| unlinked_target(&file.with_extension(ext)))
+}
+
+pub(crate) fn private_offer_safe(models: &Path, offer: &Offer) -> bool {
+    let dir = folder(models, offer);
+    !dir.is_symlink() && safe_destination(&dir.join(offer.file))
+        && offer.mmproj.is_none_or(|(name, _, _)| safe_destination(&dir.join(name)))
+}
+
+// For an ordinary model record the chosen projector before the download,
+// including an explicit model-only choice. For split sets publish the manifest
+// only after all shards and the optional projector have been verified.
+fn record_selection(dir: &Path, parts: &[DownloadPart], model_parts: usize, stamps: &[Value]) -> std::io::Result<()> {
+    let spec = |i: usize| {
+        let (_, name, size, sha) = &parts[i];
+        let file = Path::new(name).file_name().unwrap_or_default();
+        let mut v = json!({"file": file.to_str(), "size": size, "sha256": sha});
+        if let Some(stamp) = stamps.get(i) { v["stamp"] = stamp.clone(); }
+        v
+    };
+    let mut choice = json!({"projector": (parts.len() > model_parts).then(|| spec(model_parts))});
+    if model_parts > 1 {
+        choice["parts"] = Value::Array((0..model_parts).map(spec).collect());
+    } else {
+        choice["model"] = spec(0);
+    }
     let model = dir.join(Path::new(&parts[0].1).file_name().unwrap_or_default());
     let tmp = model.with_extension("gguf.selection.tmp");
     std::fs::create_dir_all(dir)?;
@@ -311,7 +422,7 @@ impl OfferDownloads {
     pub fn found_transfers(&self) -> Vec<Value> {
         let running = self.running.lock().unwrap_or_else(|e| e.into_inner());
         running.iter().filter(|(key, _)| is_found_key(key)).map(|(key, (p, _))| {
-            json!({"key": key, "state": p.state, "done": p.done, "total": p.total, "error": p.error})
+            json!({"key": key, "state": p.state, "done": p.done, "total": p.total, "projector": p.projector, "error": p.error})
         }).collect()
     }
 
@@ -326,26 +437,52 @@ impl OfferDownloads {
     }
 
     /// A model found on Hugging Face (model_search.rs), not in the catalog: `{repo, revision, file,
-    /// size_bytes, sha256, mmproj?: {file, size_bytes, sha256}}`, checked the same way.
+    /// size_bytes, sha256, parts?, mmproj?}`. For a split GGUF, file/size/hash refer to
+    /// part one, repeated as the first entry in the complete ordered parts array.
     pub fn start_found(self: &Arc<Self>, v: &Value, models: &Path, base: &str) -> Result<Value, String> {
         let repo = v["repo"].as_str().filter(|r| crate::model_search::repo_ok(r)).ok_or(earendel_i18n::tr("repository non valido"))?;
         let revision = v["revision"].as_str().filter(|s| s.len() == 40 && s.chars().all(|c| c.is_ascii_hexdigit())).ok_or(earendel_i18n::tr("commit non valido"))?;
-        let part = |p: &Value| -> Option<(String, u64, String)> {
-            let file = p["file"].as_str().filter(|f| f.ends_with(".gguf") && !f.contains("..") && !f.starts_with('/'))?;
-            let sha = p["sha256"].as_str().filter(|s| s.len() == 64 && s.chars().all(|c| c.is_ascii_hexdigit()))?;
-            Some((file.to_string(), p["size_bytes"].as_u64().filter(|n| *n > 0)?, sha.to_ascii_lowercase()))
-        };
-        let model = part(v).ok_or("file, dimensione o impronta mancanti")?;
-        let mut parts = vec![model.clone()];
-        if v["mmproj"].is_object() {
-            parts.push(part(&v["mmproj"]).ok_or(earendel_i18n::tr("il proiettore delle immagini non è valido"))?);
-        }
+        let model = found_part(v, false)?;
         let key = format!("{repo}/{}", model.0);
-        let dir = models.join("offers").join(repo.replace('/', "--"));
+        let mut dir = models.join("offers").join(repo.replace('/', "--"));
+        if dir.is_symlink() { return Err(earendel_i18n::tr("cartella del modello non valida").into()); }
+        let mut parts = if looks_split(&model.0) || v.get("parts").is_some() {
+            let bad = earendel_i18n::tr("parti GGUF mancanti o non valide");
+            let rows = v["parts"].as_array().filter(|a| (2..=128).contains(&a.len())).ok_or(bad)?;
+            let suffix = format!("-00001-of-{:05}.gguf", rows.len());
+            let stem = model.0.strip_suffix(&suffix).filter(|s| !s.is_empty() && !s.ends_with('/')).ok_or(bad)?;
+            let mut shards = Vec::with_capacity(rows.len());
+            for (i, row) in rows.iter().enumerate() {
+                let part = found_part(row, false)?;
+                if part.0 != format!("{stem}-{:05}-of-{:05}.gguf", i + 1, rows.len()) || (i == 0 && part != model) {
+                    return Err(bad.into());
+                }
+                shards.push(part);
+            }
+            // Keep basenames for llama.cpp, but never let subfolders with equal
+            // basenames overwrite one another or a catalog model.
+            dir.push(format!("{SPLIT_PREFIX}{}", hex(&Sha256::digest(model.0.as_bytes()))));
+            if dir.is_symlink() { return Err(bad.into()); }
+            shards
+        } else {
+            vec![model]
+        };
+        let model_parts = parts.len();
+        if !v["mmproj"].is_null() {
+            let projector = found_part(&v["mmproj"], true)?;
+            if looks_split(&projector.0) { return Err(earendel_i18n::tr("il proiettore delle immagini non è valido").into()); }
+            parts.push(projector);
+        }
+        for (name, _, _) in &parts {
+            let file = dir.join(Path::new(name).file_name().unwrap_or_default());
+            if !safe_destination(&file) {
+                return Err(earendel_i18n::tr("destinazione del download non valida").into());
+            }
+        }
         let urls = parts.into_iter().map(|(name, size, sha)| {
             (format!("{}/{repo}/resolve/{revision}/{name}", base.trim_end_matches('/')), name, size, sha)
         }).collect();
-        self.run(&key, dir, urls)
+        self.run(&key, dir, urls, model_parts)
     }
 
     /// Starts the offer named by its model `file`, from its pinned origin.
@@ -355,48 +492,52 @@ impl OfferDownloads {
             return Ok(json!({"file": file, "state": "installed"}));
         }
         let urls = catalog_parts(offer, hf_base, registry);
-        self.run(file, folder(models, offer), urls)
+        self.run(file, folder(models, offer), urls, 1)
     }
 
-    fn run(self: &Arc<Self>, file: &str, dir: PathBuf, parts: Vec<(String, String, u64, String)>) -> Result<Value, String> {
-        let total: u64 = parts.iter().map(|p| p.2).sum();
+    fn run(self: &Arc<Self>, file: &str, dir: PathBuf, parts: Vec<DownloadPart>, model_parts: usize) -> Result<Value, String> {
+        let total = parts.iter().try_fold(0u64, |sum, p| sum.checked_add(p.2)).ok_or(earendel_i18n::tr("dimensione totale non valida"))?;
         let stop = Arc::new(AtomicBool::new(false));
         {
             let mut running = self.running.lock().unwrap_or_else(|e| e.into_inner());
             if running.get(file).is_some_and(|(p, _)| p.state == "downloading" || p.state == "verifying") {
                 return Ok(json!({"file": file, "state": "downloading"}));
             }
-            running.insert(file.into(), (Progress { state: "downloading".into(), done: 0, total, error: None }, stop.clone()));
+            let projector = parts.get(model_parts).map(|p| p.1.clone());
+            running.insert(file.into(), (Progress { state: "downloading".into(), done: 0, total, error: None, projector }, stop.clone()));
         }
         let me = self.clone();
         let answer = json!({"file": file, "state": "downloading"});
         let file = file.to_string();
         std::thread::spawn(move || {
-            if is_found_key(&file) {
-                if let Err(e) = record_selection(&dir, &parts) {
-                    me.set(&file, |p| {
-                        p.state = "failed".into();
-                        p.error = Some(e.to_string());
-                    });
-                    return;
-                }
+            let fail = |why: String| me.set(&file, |p| {
+                p.state = if stop.load(Ordering::SeqCst) { "cancelled".into() } else { "failed".into() };
+                p.error = Some(why);
+            });
+            let mut stamps = Vec::new();
+            if is_found_key(&file) && model_parts == 1 {
+                if let Err(e) = record_selection(&dir, &parts, model_parts, &[]) { return fail(e.to_string()); }
             }
             let mut before = 0u64;
-            for (url, name, size, sha) in parts {
-                let local = dir.join(Path::new(&name).file_name().unwrap_or_default());
-                let result = fetch_offer_part(&url, &local, size, &sha, &mut |phase, done| me.set(&file, |p| {
+            for (url, name, size, sha) in &parts {
+                let local = dir.join(Path::new(name).file_name().unwrap_or_default());
+                let result = fetch_offer_part(url, &local, *size, sha, &mut |phase, done| me.set(&file, |p| {
                     if p.state != phase { p.state = phase.into(); }
-                    p.done = before + done;
+                    p.done = before + done.min(*size);
                 }), &stop);
-                if let Err(why) = result {
-                    let cancelled = stop.load(Ordering::SeqCst);
-                    me.set(&file, |p| {
-                        p.state = if cancelled { "cancelled".into() } else { "failed".into() };
-                        p.error = Some(why);
-                    });
-                    return;
+                if let Err(why) = result { return fail(why); }
+                // Save each stamp at verification time. An earlier shard can
+                // change on disk while the remaining GB are still in flight.
+                if model_parts > 1 {
+                    match file_stamp(&local) {
+                        Ok(stamp) => stamps.push(stamp),
+                        Err(e) => return fail(e.to_string()),
+                    }
                 }
                 before += size;
+            }
+            if model_parts > 1 {
+                if let Err(e) = record_selection(&dir, &parts, model_parts, &stamps) { return fail(e.to_string()); }
             }
             me.set(&file, |p| {
                 p.state = "installed".into();

@@ -634,3 +634,47 @@ fn workbook_inline_total_with_trailing_notes_and_a_repeated_amount() {
     assert!(sum["outline_warning"].as_str().unwrap().contains("double-count"));
     assert!(tables.query(&file,"SELECT * FROM stock WHERE Place = 'TOTALI'",None).get("outline_warning").is_none());
 }
+
+#[test]
+fn the_card_flags_mixed_signs_even_when_the_sample_only_shows_positive_numbers() {
+    let d = dir("mixed-signs");
+    let file = d.0.join("energy.xlsx");
+    let t = |s: &str| Cell::Text(s.to_owned());
+    let mut measurements = vec![vec![t("day"), t("flow"), t("distance")]];
+    for (i, flow) in [21, 17, 15, 8, 2, -13, -9].into_iter().enumerate() {
+        measurements.push(vec![t(&format!("D{i}")), Cell::Number(flow.to_string()), Cell::Number((i + 1).to_string())]);
+    }
+    std::fs::write(&file, xlsx(&[("Readings", measurements, &[])])).unwrap();
+    let tables = Tables::new(d.0.join("cache"));
+    let card = tables.card(&file);
+    assert_eq!(card["ok"], true, "{card}");
+    assert_eq!(rows(&tables.query(&file, "select sum(flow) from readings", None))[0][0], "41");
+    let content = earendel_tables::card_text(&card);
+    let line = |name: &str| content.lines().find(|line| line.starts_with(&format!("- \"{name}\" "))).unwrap();
+    assert!(line("flow").contains("both signs") && line("flow").contains("SUM("), "{content}");
+    assert!(!line("distance").contains("both signs"));
+}
+
+#[test]
+fn workbook_read_is_all_sheets_or_no_inline_rows() {
+    let d = dir("small-book");
+    let file = d.0.join("supply.xlsx");
+    let sheet = |n: usize| {
+        let t = |s: &str| Cell::Text(s.to_owned());
+        let mut rows = vec![vec![t("Item"), t("Count")]];
+        rows.extend((1..=n).map(|i| vec![t("unseen"), Cell::Number(i.to_string())]));
+        rows
+    };
+    write(&file, &xlsx(&[("Store", sheet(5), &[]), ("Returns", sheet(6), &[])]));
+    let tables = Tables::new(d.0.join("cache"));
+    let data = tables.small_workbook_rows(&file).expect("a short workbook fits");
+    assert_eq!(data.as_array().unwrap().len(), 2);
+    assert_eq!(data[0]["sheet"], "Store");
+    assert_eq!(data[1]["sheet"], "Returns");
+    assert_eq!(data[1]["columns"], serde_json::json!(["Item", "Count"]));
+    assert_eq!(data[1]["rows"][5][1], "6");
+    // No sample of the first sheet can be mistaken for the whole data set.
+    let large = d.0.join("large.xlsx");
+    write(&large, &xlsx(&[("Small", sheet(5), &[]), ("Large", sheet(240), &[])]));
+    assert!(tables.small_workbook_rows(&large).is_none());
+}

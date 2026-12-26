@@ -19,8 +19,10 @@
 //!   one refresh at a time. Disconnecting revokes the refresh token at the revocation endpoint,
 //!   then deletes the tokens; the host id and client id stay for the next sign-in, as documented.
 //! - Models come from `GET /v1/models` (`visibility: "list"`), answers from `POST /v1/responses`
-//!   with `store: false` and `stream: true`. Only Earendel's chat uses the plan (developer jobs
-//!   never reach the gate, `host/src/cloud_gate.rs`), and only for the person's own messages.
+//!   with `store: false` and `stream: true`. Diagnostics uses the same plan transport for
+//!   an explicitly submitted preview, without the chat's tools or local fallback.
+
+mod diagnosis;
 
 use earendel_i18n::{tr, trf};
 use super::egress;
@@ -432,6 +434,50 @@ pub struct ChatGpt {
     limit_reached: Mutex<Option<u64>>,
 }
 
+/// Ordinary chat can explain a failure to the person. A diagnosis only
+/// returns the fixed category, never an upstream error body.
+struct PlanError {
+    kind: &'static str,
+    reason: String,
+}
+
+impl PlanError {
+    fn new(kind: &'static str, reason: impl Into<String>) -> Self {
+        Self { kind, reason: reason.into() }
+    }
+
+    fn category(status: u16, code: &str) -> &'static str {
+        match code {
+            "subscription_sharing_usage_limit_exceeded" | "insufficient_quota" => "quota",
+            "subscription_sharing_usage_unavailable" | "subscription_sharing_user_unavailable" => "unavailable",
+            "subscription_sharing_invalid_user" | "subscription_sharing_user_not_eligible"
+            | "subscription_sharing_route_not_supported" | "chatpass_v2_scope_not_authorized"
+            | "chatpass_v2_invalid_authorization_context" => "permission",
+            _ => match status {
+                401 | 403 => "permission",
+                429 => "quota",
+                408 | 504 => "network",
+                _ => "unavailable",
+            },
+        }
+    }
+}
+
+/// A single plan request, including a possible 401 renewal. Record its
+/// outcome even on a failed connection, a cut stream or a dropped reader.
+struct PlanCall {
+    guard: super::Out,
+    started: Instant,
+    record: egress::Record,
+    label: String,
+}
+
+impl Drop for PlanCall {
+    fn drop(&mut self) {
+        self.guard.0.finish_plan(&mut self.record, self.started, &self.label);
+    }
+}
+
 impl ChatGpt {
     pub fn new(dir: &Path, keys: Arc<dyn super::keys::KeyStore>, issuer: &str, api_base: &str, opener: Opener) -> ChatGpt {
         ChatGpt {
@@ -818,32 +864,42 @@ impl ChatGpt {
         Err("401".into())
     }
 
-    /// Answers `body` (Ollama's chat or generate) with ChatGPT model `name` (`cloud/chatgpt/<slug>`),
-    /// or says why it may not: `Err` is the reason the person reads, and the facade answers locally.
-    pub fn start(self: &Arc<Self>, cloud: Arc<super::Cloud>, name: &str, body: &Value, mode: Mode) -> Result<(Response, Value), String> {
-        self.start_tracked(cloud, name, body, mode, &mut super::PayloadDispatch::NotAttempted)
-    }
-
-    pub(crate) fn start_tracked(self: &Arc<Self>, cloud: Arc<super::Cloud>, name: &str, body: &Value, mode: Mode, dispatch: &mut super::PayloadDispatch) -> Result<(Response, Value), String> {
-        let slug = name.strip_prefix(PREFIX).filter(|s| super::config::model_id_ok(s)).ok_or(tr("nome di modello ChatGPT non valido"))?.to_string();
+    fn open_plan(&self, cloud: &Arc<super::Cloud>, name: &str, body: &Value, dispatch: &mut super::PayloadDispatch, tools: bool) -> Result<(PlanCall, net::Response), PlanError> {
+        let slug = name.strip_prefix(PREFIX).filter(|s| super::config::model_id_ok(s))
+            .ok_or_else(|| PlanError::new("invalid", tr("nome di modello ChatGPT non valido")))?;
         if !self.usable() {
             let a = self.account();
-            return Err(if a.needs_sign_in { tr("l'accesso a ChatGPT è scaduto: ricollega l'account nelle Impostazioni").into() }
-                       else if self.tokens().is_some() { tr("l'uso del piano ChatGPT non è concesso: abilitalo nelle Impostazioni").into() }
-                       else { tr("ChatGPT non è collegato").into() });
+            let reason = if a.needs_sign_in { tr("l'accesso a ChatGPT è scaduto: ricollega l'account nelle Impostazioni") }
+                else if self.tokens().is_some() { tr("l'uso del piano ChatGPT non è concesso: abilitalo nelle Impostazioni") }
+                else { tr("ChatGPT non è collegato") };
+            return Err(PlanError::new("permission", reason));
         }
-        let model = self.model_catalog().into_iter().find(|m| m.slug == slug).ok_or_else(|| trf!("{} non è tra i modelli del tuo account ChatGPT", slug))?;
-        let mut payload = responses_request_with(body, &slug, cloud.config().chatgpt_tools)?;
+        let model = self.model_catalog().into_iter().find(|m| m.slug == slug)
+            .ok_or_else(|| PlanError::new("unavailable", trf!("{} non è tra i modelli del tuo account ChatGPT", slug)))?;
+        let mut payload = responses_request_with(body, slug, tools).map_err(|why| PlanError::new("invalid", why))?;
         if let Some(effort) = model.effort_for(&body["think"]) {
             payload["reasoning"] = json!({"effort": effort});
         }
-        let label = model.label;
         let bytes = payload.to_string().into_bytes();
-        let mut token = self.access_token()?;
-        let started = Instant::now();
-        let mut record = egress::Record { provider: ID.into(), model: slug.clone(), bytes_out: bytes.len() as u64, outcome: "failed_before_answer".into(), ..Default::default() };
-        let guard = cloud.out();
-        let mut up = None;
+        let token_error = |why| PlanError::new(if self.usable() { "network" } else { "permission" }, why);
+        let mut token = self.access_token().map_err(token_error)?;
+        let check_grant = || {
+            // Refresh can remove the plan scope. Do not retry under that new authorization.
+            if !cloud.config().enabled {
+                return Err(PlanError::new("disabled", tr("i modelli cloud sono spenti nelle Impostazioni")));
+            }
+            if !self.usable() {
+                return Err(PlanError::new("permission", tr("l'uso del piano ChatGPT non è concesso: abilitalo nelle Impostazioni")));
+            }
+            Ok(())
+        };
+        check_grant()?;
+        let mut call = PlanCall {
+            guard: cloud.out(),
+            started: Instant::now(),
+            record: egress::Record { provider: ID.into(), model: slug.into(), bytes_out: bytes.len() as u64, outcome: "failed_before_answer".into(), ..Default::default() },
+            label: model.label,
+        };
         for attempt in 0..2 {
             let req = net::Request {
                 url: format!("{}/v1/responses", self.api_base),
@@ -854,68 +910,83 @@ impl ChatGpt {
                 timeout: Some(READ_TIMEOUT),
             };
             match dispatch.send(&req) {
-                Ok(r) => {
-                    up = Some(r);
-                    break;
+                Ok(up) => {
+                    call.record.request_id = up.header("x-request-id").unwrap_or("").to_string();
+                    call.record.outcome = "interrupted".into();
+                    return Ok((call, up));
                 }
-                // An access token refused once is renewed once (it may have been revoked or rotated).
-                Err(e) if attempt == 0 && e.http.as_ref().is_some_and(|h| h.1 == 401) => match self.access_token_forced(true) {
-                    Ok(t) => token = t,
-                    Err(why) => {
-                        cloud.finish_plan(&mut record, started, &label);
-                        drop(guard);
-                        return Err(why);
-                    }
-                },
+                Err(e) if attempt == 0 && e.http.as_ref().is_some_and(|h| h.1 == 401) => {
+                    token = self.access_token_forced(true).map_err(token_error)?;
+                    check_grant()?;
+                }
                 Err(e) => {
-                    record.request_id = net::error_header(&e, "x-request-id").unwrap_or("").to_string();
-                    let why = self.failure(&e);
-                    cloud.finish_plan(&mut record, started, &label);
-                    drop(guard);
-                    return Err(why);
+                    call.record.request_id = net::error_header(&e, "x-request-id").unwrap_or("").to_string();
+                    let kind = e.http.as_ref().map_or("network", |(_, status, _, reply)| {
+                        PlanError::category(*status, json_of(reply)["error"]["code"].as_str().unwrap_or(""))
+                    });
+                    return Err(PlanError::new(kind, self.failure(&e)));
                 }
             }
         }
-        let mut up = up.ok_or(tr("ChatGPT non ha accettato l'accesso"))?;
-        record.request_id = up.header("x-request-id").unwrap_or("").to_string();
+        Err(PlanError::new("permission", tr("ChatGPT non ha accettato l'accesso")))
+    }
+
+    fn read_events(&self, call: &mut PlanCall, up: &mut net::Response, mut emit: impl FnMut(Value) -> std::io::Result<()>) -> std::io::Result<Events> {
+        let mut events = Events::default();
+        loop {
+            let line = up.readline().unwrap_or_default();
+            if line.is_empty() {
+                break;
+            }
+            call.record.bytes_in += line.len() as u64;
+            let text = String::from_utf8_lossy(&line);
+            let Some(data) = text.trim_end().strip_prefix("data:").map(str::trim) else { continue };
+            let Ok(v) = serde_json::from_str::<Value>(data) else { continue };
+            for c in events.push(&v) {
+                emit(c)?;
+            }
+            if events.ended() {
+                break;
+            }
+        }
+        call.record.input_tokens = events.input_tokens;
+        call.record.output_tokens = events.output_tokens;
+        if events.limit {
+            *self.limit_reached.lock().unwrap_or_else(|e| e.into_inner()) = Some(now());
+        }
+        if events.completed {
+            call.record.outcome = "ok".into();
+        }
+        Ok(events)
+    }
+
+    /// Answers `body` (Ollama's chat or generate) with ChatGPT model `name` (`cloud/chatgpt/<slug>`),
+    /// or says why it may not: `Err` is the reason the person reads, and the facade answers locally.
+    pub fn start(self: &Arc<Self>, cloud: Arc<super::Cloud>, name: &str, body: &Value, mode: Mode) -> Result<(Response, Value), String> {
+        self.start_tracked(cloud, name, body, mode, &mut super::PayloadDispatch::NotAttempted, None)
+    }
+
+    pub(crate) fn start_tracked(self: &Arc<Self>, cloud: Arc<super::Cloud>, name: &str, body: &Value, mode: Mode, dispatch: &mut super::PayloadDispatch, reported: Option<super::ReportedModel>) -> Result<(Response, Value), String> {
+        let (mut call, mut up) = self.open_plan(&cloud, name, body, dispatch, cloud.config().chatgpt_tools).map_err(|e| e.reason)?;
+        let label = &call.label;
         let identity = json!({"id": name, "model": label, "provider": LABEL});
         let notice = body["format"].is_null().then(|| trf!("_Risposta da {} (ChatGPT, con il tuo piano): la conversazione è uscita dal Mac._\n\n", label));
         let streaming = body["stream"].as_bool().unwrap_or(true);
         let me = self.clone();
         let model_name = name.to_string();
-        let mut run = move |send: &mut dyn FnMut(Value) -> std::io::Result<()>, record: &mut egress::Record| -> std::io::Result<Stream> {
+        let mut run = move |send: &mut dyn FnMut(Value) -> std::io::Result<()>| -> std::io::Result<Stream> {
             let mut s = Stream::new(&model_name, mode);
-            let mut events = Events::default();
-            loop {
-                // A read error ends the stream like its end: without `response.completed` it is interrupted.
-                let line = up.readline().unwrap_or_default();
-                if line.is_empty() {
-                    break;
+            let events = me.read_events(&mut call, &mut up, |c| {
+                for f in s.push(&c) {
+                    send(f)?;
                 }
-                record.bytes_in += line.len() as u64;
-                let text = String::from_utf8_lossy(&line);
-                let Some(data) = text.trim_end().strip_prefix("data:").map(str::trim) else { continue };
-                let Ok(v) = serde_json::from_str::<Value>(data) else { continue };
-                for c in events.push(&v) {
-                    for f in s.push(&c) {
-                        send(f)?;
-                    }
-                }
-                if events.ended() {
-                    break;
-                }
+                Ok(())
+            })?;
+            if let Some(note) = events.problem() {
+                send(super::note_frame(&model_name, mode, &format!("\n\n_{note}_")))?;
             }
-            record.input_tokens = events.input_tokens;
-            record.output_tokens = events.output_tokens;
-            if events.limit {
-                *me.limit_reached.lock().unwrap_or_else(|e| e.into_inner()) = Some(now());
-            }
-            match events.problem() {
-                None => record.outcome = "ok".into(),
-                Some(note) => {
-                    record.outcome = "interrupted".into();
-                    send(super::note_frame(&model_name, mode, &format!("\n\n_{note}_")))?;
-                }
+            if let (Some(model), Some(slot)) = (events.provider_model, &reported) {
+                let _ = slot.set(model);
             }
             Ok(s)
         };
@@ -930,10 +1001,8 @@ impl ChatGpt {
                     calls = Some(c.clone());
                 }
                 Ok(())
-            }, &mut record)
+            })
             .map_err(|e| e.to_string())?;
-            cloud.finish_plan(&mut record, started, &label);
-            drop(guard);
             let mut answer = s.response();
             if let (Mode::Chat, Some(c)) = (mode, calls) {
                 answer["message"]["tool_calls"] = c;
@@ -948,22 +1017,11 @@ impl ChatGpt {
         let response = Response::stream(
             "application/x-ndjson",
             Box::new(move |out| {
-                let _out = guard;
                 if let Some(n) = &notice {
                     out.send(format!("{}\n", super::note_frame(&name, mode, n)).as_bytes())?;
                 }
-                match run(&mut |f: Value| out.send(format!("{f}\n").as_bytes()), &mut record) {
-                    Ok(mut s) => {
-                        let sent = out.send(format!("{}\n", s.finish()).as_bytes());
-                        cloud.finish_plan(&mut record, started, &label);
-                        sent
-                    }
-                    Err(e) => {
-                        record.outcome = "interrupted".into();
-                        cloud.finish_plan(&mut record, started, &label);
-                        Err(e)
-                    }
-                }
+                let mut s = run(&mut |f: Value| out.send(format!("{f}\n").as_bytes()))?;
+                out.send(format!("{}\n", s.finish()).as_bytes())
             }),
         );
         Ok((response, identity))
@@ -1238,6 +1296,9 @@ pub struct Events {
     pub input_tokens: u64,
     pub output_tokens: u64,
     completed: bool,
+    /// Never inferred from the requested slug or model-generated text.
+    provider_model: Option<String>,
+    failure_kind: Option<&'static str>,
     problem: Option<String>,
     /// A usage limit stopped the answer.
     pub limit: bool,
@@ -1266,11 +1327,13 @@ impl Events {
             }
             "response.completed" => {
                 self.completed = true;
+                self.provider_model = v["response"]["model"].as_str().filter(|s| super::config::model_id_ok(s)).map(str::to_string);
                 self.usage(&v["response"]["usage"]);
                 let finish = if self.calls > 0 { "tool_calls" } else { "stop" };
                 vec![json!({"choices": [{"index": 0, "delta": {}, "finish_reason": finish}]})]
             }
             "response.incomplete" => {
+                self.failure_kind = Some("invalid");
                 self.usage(&v["response"]["usage"]);
                 let why = v["response"]["incomplete_details"]["reason"].as_str().unwrap_or(tr("motivo non indicato"));
                 self.problem = Some(trf!("La risposta di ChatGPT è incompleta ({}).", why));
@@ -1279,6 +1342,7 @@ impl Events {
             "response.failed" | "error" => {
                 let err = if kind == "error" { v.get("error").unwrap_or(v) } else { &v["response"]["error"] };
                 let code = err["code"].as_str().unwrap_or("");
+                self.failure_kind = Some(PlanError::category(0, code));
                 self.limit = code == "subscription_sharing_usage_limit_exceeded";
                 self.problem = Some(match plan_error(code) {
                     Some(t) => trf!("ChatGPT ha interrotto la risposta: {}.", t),

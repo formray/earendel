@@ -44,6 +44,13 @@ describe("the reasoning level carried to the next model (thinking::nearest)", ()
   const qwen38 = lv("spento", "low", "medium", "xhigh");
   const inkling = lv("spento", "low", "medium", "high", "max");
   const sw = lv("spento", "acceso");
+  it("carries Off to the minimum of a mandatory effort menu without inventing a switch", () => {
+    const required = lv("low", "medium", "high", "xhigh");
+    expect(nearestLevel("spento", sw, required)).toBe("low");
+    expect(nearestLevel("spento", sw, lv("acceso"))).toBeNull();
+    expect(nearestLevel("spento", sw, lv("none", "low"))).toBe("none");
+    expect(nearestLevel(null, sw, required)).toBeNull();
+  });
   it("keeps the same id, and automatic stays automatic", () => {
     expect(nearestLevel("medium", qwen38, inkling)).toBe("medium");
     expect(nearestLevel("spento", inkling, sw)).toBe("spento");

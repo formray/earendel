@@ -300,9 +300,10 @@ pub(crate) struct Shared {
     /// (its leased ports, its policy marker, whether it holds its place: true from its start until it
     /// begins to end; a run at the open level holds no ports).
     pub background: Option<(Vec<u16>, Option<String>, bool)>,
-    /// When the running background command began: at the open level no port is leased, and the
-    /// servers it starts are the listeners that began after it ([`crate::ports::own_listener`]).
-    pub background_started: Option<std::time::SystemTime>,
+    /// Two explicitly paired open-terminal services can end in either order. The
+    /// earliest surviving start bounds the loopback listeners a web check may use.
+    pub open_services: [Option<std::time::SystemTime>; 2],
+    pub open_starts: u64,
     /// A command runs beside the background one: its run marker, once known.
     pub beside: Option<Option<String>>,
     /// Stops the command beside: the background run sets it before it gives its ports back.
@@ -352,12 +353,16 @@ impl StateHandle {
     pub fn background_ports(&self) -> Option<Vec<u16>> {
         self.lock().background.as_ref().map(|(ports, _, _)| ports.clone()).filter(|p| !p.is_empty())
     }
+    /// Open shells do not lease ports. Use their admission as the startup signal.
+    pub fn open_starts(&self) -> u64 {
+        self.lock().open_starts
+    }
     /// Whether a server the running background command started listens on loopback `port`: at the
     /// open level, where no port is leased (coordinator, 2026-12-06: check_web of the job's own page).
     pub fn background_listens_on(&self, port: u16) -> bool {
         let started = {
             let state = self.lock();
-            match (&state.background, state.background_started) {
+            match (&state.background, state.open_services.iter().flatten().copied().min()) {
                 (Some((_, _, true)), Some(started)) => started,
                 _ => return false,
             }
@@ -858,9 +863,9 @@ impl Workspace {
     }
 
     /// A twin that runs one command beside this workspace while the caller keeps using it (a job's
-    /// background command): the same root, tools and shared run state, so a second run is still
-    /// refused (`workspace_busy`) until this one ends, and its output goes to `live` as it comes;
-    /// the one exception is a single `run_shell` beside it, which may connect to its leased ports
+    /// background command): the same root, tools and shared run state. Open permits two independent
+    /// services. The fenced levels keep one. Output goes to `live` as it comes.
+    /// A single `run_shell` beside it may connect to its leased ports
     /// (a server it started). It has none of this workspace's history, verified artifacts or data store, and runs only
     /// what `run_shell` runs: the sandbox lets it write in build/ only.
     pub fn command_runner(&self, live: crate::exec::LiveOutput) -> Workspace {

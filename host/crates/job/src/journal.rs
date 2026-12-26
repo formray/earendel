@@ -52,7 +52,8 @@ const DIFF_LIMIT: usize = 64 * 1024;
 /// is kept for the undo up to this size. A larger one is named in the changes without a copy.
 const READ_LIMIT: usize = 32 * 1024 * 1024;
 /// History rows of the job that are checks with evidence (`check` records).
-const CHECK_PHASES: [&str; 17] = [
+const CHECK_PHASES: [&str; 18] = [
+    "helper_check",
     "check", "real_input", "acceptance", "acceptance_overridden", "checker", "observe", "input_variants", "review_unavailable",
     "review_overridden", "working_directory",
     // What decided the end of the job (collaudo-app, 2026-11-24: none of it was in the journal).
@@ -226,6 +227,8 @@ impl std::fmt::Debug for Journal {
 pub struct Call {
     pub call_id: String,
     intent_seq: u64,
+    /// The host runs this kind in a private workspace with no copy-back.
+    private_experiment: bool,
     pub tool: String,
     pub effect: &'static str,
 }
@@ -616,10 +619,16 @@ impl Journal {
     pub fn intent(&self, turn: i64, tool: &str, arguments: &Value) -> Call {
         let mut w = self.lock();
         w.calls = if w.calls.0 == turn { (turn, w.calls.1 + 1) } else { (turn, 1) };
-        let call = Call { intent_seq: w.seq + 1, call_id: format!("{turn}.{}", w.calls.1), tool: tool.to_string(), effect: effect(tool) };
+        let call = Call {
+            intent_seq: w.seq + 1,
+            call_id: format!("{turn}.{}", w.calls.1),
+            private_experiment: tool == "delegate" && arguments["kind"] == "experiment",
+            tool: tool.to_string(),
+            effect: effect(tool),
+        };
         let mut args = arguments.clone();
         if let Some(map) = args.as_object_mut() {
-            for key in ["content", "old", "new"] {
+            for key in ["content", "old", "new", "send_line"] {
                 if let Some(text) = map.get(key).and_then(Value::as_str) {
                     let replaced = json!({"sha256": sha(text.as_bytes()), "bytes": text.len()});
                     map.insert(key.into(), replaced);
@@ -640,8 +649,16 @@ impl Journal {
         // An isolated builder reports exactly which paths it copied back, including
         // unverified drafts. A concurrent change elsewhere belongs to neither the
         // live diff nor Undo, even if the final manifest still contains it.
-        let copied = if call.tool == "delegate" {
-            result[if result["ok"] == true { "merged" } else { "kept" }].as_array()
+        // The experiment has no authority to hand back files, including on an
+        // error or a Stop. Never infer that authority from its reported result.
+        let copied: Option<&[Value]> = if call.private_experiment {
+            if before.is_none() || after.is_none() {
+                let row = obj(vec![("call_id", json!(call.call_id)), ("unknown_paths", json!(true))]);
+                self.append_locked(&mut w, "outside_builder", row, false);
+            }
+            Some(&[])
+        } else if call.tool == "delegate" {
+            result[if result["ok"] == true { "merged" } else { "kept" }].as_array().map(Vec::as_slice)
         } else {
             None
         };
@@ -1048,6 +1065,11 @@ struct JournaledRun {
 }
 
 impl crate::jobs_host::Background for JournaledRun {
+    fn submit_line(&self, line: &str) -> bool { self.inner.submit_line(line) }
+    fn close_input(&self) -> bool { self.inner.close_input() }
+    fn console_tail(&self, limit: usize) -> (Vec<u8>, usize, Vec<u16>) {
+        self.inner.console_tail(limit)
+    }
     fn output_since(&self, from: usize) -> (String, usize, usize) {
         self.inner.output_since(from)
     }
@@ -1107,6 +1129,11 @@ impl<'w> Journaled<'w> {
 impl Workspace for Journaled<'_> {
     fn has(&self, name: &str) -> bool {
         self.inner.has(name)
+    }
+    fn start_interactive_shell(&self, line: &str, timeout: f64) -> JR<Option<std::sync::Arc<dyn crate::jobs_host::Background>>> {
+        let started = now();
+        let call = self.journal.current_call();
+        Ok(self.inner.start_interactive_shell(line, timeout)?.map(|inner| self.run(inner, call, line, started, true)))
     }
     fn start_shell(&self, line: &str, timeout: f64, stdin: Option<Vec<u8>>) -> JR<Option<std::sync::Arc<dyn crate::jobs_host::Background>>> {
         let started = now();
@@ -1325,6 +1352,32 @@ pub fn resume_notes(file: File, chat: &Value, reply: &Value, digest: &Value) -> 
         }
     }
     Some((request?, plan))
+}
+
+/// Read an already opened, no-follow journal for one chat job. Reject a bad
+/// sequence or checksum. A torn last line is never considered a result.
+pub fn chat_records(file: File, key: &str) -> Option<Vec<Value>> {
+    use std::io::BufRead;
+    const MAX: u64 = 8 * 1024 * 1024;
+    let mut reader = io::BufReader::new(file.take(MAX + 1));
+    let mut line = String::new();
+    let mut rows = Vec::new();
+    let mut size = 0;
+    loop {
+        line.clear();
+        let n = reader.read_line(&mut line).ok()?;
+        size += n as u64;
+        if size > MAX {
+            return None;
+        }
+        let Some(text) = line.strip_suffix('\n') else { break };
+        let row = valid_line(text, rows.len() as u64 + 1)?;
+        if rows.is_empty() && (row["kind"] != "job_start" || row["chat_id"] != key) {
+            return None;
+        }
+        rows.push(row);
+    }
+    (!rows.is_empty()).then_some(rows)
 }
 
 pub fn read(path: &Path) -> io::Result<Read> {
@@ -1649,6 +1702,21 @@ fn changes_of(records: &[Value]) -> Vec<Change> {
         if let Some(path) = row["path"].as_str() {
             out.remove(path);
         }
+    }
+    // A missing scan can hide any external edit. In that case the end
+    // manifest alone proves nothing about ownership. Keep only file records
+    // that form an unbroken chain from the job baseline to the final version.
+    if records.iter().any(|r| r["kind"] == "outside_builder" && r["unknown_paths"] == true) {
+        let mut confirmed = BTreeMap::new();
+        for row in records.iter().filter(|r| r["kind"] == "file") {
+            let Some(path) = row["path"].as_str() else { continue };
+            let expected = confirmed.entry(path).or_insert_with(|| baseline.get(path).map(String::as_str));
+            if *expected != row["before_sha256"].as_str() {
+                out.remove(path);
+            }
+            *expected = row["after_sha256"].as_str();
+        }
+        out.retain(|path, change| confirmed.get(path.as_str()) == Some(&change.after.as_deref()));
     }
     out.into_values().filter(|c| c.before != c.after).collect()
 }

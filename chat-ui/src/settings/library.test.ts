@@ -8,6 +8,7 @@ import {
   contextNow,
   contextNowIfLess,
   filterLibrary,
+  historicalLightScore,
   installed,
   joinLibrary,
   levelChangeText,
@@ -93,6 +94,66 @@ describe("Models › On the Mac › the library", () => {
     expect(sortLibrary(group, "name", "en").map((m) => m.id)).toEqual(["big.gguf", "glm.gguf", "coder.gguf", "unknown.gguf"]);
   });
 
+  it("keeps historical scores out of Light recommendations, keeps fit first and sorts unknown memory last", () => {
+    const sample = (name: string, passed: number, median_ms: number, need_gb: number, fits = true) => ({
+      name, file: name + ".gguf", role: "light", fits, need_gb, light_sample: { passed, total: 12, median_ms },
+    });
+    const parsed = parseCatalog({ offers: [
+      sample("too big", 12, 50, 40, false),
+      sample("slower", 8, 2000, 7),
+      sample("lighter", 8, 400, 4),
+      sample("heavier", 8, 400, 8),
+      sample("less accurate", 1, 100, 4),
+      sample("bad data", 15, -1, 3),
+      { role: "light", name: "unknown", fits: true, file: "unknown.gguf" },
+    ] })!;
+    const group = joinLibrary([], parsed.offers, {});
+    const previous = [...group].sort((a, b) => Number(!compatible(a)) - Number(!compatible(b))
+      || (historicalLightScore(b) ?? -1) - (historicalLightScore(a) ?? -1));
+    expect(previous.map((m) => m.name))
+      .toEqual(["lighter", "heavier", "slower", "less accurate", "bad data", "unknown", "too big"]);
+    expect(sortLibrary(group, "recommended", "en").map((m) => m.name))
+      .toEqual(["bad data", "heavier", "less accurate", "lighter", "slower", "unknown", "too big"]);
+    expect(sortLibrary(group, "ram", "en").map((m) => m.name))
+      .toEqual(["bad data", "lighter", "less accurate", "slower", "heavier", "too big", "unknown"]);
+  });
+
+  it("keeps a sample, selected file and loaded file on the correct quantization when titles collide", () => {
+    const make = (q: string, passed: number, digit: string) => ({
+      role: "light", name: "Twin", file: "Twin-" + q + ".gguf", quant: q, sha256: digit.repeat(64),
+      light_sample: { passed, total: 12, median_ms: 725 },
+    });
+    const q4 = make("Q4_K_M", 6, "a"), q8 = make("Q8_0", 8, "b");
+    const { choices, offers } = parseCatalog({ offers: [q4, q8], choices: [
+      { title: "Twin", role: "light", file: q8.file, quant: q8.quant },
+    ] })!;
+    const twins = joinLibrary(choices, offers, {});
+    expect(twins.map((m) => [m.id, m.offer?.sample?.passed])).toEqual([[q8.file, 8], [q4.file, 6]]);
+    const active = [{ ...lvls[0]!, role: "light" as const, model: "Twin", path: "/models/" + q4.file }];
+    expect(selected(twins, active)).toEqual({ Light: q4.file });
+    expect([...loaded(twins, active)]).toEqual([q4.file]);
+    const unknown = [{ ...active[0]!, path: "/models/Twin-Q5.gguf" }];
+    expect(selected(twins, unknown)).toEqual({});
+    expect([...loaded(twins, unknown)]).toEqual([]);
+    const changed = joinLibrary([{ ...choices[0]!, file: "other.gguf" }], offers, {});
+    expect(changed[0]!.offer).toBeUndefined();
+  });
+
+  it("orders the Light library by fit, then recommendation and name regardless of earlier scores or engine ranks", () => {
+    const file = (name: string, passed: number, preferred: boolean, fits = true) => ({
+      name, file: name + ".gguf", role: "light", fits, need_gb: 7, badges: preferred ? ["Consigliato"] : [],
+      light_sample: { passed, total: 12, median_ms: 100 },
+    });
+    const { choices, offers } = parseCatalog({ choices: [
+      { role: "light", title: "Beta", file: "Beta.gguf", fits: true, rank: 100 },
+    ], offers: [
+      file("Beta", 12, false), file("Zeta", 1, true), file("Gamma", 12, true, false), file("Alpha", 2, false),
+    ] })!;
+    const rows = joinLibrary(choices, offers, {});
+    expect(sortLibrary(rows, "recommended", "en").map((m) => m.name)).toEqual(["Zeta", "Alpha", "Beta", "Gamma"]);
+    expect(sortLibrary(rows, "name", "en").map((m) => m.name)).toEqual(["Alpha", "Beta", "Gamma", "Zeta"]);
+  });
+
   it("filters by level, search and state, and knows which file each level uses", () => {
     const onDisk = installed(rows);
     expect([...onDisk]).toEqual(["q27.gguf", "g8.gguf"]);
@@ -121,6 +182,17 @@ describe("Models › On the Mac › the library", () => {
     expect([choice!.id, compatible(choice!), reason(choice!, "en")]).toEqual(["c.gguf", false, "Needs a larger Mac · 65.2 GB"]);
     expect(pairing(q27!, "en")).toBe("alone, without Arc Light");
     expect(metric(model("big.gguf"), "ram", "en")).toBe("—");
+  });
+
+  it("shows catalog RAM, context and quantization even before download, preferring the Mac plan when known", () => {
+    const offer = { name: "Qwen3.5 4B", role: "light", file: "Qwen3.5-4B-Q8_0.gguf", need_gb: 6.5, context: 32768, size_bytes: 4482403264 };
+    const catalog = parseCatalog({ offers: [offer, { ...offer, name: "Second", file: "Second-UD-Q4_K_XL.gguf" }] })!;
+    const [first, second] = joinLibrary([], catalog.offers, {});
+    expect((["ram", "disk", "context", "quant"] as const).map((id) => metric(first!, id, "en"))).toEqual(["≈6.1 GB", "4.5 GB", "32K", "Q8_0"]);
+    expect(metric(second!, "quant", "it")).toBe("Q4_K_XL");
+    const planned = parseCatalog({ offers: [offer], choices: [{ title: offer.name, role: offer.role, gb: 8, window: 16384, quant: "Q4_K_M" }] })!;
+    const [row] = joinLibrary(planned.choices, planned.offers, {});
+    expect((["ram", "context", "quant"] as const).map((id) => metric(row!, id, "it"))).toEqual(["7,5 GB", "16K", "Q4_K_M"]);
   });
 
   it("says the most a model gets on this Mac and what it would get now", () => {
@@ -158,4 +230,11 @@ describe("Models › On the Mac › the library", () => {
     expect(levelChangeText(null, "Light", undefined, "it")).toBe("Arc Light torna al modello di Arc dal prossimo avvio di Earendel.");
     expect(levelChangeText({ applied: true }, "Light", undefined, "en")).toBe("Arc Light goes back to Arc’s model from now on.");
   });
+});
+
+it("preserves private preview restrictions and distinguishes its download disk from the shared disk", () => {
+  const view = parseCatalog({ ...catalog, preview_private: true, offers: [{ ...catalog.offers[3], borrowed: true }] });
+  expect(view?.previewPrivate).toBe(true);
+  expect(view?.offers[0]?.borrowed).toBe(true);
+  expect(parseMachine({ memory_gb: 64, disk_free_gb: 1200, hf_disk_free_gb: 35 })?.hfDiskFreeGB).toBe(35);
 });

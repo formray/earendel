@@ -19,6 +19,13 @@ fn main() {
         eprintln!("[earendel-host] {reason}");
         std::process::exit(78);
     }
+    // A delegate's stdio client only forwards to its live assignment. Never initialize
+    // the regular MCP tool catalog, profile or task server in this subprocess.
+    if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("delegate-connectors")) {
+        let mut args = std::env::args_os().skip(2);
+        let (Some(path), None) = (args.next(), args.next()) else { std::process::exit(2) };
+        std::process::exit(earendel_host::delegate_connector_stdio(std::path::Path::new(&path)));
+    }
     // First: `mcp`, `mcp pair` and `acp` below speak to the person too (English app, 2026-11-29).
     earendel_host::language::install();
     let args: Vec<String> = std::env::args().collect();

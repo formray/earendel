@@ -5,8 +5,8 @@
 //! ([`Usage::reserve`]): the prompt's estimated cost plus the most its answer may cost. Calls in
 //! flight hold their reservations under the same lock, so concurrent calls cannot together pass the
 //! budget. The answer's bound (`max_tokens`) is lowered to what the remaining budget pays for;
-//! below [`MIN_ANSWER_TOKENS`] the call is refused. At the end the reservation becomes the real cost
-//! ([`Usage::settle`]).
+//! below [`MIN_ANSWER_TOKENS`] the call is refused. At the end the reservation is replaced by the
+//! best available cost, with its source ([`Usage::settle_with_source`]).
 //!
 //! A developer job on a cloud model first holds its estimated cost ([`Usage::hold`], design
 //! docs/design/cloud-tools.md §4): other models' calls cannot spend what is held, the job's own
@@ -22,11 +22,25 @@ pub const FILE: &str = "cloud-usage.json";
 /// An answer bound smaller than this is not worth a call: refused as over budget.
 pub const MIN_ANSWER_TOKENS: u64 = 256;
 
+/// Where a call's charge came from. A token count alone does not confirm a dollar amount.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CostSource {
+    Provider,
+    Calculated,
+    Estimated,
+}
+
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Day {
     pub date: String,
     pub spent_usd: f64,
     pub calls: u64,
+    /// Positive charges with a dollar receipt from the provider.
+    pub provider_calls: u64,
+    /// Positive charges estimated without usage data, including unclassified legacy spend.
+    pub estimated_calls: u64,
+    /// Positive charges calculated from reported token counts and model prices.
+    pub calculated_calls: u64,
     pub input_tokens: u64,
     pub output_tokens: u64,
     /// The costliest call of the day (shown in Settings).
@@ -78,13 +92,25 @@ pub struct Reservation {
 impl Day {
     fn to_json(&self) -> Value {
         json!({"date": self.date, "spent_usd": self.spent_usd, "calls": self.calls, "input_tokens": self.input_tokens,
+               "provider_calls": self.provider_calls, "estimated_calls": self.estimated_calls, "calculated_calls": self.calculated_calls,
                "output_tokens": self.output_tokens, "largest_usd": self.largest_usd})
     }
 
     fn from_json(v: &Value) -> Day {
         let n = |k: &str| v[k].as_f64().filter(|x| x.is_finite() && *x >= 0.0).unwrap_or(0.0);
         let u = |k: &str| v[k].as_u64().unwrap_or(0);
-        Day { date: v["date"].as_str().unwrap_or("").to_string(), spent_usd: n("spent_usd"), calls: u("calls"),
+        let spent_usd = n("spent_usd");
+        // Even a partial record with positive spending represents at least one charge.
+        let calls = u("calls").max(u64::from(spent_usd > 0.0));
+        // Older files recorded no source. Keep their full spend against the budget, but never
+        // present an unclassified amount as a provider-reported bill.
+        let (estimated_calls, calculated_calls) = match (v["estimated_calls"].as_u64(), v["calculated_calls"].as_u64()) {
+            _ if spent_usd == 0.0 => (0, 0),
+            (Some(e), Some(c)) if e <= calls && c <= calls - e => (e, c),
+            _ => (calls, 0),
+        };
+        let provider_calls = u("provider_calls").min(calls - estimated_calls - calculated_calls);
+        Day { date: v["date"].as_str().unwrap_or("").to_string(), spent_usd, calls, provider_calls, estimated_calls, calculated_calls,
               input_tokens: u("input_tokens"), output_tokens: u("output_tokens"), largest_usd: n("largest_usd"), reserved_usd: 0.0, holds: vec![] }
     }
 }
@@ -163,32 +189,46 @@ impl Usage {
     /// (`counted` false: it failed before any answer, nothing to count).
     /// A call on `model` draws its cost from that model's holds first.
     pub fn settle(&self, r: Reservation, model: &str, cost_usd: f64, input_tokens: u64, output_tokens: u64, counted: bool) {
-        {
-            let mut day = self.current();
-            day.reserved_usd = (day.reserved_usd - r.usd).max(0.0);
-            let mut owed = if counted && cost_usd.is_finite() { cost_usd.max(0.0) } else { 0.0 };
-            for h in day.holds.iter_mut().filter(|h| h.model == model) {
-                let taken = owed.min(h.left_usd);
-                h.left_usd -= taken;
-                owed -= taken;
-            }
-        }
-        if counted {
-            self.add(cost_usd, input_tokens, output_tokens);
-        }
+        self.settle_with_source(r, model, cost_usd, input_tokens, output_tokens, counted, CostSource::Estimated);
     }
 
-    /// Tokens and cost added and saved.
-    pub fn add(&self, cost_usd: f64, input_tokens: u64, output_tokens: u64) {
+    /// Release and charge under one lock so another reservation cannot use the same budget.
+    pub fn settle_with_source(&self, r: Reservation, model: &str, cost_usd: f64, input_tokens: u64, output_tokens: u64, counted: bool, source: CostSource) {
         let mut day = self.current();
+        day.reserved_usd = (day.reserved_usd - r.usd).max(0.0);
+        if !counted {
+            return;
+        }
+        let mut owed = if cost_usd.is_finite() { cost_usd.max(0.0) } else { 0.0 };
+        for h in day.holds.iter_mut().filter(|h| h.model == model) {
+            let taken = owed.min(h.left_usd);
+            h.left_usd -= taken;
+            owed -= taken;
+        }
+        self.record(&mut day, cost_usd, input_tokens, output_tokens, source);
+    }
+
+    /// Without an explicit source the cost is treated as an estimate.
+    pub fn add(&self, cost_usd: f64, input_tokens: u64, output_tokens: u64) {
+        self.record(&mut self.current(), cost_usd, input_tokens, output_tokens, CostSource::Estimated);
+    }
+
+    fn record(&self, day: &mut Day, cost_usd: f64, input_tokens: u64, output_tokens: u64, source: CostSource) {
         let cost = if cost_usd.is_finite() && cost_usd > 0.0 { cost_usd } else { 0.0 };
         day.spent_usd += cost;
         day.calls += 1;
+        if cost > 0.0 {
+            match source {
+                CostSource::Provider => day.provider_calls += 1,
+                CostSource::Calculated => day.calculated_calls += 1,
+                CostSource::Estimated => day.estimated_calls += 1,
+            }
+        }
         day.input_tokens += input_tokens;
         day.output_tokens += output_tokens;
         day.largest_usd = day.largest_usd.max(cost);
+        // Writers share a temporary filename. Serialize the save with the update.
         let text = format!("{}\n", day.to_json());
-        drop(day);
         if let Err(e) = super::write_private(&self.path, text.as_bytes()) {
             eprintln!("[earendel-engine] cloud: usage not saved: {e}");
         }
@@ -305,6 +345,75 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         Usage::with_clock(&dir, || "2026-10-30".to_string())
+    }
+
+    #[test]
+    fn daily_cost_sources_survive_restart_and_reset_together_at_local_midnight() {
+        let u = usage("sources");
+        for (cost, source) in [
+            (0.25, CostSource::Provider),
+            (0.125, CostSource::Calculated),
+            (0.0625, CostSource::Calculated),
+            (0.03125, CostSource::Estimated),
+        ] {
+            let r = u.reserve(2.0, "m", 0.25, 0.0, 256).unwrap();
+            u.settle_with_source(r, "m", cost, 10, 3, true, source);
+        }
+        let dir = u.path.parent().unwrap();
+        let mut restarted = Usage::with_clock(dir, u.today);
+        let day = restarted.snapshot();
+        assert_eq!(day, u.snapshot());
+        assert_eq!((day.calls, day.input_tokens, day.output_tokens), (4, 40, 12));
+        assert_eq!((day.spent_usd, day.largest_usd), (0.46875, 0.25));
+        assert_eq!((day.estimated_calls, day.calculated_calls), (1, 2));
+        assert_eq!(restarted.to_json()["provider_calls"], 1);
+        assert_eq!(restarted.to_json()["estimated_calls"], 1);
+        assert_eq!(restarted.to_json()["calculated_calls"], 2);
+
+        let r = restarted.reserve(2.0, "m", 0.125, 0.0, 256).unwrap();
+        restarted.today = || "2026-10-31".to_string();
+        let next = restarted.snapshot();
+        assert_eq!(next, Day { date: "2026-10-31".into(), reserved_usd: r.usd, ..Day::default() });
+        restarted.settle_with_source(r, "m", 0.125, 8, 1, true, CostSource::Provider);
+        let saved = Usage::with_clock(dir, restarted.today).snapshot();
+        assert_eq!((saved.calls, saved.spent_usd, saved.input_tokens, saved.output_tokens), (1, 0.125, 8, 1));
+        assert_eq!((saved.estimated_calls, saved.calculated_calls, saved.reserved_usd), (0, 0, 0.0));
+    }
+
+    #[test]
+    fn failed_and_free_calls_do_not_change_the_source_of_spending() {
+        let u = usage("free");
+        for source in [CostSource::Estimated, CostSource::Calculated] {
+            let r = u.reserve(2.0, "m", 0.25, 0.0, 256).unwrap();
+            u.settle_with_source(r, "m", 0.25, 5, 6, false, source);
+            let r = u.reserve(2.0, "m", 0.25, 0.0, 256).unwrap();
+            u.settle_with_source(r, "m", 0.0, 1, 2, true, source);
+        }
+        let day = Usage::with_clock(u.path.parent().unwrap(), u.today).snapshot();
+        assert_eq!((day.calls, day.input_tokens, day.output_tokens), (2, 2, 4));
+        assert_eq!((day.estimated_calls, day.calculated_calls, day.spent_usd), (0, 0, 0.0));
+        assert_eq!(day, u.snapshot());
+    }
+
+    #[test]
+    fn unclassified_spending_is_never_reported_as_provider_billing() {
+        let u = usage("legacy");
+        let legacy = json!({"date": (u.today)(), "calls": 2, "spent_usd": 0.375, "input_tokens": 40, "output_tokens": 8});
+        std::fs::write(&u.path, legacy.to_string()).unwrap();
+        let dir = u.path.parent().unwrap();
+        let loaded = Usage::with_clock(dir, u.today);
+        let day = loaded.snapshot();
+        assert_eq!((day.spent_usd, day.calls, day.estimated_calls, day.calculated_calls), (0.375, 2, 2, 0));
+        let r = loaded.reserve(2.0, "m", 0.125, 0.0, 256).unwrap();
+        loaded.settle(r, "m", 0.125, 2, 1, true);
+        loaded.add(0.25, 4, 1);
+        let saved = Usage::with_clock(dir, u.today).snapshot();
+        assert_eq!((saved.calls, saved.spent_usd, saved.input_tokens, saved.output_tokens), (4, 0.75, 46, 10));
+        assert_eq!((saved.estimated_calls, saved.calculated_calls), (4, 0));
+        let free = Day::from_json(&json!({"calls": 2, "spent_usd": 0.0}));
+        assert_eq!((free.estimated_calls, free.calculated_calls), (0, 0));
+        let incomplete = Day::from_json(&json!({"spent_usd": 0.5}));
+        assert_eq!((incomplete.calls, incomplete.estimated_calls, incomplete.spent_usd), (1, 1, 0.5));
     }
 
     #[test]

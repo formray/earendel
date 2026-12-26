@@ -36,6 +36,80 @@ fn delegate_experiment_runs_natively_and_restores_the_sources() {
     assert!(job.history().iter().any(|row| row["phase"] == "delegate" && row["ok"] == json!(true)));
 }
 
+/// A real edit made by the operator while a delegated test is running must
+/// survive the report. An experiment may not even briefly change the original.
+#[test]
+fn experiment_is_private_and_preserves_a_concurrent_operator_edit() {
+    use crate::job_runner::RustWs;
+    use std::{fs, path::PathBuf};
+    struct Operator {
+        root: PathBuf,
+        observed: Mutex<Option<(String, bool)>>,
+    }
+    impl Drop for Operator {
+        fn drop(&mut self) { let _ = fs::remove_dir_all(&self.root); }
+    }
+    impl Callable for Operator {
+        fn identity(&self) -> u64 { self as *const Self as u64 }
+        fn call<'a>(&'a self, args: Vec<Value>, kwargs: Map<String, Value>, _: Scope) -> Fut<'a, JR<Value>> {
+            Box::pin(async move { self.call_sync(args, kwargs) })
+        }
+        fn call_sync(&self, args: Vec<Value>, _: Map<String, Value>) -> JR<Value> {
+            let mut observed = self.observed.lock().unwrap();
+            if args[0]["checks_completed"] == 1 && observed.is_none() {
+                let cue = self.root.join("cue.py");
+                *observed = Some((fs::read_to_string(&cue).unwrap(), self.root.join("probe.py").exists()));
+                fs::write(cue, "DELAY = 7\n").unwrap();
+                fs::write(self.root.join("operator.txt"), "keep this edit").unwrap();
+                fs::remove_file(self.root.join("retired.py")).unwrap();
+            }
+            Ok(Value::Null)
+        }
+    }
+    let operator = Operator {
+        root: std::env::temp_dir().canonicalize().unwrap().join(format!("earendel-private-{}", crate::journal::new_job_id())),
+        observed: Mutex::new(None),
+    };
+    let root = &operator.root;
+    fs::create_dir(root).unwrap();
+    fs::create_dir(root.join("tests")).unwrap();
+    fs::write(root.join("cue.py"), "DELAY = 1\n").unwrap();
+    fs::write(root.join("retired.py"), "# old cue\n").unwrap();
+    fs::write(root.join("tests/test_cue.py"),
+        "import unittest, probe\nclass Test(unittest.TestCase):\n def test_delay(self): self.assertEqual(probe.DELAY, 3)\n").unwrap();
+    let python = ["/opt/homebrew/bin/python3", "/usr/bin/python3"].into_iter().find(|p| Path::new(p).is_file()).unwrap();
+    let cfg = earendel_sandbox::HostConfig { python: python.into(), support_dir: None };
+    let ws = RustWs::open(root, &cfg, None, earendel_sandbox::exec::Event::new()).unwrap();
+    let chat = Script::new(vec![
+        turn(vec![call("read_file", json!({"path":"cue.py"}))]),
+        turn(vec![call("apply_edit", json!({"path":"cue.py","old":"DELAY = 1","new":"DELAY = 3"})),
+            call("write_file", json!({"path":"probe.py","content":"from cue import DELAY\n"})),
+            call("run_check", json!({"profile":"python_test","path":"tests"}))]),
+        turn(vec![call("report", json!({"result":"Done"}))]),
+    ]);
+    let cancel = Flag::default();
+    let mut h = host(&ws, &cancel, Some(&chat), None, None);
+    let job = builder_job(1);
+    block(job.init(&h, Value::Null)).unwrap();
+    job.init_tool_loop(8);
+    h.progress_observer = Some(&operator);
+    let result = block(crate::developer_subagent::delegate(&job, &h, &json!({"kind":"experiment","task":"Try a different delay."}), 1));
+    let history = job.history();
+    let check = history.iter().find(|r| r["phase"] == "helper_check").unwrap();
+    assert_eq!(check["exit_code"], 0, "{check}");
+    let during = operator.observed.lock().unwrap().clone().expect("check was run");
+    let after = fs::read_to_string(root.join("cue.py")).unwrap();
+    eprintln!("Private check exit 0. Parent during check: {:?}, probe visible: {}. Parent after: {:?}, new file present: {}, deletion preserved: {}.",
+        during.0.trim(), during.1, after.trim(), root.join("operator.txt").exists(), !root.join("retired.py").exists());
+    let result = result.unwrap();
+    assert_eq!(after, "DELAY = 7\n");
+    assert_eq!(during, ("DELAY = 1\n".into(), false));
+    assert_eq!(fs::read_to_string(root.join("operator.txt")).unwrap(), "keep this edit");
+    assert!(!root.join("retired.py").exists() && !root.join("probe.py").exists());
+    assert_eq!(result["restored"], json!(["cue.py", "probe.py"]));
+    assert_eq!(fs::read_dir(root.join(crate::developer_builder::PARTS_DIR)).unwrap().count(), 0);
+}
+
 /// Off (the default), delegate is an unknown tool and no subagent turn runs.
 #[test]
 fn delegate_off_is_refused_as_an_unknown_tool() {
@@ -575,6 +649,96 @@ fn overlapping_parts_merge_once_and_report_the_conflict() {
     assert_eq!(conflicts[0]["conflicts"], json!(["shared.py"]));
     let kept = ws.files.lock().unwrap().get("shared.py").cloned().unwrap();
     assert!(kept == "from A\n" || kept == "from B\n", "{kept}");
+}
+
+/// Stop exactly when the private check has returned but the builder has not
+/// handed anything back. No race against the subprocess or timer sleeps.
+#[test]
+fn a_builder_stopped_at_the_private_check_never_promotes_or_keeps_drafts() {
+    use crate::agent_board::{Board, Stop, STOPPED_REASON};
+    use crate::job_runner::RustWs;
+    use std::fs;
+
+    struct Scratch(std::path::PathBuf);
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    struct StopAfterCheck(Arc<Board>, AtomicBool);
+    impl Callable for StopAfterCheck {
+        fn identity(&self) -> u64 { self as *const Self as u64 }
+        fn call<'a>(&'a self, args: Vec<Value>, kwargs: Map<String, Value>, _: Scope) -> Fut<'a, JR<Value>> {
+            Box::pin(async move { self.call_sync(args, kwargs) })
+        }
+        fn call_sync(&self, args: Vec<Value>, _: Map<String, Value>) -> JR<Value> {
+            if args[0]["checks_completed"] == 3 && !self.1.swap(true, Ordering::SeqCst) {
+                let tree = self.0.snapshot(monotonic());
+                let builder = &tree["agents"][0];
+                assert_eq!(builder["last_step"]["tool"], "run_check");
+                assert_eq!(self.0.stop(builder["id"].as_str().unwrap()), Stop::Asked);
+            }
+            Ok(Value::Null)
+        }
+    }
+
+    let python = ["/opt/homebrew/bin/python3", "/usr/bin/python3"].into_iter().find(|p| Path::new(p).is_file()).unwrap();
+    for (number, passed) in [(3, true), (4, false)] {
+        let root = std::env::temp_dir().canonicalize().unwrap().join(format!("earendel-stop-part-{}", crate::journal::new_job_id()));
+        fs::create_dir(&root).unwrap();
+        let _scratch = Scratch(root.clone());
+        fs::create_dir(root.join("tests")).unwrap();
+        let before = b"VALUE = 1\n";
+        fs::write(root.join("counter.py"), before).unwrap();
+        fs::write(root.join("tests/test_counter.py"),
+            "import unittest, bridge\nclass Counter(unittest.TestCase):\n def test_value(self): self.assertEqual(bridge.VALUE, 3)\n").unwrap();
+        let config = earendel_sandbox::HostConfig { python: python.to_string(), support_dir: None };
+        let ws = RustWs::open(&root, &config, None, earendel_sandbox::exec::Event::new()).unwrap();
+        let job = builder_job(1);
+        let stop = StopAfterCheck(job.board(), AtomicBool::new(false));
+        let cancel = Flag::default();
+        // Only the choices are scripted. The tools, workspace clone, Python
+        // suite and stop request use the same path as a real delegation.
+        let chat = Script::new(vec![
+            turn(vec![call("read_file", json!({"path":"counter.py"}))]),
+            turn(vec![call("apply_edit", json!({"path":"counter.py","old":"VALUE = 1","new":format!("VALUE = {number}")})),
+                      call("write_file", json!({"path":"bridge.py","content":"from counter import VALUE\n"}))]),
+            json!({"content":"Exposed the counter.","tool_calls":[],"done_reason":"stop"}),
+        ]);
+        let mut h = host(&ws, &cancel, Some(&chat), None, None);
+        block(job.init(&h, Value::Null)).unwrap();
+        job.init_tool_loop(5);
+        // The parent passes syntax but fails its real tests because bridge.py
+        // exists only in the copy. A private pass must not replace that failure.
+        let syntax = block(job.run_one_check(&h, &json!({"profile":"python_check","path":""}), 0, "actor")).unwrap();
+        assert_eq!(syntax["ok"], true, "{syntax}");
+        let parent = block(job.run_one_check(&h, &json!({"profile":"python_test","path":"tests"}), 0, "actor")).unwrap();
+        assert_eq!(parent["ok"], false, "{parent}");
+        assert_eq!(parent["exit_code"], 1, "{parent}");
+        assert!(!job.checks_green(&h).unwrap());
+        h.progress_observer = Some(&stop);
+        let args = json!({"kind":"build", "task":"Expose the counter.", "files":["counter.py","bridge.py"],
+                          "check":{"profile":"python_test","path":"tests"}});
+        let result = block(crate::developer_subagent::delegate(&job, &h, &args, 1)).unwrap();
+        assert!(stop.1.load(Ordering::SeqCst), "no check reached the stop point: {result}");
+        let history = job.history();
+        let check = history.iter().find(|r| r["phase"] == "helper_check" && r["origin"] == "helper")
+            .unwrap_or_else(|| panic!("missing private check: {history:?}"));
+        assert_eq!(check["ok"], passed, "{check}");
+        assert_eq!(check["exit_code"], if passed { 0 } else { 1 }, "{check}");
+        assert_eq!(history.iter().filter(|r| r["phase"] == "check").count(), 2, "only parent checks: {history:?}");
+        assert!(!job.checks_green(&h).unwrap(), "a private check cannot certify the unchanged project");
+        assert_eq!(fs::read(root.join("counter.py")).unwrap(), before, "Stop was accepted: {result}");
+        assert!(!root.join("bridge.py").exists(), "{result}");
+        assert_eq!(fs::read_dir(root.join(crate::developer_builder::PARTS_DIR)).unwrap().count(), 0);
+        assert_eq!(result["ok"], false);
+        assert_eq!(result["reason"], STOPPED_REASON);
+        assert!(result.get("merged").is_none() && result.get("kept").is_none());
+        assert_eq!(delegate_rows(&job)[0]["reason"], STOPPED_REASON);
+        assert_eq!(job.board().snapshot(monotonic())["agents"][0]["status"], "stopped");
+        assert!(!cancel.is_set(), "the stop targeted this child only");
+    }
 }
 
 /// A part whose check runs after its builder stopped (here a report given as text) sees the project

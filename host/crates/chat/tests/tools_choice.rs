@@ -7,8 +7,10 @@
 mod common;
 use common::*;
 use earendel_chat::model::{ToolEntry, ToolKind};
-use earendel_chat::Config;
+use earendel_chat::service::{Runner, TurnEnd, TurnFuture, TurnInput, TurnSink};
+use earendel_chat::{ChatService, Config};
 use serde_json::{json, Value};
+use std::sync::Arc;
 
 fn listed() -> Vec<ToolEntry> {
     let entry = |id: &str, name: &str, kind: ToolKind, default_on: bool, local_only: bool| ToolEntry {
@@ -112,4 +114,100 @@ async fn an_unknown_tool_is_refused_where_a_client_names_one() {
     assert_eq!(call(&svc, "POST", &format!("/messages/{answer}/continue"), json!({"tools": bad})).await.0, 400);
     let question = sent["user"]["id"].as_str().unwrap();
     assert_eq!(call(&svc, "POST", &format!("/messages/{question}/edit"), json!({"client_message_id": "u4", "text": "hi", "tools": bad})).await.0, 400);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn project_job_requires_a_real_request_in_an_idle_saved_chat() {
+    let (svc, _) = service_with("project-job-invalid", config());
+    let saved = conversation(&svc).await;
+    let (_, temporary) = call(&svc, "POST", "/conversations", json!({"temporary":true})).await;
+    let temporary = temporary["id"].as_str().unwrap();
+    let path = |id: &str| format!("/conversations/{id}/messages");
+    let request = |text: &str| json!({"text": text, "client_message_id":"job", "tools":{"project_job":true}});
+    for (chat, body) in [
+        (temporary, request("Update the project")),
+        (saved.as_str(), request("  \n ")),
+        (&saved, request("Resume the interrupted project job")),
+        (&saved, json!({"client_message_id":"job","tools":{"project_job":true}})),
+        (&saved, json!({"client_message_id":"job","text":"Build this","tools":{"project_job":"true"}})),
+    ] {
+        let (status, error) = call(&svc, "POST", &path(chat), body).await;
+        assert_eq!((status, &error["error"]["code"]), (400, &json!("invalid")), "{error}");
+        let (_, snap) = call(&svc, "GET", &format!("/conversations/{chat}"), Value::Null).await;
+        assert_eq!(snap["messages"], json!([]));
+    }
+    let mut stream = Stream::open(&svc, &format!("/conversations/{saved}/stream")).await;
+    let running = send(&svc, &saved, "source", "[job] hold").await;
+    stream.until(|f| f.1 == "job.file_changed").await;
+    let (status, error) = call(&svc, "POST", &path(&saved), request("A different project")).await;
+    assert_eq!((status, &error["error"]["code"]), (409, &json!("busy")), "{error}");
+    call(&svc, "POST", &format!("/conversations/{saved}/stop"), json!({})).await;
+    settled(&svc, &saved, running["assistant"]["id"].as_str().unwrap()).await;
+}
+
+// Echo only what actually reached the runner, independently of the stored request.
+struct ProjectChoice;
+impl Runner for ProjectChoice {
+    fn run(&self, input: TurnInput, sink: TurnSink) -> TurnFuture {
+        Box::pin(async move {
+            sink.text(if input.options.project_job { "job" } else { "chat" }).unwrap();
+            TurnEnd::complete()
+        })
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn project_job_is_bound_to_the_initial_send_and_cannot_replay() {
+    let svc = ChatService::open(&temp_dir("single-project-send"), config(), Arc::new(ProjectChoice)).unwrap();
+    let conv = conversation(&svc).await;
+    let path = format!("/conversations/{conv}/messages");
+    let tools = json!({"ids":[],"project_job":true});
+    let body = json!({"client_message_id":"first","text":"Build this","tools":tools});
+    let (status, first) = call(&svc, "POST", &path, body.clone()).await;
+    assert_eq!(status, 202, "{first}");
+    let answer = first["assistant"]["id"].as_str().unwrap();
+    let user = first["user"]["id"].as_str().unwrap();
+    assert_eq!(received(&svc, &conv, answer).await, "job");
+    assert_eq!(call(&svc, "POST", &path, body).await, (200, first.clone()));
+    let stored = svc.store().read(|c| earendel_chat::store::message_extra(c, answer)).unwrap().unwrap();
+    assert!(stored.get("project_job").is_none());
+    for (i, request) in [json!({}), json!({"tools":tools})].into_iter().enumerate() {
+        let (status, more) = call(&svc, "POST", &format!("/messages/{answer}/continue"), request).await;
+        assert_eq!(status, 202, "{more}");
+        assert_eq!(received(&svc, &conv, answer).await, format!("job{}", "chat".repeat(i + 1)));
+    }
+    for (route, request) in [
+        (format!("/messages/{answer}/regenerate"), json!({"client_message_id":"again","tools":tools})),
+        (format!("/messages/{user}/edit"), json!({"client_message_id":"edited","tools":tools,"text":"Redo this"})),
+        (path.clone(), json!({"client_message_id":"next","text":"Hi"})),
+        (path.clone(), json!({"client_message_id":"off","text":"Hi","tools":{"project_job":false}})),
+        (path.clone(), json!({"client_message_id":"null","text":"Hi","tools":{"project_job":null}})),
+    ] {
+        let (status, sent) = call(&svc, "POST", &route, request).await;
+        assert_eq!(status, 202, "{sent}");
+        assert_eq!(received(&svc, &conv, sent["assistant"]["id"].as_str().unwrap()).await, "chat");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn project_job_is_not_inherited_by_an_armed_automatic_restart() {
+    let dir = temp_dir("single-project-restart");
+    let original = Arc::new(Scripted { release: Arc::new(tokio::sync::Notify::new()) });
+    let svc = ChatService::open(&dir, config(), original).unwrap();
+    let (_, conv) = call(&svc, "POST", "/conversations", json!({"project":"demo"})).await;
+    let chat = conv["id"].as_str().unwrap();
+    let path = format!("/conversations/{chat}");
+    let mut stream = Stream::open(&svc, &format!("{path}/stream")).await;
+    let model = "qwen3.6:35b-coding";
+    let body = json!({"model":model,"text":"[job] hold","client_message_id":"start","tools":{"project_job":true}});
+    let (status, sent) = call(&svc, "POST", &format!("{path}/messages"), body).await;
+    assert_eq!(status, 202, "{sent}");
+    stream.until(|f| f.1 == "job.file_changed").await;
+    let (_, snapshot) = call(&svc, "GET", &path, Value::Null).await;
+    let id = snapshot["jobs"][0]["id"].as_str().unwrap();
+    let arm = format!("/jobs/{id}/restart");
+    assert_eq!(call(&svc, "POST", &arm, json!({"enabled":true})).await.0, 200);
+    let reopened = ChatService::open(&dir, config(), Arc::new(ProjectChoice)).unwrap();
+    let resumed = reopened.restart_once(id, model, "en").unwrap();
+    assert_eq!(received(&reopened, chat, resumed["assistant"]["id"].as_str().unwrap()).await, "chat");
 }

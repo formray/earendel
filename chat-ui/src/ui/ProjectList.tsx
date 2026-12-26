@@ -64,7 +64,7 @@ export function ProjectList({ groups, label, renderRows, band }: { groups: Proje
   const inside = entered ? groups.find((g) => (g.project ?? LOOSE) === entered) : undefined;
   if (inside) return <Entered group={inside} name={inside.project ? label(inside.project) : t("Chat")} renderRows={renderRows} band={band} />;
   return (
-    <div className="flex flex-col gap-[3px]">
+    <div className="flex flex-col gap-0.5">
       {groups.map((g) => {
         const key = g.project ?? LOOSE;
         const open = !folded.includes(key);
@@ -80,23 +80,23 @@ export function ProjectList({ groups, label, renderRows, band }: { groups: Proje
           <div key={key} data-project={key}>
             <ProjectRow group={g} name={name} open={open} here={here} shown={shown} keys={keys} label={label} />
             {open && own.length > 0 && (
-              <div className="mt-[3px] ml-[13px] border-l border-line pl-1.5">
+              <div className="mt-0.5 ml-[13px] border-l border-line pl-1.5">
                 {renderRows(first)}
                 {own.length > FIRST && !showAll && (
-                  <button type="button" onClick={() => setExpanded(key, !expanded[key])} className="mt-[3px] flex w-full items-center rounded-lg px-2 py-(--row-y) text-left text-[12.5px] text-muted hover:bg-raised hover:text-ink">
+                  <button type="button" onClick={() => setExpanded(key, !expanded[key])} className="mt-0.5 flex w-full items-center rounded-lg px-2 py-(--row-y) leading-[18px] text-left text-[12.5px] text-muted hover:bg-raised hover:text-ink">
                     {expanded[key] ? t("Show fewer") : t("Show all {n} chats", { n: own.length })}
                   </button>
                 )}
               </div>
             )}
             {open && g.project && (
-              <div className="mt-[3px] ml-[13px] border-l border-line pl-1.5 empty:hidden">
+              <div className="mt-0.5 ml-[13px] border-l border-line pl-1.5 empty:hidden">
                 <ProjectLanes project={g.project} items={g.items} renderRows={renderRows} />
               </div>
             )}
             {open && !g.items.length && (
               <div className="ml-[13px] border-l border-line pl-1.5">
-                <button type="button" onClick={() => newChatIn(g.project)} className="flex w-full items-center gap-2 rounded-lg px-2 py-(--row-y) text-left text-[12.5px] text-muted hover:bg-raised hover:text-ink">
+                <button type="button" onClick={() => newChatIn(g.project)} className="flex w-full items-center gap-2 rounded-lg px-2 py-(--row-y) leading-[18px] text-left text-[12.5px] text-muted hover:bg-raised hover:text-ink">
                   <SquarePen size={13} className="shrink-0" />
                   {g.project ? t("New chat in this project") : t("New chat with no project")}
                 </button>
@@ -152,7 +152,7 @@ function SectionHead({ label, title, folded, onFold, count, children }: Fold & {
     </>
   );
   return (
-    <div className="group/head relative mt-3 flex h-7 items-center first:mt-1">
+    <div className="group/head relative mt-1.5 flex h-7 items-center first:mt-0.5">
       {onFold ? (
         <button type="button" aria-expanded={!folded} onClick={onFold} className="flex h-7 min-w-0 flex-1 items-center gap-1.5 rounded-md px-2 text-left">
           {inner}
@@ -349,8 +349,8 @@ function Entered({ group, name, renderRows, band }: { group: ProjectGroup; name:
   }
   const more = items.length - first.length;
   return (
-    <div className="flex flex-col gap-[3px]">
-      <button type="button" onClick={leaveProject} className="group/back flex w-full items-center gap-1.5 rounded-lg px-2 py-(--row-y) text-left text-[12px] text-faint">
+    <div className="flex flex-col gap-0.5">
+      <button type="button" onClick={leaveProject} className="group/back flex w-full items-center gap-1.5 rounded-lg px-2 py-(--row-y) leading-[18px] text-left text-[12px] text-faint">
         <ArrowLeft size={13} className="shrink-0 opacity-60 group-hover/back:opacity-100" />
         <span className="opacity-80 group-hover/back:text-ink group-hover/back:underline group-hover/back:opacity-100">{t("All projects")}</span>
       </button>
@@ -362,7 +362,7 @@ function Entered({ group, name, renderRows, band }: { group: ProjectGroup; name:
       ))}
       {!group.items.length && <p className="px-2 py-1 text-[12.5px] text-faint">{t("No chats yet")}</p>}
       {more > 0 && (
-        <button type="button" onClick={() => setLimit((n) => n + LANE_STEP)} className="flex w-full items-center rounded-lg px-2 py-(--row-y) text-left text-[12.5px] text-muted hover:bg-raised hover:text-ink">
+        <button type="button" onClick={() => setLimit((n) => n + LANE_STEP)} className="flex w-full items-center rounded-lg px-2 py-(--row-y) leading-[18px] text-left text-[12.5px] text-muted hover:bg-raised hover:text-ink">
           {t("Show {n} more in {name}", { n: Math.min(more, LANE_STEP), name })}
         </button>
       )}
@@ -419,13 +419,13 @@ export function ChatsSection({ group, renderRows }: { group: ProjectGroup; rende
       <SectionHead label={name} folded={folded} onFold={() => toggleProject(LOOSE)} count={items.length} />
       {!folded && (
         <>
-          <button type="button" onClick={() => newChatIn(null)} className="flex w-full items-center gap-2 rounded-lg px-2 py-(--row-y) text-left text-[12.5px] text-muted hover:bg-raised hover:text-ink">
+          <button type="button" onClick={() => newChatIn(null)} className="flex w-full items-center gap-2 rounded-lg px-2 py-(--row-y) leading-[18px] text-left text-[12.5px] text-muted hover:bg-raised hover:text-ink">
             <SquarePen size={13} className="shrink-0" />
             {t("New chat with no project")}
           </button>
           {items.length > 0 ? renderRows(first) : <p className="px-2 py-1 text-[12px] text-faint">{t("Chats with no project go here.")}</p>}
           {items.length > FIRST && !showAll && (
-            <button type="button" onClick={() => setExpanded(LOOSE, !expanded)} className="mt-[3px] flex w-full items-center rounded-lg px-2 py-(--row-y) text-left text-[12.5px] text-muted hover:bg-raised hover:text-ink">
+            <button type="button" onClick={() => setExpanded(LOOSE, !expanded)} className="mt-0.5 flex w-full items-center rounded-lg px-2 py-(--row-y) leading-[18px] text-left text-[12.5px] text-muted hover:bg-raised hover:text-ink">
               {expanded ? t("Show fewer") : t("Show all {n} chats", { n: items.length })}
             </button>
           )}
@@ -554,7 +554,7 @@ function ProjectRow({ group, name, open, here, shown, keys, label }: { group: Pr
     >
       {/* As Hermes: the name enters the project (only its chats listed); the rest of the row shows or hides its
           chats, with a chevron on hover, when it has any. No count. */}
-      <button type="button" onClick={() => enterProject(key)} title={request ? `${t("Open “{name}”", { name })}\n${request}` : t("Open “{name}”", { name })} className="flex min-w-0 shrink items-center gap-1.5 py-(--row-y) pr-1 pl-2 text-left text-[13px]">
+      <button type="button" onClick={() => enterProject(key)} title={request ? `${t("Open “{name}”", { name })}\n${request}` : t("Open “{name}”", { name })} className="flex min-w-0 shrink items-center gap-1.5 py-(--row-y) leading-[18px] pr-1 pl-2 text-left text-[13px]">
         {/* The project of the chat on screen: its icon in the accent, as the composer's chip and the header name it.
             A row that can be dragged shows a grip in its place on hover, as Hermes' handle. */}
         <span className="relative inline-flex shrink-0">

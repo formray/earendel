@@ -117,7 +117,7 @@ fn a_found_model_is_downloaded_checked_and_listed() {
     assert_eq!((found[0]["repo"].clone(), found[0]["file"].clone()), (serde_json::json!("org/Some-GGUF"), serde_json::json!("some-Q4_K_M.gguf")));
     assert!(found[0]["mmproj_path"].as_str().unwrap().ends_with("mmproj-some.gguf"));
     assert_eq!(downloads.found_transfers(), vec![serde_json::json!({
-        "key":"org/Some-GGUF/Q4/some-Q4_K_M.gguf", "state":"installed",
+        "key":"org/Some-GGUF/Q4/some-Q4_K_M.gguf", "state":"installed", "projector":"mmproj-some.gguf",
         "done":2 * data.len(), "total":2 * data.len(), "error":null
     })]);
     let bad = serde_json::json!({"repo": "../x", "revision": "a".repeat(40), "file": "m.gguf", "size_bytes": 1, "sha256": "0".repeat(64)});
@@ -153,6 +153,7 @@ fn projector_choice_belongs_to_one_file_in_one_repository() {
     install("two.gguf", Some("mmproj-b.gguf"));
     install(same_name, None);
     let rows = found(&models);
+    assert!(rows.iter().all(|row| row["sha256"] == sha(data)), "keep verified file identity for the picker");
     assert_eq!(rows.len(), 3, "{rows:?}");
     let row = |file: &str| rows.iter().find(|r| r["file"] == file).unwrap();
     assert_eq!(row("one.gguf")["mmproj_path"], json!(dir.join("mmproj-a.gguf")));
@@ -378,6 +379,194 @@ fn retry_after_a_projector_failure_reuses_only_verified_model_bytes() {
         assert_eq!(std::fs::read_to_string(file.with_extension("gguf.sha256")).unwrap(), sha(model));
         std::fs::remove_dir_all(models).unwrap();
     }
+}
+
+fn split_request() -> serde_json::Value {
+    use serde_json::json;
+    let part = |file: &str, data: &[u8]| json!({"file":file, "size_bytes":data.len(), "sha256":sha(data)});
+    let one = part("quants/q8/Big-Q8_0-00001-of-00002.gguf", b"first shard");
+    let two = part("quants/q8/Big-Q8_0-00002-of-00002.gguf", b"another shard");
+    let mut body = one.clone();
+    body["parts"] = json!([one, two]);
+    body["repo"] = json!("org/Big-GGUF");
+    body["revision"] = json!("a".repeat(40));
+    body["mmproj"] = part("vision/mmproj-F16.gguf", b"vision");
+    body
+}
+
+#[test]
+fn split_request_rejects_malformed_or_ambiguous_sets_before_starting_any_transfer() {
+    use earendel_engine::offer_downloads::OfferDownloads;
+    use serde_json::{json, Value};
+    let models = scratch("split-request");
+    let downloads = Arc::new(OfferDownloads::default());
+    let reject = |body: Value| {
+        assert!(downloads.start_found(&body, &models, "http://127.0.0.1:1").is_err(), "{body}");
+        assert!(downloads.found_transfers().is_empty());
+    };
+    for (field, value) in [
+        ("/parts", Value::Null), ("/parts", json!([split_request()["parts"][0]])),
+        ("/parts/0/size_bytes", json!(1)), ("/parts/0/sha256", json!("1".repeat(64))),
+        ("/parts/1/file", json!("quants/Q4/Big-Q8_0-00002-of-00002.gguf")),
+        ("/parts/1/file", json!("quants/q8/Big-Q8_0-00001-of-00002.gguf")),
+        ("/parts/1/file", json!("quants/q8/Big-Q8_0-00002-of-00003.gguf")),
+        ("/parts/1/size_bytes", json!(u64::MAX)), ("/parts/1/sha256", json!("bad")),
+        ("/mmproj/size_bytes", json!(u64::MAX)), ("/mmproj/file", json!("mmproj-00001-of-00002.gguf")),
+        ("/mmproj/file", json!("text.gguf")), ("/mmproj", json!(true)),
+    ] {
+        let mut bad = split_request();
+        *bad.pointer_mut(field).unwrap() = value;
+        reject(bad);
+    }
+    let mut bad = split_request();
+    bad["parts"].as_array_mut().unwrap().reverse();
+    reject(bad);
+    let mut single = split_request();
+    single.as_object_mut().unwrap().remove("parts");
+    reject(single.clone());
+    for name in [
+        "x-1-of-2.gguf", "x-00001-of-00001.gguf", "x-00001-of-00129.gguf", "x-00000-of-00002.gguf",
+        "x-00002-of-00002.gguf", "/a.gguf", "a//b.gguf", "./a.gguf", "../a.gguf", "%2e%2e/a.gguf",
+        "a?b.gguf", "a#b.gguf", "a\\b.gguf", "x/mtp-head.gguf", "imatrix.gguf", "adapter_model.gguf",
+    ] {
+        single["file"] = json!(name);
+        reject(single.clone());
+    }
+    assert!(!models.join("offers").exists());
+    std::fs::remove_dir_all(models).unwrap();
+}
+
+#[test]
+fn split_download_requires_every_receipt_and_resumes_as_one_transfer_after_restart() {
+    use earendel_engine::offer_downloads::{found, remove, OfferDownloads};
+    use serde_json::json;
+    let models = scratch("split-download");
+    let spec = split_request();
+    let key = format!("org/Big-GGUF/{}", spec["file"].as_str().unwrap());
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let store = models.clone();
+    let server = std::thread::spawn(move || {
+        // First the second shard fails verification, then a clean retry and a repair.
+        let spec = split_request();
+        for (file, bytes) in [
+            (&spec["parts"][0], &b"first shard"[..]), (&spec["parts"][1], b"wrong bytes!!"),
+            (&spec["parts"][1], b"another shard"), (&spec["mmproj"], b"vision"),
+            (&spec["parts"][1], b"another shard"),
+        ] {
+            let (mut client, _) = listener.accept().unwrap();
+            let mut reader = BufReader::new(client.try_clone().unwrap()).lines();
+            let first = reader.next().unwrap().unwrap();
+            let expected = format!("/org/Big-GGUF/resolve/{}/{}", "a".repeat(40), file["file"].as_str().unwrap());
+            assert_eq!(first.split_whitespace().nth(1).unwrap(), expected);
+            for header in reader { if header.unwrap().is_empty() { break; } }
+            assert!(found(&store).is_empty(), "no partial row while fetching {expected}");
+            write!(client, "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", bytes.len()).unwrap();
+            client.write_all(bytes).unwrap();
+        }
+    });
+    let download = |state: &str| {
+        let downloads = Arc::new(OfferDownloads::default());
+        downloads.start_found(&spec, &models, &base).unwrap();
+        for _ in 0..300 {
+            if downloads.progress(&key).is_some_and(|p| p.state == state) { break; }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        let p = downloads.progress(&key).unwrap();
+        assert_eq!(p.state, state, "{p:?}");
+        assert_eq!(p.total, 30);
+        assert_eq!(downloads.found_transfers().len(), 1);
+        if state == "installed" { assert_eq!(p.done, 30); }
+    };
+    download("failed");
+    assert!(found(&models).is_empty());
+    download("installed");
+    let rows = found(&models);
+    assert_eq!(rows.len(), 1);
+    let row = &rows[0];
+    assert_eq!(row["repo"], "org/Big-GGUF");
+    assert_eq!(row["size_bytes"], 24);
+    let first = PathBuf::from(row["path"].as_str().unwrap());
+    let second = first.with_file_name("Big-Q8_0-00002-of-00002.gguf");
+    let projector = first.with_file_name("mmproj-F16.gguf");
+    assert_eq!(row["mmproj_path"], json!(projector));
+    assert_eq!(std::fs::read(&projector).unwrap(), b"vision");
+    assert!(remove(&models, &second, &Default::default()).is_err());
+    std::fs::write(&second, b"wrong bytes!!").unwrap();
+    assert!(found(&models).is_empty(), "same size but changed since verification");
+    download("installed");
+    server.join().unwrap();
+    assert_eq!(std::fs::read(&second).unwrap(), b"another shard");
+    let marker = second.with_extension("gguf.sha256");
+    std::fs::write(&marker, "b".repeat(64)).unwrap();
+    assert!(found(&models).is_empty(), "stale receipt");
+    std::fs::write(&marker, sha(b"another shard")).unwrap();
+    assert_eq!(found(&models), rows);
+    std::fs::remove_file(&second).unwrap();
+    assert!(found(&models).is_empty(), "missing part");
+    assert_eq!(remove(&models, &first, &Default::default()).unwrap(), 17);
+    assert!(!projector.exists());
+    std::fs::remove_dir_all(models).unwrap();
+}
+
+#[test]
+fn split_folders_with_equal_basenames_are_independently_inspectable_assignable_and_removable() {
+    use earendel_engine::{model_search, offer_downloads::{found, remove, OfferDownloads}, role_files};
+    use serde_json::json;
+    let models = scratch("split-dirs");
+    // Minimal GGUF v3 header for the inspector and role-file reader. No inference.
+    let mut b = b"GGUF".to_vec();
+    b.extend(3u32.to_le_bytes());
+    b.extend(0u64.to_le_bytes());
+    b.extend(6u64.to_le_bytes());
+    let string = |b: &mut Vec<u8>, s: &str| {
+        b.extend((s.len() as u64).to_le_bytes());
+        b.extend(s.as_bytes());
+    };
+    string(&mut b, "general.architecture");
+    b.extend(8u32.to_le_bytes());
+    string(&mut b, "llama");
+    for (k, v) in [("llama.block_count", 2u32), ("llama.attention.head_count_kv", 2),
+                   ("llama.attention.key_length", 32), ("llama.context_length", 2048), ("split.count", 2)] {
+        string(&mut b, k);
+        b.extend(4u32.to_le_bytes());
+        b.extend(v.to_le_bytes());
+    }
+    let (base, seen) = serve(b.clone());
+    let downloads = Arc::new(OfferDownloads::default());
+    for dir in ["one", "two"] {
+        let part = |i: u8| json!({"file":format!("{dir}/Big-0000{i}-of-00002.gguf"), "size_bytes":b.len(), "sha256":sha(&b)});
+        let mut body = part(1);
+        body["parts"] = json!([part(1), part(2)]);
+        body["repo"] = json!("org/Big-GGUF");
+        body["revision"] = json!("a".repeat(40));
+        let key = format!("org/Big-GGUF/{}", body["file"].as_str().unwrap());
+        downloads.start_found(&body, &models, &base).unwrap();
+        for _ in 0..300 {
+            if downloads.progress(&key).is_some_and(|p| p.state == "installed") { break; }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert_eq!(downloads.progress(&key).unwrap().state, "installed");
+    }
+    assert_eq!(seen.lock().unwrap().len(), 4);
+    let rows = found(&models);
+    assert_eq!(rows.len(), 2);
+    assert_ne!(rows[0]["path"], rows[1]["path"]);
+    for row in rows {
+        assert!(row["mmproj_path"].is_null());
+        let body = json!({"gguf":row["path"]});
+        let inspected = model_search::inspect(&body, "f16", Some(64u64 << 30), None).unwrap();
+        assert_eq!(inspected["architecture"], "llama");
+        let file = role_files::read(&json!({"roles":{"heavy":body}})).pop().unwrap().1;
+        let bytes = 2 * b.len() as u64;
+        assert_eq!(role_files::check(&file, "f16", 1, 2048).unwrap().bytes, bytes);
+        let protected = [file.gguf.canonicalize().unwrap()].into_iter().collect();
+        assert!(remove(&models, &file.gguf, &protected).is_err());
+        assert_eq!(remove(&models, &file.gguf, &Default::default()).unwrap(), bytes);
+        assert!(!file.gguf.parent().unwrap().exists());
+    }
+    assert!(found(&models).is_empty());
+    std::fs::remove_dir_all(models).unwrap();
 }
 
 /// bug060 A2 (founder, 2026-12-09): «Your models» listed Qwen4 35B-A3B as three files (parts 00001-3 of 3), parts

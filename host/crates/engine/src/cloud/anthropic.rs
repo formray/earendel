@@ -18,8 +18,8 @@ use earendel_i18n::tr;
 use serde_json::{json, Map, Value};
 
 pub const VERSION: &str = "2026-10-21";
-/// Without a caller's bound (`num_predict`): the same default the local models get.
-pub const DEFAULT_MAX_TOKENS: i64 = crate::translate::DEFAULT_OUTPUT_TOKENS;
+/// Earendel's conservative Messages API ceiling also applies when the
+/// caller omits num_predict. Local context capacity is not an output cap.
 pub const MAX_TOKENS: i64 = 64_000;
 
 fn text_of(v: &Value) -> String {
@@ -148,7 +148,7 @@ pub fn request(body: &Value, model: &str) -> Result<Value, String> {
     }
     let mut out = Map::new();
     out.insert("model".into(), json!(model));
-    let bound = body["options"]["num_predict"].as_f64().filter(|n| *n >= 1.0).map(|n| (n as i64).min(MAX_TOKENS)).unwrap_or(DEFAULT_MAX_TOKENS);
+    let bound = body["options"]["num_predict"].as_f64().filter(|n| *n >= 1.0).map(|n| n as i64).unwrap_or(MAX_TOKENS).min(MAX_TOKENS);
     out.insert("max_tokens".into(), json!(bound));
     out.insert("stream".into(), json!(true));
     let mut system_text = system.join("\n\n");
@@ -209,6 +209,10 @@ fn id_ok(id: &str) -> bool {
 pub struct Events {
     tools: Vec<(u64, usize)>,
     pub input_tokens: u64,
+    uncached: u64,
+    read: u64,
+    written: u64,
+    written_hour: u64,
     pub output_tokens: u64,
     pub message_id: String,
     stop: Option<String>,
@@ -220,6 +224,31 @@ fn delta(d: Value) -> Value {
 }
 
 impl Events {
+    // Message deltas carry cumulative counters, not increments. Each category
+    // can be absent, especially on the last event.
+    fn update_usage(&mut self, u: &Value) {
+        self.uncached = u["input_tokens"].as_u64().unwrap_or(self.uncached);
+        self.read = u["cache_read_input_tokens"].as_u64().unwrap_or(self.read);
+        self.written = u["cache_creation_input_tokens"].as_u64().unwrap_or(self.written);
+        self.written_hour = u["cache_creation"]["ephemeral_1h_input_tokens"].as_u64().unwrap_or(self.written_hour);
+        self.input_tokens = self.uncached.saturating_add(self.read).saturating_add(self.written);
+        self.output_tokens = u["output_tokens"].as_u64().unwrap_or(self.output_tokens);
+    }
+
+    /// https://platform.claude.com/docs/en/about-claude/pricing
+    /// The tier uses all context tokens. Reads depend on the model, 5 min writes cost
+    /// 1.25x and 1 h writes 2x. An hour write is part of the write total.
+    pub fn cost(&self, base: &super::config::ModelPrice) -> f64 {
+        let price = base.for_prompt(self.input_tokens);
+        let hour = self.written_hour.min(self.written);
+        let read_factor = match super::prices::known(super::Provider::Anthropic, &price.id).map(|p| p.id) {
+            Some("claude-opus-5-6" | "claude-opus-5-5" | "claude-sonnet-5-6" | "claude-sonnet-5-5") => 0.05,
+            _ => 0.1,
+        };
+        let cached = self.read as f64 * read_factor + (self.written - hour) as f64 * 1.25 + hour as f64 * 2.0;
+        price.cost(self.uncached, self.output_tokens) + cached * price.input_per_mtok.unwrap_or_default() / 1e6
+    }
+
     /// One event's `data` as OpenAI-style chunks; `Err` carries the provider's error message.
     pub fn push(&mut self, v: &Value) -> Result<Vec<Value>, String> {
         let mut out = vec![];
@@ -227,9 +256,7 @@ impl Events {
             "message_start" => {
                 let m = &v["message"];
                 self.message_id = m["id"].as_str().unwrap_or("").to_string();
-                let u = &m["usage"];
-                self.input_tokens = ["input_tokens", "cache_creation_input_tokens", "cache_read_input_tokens"].iter().filter_map(|k| u[*k].as_u64()).sum();
-                self.output_tokens = u["output_tokens"].as_u64().unwrap_or(0);
+                self.update_usage(&m["usage"]);
             }
             "content_block_start" => {
                 let index = v["index"].as_u64().unwrap_or(0);
@@ -271,12 +298,7 @@ impl Events {
                 if let Some(r) = v["delta"]["stop_reason"].as_str() {
                     self.stop = Some(r.to_string());
                 }
-                if let Some(n) = v["usage"]["output_tokens"].as_u64() {
-                    self.output_tokens = n;
-                }
-                if let Some(n) = v["usage"]["input_tokens"].as_u64() {
-                    self.input_tokens = self.input_tokens.max(n);
-                }
+                self.update_usage(&v["usage"]);
             }
             "message_stop" => {
                 let finish = match self.stop.as_deref() {
@@ -308,6 +330,40 @@ impl Events {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn claude_56_and_55_cache_reads_use_the_model_rate_without_changing_writes() {
+        let mut events = Events::default();
+        events.update_usage(&json!({"input_tokens":100, "cache_read_input_tokens":10000,
+            "cache_creation_input_tokens":120, "cache_creation":{"ephemeral_1h_input_tokens":20}, "output_tokens":30}));
+        for (model, input, output, read) in [
+            ("claude-opus-5-5", 4.0, 20.0, 0.20),
+            ("claude-opus-5-6", 4.0, 20.0, 0.20),
+            ("claude-sonnet-5-5", 2.0, 10.0, 0.10),
+            ("claude-sonnet-5-6", 2.0, 10.0, 0.10),
+            ("claude-haiku-5-5", 0.10, 0.50, 0.01),
+            ("claude-sonnet-4-6", 3.0, 15.0, 0.30),
+        ] {
+            let price = crate::cloud::prices::known(crate::cloud::Provider::Anthropic, model).unwrap().price();
+            let expected = ((100.0 + 100.0 * 1.25 + 20.0 * 2.0) * input + 10000.0 * read + 30.0 * output) / 1e6;
+            assert!((events.cost(&price) - expected).abs() < 1e-12, "{model}");
+        }
+    }
+
+    #[test]
+    fn omitted_and_unbounded_output_use_the_same_messages_limit_as_explicit_limits() {
+        // The native chat normally omits num_predict. A local context window
+        // of 262144 made Haiku 5.5 reject even a request for a single word.
+        let model = "claude-haiku-5-5";
+        let chat = json!({"messages": [{"role":"user", "content":"One word"}]});
+        assert_eq!(request(&chat, model).unwrap()["max_tokens"], 64_000);
+        for n in [-2, -1, 0, 262_144] {
+            let body = json!({"prompt":"One word", "options":{"num_predict": n}});
+            assert_eq!(request(&body, model).unwrap()["max_tokens"], 64_000, "{n}");
+        }
+        let small = json!({"prompt":"One word", "options":{"num_predict": 128}});
+        assert_eq!(request(&small, model).unwrap()["max_tokens"], 128);
+    }
 
     #[test]
     fn a_generate_body_becomes_one_user_message() {

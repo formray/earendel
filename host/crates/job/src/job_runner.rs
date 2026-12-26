@@ -604,8 +604,11 @@ impl RustWs {
     /// artifacts of its own: when the run changed the project's sources, the job's workspace forgets
     /// what it built from the old ones, as a run on it does (review 2026-11-29: foreground commands
     /// now run on the twin too).
-    fn start_run(&self, line: &str, timeout: f64, stdin: Option<Vec<u8>>, idle_s: f64) -> JR<Option<Arc<dyn crate::jobs_host::Background>>> {
+    fn start_run(&self, line: &str, timeout: f64, stdin: Option<Vec<u8>>, idle_s: f64, interactive: bool) -> JR<Option<Arc<dyn crate::jobs_host::Background>>> {
         let live = earendel_sandbox::exec::LiveOutput::default();
+        if interactive {
+            live.lock().unwrap_or_else(|e| e.into_inner()).enable_input();
+        }
         let (mut runner, state, before) = {
             let mut ws = self.ws.lock().unwrap_or_else(|e| e.into_inner());
             // The venv first, here (the job made it off its event loop already, so this is quick): on
@@ -613,6 +616,7 @@ impl RustWs {
             ws.prepare_background(line, Some(&self.cancel));
             (ws.command_runner(live.clone()), ws.state(), source_hashes(&ws))
         };
+        let open_start = (self.terminal == "open").then(|| state.open_starts());
         runner.idle_stop_s = idle_s;
         let lifted = earendel_sandbox::exec::Event::new();
         runner.idle_lifted = Some(lifted.clone());
@@ -633,9 +637,13 @@ impl RustWs {
                 }
             })
             .map_err(|e| JobError::raise("OSError", e.to_string()))?;
-        // Its ports are leased on its thread right before it starts: the model needs them now.
+        // Only fenced commands lease ports. An open service reports admission
+        // directly, without waiting five seconds for a lease it can never take.
         let asked = std::time::Instant::now();
         while asked.elapsed() < std::time::Duration::from_secs(5) {
+            if open_start.is_some_and(|generation| state.open_starts() != generation) {
+                break;
+            }
             if let Some(ports) = state.background_ports() {
                 run.ports = ports;
                 break;
@@ -666,6 +674,23 @@ struct ShellRun {
 }
 
 impl crate::jobs_host::Background for ShellRun {
+    fn submit_line(&self, line: &str) -> bool {
+        self.live.lock().unwrap_or_else(|e| e.into_inner()).submit_line(line).is_ok()
+    }
+    fn close_input(&self) -> bool {
+        self.live.lock().unwrap_or_else(|e| e.into_inner()).close_input()
+    }
+    fn console_tail(&self, limit: usize) -> (Vec<u8>, usize, Vec<u16>) {
+        let (bytes, end, group) = {
+            let live = self.live.lock().unwrap_or_else(|e| e.into_inner());
+            let (bytes, end) = live.tail_bytes(limit);
+            (bytes, end, live.process_group())
+        };
+        // Never hold the stream lock while consulting the kernel.
+        let ports = group.map(earendel_sandbox::ports::service_ports).unwrap_or_default();
+        let owned = self.live.lock().unwrap_or_else(|e| e.into_inner()).process_group() == group;
+        (bytes, end, if owned { ports } else { Vec::new() })
+    }
     fn output_since(&self, from: usize) -> (String, usize, usize) {
         self.live.lock().unwrap_or_else(|e| e.into_inner()).since(from)
     }
@@ -690,12 +715,16 @@ impl Workspace for RustWs {
     fn has(&self, _name: &str) -> bool {
         true
     }
+    fn start_interactive_shell(&self, line: &str, timeout: f64) -> JR<Option<Arc<dyn crate::jobs_host::Background>>> {
+        if self.terminal() != "open" { return Ok(None); }
+        self.start_run(line, timeout, None, f64::INFINITY, true)
+    }
     fn start_shell(&self, line: &str, timeout: f64, stdin: Option<Vec<u8>>) -> JR<Option<Arc<dyn crate::jobs_host::Background>>> {
         // A background command: no idle stop (a server waits for requests by design).
-        self.start_run(line, timeout, stdin, f64::INFINITY)
+        self.start_run(line, timeout, stdin, f64::INFINITY, false)
     }
     fn start_shell_idle(&self, line: &str, timeout: f64, stdin: Option<Vec<u8>>, idle_s: f64) -> JR<Option<Arc<dyn crate::jobs_host::Background>>> {
-        self.start_run(line, timeout, stdin, idle_s)
+        self.start_run(line, timeout, stdin, idle_s, false)
     }
     fn prepare_background<'a>(&'a self, line: &'a str) -> Fut<'a, JR<()>> {
         let (line, cancel) = (line.to_string(), self.cancel.clone());
@@ -1031,6 +1060,14 @@ impl earendel_core::ollama_stream::Sink for StreamSink<'_> {
             }
         }
         Ok(())
+    }
+
+    fn file_advanced(&mut self) {
+        if self.stream {
+            if let Some(o) = self.observers {
+                o.job.file_advanced(&o.host());
+            }
+        }
     }
 
     /// A write_file the rewrite rule refuses stops the turn as soon as the engine names it.

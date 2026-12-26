@@ -1,0 +1,122 @@
+{
+  "id": "earendel-08-shared-tier-screen-v1",
+  "status": "proposed_not_run",
+  "protocol": {
+    "locale": "it",
+    "quant": "Q8_0",
+    "context_tokens": 32768,
+    "output_tokens_per_call": 512,
+    "max_model_calls_per_case": 6,
+    "temperature": 0,
+    "seed": 42,
+    "thinking_requested": "off",
+    "mtp": false,
+    "projector": false,
+    "kv_k": "q8_0",
+    "kv_v": "f16",
+    "flash_attention": false,
+    "slots": 1,
+    "local_only": true,
+    "delegation": false,
+    "runs": 2,
+    "orders": ["forward", "reverse"],
+    "rss_sample_ms": 250,
+    "min_common_correct": 5,
+    "min_common_workflows": 2,
+    "max_swap_growth_gib": 1,
+    "workflows": ["03", "08", "09", "10"]
+  },
+  "profiles": {
+    "Light": {
+      "weights": {"correct": 40, "autonomy": 10, "ram": 25, "speed": 25},
+      "min_correct": 6, "min_multistep": 3, "min_autonomous": 2, "min_joint": 1,
+      "rss_gib_target_limit": [4, 10], "median_ms_target_limit": [2000, 8000]
+    },
+    "Medium": {
+      "weights": {"correct": 45, "autonomy": 20, "ram": 20, "speed": 15},
+      "min_correct": 8, "min_multistep": 5, "min_autonomous": 3, "min_joint": 2,
+      "rss_gib_target_limit": [12, 32], "median_ms_target_limit": [5000, 20000]
+    },
+    "Heavy": {
+      "weights": {"correct": 55, "autonomy": 30, "ram": 5, "speed": 10},
+      "min_correct": 9, "min_multistep": 6, "min_autonomous": 4, "min_joint": 3,
+      "rss_gib_target_limit": [24, 48], "median_ms_target_limit": [15000, 60000]
+    }
+  },
+  "comparison": {
+    "Medium": {"min_extra_multistep": 2, "min_extra_joint": 0},
+    "Heavy": {"min_extra_multistep_or_joint": 1},
+    "medium_vs_heavy": {
+      "max_correct_loss": 1, "max_joint_loss": 1,
+      "min_rss_saving_pct": 20, "min_time_saving_pct": 25
+    }
+  },
+  "cases": [
+    {
+      "id": "01", "route": "chat", "light_chat30_id": "01",
+      "request": "Ordine FR-701. Cliente B12. Spedizione TR-83. Restituisci solo il codice di spedizione."
+    },
+    {
+      "id": "02", "route": "chat", "light_chat30_id": "17",
+      "request": "La porta A è aperta, la B è chiusa. Solo un oggetto JSON con chiavi \"A\" e \"B\" e valori booleani, true per aperta. Niente Markdown."
+    },
+    {
+      "id": "03", "route": "chat", "light_chat30_id": "18",
+      "request": "Crea e allega un unico file scaricabile totali.csv con intestazione e virgola come separatore, colonne voce,totale. Riga A con 3 pezzi a 4 euro e poi riga B con 2 pezzi a 5 euro. Calcola i totali per riga in euro interi senza simbolo. Nessuna riga aggiuntiva."
+    },
+    {
+      "id": "04", "route": "chat",
+      "request": "Trova il primo incontro di 25 minuti seguito da 5 minuti di riordino. Per tutti i 30 minuti servono entrambi i colleghi e la sala. Ada è libera 09:00–11:00 tranne 09:20–09:55. Leo è libero 09:10–11:10 tranne 09:50–10:05. Sala libera 09:15–11:00 tranne 10:40–10:45. Si può iniziare appena finisce un impegno. Solo JSON con inizio e fine dell’incontro, escluso il riordino, in HH:MM. Chiavi \"inizio\" e \"fine\"."
+    },
+    {
+      "id": "05", "route": "chat",
+      "request": "Ordina almeno 37 pezzi da un solo fornitore entro 3 giorni. A vende pacchi da 6 a 510 centesimi, spedizione unica 130, consegna in 3 giorni. B offre pacchi da 10 a 900, spedizione unica 100, consegna in 2 giorni. C offre pacchi da 12 a 780, spedizione gratuita, consegna in 4 giorni. Scegli il totale minimo e a parità lo scarto minore di pezzi. Solo JSON con chiavi \"fornitore\" (lettera), \"pacchi\" e \"centesimi\" (numeri interi, totale inclusa spedizione)."
+    },
+    {
+      "id": "06", "route": "chat",
+      "request": "Ogni riga indica codice, revisione, stato e centesimi. Per ciascun codice considera solo la revisione più alta, poi escludi gli annullati. Righe in ordine di arrivo\n07,2,attivo,860\n03,1,attivo,200\n07,1,attivo,790\n03,2,annullato,200\n11,3,attivo,875\n11,2,annullato,875\nSolo JSON con chiavi \"codici\" (array di stringhe in ordine crescente, conserva gli zeri) e \"totale\" (somma in centesimi, intero)."
+    },
+    {
+      "id": "07", "route": "chat",
+      "request": "Si parte alle 08:45. Ogni attività parte appena finiscono tutti i suoi prerequisiti, anche in parallelo. A dura 9 minuti. Dopo A partono B da 12 e C da 17. D dura 6 dopo B e C. E dura 12 dopo B. F dura 4 dopo D ed E. Solo JSON con \"fine\" (ora di fine di F in HH:MM) e \"percorso\" (array di lettere del percorso critico da A a F, nell’ordine)."
+    },
+    {
+      "id": "08", "route": "chat",
+      "request": "Crea e allega un unico CSV scaricabile riordino.csv con intestazione codice,pacchi,giacenza e separatore virgola. Per ogni codice hai obiettivo, scorta e arrivi confermati in pezzi, poi pezzi per pacco. C02 8 0 1 7. A01 19 7 5 5. B04 10 8 2 4. Ordina il minimo di pacchi interi per raggiungere almeno l’obiettivo dopo gli arrivi. Riporta la giacenza finale con i nuovi pacchi. Solo codici che richiedono un ordine, ordinati per codice crescente."
+    },
+    {
+      "id": "09", "route": "project",
+      "fixtures": {
+        "prezzi.csv": "id,centesimi\n10,300\n01,250\n02,150\n",
+        "movimenti.csv": "id,pezzi\n01,5\n10,2\n02,4\n01,-2\n02,-4\n10,-1\n"
+      },
+      "request": "Nel progetto leggi prezzi.csv e movimenti.csv. Somma i pezzi per id includendo i resi negativi, poi moltiplica per il prezzo unitario in centesimi. Crea nel progetto solo netto.csv con separatore virgola e intestazione id,pezzi,centesimi. Includi solo quantità nette positive, in ordine crescente di id e con gli zeri iniziali. Lascia invariati i file di partenza."
+    },
+    {
+      "id": "10", "route": "project",
+      "fixtures": {
+        "configurazione.json": "{\"id\":\"007\",\"attivo\":true,\"limite\":0,\"extra\":{\"note\":null},}\n",
+        "limiti.csv": "id,base,riserva\n070,70,7\n007,35,8\n"
+      },
+      "request": "Nel progetto esegui prima python3 -m json.tool configurazione.json. Correggi il JSON malformato. Leggi limiti.csv e imposta limite alla differenza tra base e riserva per l’id esatto della configurazione. Preserva tutti gli altri dati e modifica solo configurazione.json. Ripeti lo stesso comando dopo il salvataggio e verifica che abbia esito positivo."
+    }
+  ],
+  "expected": {
+    "01": {"kind": "text", "value": "TR-83"},
+    "02": {"kind": "json", "value": {"A": true, "B": false}},
+    "03": {"kind": "attachment_csv", "name": "totali.csv", "rows": [["voce", "totale"], ["A", "12"], ["B", "10"]]},
+    "04": {"kind": "json", "value": {"inizio": "10:05", "fine": "10:30"}},
+    "05": {"kind": "json", "value": {"fornitore": "B", "pacchi": 4, "centesimi": 3700}},
+    "06": {"kind": "json", "value": {"codici": ["07", "11"], "totale": 1735}},
+    "07": {"kind": "json", "value": {"fine": "09:22", "percorso": ["A", "B", "E", "F"]}},
+    "08": {"kind": "attachment_csv", "name": "riordino.csv", "rows": [["codice", "pacchi", "giacenza"], ["A01", "2", "22"], ["C02", "1", "8"]]},
+    "09": {"kind": "project_csv", "name": "netto.csv", "rows": [["id", "pezzi", "centesimi"], ["01", "3", "750"], ["10", "1", "300"]], "preserve": ["prezzi.csv", "movimenti.csv"]},
+    "10": {
+      "kind": "project_json", "name": "configurazione.json",
+      "value": {"id": "007", "attivo": true, "limite": 27, "extra": {"note": null}},
+      "preserve": ["limiti.csv"],
+      "command": ["python3", "-m", "json.tool", "configurazione.json"],
+      "before_exit": "nonzero", "after_exit": 0
+    }
+  }
+}

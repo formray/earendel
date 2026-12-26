@@ -1,5 +1,6 @@
 kind	component	version	provenance	details
 bundle-notice	ts-rs-MIT.txt	0.7.0-rc.8	upstream and packaged notices	The contract generator is a development dependency. The archive retains the bundled text and the MIT notice published by Aleph Alpha GmbH at the commit pinned by ts-rs 12.0.1.
+bundled	@lobehub/icons-static-svg	1.107.0	upstream and packaged notices	The 13 SVGs match the SHA-256 values recorded in chat-ui/src/settings/model-icons/SOURCES.md. The MIT notice matches the packaged copy. Brand rights remain with their owners.
 bundled	Three.js	r187	upstream package notice	LICENSE from three 0.187.0 (https://registry.npmjs.org/three/-/three-0.187.0.tgz). Both local classic builds include OrbitControls and the MIT notice. See host/crates/sandbox/assets/three-r187/README.md for the pinned source and build procedure.
 chat-ui	react-remove-scroll-bar	2.3.8	publisher declaration with supplemental upstream notice	2.3.8 identifies Anton Korzunov and MIT in package.json. The project added the standalone MIT notice to its distribution in 2.3.9. The archive preserves both sources.
 chat-ui	rehype-katex	7.0.1	upstream project notice	The npm version metadata pins the root licence through gitHead.

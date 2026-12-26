@@ -797,6 +797,26 @@ async fn route(host: &Arc<Host>, shared: &Reader, writer: &Writer) -> Res<()> {
         }
         writer.allow_origin(origin);
     }
+    if route.starts_with("/earendel/diagnostics/") || route == "/earendel/preview/pdf" || route == crate::cloud_gate::HISTORY {
+        // Only the native chat session, never an Open WebUI login or an external client.
+        if !super::identity::chat_session(&headers) {
+            writer.write(&reply_json(403, "{}")).await?;
+            return Ok(());
+        }
+        let body = if method == "POST" { read_body(reader, &headers, rest).await? } else { Vec::new() };
+        let (code, value) = tokio::task::spawn_blocking(move || {
+            if route == crate::cloud_gate::HISTORY {
+                crate::cloud_gate::history(&crate::cloud_gate::support_dir(), &method)
+            } else if route == "/earendel/preview/pdf" {
+                crate::chat_v1::pdf_preview::answer(&method, &body)
+            } else {
+                crate::chat_v1::diagnostics::answer(&method, &route, &body)
+            }
+        })
+            .await.map_err(|e| Fail::new("RuntimeError", e.to_string()))?;
+        writer.write(&reply_json(code, &text(&value))).await?;
+        return Ok(());
+    }
     if route == "/earendel/clients" || route.starts_with("/earendel/clients/") {
         // External clients (MCP, ACP): their tokens, approved by the signed-in person.
         use crate::external::{clients, epoch, registry};

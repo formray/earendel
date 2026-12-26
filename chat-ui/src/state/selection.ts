@@ -6,7 +6,7 @@ import { NO_SELECTION, type Selection } from "./drafts";
  * `defaults` on a `GET /models` entry (37ebd573c, 1.37.0): `tools` named (even empty) are the tools, else they stay
  * (today falls back to the person's own default tools, which 0.6.0's settings do not have, then to the current
  * ones); `skills` always replace them (only skills that are on, none for a model that names none); `filters` named
- * replace them, else they stay; `web_search` named sets the toggle, else it stays. Ids come once each, in order.
+ * replace them, else they stay; `web_search` supplies the default until the person sets the toggle. Ids come once each, in order.
  * A model with no `defaults` (Arc's own, Auto) selects no skills and leaves the rest, as today.
  */
 const ids = (v: unknown) => [...new Set(Array.isArray(v) ? v.filter((x): x is string => typeof x === "string") : [])];

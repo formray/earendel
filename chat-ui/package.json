@@ -1,7 +1,7 @@
 {
   "name": "earendel-chat-ui",
   "private": true,
-  "version": "0.7.0-rc.8",
+  "version": "0.8.0-rc.1",
   "type": "module",
   "license": "AGPL-3.0-only",
   "scripts": {

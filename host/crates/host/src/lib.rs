@@ -1,5 +1,6 @@
 //! Earendel's host process (seam S4), ported from the Python task module and its neighbours.
 
+pub use earendel_chat::delegate_connector_stdio;
 pub mod app_watch;
 pub mod arc_settings;
 pub mod shell_key;

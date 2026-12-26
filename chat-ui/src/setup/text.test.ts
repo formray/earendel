@@ -10,6 +10,7 @@ describe("the setup's own lines", () => {
 
   it("a known line is translated whole in English; an unknown one stays as it came", () => {
     expect(setupText("en", "Controllo questo Mac.")).toBe("Checking this Mac.");
+    expect(setupText("en", "Per lasciare libera la memoria, caricherò il modello alla prima richiesta.")).toBe("To keep memory free, I’ll load the model on your first request.");
     expect(setupText("en", "Ricerca web non disponibile adesso.")).toBe("Web search not available right now.");
     expect(setupText("en", "Una riga nuova del setup.")).toBe("Una riga nuova del setup.");
     expect(setupText("en", "")).toBe("");

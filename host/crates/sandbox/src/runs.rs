@@ -1038,11 +1038,25 @@ except (SyntaxError, ValueError) as e:
         if !state.api_sessions.is_empty() {
             return None;
         }
+        if self.live.is_some() && self.terminal == crate::terminal::Terminal::Open {
+            // Never join an exclusive run, a fenced lease or a closing group.
+            if state.running && !state.open_services.iter().any(Option::is_some) {
+                return None;
+            }
+            let index = state.open_services.iter().position(Option::is_none)?;
+            if !state.running {
+                state.running = true;
+                state.background = Some((Vec::new(), None, true));
+                state.host_written = Some(HashSet::new());
+            }
+            state.open_services[index] = Some(std::time::SystemTime::now());
+            state.open_starts = state.open_starts.wrapping_add(1);
+            return Some(Slot::OpenService(index));
+        }
         if !state.running {
             state.running = true;
             if self.live.is_some() {
                 state.background = Some((Vec::new(), None, false));
-                state.background_started = Some(std::time::SystemTime::now());
                 state.host_written = Some(HashSet::new());
                 return Some(Slot::Background);
             }
@@ -1065,9 +1079,8 @@ except (SyntaxError, ValueError) as e:
         let mut state = self.shared();
         match slot {
             Slot::Alone => state.running = false,
-            Slot::Background => {
+            Slot::Background | Slot::OpenService(_) => {
                 state.background = None;
-                state.background_started = None;
                 state.host_written = None;
                 state.running = state.beside.is_some();
             }
@@ -1203,14 +1216,18 @@ except (SyntaxError, ValueError) as e:
         }
         let zsh = |p: &str| p.ends_with(".zsh") || self.source_bytes(p).ok().is_some_and(|t| String::from_utf8_lossy(&t).lines().next().is_some_and(|l| l.starts_with("#!") && l.contains("zsh")));
         let quote = |p: &str| format!("'{}'", p.replace('\'', "'\\''"));
-        let shellcheck = self.shell_programs().contains_key("shellcheck");
+        // Protected (also Ask) deliberately omits Homebrew from PATH. Invoke
+        // only the tool already resolved by the host, without widening PATH.
+        let shellcheck = self.shell_programs().get("shellcheck").map(|path| {
+            if self.terminal == crate::terminal::Terminal::Protected { quote(path) } else { "shellcheck".to_owned() }
+        });
         let mut line = String::from("rc=0");
         for file in &files {
             let shell = if zsh(file) { "zsh" } else { "bash" };
             if profile == CheckProfile::ShellCheck {
                 line.push_str(&format!("; {shell} -n {} || rc=1", quote(file)));
-                if shellcheck && shell == "bash" {
-                    line.push_str(&format!("; shellcheck --severity=error --format=gcc {} || rc=1", quote(file)));
+                if let Some(tool) = shellcheck.as_ref().filter(|_| shell == "bash") {
+                    line.push_str(&format!("; {tool} --severity=error --format=gcc {} || rc=1", quote(file)));
                 }
             } else {
                 line.push_str(&format!("; echo '== {}'; {shell} {} || rc=1", file.replace('\'', ""), quote(file)));
@@ -1640,7 +1657,22 @@ except (SyntaxError, ValueError) as e:
             extra,
             slot,
         );
-        if slot == Slot::Background {
+        // Only the last open service closes the shared foreground slot.
+        // Retire its index and close admission in the same critical section.
+        let last = if let Slot::OpenService(index) = slot {
+            let mut state = self.shared();
+            state.open_services[index] = None;
+            let last = state.open_services.iter().all(Option::is_none);
+            if last {
+                if let Some((_, _, holding)) = state.background.as_mut() {
+                    *holding = false;
+                }
+            }
+            last
+        } else {
+            true
+        };
+        if last && matches!(slot, Slot::Background | Slot::OpenService(_)) {
             self.stop_beside();
         }
         if let Some(ports) = ports.as_mut() {
@@ -1650,7 +1682,9 @@ except (SyntaxError, ValueError) as e:
         if let Some(shell_bin) = &shell_bin {
             let _ = std::fs::remove_dir_all(shell_bin);
         }
-        self.end_command(slot);
+        if last {
+            self.end_command(slot);
+        }
         match result {
             Ok(report) => Ok(report),
             Err(Error::Workspace(error)) => Ok(Report {
@@ -1773,7 +1807,7 @@ except (SyntaxError, ValueError) as e:
             let mut state = self.shared();
             let marker = policy::policy_marker(&policy);
             match slot {
-                Slot::Alone => {}
+                Slot::Alone | Slot::OpenService(_) => {}
                 Slot::Background => {
                     state.background = Some((if open { Vec::new() } else { self.last_test_ports.clone() }, marker, true));
                 }
@@ -2283,6 +2317,7 @@ pub(crate) fn left_behind(working: &Path) -> Option<Vec<String>> {
 pub(crate) enum Slot {
     Alone,
     Background,
+    OpenService(usize),
     Beside,
 }
 

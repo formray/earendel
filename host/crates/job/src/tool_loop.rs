@@ -508,6 +508,7 @@ fn catalog_tools(job: &Job, h: &Host<'_>, include_deferred: bool) -> Value {
     let attrs = job.a();
     let mut tools = match (attrs.shell, h.workspace.terminal() == "open") {
         (true, true) => dt::open_tools().clone(),
+        (true, false) if include_deferred => dt::fenced_catalog().clone(),
         (true, false) => dt::tools().clone(),
         (false, _) => dt::no_shell_tools().clone(),
     };
@@ -793,7 +794,11 @@ fn calls_that_run(calls: &[Value], max_calls: usize) -> Vec<bool> {
             let name = get(get(call, "function"), "name").as_str().unwrap_or("");
             let (count, cap) = if name == dt::USER_MESSAGE {
                 (&mut messages, 1)
-            } else if dt::is_read_tool(name) {
+            } else if dt::is_read_tool(name) && !(name == dt::COMMAND_STATUS && {
+                // A command can also be stopped or given input. Count mutations as actions.
+                let args = &call["function"]["arguments"];
+                !args.is_object() || py::has(args, "send_line") || py::has(args, "close_input") || py::flag(&args["stop"])
+            }) {
                 (&mut reads, dt::MAX_READS_PER_TURN)
             } else {
                 (&mut actions, max_calls)
@@ -1146,6 +1151,7 @@ impl Job {
         let mut cut_streak = 0;
         let mut cycle = progress::EditCycle::default();
         let mut previews = progress::PreviewRun::default();
+        let mut inspections = progress::InspectionRun::default();
         let max_turns = self.with_state(|st| st.tl.max_turns);
         {
             // Room for the final pass at the time limit ([`Self::finish_at_limit`]).
@@ -1166,6 +1172,7 @@ impl Job {
                 }
                 cycle = progress::EditCycle::default();
                 previews = progress::PreviewRun::default();
+                inspections = progress::InspectionRun::default();
                 // A plan made before a correction no longer authorizes its queued work.
                 self.tl(|t| {
                     if !t.combined_checks.is_empty() {
@@ -1536,6 +1543,7 @@ impl Job {
             let mut progressed = false;
             let mut only_reply = false;
             let mut viewed = false;
+            let mut waited = false;
             let runs = calls_that_run(&calls, cfg.max_calls_per_turn);
             for (index, call) in calls.iter().enumerate() {
                 let function = get(call, "function").clone();
@@ -1559,6 +1567,12 @@ impl Job {
                             result
                         }
                         Err(error) => return Err(error),
+                        // Serial waits in one generated batch must not stack
+                        // up while the operator is waiting for the next turn.
+                        Ok(arguments) if name == dt::COMMAND_STATUS && py::has(&arguments, "timeout_ms")
+                            && std::mem::replace(&mut waited, true) => {
+                            Reason::InvalidArgumentValue.with_detail("Each turn allows one wait. Inspect the prior result before waiting again.")
+                        }
                         Ok(arguments) => {
                             let (result, f) = match ready.remove(&index) {
                                 Some(done) => done?,
@@ -1607,6 +1621,14 @@ impl Job {
             // (collaudo-f72833bb e4: 62 identical runs refused; e5: 39 identical plans). After
             // NO_PROGRESS_TURNS of them the job delivers what it has, as at the turn limit.
             let state_after = self.source_state(h)?;
+            if !run_only && self.rule(Family::HostNotes) && !self.with_state(|st| st.source_readonly) {
+                if let Some(turns) = inspections.observe(&state_before, &state_after, &calls) {
+                    self.history_push(json!({"step": turn, "phase": "inspection_streak", "turns": turns}));
+                    self.host_note(&format!(
+                        "{turns} inspection turns without a source change. Use what you have learned to make the smallest needed edit or run a focused test. If a fact is missing, check just that fact. If the work is done, call finish."
+                    ));
+                }
+            }
             if cycle.restored(&state_before, &state_after) {
                 self.advise_restored_check(&mut cycle, &state_after, turn);
             }

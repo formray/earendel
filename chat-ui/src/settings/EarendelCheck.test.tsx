@@ -60,7 +60,7 @@ describe("Diagnostics › Earendel check", () => {
     expect(screen.getByText("Check not started: free 1.2 GB now, 2.1 are needed.")).toBeTruthy();
     await click("Free memory");
     expect(freeMemory).toHaveBeenCalledOnce();
-    expect(screen.getByText("Freed 6.0 GB: Arc Light. You can start the check.")).toBeTruthy();
+    expect(screen.getByText("Freed 5.6 GB: Arc Light. You can start the check.")).toBeTruthy();
     expect(screen.queryByRole("button", { name: "Free memory" })).toBeNull();
   });
 

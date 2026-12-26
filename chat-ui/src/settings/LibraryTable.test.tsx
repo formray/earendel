@@ -43,14 +43,15 @@ describe("the models table below the widest Settings window", () => {
       { id: "m", name: "Qwen3.6 35B-A3B MTP", role: "Arc Heavy", choice: { ...base, title: "Qwen3.6 35B-A3B MTP", role: "heavy", window: 262144, gb: 40.3 } },
       { id: "n", name: "Qwen3.6 35B-A3B", role: "Arc Heavy", choice: { ...base, title: "Qwen3.6 35B-A3B", role: "heavy", window: 262144, gb: 39.0 } },
     ];
-    const { container } = render(
+    const { getByText } = render(
       <Tooltip.Provider>
         <LibraryGroup role="Arc" models={long} titled={false} state={{ selected: {}, onDisk: new Set(), inMemory: new Set() }} actions={actions} />
       </Tooltip.Provider>,
     );
-    const names = [...container.querySelectorAll("tbody tr td:first-child span[title]")];
+    const names = long.map((m) => getByText(m.name));
     expect(names.map((n) => n.textContent)).toEqual(["Qwen3.6 35B-A3B MTP", "Qwen3.6 35B-A3B"]);
     for (const n of names) {
+      expect(n.hasAttribute("title"), "no native tooltip obscures the details popover").toBe(false);
       expect(n.className, "a name is never cut with an ellipsis").not.toContain("truncate");
       expect(n.className, "a long name wraps inside its column").toContain("break-words");
     }

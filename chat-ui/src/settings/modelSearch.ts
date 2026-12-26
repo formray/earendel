@@ -28,12 +28,12 @@ export function foundTransfers(answer: unknown) {
     const key = str(row.key);
     const state = str(row.state);
     if (!key || !state || !["downloading", "verifying", "failed", "cancelled", "installed"].includes(state)) return [];
-    return [{ key, state, active: state === "downloading" || state === "verifying", percent: downloadPercent(num(row.done) ?? 0, num(row.total) ?? 0), error: str(row.error) }];
+    return [{ key, state, projector: str(row.projector), active: state === "downloading" || state === "verifying", percent: downloadPercent(num(row.done) ?? 0, num(row.total) ?? 0), error: str(row.error) }];
   });
 }
 
 export type Measure = { gb: number; architecture: string; ctx: number; fits: Record<Role, boolean> };
-export type Mine = { path: string; repo?: string; file: string; added: boolean; mmprojPath?: string; size?: number; measure?: Measure; error?: string };
+export type Mine = { borrowed?: boolean; path: string; repo?: string; sha256?: string; file: string; added: boolean; mmprojPath?: string; size?: number; measure?: Measure; error?: string };
 
 const fileName = (path: string) => path.split("/").pop() ?? path;
 
@@ -42,7 +42,7 @@ export function parseMine(found: unknown, added: string[]): Mine[] {
   const rows = arr(obj(found).found).flatMap((r): Mine[] => {
     const o = obj(r);
     const path = str(o.path);
-    return path ? [{ path, repo: str(o.repo), file: str(o.file) ?? fileName(path), added: false, mmprojPath: str(o.mmproj_path), size: num(o.size_bytes) }] : [];
+    return path ? [{ path, ...(o.borrowed === true ? { borrowed: true } : {}), repo: str(o.repo), sha256: str(o.sha256), file: str(o.file) ?? fileName(path), added: false, mmprojPath: str(o.mmproj_path), size: num(o.size_bytes) }] : [];
   });
   return [...rows, ...added.filter((p) => !rows.some((r) => r.path === p)).map((path) => ({ path, file: fileName(path), added: true }))];
 }
@@ -94,36 +94,109 @@ export function repoBadges(r: Repo, lang: Lang): Badge[] {
 }
 
 type Projector = { file: string; size_bytes?: number; sha256?: string };
-export type RepoFiles = { repo: string; revision: string; base?: string; license?: string; files: { file: string; size: number; sha256: string }[]; projectors: Projector[] };
+type Part = { file: string; size_bytes: number; sha256: string };
+type Variant = { file: string; size: number; sha256: string; parts?: Part[] };
+export type RepoFiles = {
+  repo: string; revision: string; base?: string; license?: string;
+  files: Variant[]; projectors: Projector[]; incomplete?: boolean;
+};
 
-// The offer store supports one complete GGUF and one optional projector at the repository root.
-// Apply these checks to old hosts too. A separate speculative head is not a chat model.
-function variants(values: unknown, projector: boolean) {
-  return arr(values).flatMap((f) => {
-    const r = obj(f);
-    const file = str(r.file);
-    const size = num(r.size_bytes);
-    const sha256 = str(r.sha256);
-    if (!file || !/^[^/\\]+\.gguf$/.test(file) || file.includes("..") || /-\d+-of-\d+|^(?:mtp|draft)[-_.]|(?:^|[-_.])dflash2?[-_.]/i.test(file)) return [];
-    if (/mmproj/i.test(file) !== projector || !size || size < 0 || !Number.isSafeInteger(size) || !sha256 || !/^[a-f0-9]{64}$/i.test(sha256)) return [];
-    return [{ file, size_bytes: size, sha256 }];
-  }).sort((a, b) => a.size_bytes - b.size_bytes);
+// Mirror the host filter for older engines. Integrated MTP weights, imatrix-calibrated
+// quants and LoRA merges can still be full models.
+function auxiliary(stem: string) {
+  const name = fileName(stem);
+  if (name.toLowerCase() === "adapter") return true;
+  return /(?:^|\/)(?:mtp|draft|imatrix)(?:[_.-]|\/|$)/i.test(stem)
+    || /(?:^|[_./-])(?:dspark|dflash2?)(?:[_./-]|$)/i.test(stem)
+    || (!/(?:^|[_.-])merged(?:[_.-]|$)/i.test(name)
+      && /^(?:adapter[_-]model|lora[_-]adapter)(?:[_.-]|$)|(?:^|[_.-])lora(?:[_.-]adapter)?$/i.test(name));
 }
+
+function verified(file: string, value: unknown): Part | undefined {
+  const r = obj(value);
+  const bytes = num(r.size_bytes);
+  const sha256 = str(r.sha256);
+  if (!bytes || bytes < 0 || !Number.isSafeInteger(bytes) || !sha256 || !/^[a-f0-9]{64}$/i.test(sha256)) return;
+  return { file, size_bytes: bytes, sha256 };
+}
+
+function safePath(file: string) {
+  return file.length <= 1024 && !file.includes("..") && file.split("/").every(s => /^[\w-][\w.-]{0,219}$/.test(s));
+}
+
+const splitName = /-\d+-of-\d+/i;
+
+// Only root files for single models and projectors. Discard both sides of any
+// filename collision on case-insensitive disks.
+function singles(values: unknown, projector: boolean) {
+  const entries = new Map<string, Part | undefined>();
+  for (const raw of arr(values)) {
+    const file = str(obj(raw).file);
+    if (!file || file.includes("/") || !file.endsWith(".gguf") || !safePath(file) || splitName.test(file)) continue;
+    if (/mmproj/i.test(file) !== projector || auxiliary(file.slice(0, -5))) continue;
+    const key = file.toLowerCase();
+    entries.set(key, entries.has(key) ? undefined : verified(file, raw));
+  }
+  return [...entries.values()].filter(p => p !== undefined).sort((a, b) => a.size_bytes - b.size_bytes);
+}
+
+// An older host only understands a single file. Never offer it the first shard on its own.
+// Key by local basename to reject competing paths that would flatten to the same filenames.
+function variants(values: unknown, supportsSplit: boolean) {
+  const files: Variant[] = singles(values, false).map(({ file, size_bytes: size, sha256 }) => ({ file, size, sha256 }));
+  const groups = new Map<string, { stem: string; count: number; parts: Map<number, Part>; bad: boolean }>();
+  let incomplete = false;
+  for (const raw of arr(values)) {
+    const file = str(obj(raw).file);
+    if (!file || !splitName.test(file) || /mmproj/i.test(file)) continue;
+    const match = /^(.+)-(\d{5})-of-(\d{5})\.gguf$/.exec(file);
+    if (!supportsSplit || !match || !safePath(file) || match[1]!.endsWith("/")) {
+      incomplete = true;
+      continue;
+    }
+    const stem = match[1]!;
+    if (auxiliary(stem)) continue;
+    const index = Number(match[2]), count = Number(match[3]);
+    const key = fileName(stem).toLowerCase();
+    const group = groups.get(key) ?? { stem, count, parts: new Map<number, Part>(), bad: false };
+    groups.set(key, group);
+    const row = verified(file, raw);
+    if (!row || count < 2 || count > 128 || index < 1 || index > count
+        || group.stem !== stem || group.count !== count || group.parts.has(index)) group.bad = true;
+    else group.parts.set(index, row);
+  }
+  for (const group of groups.values()) {
+    if (group.bad || group.parts.size !== group.count) {
+      incomplete = true;
+      continue;
+    }
+    const parts = Array.from({ length: group.count }, (_, i) => group.parts.get(i + 1)!);
+    const size = parts.reduce((bytes, p) => bytes + p.size_bytes, 0);
+    if (!Number.isSafeInteger(size)) {
+      incomplete = true;
+      continue;
+    }
+    const { file, sha256 } = parts[0]!;
+    files.push({ file, size, sha256, parts });
+  }
+  return { files: files.sort((a, b) => a.size - b.size), ...(incomplete ? { incomplete } : {}) };
+}
+
 export function parseFiles(repo: string, v: unknown): RepoFiles | null {
   const o = obj(v);
   const revision = str(o.revision);
   if (!validRepo(repo) || (o.repo !== undefined && o.repo !== repo) || !revision || !/^[a-f0-9]{40}$/i.test(revision)) return null;
-  const files = variants(o.files, false).map(({ file, size_bytes: size, sha256 }) => ({ file, size, sha256 }));
   const base = str(o.base_model);
   const license = str(o.license);
-  return { repo, revision, files, projectors: variants(o.projectors, true),
+  return { repo, revision, ...variants(o.files, o.supports_split === true), projectors: singles(o.projectors, true),
     base: base && validRepo(base) ? base : undefined, license: license && /^[a-z0-9_.-]{1,64}$/i.test(license) ? license : undefined };
 }
-/** The body of a found file's download: the pinned revision and its SHA-256, with the first projector. */
+/** A split download pins its first part at the top level and every part in order in the manifest. */
 export function downloadBody(f: RepoFiles, file: string): Record<string, unknown> | undefined {
   const row = f.files.find((x) => x.file === file);
   if (!row) return undefined;
-  return { repo: f.repo, revision: f.revision, file, size_bytes: row.size, sha256: row.sha256, ...(f.projectors.length ? { mmproj: f.projectors[0] } : {}) };
+  return { repo: f.repo, revision: f.revision, file, size_bytes: row.parts?.[0]?.size_bytes ?? row.size, sha256: row.sha256,
+    ...(row.parts ? { parts: row.parts } : {}), ...(f.projectors.length ? { mmproj: f.projectors[0] } : {}) };
 }
 export const downloadTitle = (bytes: number, lang: Lang) => translate(lang, "Download · {size}", { size: size(bytes, lang) });
 

@@ -10,6 +10,17 @@ export function elapsed(ms: number): string {
 
 const CHAT_ID = /^[A-Za-z0-9-]{1,64}$/;
 
+/** Recheck the identity and parent shown for confirmation. Never reinterpret a vanished
+ * command as a job, a chat answer or a helper, even if a different row has its id. */
+export function currentCommand(state: AgentsState, jobId: string, row: AgentRow): boolean {
+  if (!row.id || !jobId || !row.role_text || state.chat?.some(c => c.id === row.id)) return false;
+  if (state.jobs.some(j => j.id === row.id || j.agents?.some(a => a.id === row.id))) return false;
+  const found = state.jobs.flatMap(j => (j.commands ?? []).filter(c => c.id === row.id).map(c => ({ job: j.id, command: c })));
+  const match = found[0];
+  return found.length === 1 && !!match && match.job === jobId && match.command.role_text === row.role_text &&
+    match.command.status === "working" && match.command.stoppable === true;
+}
+
 /**
  * What a row's Stop stops (AgentsPanel.swift `agentStopChat`): a job's own row or a chat answer stops its
  * chat through the chat's Stop; any other row is a helper, stopped alone.

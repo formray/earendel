@@ -239,6 +239,9 @@ fn serve_one(mut stream: TcpStream, log: &Seen, loaded: &Mutex<Vec<String>>, slo
             let n = body["messages"].as_array().into_iter().flatten().filter_map(|m| m["content"].as_str()).map(|s| s.len().div_ceil(4)).sum::<usize>();
             json_reply(&mut stream, "200 OK", json!({"input_tokens": n}))
         }
+        ("POST", "/v1/chat/completions") if loaded.lock().unwrap().iter().any(|id| id == "template-error") => {
+            json_reply(&mut stream, "500 Internal Server Error", json!({"error":{"message":"Unsupported reasoning_effort: none"}}))
+        }
         ("POST", "/v1/chat/completions") if body["messages"].to_string().contains("advancing prewarm") => {
             write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n").unwrap();
             for processed in 1..=8 {
@@ -2901,6 +2904,17 @@ fn the_engine_describes_this_mac_for_the_models_page() {
     assert_eq!(status, 200);
     let v: Value = serde_json::from_slice(&body).unwrap();
     assert!((v["memory_gb"].as_f64().unwrap() - 68.72).abs() < 0.01, "{v}");
+    #[cfg(target_os = "macos")]
+    {
+        let expected = std::process::Command::new("/usr/sbin/sysctl").args(["-n", "machdep.cpu.brand_string"])
+            .output().ok().filter(|o| o.status.success()).and_then(|o| String::from_utf8(o.stdout).ok());
+        let brand = expected.as_deref().map(str::trim).filter(|s| !s.is_empty());
+        assert_eq!(v.get("chip"), brand.map(Value::from).as_ref());
+        let again: Value = serde_json::from_slice(&request(w.port, "GET", "/earendel/machine", None).1).unwrap();
+        assert_eq!(again.get("chip"), v.get("chip"));
+    }
+    #[cfg(not(target_os = "macos"))]
+    assert!(v.get("chip").is_none());
     // What macOS gives the GPU on the 64 GiB M2 Max (55.66 GB) less the router's 2 GiB (2026-12-11).
     assert!((v["budget_gb"].as_f64().unwrap() - 53.52).abs() < 0.01, "{v}");
     assert_eq!(v["available_gb"], json!(30.0));
@@ -2965,6 +2979,57 @@ fn idle_models_leave_memory_on_request() {
     assert_eq!(v["unloaded"], json!(["Arc Light"]), "{v}");
     assert!(v["freed_gb"].as_f64().is_some_and(|g| g > 0.0), "{v}");
     assert_eq!(w.seen.lock().unwrap().iter().filter(|(_, p, b)| p == "/models/unload" && b["model"] == "qwen3.5-9b").count(), 1);
+}
+
+#[test]
+fn memory_release_blocks_read_ahead_until_a_turn_even_with_plenty_of_room() {
+    let w = world_one(Arc::new(Mutex::new(54.0)), Arc::new(Mutex::new(54.0)));
+    let status = || serde_json::from_slice::<Value>(&request(w.port, "GET", "/earendel/downloads?startup=1", None).1).unwrap();
+    let chat = |msg: &str| request(w.port, "POST", "/api/chat", Some(json!({
+        "model":"qwen3.6:35b-coding", "stream":true, "messages":[{"role":"user","content":msg}]
+    })));
+    assert_eq!(request(w.port, "POST", "/earendel/models/unload-idle", None).0, 200);
+    assert_eq!(chat(earendel_engine::prewarm::MARK).0, 200);
+    assert!(!w.seen.lock().unwrap().iter().any(|(_, path, _)| path == "/v1/chat/completions"));
+    assert_eq!(status()["defer_startup_load"], true);
+    assert_eq!(chat("una richiesta reale").0, 200);
+    assert_eq!(status()["defer_startup_load"], false);
+}
+
+#[test]
+fn memory_release_startup_uses_reclaimable_room_instead_of_possible_swap() {
+    let ram = Arc::new(Mutex::new(9.0));
+    let reading = ram.clone();
+    let w = world_plan_loaded(Arc::new(Mutex::new(56.0)), vec![], move |c| {
+        c.macos_available = Some(Arc::new(|| Some(56.0)));
+        c.reclaimable_memory = Some(Arc::new(move || Some(*reading.lock().unwrap())));
+    });
+    let status = || serde_json::from_slice::<Value>(&request(w.port, "GET", "/earendel/downloads?startup=1", None).1).unwrap();
+    assert!(status()["working"].is_string());
+    assert_eq!(status()["defer_startup_load"], true);
+    *ram.lock().unwrap() = 56.0;
+    assert_eq!(status()["defer_startup_load"], false);
+}
+
+/// On the preview Mac, freeing a fallback's memory immediately gave the
+/// waiting primary enough room to load. No one had asked for another turn.
+#[test]
+fn idle_release_holds_the_waiting_primary_until_an_explicit_request() {
+    let available = Arc::new(Mutex::new(1.0));
+    let w = world_plan_loaded(available.clone(), vec!["qwen3.5-9b"], |_| {});
+    let primary = || request(w.port, "POST", "/api/generate", Some(json!({"model":"qwen3.6:35b-coding", "keep_alive":-1})));
+    let loads = || w.seen.lock().unwrap().iter().filter(|(_, path, body)|
+        path == "/models/load" && body["model"] == "qwen3.6-35b-coding").count();
+    let (_, reply) = primary();
+    assert_eq!(serde_json::from_slice::<Value>(&reply).unwrap()["done_reason"], "deferred");
+    let (status, reply) = request(w.port, "POST", "/earendel/models/unload-idle", None);
+    assert_eq!(status, 200);
+    assert_eq!(serde_json::from_slice::<Value>(&reply).unwrap()["unloaded"], json!(["Arc Light"]));
+    *available.lock().unwrap() = 55.0;
+    std::thread::sleep(Duration::from_millis(850));
+    assert_eq!(loads(), 0, "A waiting model must not immediately take the memory just released");
+    assert_eq!(primary().0, 200);
+    assert_eq!(loads(), 1, "The person's next request can load immediately");
 }
 
 /// final25, 59:25: Open WebUI's dozens of embedding requests at once were refused by the CPU server,
@@ -3376,6 +3441,210 @@ fn removal_protects_base_weights_and_companions_even_under_offers() {
     assert!(!optional.exists());
     assert!(shared.exists() && shared.with_extension("gguf.sha256").exists() && extra.exists());
     assert!(!settings.exists(), "refusals never change the role assignment");
+}
+
+#[test]
+fn preview_manual_hugging_face_downloads_are_private_after_restart_and_only_private_files_can_leave() {
+    use std::{fs, path::PathBuf};
+    let root = scratch("preview-hf");
+    let support = root.join("support");
+    fs::create_dir(&support).unwrap();
+    let shared = root.join("shared");
+    let shared_file = shared.join("offers/org--Tiny/Tiny.gguf");
+    tiny_gguf(&shared_file);
+    let bytes = fs::read(&shared_file).unwrap();
+    let digest = common::digest(&bytes);
+    fs::write(shared_file.with_extension("gguf.sha256"), &digest).unwrap();
+    let snapshot = common::tree_snapshot(&shared);
+    let (hf, _) = fake_hugging_face(bytes.clone(), "ok");
+    let launch = || world_with(vec![], |cfg| {
+        cfg.settings_file = Some(support.join("model-engine.json"));
+        cfg.store.own = shared.clone();
+        cfg.read_only_models = true;
+        cfg.memory_bytes = Some(64 << 30);
+        cfg.offers_base = hf.clone();
+    });
+    let download = "/earendel/models/download";
+    let remove = "/earendel/models/remove";
+    let found = |w: &World| -> Value {
+        serde_json::from_slice(&request(w.port, "GET", "/earendel/models/found", None).1).unwrap()
+    };
+    let spec = |file: &str| json!({"file":file, "size_bytes":bytes.len(), "sha256":digest});
+    let mut single = spec("Tiny.gguf");
+    single["repo"] = json!("org/Tiny");
+    single["revision"] = json!("a".repeat(40));
+    let mut split = single.clone();
+    split["file"] = json!("Q8/Tiny-00001-of-00002.gguf");
+    split["parts"] = json!([spec("Q8/Tiny-00001-of-00002.gguf"), spec("Q8/Tiny-00002-of-00002.gguf")]);
+    let w = launch();
+    assert_eq!(request(w.port, "POST", download, Some(single.clone())).0, 403);
+    let mut external = single.clone();
+    external["external"] = json!(true);
+    for (url, body) in [
+        (download, external), (download, json!({"role":"heavy"})), (download, json!({"model":"qwen3.5:9b"})),
+        (download, json!({"file":"Tiny.gguf"})), (remove, json!({"gguf":shared_file})),
+        ("/earendel/models/external", json!({})), ("/api/copy", json!({})), ("/api/pull", json!({})),
+    ] {
+        assert_eq!(host_request(w.port, "POST", url, Some(body)).0, 403, "{url}");
+    }
+    assert_eq!(host_request(w.port, "DELETE", "/api/delete", Some(json!({}))).0, 403);
+    for body in [single, split] {
+        let (status, reply) = host_request(w.port, "POST", download, Some(body));
+        assert_eq!(status, 200, "{}", String::from_utf8_lossy(&reply));
+    }
+    for _ in 0..200 {
+        if found(&w)["found"].as_array().unwrap().len() == 3 { break; }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(found(&w)["found"].as_array().unwrap().len(), 3);
+    drop(w);
+    let w = launch();
+    let rows = found(&w);
+    let files: Vec<_> = rows["found"].as_array().unwrap().iter().map(|r| PathBuf::from(r["path"].as_str().unwrap())).collect();
+    assert_eq!(files.len(), 3, "{rows}");
+    assert!(files.contains(&shared_file));
+    for path in files.iter().filter(|p| **p != shared_file) {
+        assert!(path.canonicalize().unwrap().starts_with(support.canonicalize().unwrap().join("preview-downloads")));
+        let body = json!({"gguf":path, "role":"heavy"});
+        for url in ["/earendel/models/inspect", "/earendel/models/use"] {
+            let (status, reply) = host_request(w.port, "POST", url, Some(body.clone()));
+            assert_eq!(status, 200, "{url}: {}", String::from_utf8_lossy(&reply));
+        }
+        let split = earendel_engine::offer_downloads::split_parts(path).is_some();
+        if split { host_request(w.port, "POST", "/earendel/job/open", None); }
+        let (status, reply) = host_request(w.port, "POST", remove, Some(body));
+        assert_eq!(status, 200, "{}", String::from_utf8_lossy(&reply));
+        if split {
+            assert_eq!(serde_json::from_slice::<Value>(&reply).unwrap()["waiting"], true);
+            assert!(path.exists());
+            host_request(w.port, "POST", "/earendel/job/close", None);
+            for _ in 0..100 {
+                if !path.parent().unwrap().exists() { break; }
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            assert!(!path.parent().unwrap().exists(), "all private shards removed after the job ends");
+        }
+        assert!(!path.exists());
+    }
+    assert_eq!(found(&w)["found"].as_array().unwrap().len(), 1);
+    assert_eq!(common::tree_snapshot(&shared), snapshot);
+    assert_eq!(fs::read(shared_file).unwrap(), bytes);
+}
+
+#[cfg(unix)]
+#[test]
+fn preview_manual_hugging_face_downloads_refuse_links_to_shared_weights_and_unowned_files() {
+    use std::{fs, os::unix::fs::symlink};
+    let root = scratch("preview-hf-links");
+    let support = root.join("support");
+    fs::create_dir(&support).unwrap();
+    let shared = root.join("shared");
+    let shared_file = shared.join("offers/org--Tiny/Tiny.gguf");
+    tiny_gguf(&shared_file);
+    let bytes = fs::read(&shared_file).unwrap();
+    let w = world_with(vec![], |cfg| {
+        cfg.settings_file = Some(support.join("model-engine.json"));
+        cfg.store.own = shared.clone();
+        cfg.read_only_models = true;
+        cfg.offers_base = "http://127.0.0.1:1".into();
+    });
+    let body = json!({"file":"Tiny.gguf","repo":"org/Tiny","revision":"a".repeat(40),
+                      "size_bytes":bytes.len(),"sha256":common::digest(&bytes)});
+    let reject = || {
+        let (status, reply) = host_request(w.port, "POST", "/earendel/models/download", Some(body.clone()));
+        assert!(matches!(status, 400 | 403), "{status} {}", String::from_utf8_lossy(&reply));
+    };
+    let private = support.join("preview-downloads");
+    let folder = private.join("offers/org--Tiny");
+    for (link, target) in [(&private, &shared), (&private.join("offers"), &shared.join("offers")), (&folder, &shared.join("offers/org--Tiny"))] {
+        fs::create_dir_all(link.parent().unwrap()).unwrap();
+        symlink(target, link).unwrap();
+        reject();
+        fs::remove_file(link).unwrap();
+    }
+    fs::create_dir_all(&folder).unwrap();
+    let file = folder.join("Tiny.gguf");
+    for ext in ["gguf", "gguf.sha256", "gguf.selection.tmp", "gguf.part"] {
+        let link = file.with_extension(ext);
+        symlink(&shared_file, &link).unwrap();
+        reject();
+        fs::remove_file(&link).unwrap();
+        fs::hard_link(&shared_file, &link).unwrap();
+        reject();
+        fs::remove_file(link).unwrap();
+    }
+    tiny_gguf(&file);
+    assert_eq!(host_request(w.port, "POST", "/earendel/models/remove", Some(json!({"gguf":file}))).0, 403);
+    assert!(file.exists());
+    assert_eq!(fs::read(shared_file).unwrap(), bytes);
+}
+
+#[test]
+fn preview_manual_catalog_is_separate_and_reports_only_shared_files_as_borrowed() {
+    use earendel_engine::{offer_downloads::folder, offers::OFFERS};
+    use std::{fs, path::Path};
+    let root = scratch("preview-catalog");
+    let support = root.join("support");
+    fs::create_dir(&support).unwrap();
+    let shared = root.join("shared");
+    let private = support.join("preview-catalog");
+    let offer = OFFERS.iter().find(|o| o.file == "Nanbeige4.3-3B-Q8_0.gguf").unwrap();
+    let borrowed = OFFERS.iter().find(|o| o.file == "K2-Horizon-4B-Q8_0.gguf").unwrap();
+    // Simulate previously verified receipts with sparse files. No real weights.
+    let install = |root: &Path, o: &earendel_engine::offers::Offer| {
+        let dir = folder(root, o);
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join(o.file);
+        fs::File::create(&path).unwrap().set_len(o.size_bytes).unwrap();
+        fs::write(path.with_extension("gguf.sha256"), o.sha256).unwrap();
+        path
+    };
+    let shared_file = install(&shared, borrowed);
+    let snapshot = common::tree_snapshot(&shared);
+    let (hf, _) = fake_hugging_face(vec![], "missing");
+    let w = world_with(vec![], |cfg| {
+        cfg.settings_file = Some(support.join("model-engine.json"));
+        cfg.store.own = shared.clone();
+        cfg.read_only_models = true;
+        cfg.offers_base = hf;
+    });
+    let get = |url: &str| serde_json::from_slice::<Value>(&request(w.port, "GET", url, None).1).unwrap();
+    let catalog = || get("/earendel/models/catalog");
+    let row = |file: &str| catalog()["offers"].as_array().unwrap().iter().find(|o| o["file"] == file).unwrap().clone();
+    assert_eq!(catalog()["preview_private"], true);
+    assert!(get("/earendel/machine")["hf_disk_free_gb"].is_number());
+    assert_eq!(row(borrowed.file)["borrowed"], true);
+    assert_eq!(row(offer.file)["installed"], false);
+    let download = "/earendel/models/download";
+    let remove = "/earendel/models/remove";
+    assert_eq!(host_request(w.port, "POST", remove, Some(json!({"gguf":shared_file}))).0, 403);
+    assert_eq!(request(w.port, "POST", download, Some(json!({"file":offer.file}))).0, 403);
+    for extra in [json!({"external":true}), json!({"role":"light"}), json!({"model":"light"})] {
+        let mut bad = extra;
+        bad["file"] = json!(offer.file);
+        assert_eq!(host_request(w.port, "POST", download, Some(bad)).0, 403);
+    }
+    let (status, reply) = host_request(w.port, "POST", download, Some(json!({"file":offer.file})));
+    assert_eq!(status, 200, "{}", String::from_utf8_lossy(&reply));
+    for _ in 0..100 {
+        if row(offer.file)["download"]["state"] == "failed" { break; }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(row(offer.file)["download"]["state"], "failed");
+    assert!(folder(&private, offer).is_dir(), "the local 404 was attempted in the private store");
+    assert_eq!(row(offer.file)["installed"], false);
+    let local = install(&private, offer);
+    assert_eq!(row(offer.file)["installed"], true);
+    assert_ne!(row(offer.file)["borrowed"], true);
+    assert_eq!(row(offer.file)["path"], json!(local.canonicalize().unwrap()));
+    assert_eq!(row(offer.file)["disk"], "mac");
+    assert_eq!(get("/earendel/models/found")["found"], json!([]));
+    let path = local.canonicalize().unwrap();
+    assert_eq!(host_request(w.port, "POST", remove, Some(json!({"gguf":path}))).0, 200);
+    assert!(!local.exists());
+    assert_eq!(row(offer.file)["installed"], false);
+    assert_eq!(common::tree_snapshot(&shared), snapshot);
+    fs::remove_dir_all(&root).unwrap();
 }
 
 /// «Rimuovi» (Fornitori › Arc): a downloaded model is deleted with its SHA-256 and its folder; one in
@@ -4377,6 +4646,23 @@ fn a_level_switch_whose_unload_is_refused_does_not_load_beside_the_model_that_st
     assert!(text.contains("HTTP 500") && text.contains("Riprova"), "what happened and what to do: {text}");
     assert_eq!(calls("/models/load", "qwen3.5-9b"), 0, "Light never loads beside the Heavy that stayed");
     assert!(!w.seen.lock().unwrap().iter().any(|(_, p, b)| p == "/v1/chat/completions" && b["model"] == "qwen3.5-9b"), "nor answers through the router");
+}
+
+#[test]
+fn setup_probe_template_error_identifies_the_actual_model_after_light_yields() {
+    let w = world_plan_loaded(Arc::new(Mutex::new(50.0)), vec!["qwen3.6-35b-coding", "template-error"], |cfg| {
+        cfg.one_model = true;
+        cfg.catalog.entries[0].display = Some("Muse Glimmer 1.5 30B".into());
+    });
+    for internal in [true, false] {
+        let body = json!({"model":"qwen3.5:9b", "prompt":earendel_host::resident_model::TOUCH_PROMPT,
+            "stream":false, "options":{"earendel_internal":internal}});
+        let (status, bytes) = request(w.port, "POST", "/api/generate", Some(body));
+        let result = serde_json::from_slice::<Value>(&bytes).unwrap();
+        assert_eq!(status, 500, "{result}");
+        assert_eq!(result["error"], "Unsupported reasoning_effort: none");
+        assert_eq!(result.get("probe_model").and_then(Value::as_str), internal.then_some("Arc Heavy (Muse Glimmer 1.5 30B)"));
+    }
 }
 
 #[test]

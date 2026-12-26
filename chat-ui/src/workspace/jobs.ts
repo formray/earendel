@@ -1,8 +1,15 @@
 import type { Job } from "@/contract";
 import type { ConvState } from "@/state/conversation";
+import { chatProject, projectIdOfDir } from "@/state/projects";
 
 /** The shown chat's jobs, newest first. */
 export const chatJobs = (conv: ConvState | null): Job[] => (conv ? Object.values(conv.jobs).sort((a, b) => b.started_at - a.started_at) : []);
+
+/** Project menus and Changes follow a move. Historical cards still name their original job. */
+export function latestProjectJob(conv: ConvState | null): Job | null {
+  const project = conv && chatProject(conv.conversation);
+  return chatJobs(conv).find((job) => !project || projectIdOfDir(job.project_dir) === project) ?? null;
+}
 
 export const isRunning = (job: Job) => job.status === "running" || job.status === "stopping";
 

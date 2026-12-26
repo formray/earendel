@@ -44,9 +44,18 @@ export const NO_SELECTION: Selection = { tools: [], skills: [], filters: [] };
 /**
  * What a draft carries besides its text: files, references, «$» skills, the selections (kept only when one was
  * made, so a chat without one takes its model's defaults on load, as today's setDefaults) and the web search
- * toggle (kept only when it differs from the person's default).
+ * toggle. Explicit choices survive model changes even when they match the global default.
  */
-export type Chips = { files: DraftFile[]; refs: DraftRef[]; skills?: DraftSkill[]; selection?: Selection; web?: boolean };
+export type Chips = {
+  files: DraftFile[]; refs: DraftRef[]; skills?: DraftSkill[]; selection?: Selection; web?: boolean; webManual?: boolean;
+  /** An unsent new chat only. A slot's id can outlive the local model it holds. */
+  localModel?: { id: string; name: string; quant: string | null; reasoning: string | null };
+};
+
+/** Older drafts only saved overrides. Treat those as deliberate choices. */
+export function webChoice(chips: Chips, fallback: boolean) {
+  return { web: chips.web ?? fallback, webManual: chips.webManual ?? (chips.web !== undefined) };
+}
 
 const CHIPS = "earendel.draftChips";
 
@@ -66,6 +75,8 @@ export function chipsOf(id: string | null): Chips {
     ...(c?.skills?.length ? { skills: c.skills } : {}),
     ...(c?.selection ? { selection: c.selection } : {}),
     ...(typeof c?.web === "boolean" ? { web: c.web } : {}),
+    ...(typeof c?.webManual === "boolean" ? { webManual: c.webManual } : {}),
+    ...(c?.localModel ? { localModel: c.localModel } : {}),
   };
 }
 
@@ -77,6 +88,8 @@ export function saveChips(id: string | null, chips: Chips) {
     ...(chips.skills?.length ? { skills: chips.skills } : {}),
     ...(chips.selection ? { selection: chips.selection } : {}),
     ...(typeof chips.web === "boolean" ? { web: chips.web } : {}),
+    ...(typeof chips.webManual === "boolean" ? { webManual: chips.webManual } : {}),
+    ...(chips.localModel ? { localModel: chips.localModel } : {}),
   };
   if (Object.keys(kept).length > 2 || kept.files.length || kept.refs.length) d[id ?? ""] = kept;
   else delete d[id ?? ""];

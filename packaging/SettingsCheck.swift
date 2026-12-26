@@ -1217,7 +1217,7 @@ enum SettingsCheck {
             return row
         }
         let catalog: [String: Any] = ["offers": [
-            offer("light", "Qwen3.5 4B", "Il modello di Arc Light: veloce, smista le richieste; usato a 32K con la sua testa MTP.", 4.5, fits: true, ctx: "Contesto fino a 32K", images: false, recommended: true, installed: true, inUse: true),
+            offer("light", "Qwen3.5 4B", "Predefinito per Light. Supporta testo e immagini a 32K con MTP.", 4.5, fits: true, ctx: "Contesto fino a 32K", images: false, recommended: true, installed: true, inUse: true),
             offer("light", "Qwen3.5 9B", "Il Light di prima: più lento del 4B e quasi il doppio della memoria.", 5.7, fits: true, ctx: "Contesto 256K pieno", images: false),
             offer("light", "Ministral 3 8B", "Di Mistral: veloce, vede le immagini, contesto lungo.", 6.1, fits: true, ctx: "Contesto 256K pieno", images: true),
             offer("medium", "Gemma 4 26B-A4B", "Il modello di Arc Medium: esperti misti, veloce, con la sua testa MTP.", 26.9, fits: true, ctx: "Contesto 256K pieno", images: false, recommended: true, installed: true, inUse: true),

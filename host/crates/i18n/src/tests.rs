@@ -596,6 +596,17 @@ const KEEP: &[(&str, &str)] = &[
     ("host/src/developer_runtime.rs", "(?:puoi\\s+|per favore"),
     ("host/src/developer_runtime.rs", "(?:(?:ok|s[iì]|bene)"),
     ("host/src/developer_runtime.rs", "più agenti"),
+    // Project decisions are parsed in the language the user typed, regardless
+    // of UI locale. These are input markers and a character class, never UI.
+    ("chat/src/service/project_memory/recall.rs", "abbiamo deciso che "),
+    ("chat/src/service/project_memory/recall.rs", "ho deciso che "),
+    ("chat/src/service/project_memory/recall.rs", "decisione di progetto: "),
+    ("chat/src/service/project_memory/recall.rs", " àèéìòùÀÈÉÌÒÙ'’"),
+    ("chat/src/service/project_memory/recall.rs", "non usiamo più "),
+    ("chat/src/service/project_memory/recall.rs", "non usiamo "),
+    ("chat/src/service/project_memory/recall.rs", "ho scelto "),
+    ("chat/src/service/project_memory/recall.rs", "ho deciso di usare "),
+    ("chat/src/service/project_memory/recall.rs", "abbiamo deciso di usare "),
     ("host/src/personal_memory.rs", "salva in memoria che "),
     ("host/src/personal_memory.rs", "aggiungi alla memoria che "),
     ("host/src/personal_memory.rs", "ricorda di me che "),
@@ -717,6 +728,26 @@ fn resume_input(path: &str, code: &str, literal: &Lit) -> bool {
     code[..literal.start].rsplit_once("\nfn resume_request(").is_some_and(|(_, body)| !body.contains("\n}"))
 }
 
+/// A greeting stripped from the user's request is input, never a UI string.
+/// Keep checking the same words everywhere else, including in this function.
+fn project_input(path: &str, code: &str, literal: &Lit) -> bool {
+    let before = &code[..literal.start];
+    path == "host/src/chat_v1/runner.rs" && literal.value == "per favore"
+        && before.ends_with("lower.strip_prefix(")
+        && before.rsplit_once("\nfn new_web_project(").is_some_and(|(_, body)| !body.contains("\n}"))
+}
+
+#[test]
+fn the_web_project_prefix_is_input_only_at_the_match_site() {
+    let code = "\nfn new_web_project() { lower.strip_prefix(\"per favore\"); display(\"per favore\");\n}\nfn other() { lower.strip_prefix(\"per favore\");\n}";
+    let words = literals(code);
+    let path = "host/src/chat_v1/runner.rs";
+    assert!(project_input(path, code, &words[0]));
+    assert!(!project_input(path, code, &words[1]));
+    assert!(!project_input(path, code, &words[2]));
+    assert!(!project_input("host/src/other.rs", code, &words[0]));
+}
+
 #[test]
 fn only_the_resume_matcher_can_keep_its_input_words() {
     let code = "\nfn resume_request() { let a = \"puoi \";\n}\nfn message() { display(\"puoi \");\n}";
@@ -752,7 +783,7 @@ fn done_files_have_no_untranslated_italian() {
             if !italian_looking(&lit.value) || keys.contains(lit.value.as_str()) || pattern(&lit.value) {
                 continue;
             }
-            if resume_input(path, &s.code, &lit) || KEEP.iter().any(|(f, prefix)| f == path && lit.value.starts_with(prefix)) {
+            if resume_input(path, &s.code, &lit) || project_input(path, &s.code, &lit) || KEEP.iter().any(|(f, prefix)| f == path && lit.value.starts_with(prefix)) {
                 continue;
             }
             // `const NAME` with its English twin `const NAME_EN` in the same file (a model prompt

@@ -62,17 +62,29 @@ export function SettingsWindow({ target, onClose }: { target: SettingsTarget; on
     lastShown = at;
     pageRef.current?.scrollTo({ top: 0 });
   }, [at]);
-  // A found row is scrolled to and marked for a moment, as today.
+  // Provider rows arrive after GET /cloud. Start the highlight when the row actually exists.
   useEffect(() => {
-    if (!found) return;
-    const el = pageRef.current?.querySelector<HTMLElement>(`[data-setting="${CSS.escape(found)}"]`);
-    el?.scrollIntoView({ block: "center" });
-    el?.setAttribute("data-found", "true");
-    const id = setTimeout(() => {
-      el?.removeAttribute("data-found");
-      setFound(null);
-    }, 1600);
-    return () => clearTimeout(id);
+    const page = pageRef.current;
+    if (!found || !page) return;
+    const selector = `[data-setting="${CSS.escape(found)}"]`;
+    let marked: HTMLElement | null = null;
+    let timer: ReturnType<typeof setTimeout>;
+    const reveal = () => {
+      marked = page.querySelector<HTMLElement>(selector);
+      if (!marked) return;
+      observer.disconnect();
+      marked.scrollIntoView({ block: "center" });
+      marked.setAttribute("data-found", "true");
+      timer = setTimeout(() => setFound(null), 1600);
+    };
+    const observer = new MutationObserver(reveal);
+    observer.observe(page, { childList: true, subtree: true });
+    reveal();
+    return () => {
+      observer.disconnect();
+      clearTimeout(timer);
+      marked?.removeAttribute("data-found");
+    };
   }, [found, at]);
 
   const open = (id: string) => {
@@ -101,7 +113,7 @@ export function SettingsWindow({ target, onClose }: { target: SettingsTarget; on
           }}
           onEscapeKeyDown={(e) => {
             const at = document.activeElement;
-            if (at?.hasAttribute("data-recording") || (at === searchRef.current && query)) e.preventDefault();
+            if (at?.matches("[data-recording], [data-clear-on-escape]") || (at === searchRef.current && query)) e.preventDefault();
           }}
           onKeyDown={(e) => {
             if ((e.metaKey || e.ctrlKey) && (e.key === "f" || e.key === "k")) {
@@ -152,7 +164,7 @@ export function SettingsWindow({ target, onClose }: { target: SettingsTarget; on
                     <div key={x.id}>
                       <button
                         type="button"
-                        onClick={() => setAt({ section: x.id, sub: 0 })}
+                        onClick={() => { setFound(null); setAt({ section: x.id, sub: 0 }); }}
                         aria-current={here && !paged(x) ? "page" : undefined}
                         className={cx("flex w-full items-center gap-2 rounded-lg border px-2 py-1.5 text-[13px]", here ? "border-edge bg-raised font-medium" : "border-transparent text-muted hover:bg-raised hover:text-ink")}
                       >
@@ -165,7 +177,7 @@ export function SettingsWindow({ target, onClose }: { target: SettingsTarget; on
                             <button
                               key={i}
                               type="button"
-                              onClick={() => setAt({ section: x.id, sub: i })}
+                              onClick={() => { setFound(null); setAt({ section: x.id, sub: i }); }}
                               aria-current={at.sub === i ? "page" : undefined}
                               className={cx("block w-full truncate rounded-md px-2 py-1 text-left text-[12.5px]", at.sub === i ? "bg-accent-soft/50 font-medium text-ink" : "text-muted hover:bg-panel hover:text-ink")}
                             >
@@ -182,7 +194,7 @@ export function SettingsWindow({ target, onClose }: { target: SettingsTarget; on
             <Footer />
           </aside>
           <section ref={pageRef} className="relative min-w-0 flex-1 overflow-y-auto px-8">
-            <div className="sticky top-0 z-10 -mx-8 mb-3 bg-raised/95 px-8 pt-4 pb-2 backdrop-blur">
+            <div className="sticky top-0 z-10 -mx-8 mb-3 bg-raised px-8 pt-4 pb-2">
              <div className="flex items-center gap-1 text-[12px] text-faint">
               {breadcrumb(at.section, at.sub).map((b, i, all) => (
                 <span key={b} className="flex items-center gap-1">
@@ -200,7 +212,7 @@ export function SettingsWindow({ target, onClose }: { target: SettingsTarget; on
               {/* Pinned with the breadcrumb, so it stays in sight while the choices under it change. */}
               {at.section === "appearance" && PREVIEWED_PAGES.includes(s.subsections[at.sub]!) && <AppearancePreview />}
             </div>
-            <Page sub={at.sub} title={t(paged(s) ? s.subsections[at.sub]! : s.title)} summary={at.sub === 0 ? t(s.summary) : undefined} />
+            <Page visit={at} targetItem={found} sub={at.sub} title={t(paged(s) ? s.subsections[at.sub]! : s.title)} summary={at.sub === 0 ? t(s.summary) : undefined} />
           </section>
         </Dialog.Content>
       </Dialog.Portal>

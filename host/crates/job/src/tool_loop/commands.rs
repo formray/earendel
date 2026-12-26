@@ -2,6 +2,28 @@ use super::*;
 use super::project_files::workspace_text;
 use std::borrow::Cow;
 
+#[derive(Clone, Copy)]
+enum RunScope {
+    Parent { handover: bool },
+    Helper,
+}
+
+/// Only process metadata belongs in inventory and wait replies.
+fn command_summary(id: u64, result: Option<&Value>) -> Value {
+    let mut row = json!({"id": id, "running": result.is_none()});
+    if let Some(result) = result {
+        if let Some(code) = result["exit_code"].as_i64() {
+            row["exit_code"] = json!(code);
+        }
+        for flag in ["timed_out", "cancelled"] {
+            if result[flag] == true {
+                row[flag] = json!(true);
+            }
+        }
+    }
+    row
+}
+
 // A check piped into an output filter can fail while the shell reports success.
 // Preserve the observed status. The host cannot know the individual exit codes.
 fn note_pipeline_status(command: &str, feedback: &mut Value) {
@@ -173,6 +195,7 @@ impl Job {
 
     /// `own`: Arc's own call (a helper's command never moves to the background).
     pub async fn run_command(&self, h: &Host<'_>, command: &str, turn: i64, stdin: &Value, own: bool) -> JR<Value> {
+        let scope = if own { RunScope::Parent { handover: true } } else { RunScope::Helper };
         // `cargo build|test|run` is not a program the sandbox starts by name (build 22, m3: exit 127):
         // it runs as the cargo checks, offline on the mirror, and `cargo run` then runs build/app.
         // Where the terminal is a normal one (protected, ask, open) cargo is cargo: no detour.
@@ -187,16 +210,16 @@ impl Job {
             let profile = if verb == "test" { CheckProfile::CargoTest } else { CheckProfile::CargoBuild }.as_str();
             let check = json!({"profile": profile, "path": ""});
             self.progress_event(h, Some("check"), true, vec![("checks_started", self.bump("checks_started"))]);
-            let row = self.run_one_check(h, &check, turn, "actor").await?;
+            let row = self.run_one_check(h, &check, turn, if own { "actor" } else { "helper" }).await?;
             let mut feedback = self.check_feedback(h, &check, &row)?;
             feedback["host_note"] = Value::String(format!("The host ran `{}` as run_check {profile} (offline, crates from the mirror).", command.trim()));
             if verb == "run" && WorkspaceReply::read(&row).flag("ok") {
-                let ran = self.run_command_with(h, &format!("./build/app {rest}").trim().to_string(), turn, stdin, true, own).await?;
+                let ran = self.run_in_scope(h, &format!("./build/app {rest}").trim().to_string(), turn, stdin, true, scope).await?;
                 feedback["run"] = ran;
             }
             return Ok(feedback);
         }
-        self.run_command_with(h, command, turn, stdin, true, own).await
+        self.run_in_scope(h, command, turn, stdin, true, scope).await
     }
 
     /// The open terminal installs as the Mac does; only when an install found no network (the Mac is
@@ -253,6 +276,19 @@ impl Job {
             }
         }
         None
+    }
+
+    /// Explicit and handed-over runs share the same controls. Kept output never goes on the board.
+    fn track_background(&self, command: &str, handle: std::sync::Arc<dyn crate::jobs_host::Background>, started: f64, moved: Option<(i64, bool)>) -> u64 {
+        let weak = std::sync::Arc::downgrade(&handle);
+        let id = self.tl(|t| {
+            t.background_ids += 1;
+            let id = t.background_ids;
+            t.background.push(BackgroundRun { id, command: command.to_string(), handle, read: 0, tail_shown: false, kept: false, noted: false, moved });
+            id
+        });
+        self.board().command(id, started, weak);
+        id
     }
 
     /// An ended run whose output was cut, kept so command_status reads all of it: its id. Only the
@@ -374,10 +410,28 @@ impl Job {
     /// command_status reads it. It runs until it ends, until finish or the job's end, or until the
     /// model stops it: no wall clock and no idle stop (a server waits for requests by design).
     pub async fn start_background(&self, h: &Host<'_>, command: &str, turn: i64, stdin: &Value) -> JR<Value> {
+        self.start_service(h, command, turn, stdin, None, false).await
+    }
+
+    // A second service must explicitly name the only running service in
+    // this job. A slow foreground build handed off after a wait cannot pair.
+    fn can_pair(&self, peer: u64) -> bool {
+        self.with_state(|st| {
+            let mut active = st.tl.background.iter().filter(|r| !r.kept && r.handle.finished().is_none());
+            active.next().is_some_and(|r| r.id == peer && r.moved.is_none()) && active.next().is_none()
+        })
+    }
+
+    pub(super) async fn start_service(&self, h: &Host<'_>, command: &str, turn: i64, stdin: &Value, alongside: Option<u64>, interactive: bool) -> JR<Value> {
         if !self.a().shell {
             return Ok(Reason::BackgroundUnavailable.with_detail("This job runs one program at a time without a shell: run the command without background."));
         }
-        if let Some(id) = self.background_running() {
+        let invalid_pair = || Reason::InvalidArguments.with_detail("Use command_status id=all. Pair only with one running service in this job.");
+        if let Some(peer) = alongside {
+            if h.workspace.terminal() != "open" || !self.can_pair(peer) {
+                return Ok(invalid_pair());
+            }
+        } else if let Some(id) = self.background_running() {
             return Ok(Reason::BackgroundRunning.with_detail(&format!("Background command {id} is still running: read it with command_status, or stop it first.")));
         }
         if crate::developer_tools::opens_on_screen(command) {
@@ -404,7 +458,17 @@ impl Job {
         let limit = self.remaining(h)?.max(1.0);
         // The venv first, off the event loop (it may take a minute with pytest from the mirror).
         h.workspace.prepare_background(command).await?;
-        let Some(handle) = h.workspace.start_shell(command, limit, stdin_bytes)? else {
+        // The person could have stopped the peer during approval or setup.
+        if alongside.is_some_and(|peer| !self.can_pair(peer)) {
+            return Ok(invalid_pair());
+        }
+        let started = monotonic();
+        let handle = if interactive {
+            h.workspace.start_interactive_shell(command, limit)?
+        } else {
+            h.workspace.start_shell(command, limit, stdin_bytes)?
+        };
+        let Some(handle) = handle else {
             return Ok(Reason::BackgroundUnavailable.with_detail("This workspace cannot run commands in the background: run the command without background."));
         };
         // A background command runs at the workspace's level («Chiedi» keeps it protected: it is not asked).
@@ -412,12 +476,7 @@ impl Job {
             self.delivery_note(tr(crate::developer_checker::OPEN_TERMINAL_NOTE).to_string());
         }
         let ports = handle.ports();
-        let id = self.tl(|t| {
-            t.background_ids += 1;
-            let id = t.background_ids;
-            t.background.push(BackgroundRun { id, command: command.to_string(), handle, read: 0, tail_shown: false, kept: false, noted: false, moved: None });
-            id
-        });
+        let id = self.track_background(command, handle, started, None);
         self.history_push(Value::from_iter([("step", json!(turn)), ("phase", s("background")), ("id", json!(id)), ("command", s(text::head(&text::split_ws(command).join(" "), 200)))]));
         let mut detail = format!("Started. Read its output with command_status id=\"{id}\". It runs until it ends, until finish, or until you stop it with command_status stop=\"true\"; run_command and file edits can go on beside it.");
         // The open terminal is the Mac's: a server listens where it likes, and no port is leased to it.
@@ -429,6 +488,9 @@ impl Job {
             detail.push_str(&format!(" A server it starts must listen on 127.0.0.1 at one of ports (its $EARENDEL_TEST_PORTS); a Node or Python server that asks for another port is served on one of them and prints which (read it with command_status). While it runs, run_command can connect to these numbers, e.g. http://127.0.0.1:{first}/ (a later command's own $EARENDEL_TEST_PORTS are other ports)."));
         }
         let mut out = json!({"ok": true, "id": id, "running": true, "detail": detail});
+        if interactive {
+            out["interactive"] = json!(true);
+        }
         if !ports.is_empty() {
             out["ports"] = json!(ports);
         }
@@ -438,15 +500,126 @@ impl Job {
     /// `command_status`: what a background command printed since the last call and, once it has
     /// ended, how; `stop` ends it first. An ended command is reported once, then forgotten.
     pub fn command_status(&self, h: &Host<'_>, id: &str, stop: bool) -> Value {
+        if id.trim() == "all" {
+            if stop {
+                return Reason::InvalidArguments.with_detail("Stop requires a single numeric command id.");
+            }
+            // Snapshot handles only. No shell text, no global process table and no
+            // cursor movement. A completed command can still have unread output.
+            let runs = self.with_state(|st| st.tl.background.iter()
+                .map(|r| (r.id, r.handle.clone())).collect::<Vec<_>>());
+            let commands: Vec<Value> = runs.into_iter()
+                .map(|(id, handle)| command_summary(id, handle.finished().as_ref())).collect();
+            return json!({"ok": true, "commands": commands});
+        }
         self.read_background(h, id, stop, true)
+    }
+
+    fn unknown_command_id(&self) -> Value {
+        let ids: Vec<u64> = self.with_state(|st| st.tl.background.iter().map(|r| r.id).collect());
+        json!({"ok": false, "reason": Reason::UnknownCommandId.as_str(), "running": ids})
+    }
+
+    pub(super) fn command_input(&self, arguments: &Value) -> Value {
+        let Ok(id) = py::str_of(&arguments["id"]).trim().parse::<u64>() else {
+            return Reason::InvalidArguments.with_detail("Input requires one command id.");
+        };
+        let handle = self.with_state(|st| st.tl.background.iter()
+            .find(|r| r.id == id && !r.kept).map(|r| r.handle.clone()));
+        let Some(handle) = handle else { return self.unknown_command_id() };
+        if handle.finished().is_none() {
+            if let Some(line) = arguments["send_line"].as_str() {
+                if handle.submit_line(line) {
+                    return json!({"ok":true, "id":id, "submitted":true});
+                }
+            } else if handle.close_input() {
+                return json!({"ok":true, "id":id, "input_closed":true});
+            }
+        }
+        Reason::InvalidArguments.with_detail("Input not delivered. Check that the interactive command is ready for input. Use a single line of up to 480 bytes without control characters.")
+    }
+
+    /// A bounded, repeatable view. It is independent of the model's incremental
+    /// read cursor and cannot remove a pending exit report.
+    pub(super) async fn command_tail(&self, h: &Host<'_>, id: u64, lines: usize) -> Value {
+        let handle = self.with_state(|st| st.tl.background.iter()
+            .find(|r| r.id == id).map(|r| r.handle.clone()));
+        let Some(handle) = handle else { return self.unknown_command_id() };
+        let cap = self.tcfg().output_excerpt_bytes.clamp(1, 16 * 1024);
+        let sample = tokio::task::spawn_blocking(move || {
+            let (bytes, end, ports) = handle.console_tail(cap);
+            (bytes, end, ports, handle.finished())
+        }).await;
+        let Ok((bytes, end, ports, result)) = sample else {
+            return Reason::BackgroundUnavailable.with_detail("Could not read the command output.");
+        };
+        let mut reply = command_summary(id, result.as_ref());
+        let text = String::from_utf8_lossy(&bytes);
+        let size: usize = text.split_inclusive('\n').rev().take(lines).map(str::len).sum();
+        let root = self.root_prefix(h).unwrap_or_default();
+        reply["ok"] = json!(true);
+        reply["tail"] = json!(text[text.len() - size..].replace(&root, ""));
+        reply["truncated"] = json!(end > bytes.len() || size < text.len());
+        reply["ports"] = if result.is_none() { json!(ports) } else { json!([]) };
+        reply
+    }
+
+    /// Observe one handle. The ordinary reader alone advances its cursor, records
+    /// the result and removes the finished command. No job lock spans a poll.
+    pub(super) async fn wait_for_command(&self, h: &Host<'_>, wait: super::tool_arguments::CommandWait<'_>) -> Value {
+        use std::time::Duration;
+        use tokio::time::{sleep_until, Instant};
+        let handle = self.with_state(|st| st.tl.background.iter()
+            .find(|r| r.id == wait.id).map(|r| r.handle.clone()));
+        let Some(handle) = handle else { return self.unknown_command_id() };
+        let limit = Duration::from_millis(wait.timeout_ms);
+        let remaining = self.remaining(h).unwrap_or_default().min(limit.as_secs_f64());
+        let deadline = Instant::now() + Duration::from_secs_f64(remaining);
+        let mut cursor = 0usize;
+        let mut missed = 0usize;
+        loop {
+            let ended = handle.finished();
+            let cancelled = h.cancel.is_set() || ended.as_ref().is_some_and(|r| r["cancelled"] == true);
+            let matched = !cancelled && wait.text.is_some_and(|literal| {
+                // Re-read just enough overlap for a match split across writes, even
+                // inside a UTF-8 character. Never stitch across discarded bytes.
+                let from = cursor.saturating_sub(literal.len() - 1);
+                let (bytes, next, skipped) = handle.bytes_since(from);
+                missed = missed.saturating_add(skipped);
+                cursor = next;
+                bytes.utf8_chunks().any(|chunk| chunk.valid().contains(literal))
+            });
+            let now = Instant::now();
+            let status = if cancelled {
+                "cancelled"
+            } else if ended.is_some() {
+                "exited"
+            } else if matched {
+                "matched"
+            } else if now >= deadline {
+                "timeout"
+            } else {
+                sleep_until(deadline.min(now + Duration::from_millis(25))).await;
+                continue;
+            };
+            let mut reply = command_summary(wait.id, ended.as_ref());
+            reply["ok"] = json!(true);
+            reply["wait_status"] = json!(status);
+            if wait.text.is_some() && !cancelled {
+                reply["matched"] = json!(matched);
+            }
+            if missed > 0 {
+                reply["missed_bytes"] = json!(missed);
+            }
+            return reply;
+        }
     }
 
     /// [`Self::command_status`]; `wait`: a moved run's end is waited for (not when it was just moved).
     fn read_background(&self, h: &Host<'_>, id: &str, stop: bool, wait: bool) -> Value {
         let found = id.trim().parse::<u64>().ok().and_then(|n| self.with_state(|st| st.tl.background.iter().find(|r| r.id == n).cloned()));
         let Some(run) = found else {
-            let ids: Vec<u64> = self.with_state(|st| st.tl.background.iter().map(|r| r.id).collect());
-            return json!({"ok": false, "reason": Reason::UnknownCommandId.as_str(), "running": ids});
+            return self.unknown_command_id();
         };
         if wait && !stop && run.moved.is_some() && run.handle.finished().is_none() {
             // A foreground command moved after the wait: wait for its end up to the same time, so a long
@@ -610,7 +783,7 @@ impl Job {
     /// A foreground command (founder decision 2026-11-29): run as a background run the job waits for
     /// up to [`dt::COMMAND_WAIT_S`]; one still running then is moved to the background instead of
     /// stopped, and the model is told so. Not for a helper's command (it would outlive its report),
-    /// beside a running background command (there is one background slot), without a shell, or for
+    /// beside a running background command (only explicit pairing can add a second), without a shell, or for
     /// the strict terminal's direct program runs: those run to their end on the job's own path, with
     /// only the sandbox's idle stop.
     async fn run_or_hand_over(&self, h: &Host<'_>, words: &[String], command: &str, timeout: f64, stdin: Option<&[u8]>, handover: bool, turn: i64) -> JR<Ran> {
@@ -692,12 +865,7 @@ impl Job {
             self.delivery_note(tr(crate::developer_checker::OPEN_TERMINAL_NOTE).to_string());
         }
         let ports = if h.workspace.terminal() == "open" { Vec::new() } else { handle.ports() };
-        let id = self.tl(|t| {
-            t.background_ids += 1;
-            let id = t.background_ids;
-            t.background.push(BackgroundRun { id, command: command.to_string(), handle, read: 0, tail_shown: false, kept: false, noted: false, moved: listening.is_none().then_some((turn, stdin.is_some())) });
-            id
-        });
+        let id = self.track_background(command, handle, started, listening.is_none().then_some((turn, stdin.is_some())));
         let mut row = Value::from_iter([("step", json!(turn)), ("phase", s("background")), ("id", json!(id)), ("moved", json!(true)), ("command", s(text::head(&text::split_ws(command).join(" "), 200)))]);
         if let Some(port) = listening {
             row["listening"] = json!(port);
@@ -731,6 +899,11 @@ impl Job {
     /// `run_command(command, turn, stdin, rebuild)`; `handover`: Arc's own command, which may move to
     /// the background ([`Self::run_or_hand_over`]).
     pub async fn run_command_with(&self, h: &Host<'_>, command: &str, turn: i64, stdin: &Value, rebuild: bool, handover: bool) -> JR<Value> {
+        self.run_in_scope(h, command, turn, stdin, rebuild, RunScope::Parent { handover }).await
+    }
+
+    async fn run_in_scope(&self, h: &Host<'_>, command: &str, turn: i64, stdin: &Value, rebuild: bool, scope: RunScope) -> JR<Value> {
+        let handover = matches!(scope, RunScope::Parent { handover: true });
         if self.outside_project(h, command)? {
             return Ok(dt::project_path_refusal());
         }
@@ -837,7 +1010,8 @@ impl Job {
         let is_shell = matches!(argv.as_slice(), [shell, flag, ..] if shell == dt::SHELL_ARGV[0] && flag == dt::SHELL_ARGV[1]);
         let program = if is_shell { s("sh") } else { s(argv.first().map_or("", String::as_str)) };
         let root = self.root_prefix(h)?;
-        let mut row = Value::from_iter([("step", json!(turn)), ("phase", s("command")), ("program", program)]);
+        let phase = if matches!(scope, RunScope::Helper) { "helper_command" } else { "command" };
+        let mut row = Value::from_iter([("step", json!(turn)), ("phase", s(phase)), ("program", program)]);
         if let Some(m) = report.0 {
             for (k, v) in m {
                 if !["artifacts", "stdout", "stderr"].contains(&k.as_str()) {
@@ -1123,6 +1297,84 @@ impl Job {
         }
         Ok(feedback)
     }
+}
+
+#[test]
+fn agents_panel_stops_explicit_and_handed_over_shells_without_stopping_the_job() {
+    use crate::agent_board::Stop;
+    use crate::bridge::block_on;
+    use crate::developer_job::{ClassAttrs, Kind};
+    use crate::job_runner::{PortTransport, RunnerCancel, RustWs};
+    use std::time::{Duration, Instant};
+
+    let temp = std::env::temp_dir().join(format!("earendel-command-panel-{}", crate::journal::new_job_id()));
+    let config = earendel_sandbox::HostConfig { python: "/usr/bin/python3".into(), support_dir: None };
+    let cancel = RunnerCancel(Default::default());
+    let ws = RustWs::open_at(&temp, &config, None, cancel.0.clone(), "open").unwrap();
+    let h = Host {
+        workspace: &ws, cancel: &cancel, generator: None, reviewer: None, chat: None, notify: None,
+        briefer: None, progress_observer: None, live_sink: None, vision: None, review_v2_generate: None,
+        overrides: HashMap::new(), engine_probe: None, thinking_supported: None, chat_turn_module: None,
+        chat_turn_default: None, transport: &PortTransport::new(0), web: None, today: None, connectors: None,
+    };
+    let contract = json!({"request":"Run a local test.", "runtime":"python", "role":"development", "needs_launch":false, "limit_s":60});
+    let job = Job::new(Kind { tool_loop: true, review_v2: false }, ClassAttrs::default(), dj::JobsConfig::default(), contract, s("fixture"), Value::Null);
+    struct Cleanup<'a>(&'a Job, &'a Host<'a>, &'a std::path::Path);
+    impl Drop for Cleanup<'_> {
+        fn drop(&mut self) {
+            self.0.stop_background(self.1);
+            let _ = std::fs::remove_dir_all(self.2);
+        }
+    }
+    let _cleanup = Cleanup(&job, &h, &temp);
+    block_on(job.init(&h, Value::Null)).unwrap();
+    job.init_tool_loop(80);
+    job.with_state(|st| st.tl.cfg.command_wait_s = 0.0);
+    let board = job.board();
+    board.begin(Some(&temp), None, None, "fixture", "test");
+    let mut previous = String::new();
+    for (number, background) in [(1, true), (2, false)] {
+        let line = format!("echo private-output > ready-{number}.txt; sleep 20");
+        let reply = if background {
+            block_on(job.start_background(&h, &line, number, &Value::Null))
+        } else {
+            block_on(job.run_command(&h, &line, number, &Value::Null, true))
+        }.unwrap();
+        assert_eq!(reply["id"], number, "{reply}");
+        let start = Instant::now();
+        while !temp.join(format!("ready-{number}.txt")).exists() {
+            assert!(start.elapsed() < Duration::from_secs(8), "missing ready marker: {reply}");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let tree = earendel_i18n::in_english(|| board.snapshot(monotonic()));
+        assert_eq!(tree["commands"].as_array().unwrap().len(), 1);
+        let row = &tree["commands"][0];
+        let id = row["id"].as_str().unwrap();
+        assert!(id.starts_with("cmd-") && id.len() <= 64 && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-'));
+        assert_ne!(id, previous);
+        assert!(board.has_agent(id));
+        assert_eq!(row.as_object().unwrap().len(), 6);
+        assert_eq!(row["role_text"], format!("Command #{number}"));
+        assert_eq!(row["status"], "working");
+        assert_eq!(row["stoppable"], true);
+        assert!(row["elapsed_ms"].is_u64());
+        assert!(!row.to_string().contains("private-output"));
+        assert_eq!(board.stop(&previous), Stop::Unknown);
+        assert_eq!(board.stop(id), Stop::Asked);
+        assert_eq!(board.stop(id), Stop::AlreadyEnded);
+        let stop = Instant::now();
+        while job.background_running().is_some() {
+            assert!(stop.elapsed() < Duration::from_secs(8), "process still running");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(board.snapshot(monotonic())["commands"], json!([]), "unread output is not a running command");
+        assert!(!board.has_agent(id));
+        assert_eq!(job.command_status(&h, &number.to_string(), false)["cancelled"], true);
+        assert!(board.running() && !cancel.0.is_set());
+        previous = id.to_string();
+    }
+    let reply = block_on(job.run_command_with(&h, "echo continued", 3, &Value::Null, false, false)).unwrap();
+    assert_eq!(reply["stdout"], "continued\n", "{reply}");
 }
 
 #[cfg(test)]

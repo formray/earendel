@@ -7,6 +7,25 @@ const tIt = (s: string) => translate("it", s);
 const ids = (q: string, t?: (s: string) => string) => searchSettings(q, t).map((i) => i.id);
 
 describe("settings search", () => {
+  it("points directly at the plan, API cards or delegation for the same provider", () => {
+    for (const [en, it, id] of [
+      ["ChatGPT subscription", "abbonamento ChatGPT", "accounts"],
+      ["OpenAI API key", "chiave API OpenAI", "openaiApi"],
+      ["Claude API", "API Claude", "anthropicApi"],
+      ["Grok API", "chiave Grok", "xaiApi"],
+      ["Custom endpoint", "endpoint compatibile", "customEndpoint"],
+      ["API budget", "budget API", "cloud"],
+      ["Delegate", "delega", "externalAgents"],
+      ["Claude Code", "Claude Code", "externalAgents"],
+      ["Codex login", "accesso Codex", "externalAgents"],
+      ["Grok CLI", "Grok CLI", "externalAgents"],
+    ] as const) {
+      expect(ids(en)[0], en).toBe(id);
+      expect(ids(it, tIt)[0], it).toBe(id);
+      expect(place(settingsItem(id), tIt)).toBe("Modelli › Fornitori cloud");
+    }
+  });
+
   it("finds rows by their words, in Italian", () => {
     expect(ids("budget", tIt)[0]).toBe("cloud");
     expect(ids("SVEGLIO", tIt)).toEqual(["awake"]);

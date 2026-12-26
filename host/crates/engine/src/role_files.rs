@@ -26,8 +26,10 @@ impl RoleFile {
     /// An offer's public name, or the chosen filename without its extension.
     pub(crate) fn file_title(&self) -> String {
         let filename = self.gguf.file_name().unwrap_or_default();
-        crate::offers::OFFERS.iter().find(|offer| filename == std::ffi::OsStr::new(offer.file))
-            .map_or_else(|| self.gguf.file_stem().unwrap_or(filename).to_string_lossy().into_owned(), |offer| offer.name.to_owned())
+        crate::offers::file_title(filename).map_or_else(
+            || self.gguf.file_stem().unwrap_or(filename).to_string_lossy().into_owned(),
+            str::to_owned,
+        )
     }
 }
 
@@ -311,7 +313,16 @@ pub fn read(settings: &Value) -> Vec<(Role, RoleFile)> {
 }
 
 fn declared_name(meta: &Map<String, Value>) -> Option<String> {
-    meta.get("general.name").and_then(Value::as_str).map(str::trim).filter(|name| !name.is_empty()).map(str::to_owned)
+    // Exporters sometimes store an exporter, revision or training step in
+    // place of a model name. Only discard whole placeholders, so e.g. a
+    // named model with a checkpoint suffix keeps its declared title.
+    let name = meta.get("general.name")?.as_str()?.trim();
+    let revision = matches!(name.len(), 40 | 64) && name.bytes().all(|b| b.is_ascii_hexdigit());
+    let checkpoint = name.split_at_checked("checkpoint".len()).is_some_and(|(prefix, suffix)| {
+        let step = suffix.strip_prefix(['_', '-', ' ']).unwrap_or(suffix);
+        prefix.eq_ignore_ascii_case("checkpoint") && !step.is_empty() && step.bytes().all(|b| b.is_ascii_digit())
+    });
+    (!name.is_empty() && !name.eq_ignore_ascii_case("hf") && !revision && !checkpoint).then(|| name.to_owned())
 }
 
 /// Gives `e` its own file: MTP when the choice names a separate head ([`check_draft`] checked it), or
@@ -355,4 +366,56 @@ pub fn save(path: &Path, role: Role, file: Option<&RoleFile>) -> std::io::Result
     let temporary = path.with_extension("json.tmp");
     std::fs::write(&temporary, serde_json::to_vec_pretty(&value).unwrap_or_default())?;
     std::fs::rename(&temporary, path)
+}
+
+#[cfg(test)]
+mod role_label_tests {
+    use super::*;
+
+    fn title_for(file: &str, name: &str) -> String {
+        let file = RoleFile {
+            gguf: file.into(), mmproj: None, mtp: false, draft: None,
+        };
+        let metadata = json!({"general.name": name});
+        declared_name(metadata.as_object().unwrap()).unwrap_or_else(|| file.file_title())
+    }
+
+    #[test]
+    fn export_hashes_fall_back_to_the_selected_filename() {
+        let file = "/models/Local-Model-Q4_K_M.gguf";
+        for hash in ["Ab00687315Bc1298E9D54E9C4B611Dde9867Ccc2", &"f".repeat(64)] {
+            assert_eq!(title_for(file, hash), "Local-Model-Q4_K_M");
+        }
+        for name in ["abc123", &"f".repeat(41), &"z".repeat(40)] {
+            assert_eq!(title_for(file, name), name);
+        }
+    }
+
+    #[test]
+    fn publisher_export_hash_uses_the_exact_catalog_entry() {
+        let file = "/models/LFM2.5-2.6B-Q4_K_M.gguf";
+        let hash = "Ab00687315Bc1298E9D54E9C4B611Dde9867Ccc2";
+        assert_eq!(title_for(file, hash), "LFM2.5 2.6B");
+    }
+
+    #[test]
+    fn numbered_checkpoints_use_the_exact_catalog_entry() {
+        let file = "/models/K2-Horizon-4B-Q8_0.gguf";
+        for name in ["Checkpoint_0010000", "checkpoint-42", " CHECKPOINT 123 ", "Checkpoint123"] {
+            assert_eq!(title_for(file, name), "K2 Horizon 3.7B");
+        }
+        for name in ["Checkpoint", "Checkpoint_42 Beta", "K2 Checkpoint_0010000"] {
+            assert_eq!(title_for(file, name), name);
+        }
+        assert_eq!(title_for("/models/K2-Horizon-4B-Q4.gguf", "checkpoint_2"), "K2-Horizon-4B-Q4");
+    }
+
+    #[test]
+    fn generic_exporter_name_falls_back_to_the_catalog_but_real_names_survive() {
+        let title = |name| title_for("/models/NVIDIA-Nemotron3-Nano-4B-Q4_K_M.gguf", name);
+        assert_eq!(title("Hf"), "Nemotron 3 Nano 4B");
+        assert_eq!(title("  HF  "), "Nemotron 3 Nano 4B");
+        assert_eq!(title("  Hf Research  "), "Hf Research");
+        assert_eq!(title(""), "Nemotron 3 Nano 4B");
+    }
 }

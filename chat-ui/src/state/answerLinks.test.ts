@@ -112,6 +112,20 @@ describe("waiting for a delivered page", () => {
     useStore.setState({ activeId: null, conv: null, api: null });
   });
 
+  it("requests only the delegated preview of the current chat, never the generic project server", async () => {
+    const owner = "e".repeat(32);
+    navigate(owner);
+    const request = vi.fn().mockResolvedValue({ url, server: false });
+    useStore.setState({ api: { host: () => ({ request }) } as unknown as ChatApi, activeId: owner, conv: chat(owner) });
+    const open = vi.fn();
+    const off = onCommand("open-url", open);
+    try {
+      await openDeliveredPage({ delegated: true, current: () => true, resolve: async () => ID });
+      expect(request).toHaveBeenCalledExactlyOnceWith("POST", `/artifacts/${ID}/delegated/${owner}`);
+      expect(open).toHaveBeenCalledExactlyOnceWith(url);
+    } finally { off(); }
+  });
+
   it.each(["loaded", "route only", "route already ahead", "active id only", "conversation only", "away and back"])("does not show A after switching chats (%s)", async (step) => {
     const { open, off, first, resolve, request } = start(step === "route already ahead" ? "b" : "a");
     if (step === "loaded" || step === "route only" || step === "away and back") navigate("b");

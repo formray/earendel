@@ -87,6 +87,27 @@ fn think_reaches_templates_that_read_reasoning_effort() {
     assert!(on["chat_template_kwargs"].get("reasoning_effort").is_none(), "on: the template's own default effort");
 }
 
+#[test]
+fn readiness_reserves_room_for_mandatory_reasoning_only_on_internal_probes() {
+    use earendel_core::thinking::FAMILIES;
+    use earendel_engine::translate::generate_request_with;
+    let control = |id| FAMILIES.iter().find(|f| f.id == id).unwrap().control;
+    let render = |id, internal, think: Value, bound| {
+        let body = json!({"model":"m","prompt":earendel_host::resident_model::TOUCH_PROMPT,
+            "think":think,"options":{"num_predict":bound,"earendel_internal":internal}});
+        generate_request_with(&body, &Map::new(), "m", control(id)).unwrap().0
+    };
+    let muse = render("muse-glimmer", true, json!(false), 16);
+    assert_eq!(muse["reasoning_effort"], "low");
+    assert_eq!(muse["max_tokens"], 256);
+    assert_eq!(render("muse-glimmer", false, json!(false), 16)["max_tokens"], 16);
+    assert_eq!(render("muse-glimmer", true, json!("high"), 16)["max_tokens"], 16);
+    assert_eq!(render("muse-glimmer", true, json!(false), 512)["max_tokens"], 512);
+    assert_eq!(render("gemma4", true, json!(false), 16)["max_tokens"], 16);
+    let ordinary = json!({"model":"m","prompt":"short","think":false,"options":{"num_predict":16,"earendel_internal":true}});
+    assert_eq!(generate_request_with(&ordinary, &Map::new(), "m", control("muse-glimmer")).unwrap().0["max_tokens"], 16);
+}
+
 /// A model whose lowest effort still reasons (Inkling 2 Mini at «none»: 200-260 thinking tokens on a short
 /// question, 89-706 in IQ4_NL): a call of the host's own that bounds its output and turns thinking off gets
 /// the model's lowest level and room for that reasoning beside the answer. As the only model on a 64 GB Mac
@@ -351,6 +372,27 @@ fn a_tool_call_is_named_when_it_begins_and_a_heartbeat_is_empty() {
     assert_eq!(end[0]["message"]["tool_calls"][0]["function"]["arguments"]["path"], "src/main.py");
     let beat = s.heartbeat();
     assert_eq!((beat["message"]["content"].clone(), beat["done"].clone(), beat.get("earendel_call")), (json!(""), json!(false), None));
+}
+
+#[test]
+fn a_file_heartbeat_reports_new_data_once_and_never_its_contents() {
+    let mut s = Stream::new("local", Mode::Chat);
+    let delta = |function: Value| sse(json!({"choices":[{"delta":{"tool_calls":[{"index":0,"function":function}]}}]}));
+    let without_time = |mut f: Value| {
+        f.as_object_mut().unwrap().remove("created_at");
+        f
+    };
+    let empty = without_time(s.heartbeat());
+    s.push(&delta(json!({"name":"write_file","arguments":r#"{"path":"private.js","content":""#})));
+    assert_eq!(without_time(s.heartbeat()), empty, "naming a file alone is not progress");
+    assert!(s.push(&delta(json!({"arguments":"private code"}))).is_empty());
+    let mut beat = without_time(s.heartbeat());
+    assert_eq!(beat.as_object_mut().unwrap().remove("earendel_file_advanced"), Some(json!(true)));
+    assert_eq!(beat, empty, "no filename, call or argument text");
+    assert_eq!(without_time(s.heartbeat()), empty, "a quiet server is not generating");
+    s.push(&delta(json!({"arguments":"\"}"})));
+    s.push(&sse(json!({"choices":[{"delta":{},"finish_reason":"tool_calls"}]})));
+    assert_eq!(without_time(s.heartbeat()), empty, "finished calls no longer advance");
 }
 
 #[test]

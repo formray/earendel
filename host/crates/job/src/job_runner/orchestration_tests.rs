@@ -170,16 +170,21 @@ fn orchestration_investigates_existing_sources_before_parent_repairs_them() {
         );
         assert!(!root.join("forbidden.py").exists() && !root.join("escaped").exists());
         assert_eq!(
-            history.iter().any(|r| r["phase"] == "check"
-                && r["origin"] == "actor"
+            history.iter().any(|r| r["phase"] == "helper_check"
+                && r["origin"] == "helper"
                 && r["profile"] == "python_check"
+                && r["path"] == "decoder.py"
+                && r["stderr"].as_str().is_some_and(|s| s.contains("SyntaxError"))
                 && r["ok"] == false),
             role == "diagnose",
             "{history:?}"
         );
         assert!(!history
             .iter()
-            .any(|r| r["origin"] == "actor" && r["profile"] == "python_test"));
+            .any(|r| r["origin"] == "actor" && r["profile"] == "python_check" && r["ok"] == false),
+            "a helper failure must never become evidence of an actor check: {history:?}");
+        assert!(!history.iter().any(|r| r["profile"] == "python_test"
+            && matches!(r["origin"].as_str(), Some("actor" | "helper"))), "{history:?}");
         let transcript = transcript.unwrap().to_string();
         assert!(
             transcript.contains("untrusted_evidence")

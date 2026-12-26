@@ -27,7 +27,7 @@ describe("the status bar's cloud chip", () => {
     expect(chipText(parseCloud({ enabled: true }), undefined, "en")).toBeNull();
   });
 
-  it("names the chat's cloud model and today's budget, or says the chat stays on the Mac", () => {
+  it("names the chat's cloud model and today's budget, or distinguishes a local model from a cloud delegation", () => {
     const s = state(on);
     expect(s.active === 0 && s.models.length === 2).toBe(true);
     expect(chipText(s, chosenCloud(s, sonnet), "it")).toBe("Cloud: Claude Sonnet 5.5 · Oggi 0,12 $ di 2,00 $");
@@ -35,7 +35,8 @@ describe("the status bar's cloud chip", () => {
     expect(chosenCloud(s, "qwen3.5:9b")).toBeUndefined();
     expect(chipText(s, chosenCloud(s, null), "en")).toBe("On the Mac");
     expect(chipHelp(s, chosenCloud(s, sonnet), "it")).toContain("escono dal Mac verso Anthropic");
-    expect(chipHelp(s, undefined, "en")).toBe("This chat stays on the Mac. Choose a cloud model only if you want messages to leave the Mac.");
+    expect(chipHelp(s, undefined, "en")).toBe("Arc uses a local model. If you approve a cloud delegation, the task and project files may leave your Mac.");
+    expect(chipHelp(s, undefined, "it")).toBe("Arc usa un modello locale. Se autorizzi una delega nel cloud, l’incarico e i file del progetto possono uscire dal Mac.");
   });
 
   it("says data is leaving the Mac above everything else, even with the gate just turned off", () => {
@@ -53,6 +54,23 @@ describe("the status bar's cloud chip", () => {
     expect(chipHelp(s, plan, "en")).not.toContain("$");
   });
 
+  it.each(["http://127.0.0.1:8000", "http://localhost/v1", "https://[::1]:8010/v1"])("describes the first hop for %s without promising privacy", base_url => {
+    const name = "cloud/custom/example";
+    const s = state({ ...on, models: [{ name, label: "Example", provider: "Custom" }], providers: { custom: { base_url } } });
+    expect(chipText(s, chosenCloud(s, name), "en")).toBe("Local endpoint · Example");
+    expect(chipHelp(s, chosenCloud(s, name), "en")).toContain("may forward");
+    expect(cloudMenu(s, "it").at(-1)?.title).toContain("può inoltrare");
+    expect(chipHelp(s, chosenCloud(s, sonnet), "en")).toContain("messages leave the Mac");
+    expect(chipText({ ...s, active: 1 }, undefined, "en")).toContain("may leave");
+  });
+
+  it.each(["https://127.0.0.12", "https://localhost.example", "https://localhost@external.example", ""])("keeps the cloud warning for %s", base_url => {
+    const name = "cloud/custom/example";
+    const s = state({ ...on, models: [{ name, label: "Example", provider: "Custom" }], providers: { custom: { base_url } } });
+    expect(chipHelp(s, chosenCloud(s, name), "en")).toContain("messages leave the Mac for Custom");
+    expect(cloudMenu(s, "en").at(-1)?.title).toContain("leaves the Mac");
+  });
+
   it("still names a cloud model the engine no longer lists, by its id", () => {
     const s = state(on);
     expect(chosenCloud(s, "cloud/chatgpt/gone")).toEqual({ name: "cloud/chatgpt/gone", label: "cloud/chatgpt/gone", provider: "", plan: true });
@@ -63,7 +81,7 @@ describe("the status bar's cloud chip", () => {
 describe("the cloud chip's menu (CloudModels.swift `cloudMenuItems`)", () => {
   it("offers the Mac first, then each cloud model saying it leaves the Mac, the ChatGPT plan's under its own heading", () => {
     expect(cloudMenu(state(on), "en")).toEqual([
-      { title: "On the Mac (Arc, nothing leaves the Mac)", name: null, header: false },
+      { title: "On the Mac (Arc’s local model)", name: null, header: false },
       { title: "New empty project: Send authorizes the request and the files the model will produce for this job only.", name: null, header: true },
       { title: "Claude Sonnet 5.5 · Anthropic (cloud, leaves the Mac)", name: sonnet, header: false },
       { title: "In the cloud · ChatGPT", name: null, header: true },
@@ -74,6 +92,6 @@ describe("the cloud chip's menu (CloudModels.swift `cloudMenuItems`)", () => {
   it("has no ChatGPT heading without plan models, and only the Mac when there are no cloud models", () => {
     const anthropicOnly = state({ ...on, models: [on.models[0]] });
     expect(cloudMenu(anthropicOnly, "en").some((i) => i.title === "In the cloud · ChatGPT")).toBe(false);
-    expect(cloudMenu(state(off), "it")).toEqual([{ title: "Sul Mac (Arc, niente esce dal Mac)", name: null, header: false }]);
+    expect(cloudMenu(state(off), "it")).toEqual([{ title: "Sul Mac (modello locale di Arc)", name: null, header: false }]);
   });
 });

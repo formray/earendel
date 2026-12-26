@@ -1,0 +1,119 @@
+{
+  "nv": {
+    "name": "Nemotron 3 Nano 4B",
+    "size": "4B",
+    "repo": "nvidia/NVIDIA-Nemotron-3-Nano-4B-GGUF",
+    "revision": "ba223d14e45525f7fae81db77ea8cabeb2fc6c25",
+    "file": "NVIDIA-Nemotron3-Nano-4B-Q4_K_M.gguf",
+    "bytes": 2837072864,
+    "sha256": "be5d9a656a51922f24f1f09a759cebb694e1f5d9728bf0ef9f8c972c5a0b5ef2"
+  },
+  "mi8": {
+    "name": "Ministral 3 8B",
+    "size": "8B",
+    "repo": "mistralai/Ministral-3-8B-Instruct-2512-GGUF",
+    "revision": "0102285ad796bd99af90f58de616092e5630e970",
+    "file": "Ministral-3-8B-Instruct-2512-Q4_K_M.gguf",
+    "bytes": 5198911904,
+    "sha256": "33e7a72cf5e6e2cfc2f2847075acc013d68bba023e35310cef86b5cf8fdca761"
+  },
+  "ib8": {
+    "name": "Granite 4.2 8B",
+    "size": "8B",
+    "repo": "ibm-granite/granite-4.2-8b-GGUF",
+    "revision": "93f3f6a8938ee922b784cf4e5b4203cd3428df8f",
+    "file": "granite-4.2-8b-Q4_K_M.gguf",
+    "bytes": 5347917952,
+    "sha256": "16a9369d0805f80b7377d25d87f937a90c05dc04ad79173a52001e42c9aab311"
+  },
+  "ib3": {
+    "name": "Granite 4.2 3B",
+    "size": "3B",
+    "repo": "ibm-granite/granite-4.2-3b-GGUF",
+    "revision": "c40945d71cd90f249a56985e8155551a9188dc30",
+    "file": "granite-4.2-3b-Q4_K_M.gguf",
+    "bytes": 2244011552,
+    "sha256": "e0406663965846ae22a403456eb826ccce5f450840491f71952f18a7cb78e7d5"
+  },
+  "lf3": {
+    "name": "LFM3 1.7B",
+    "size": "1.7B",
+    "repo": "LiquidAI/LFM3-1.7B-GGUF",
+    "revision": "cd0c74c575b5c416f3011b5b4c298077f26ca8c2",
+    "file": "LFM3-1.7B-Q4_K_M.gguf",
+    "bytes": 1099627808,
+    "sha256": "3793e1e6e2266919d6e015287221b41100175a98eddaba92e111aed3b05c93c4"
+  },
+  "mi3": {
+    "name": "Ministral 3 3B",
+    "size": "3B",
+    "repo": "mistralai/Ministral-3-3B-Instruct-2512-GGUF",
+    "revision": "eb599d408350ea2bb60452cb86be7c7b2fc28227",
+    "file": "Ministral-3-3B-Instruct-2512-Q4_K_M.gguf",
+    "bytes": 2147023008,
+    "sha256": "9ed150d4367e68df0ac8e1540f6ddc65b42d0ee26378329d1ecbca60f93fc5f8"
+  },
+  "nano": {
+    "name": "Nanbeige 4.3 3B",
+    "size": "3B",
+    "repo": "Nanbeige/Nanbeige4.3-3B-GGUF",
+    "revision": "fe50591c889c2beeb957f0bc39a9bec23783846f",
+    "file": "Nanbeige4.3-3B-Q4_K_M.gguf",
+    "bytes": 2793675360,
+    "sha256": "13e6af49c47760a4f05cb438ca6d0828ff351f937e9f3fd78ae87a54b23c67d8"
+  },
+  "k2": {
+    "name": "K2 Horizon 3.7B",
+    "size": "3.7B",
+    "repo": "IFM/K2-Horizon-3.7B-GGUF",
+    "revision": "74c97de35ddd0fbbd6f32dbfd8b39b18cf69e04b",
+    "file": "K2-Horizon-4B-Q4_K_M.gguf",
+    "bytes": 3156598144,
+    "sha256": "07773aed93890d4f5d08b421430000d5c8d73cefc74fbdc32e67d820f23207b2"
+  },
+  "gem": {
+    "name": "Gemma 4 E4B",
+    "size": "E4B",
+    "repo": "unsloth/gemma-4-E4B-it-GGUF",
+    "revision": "bfc15c382204943c3a8fff0c750b94ae2364d7a3",
+    "file": "gemma-4-E4B-it-Q4_K_M.gguf",
+    "bytes": 4977171584,
+    "sha256": "85a896a047553e842f25297ee5b031d64ff30147d9c4af17b1e4b394cd1fab87"
+  },
+  "bolt": {
+    "name": "Nemotron 3.5 Bolt E4B",
+    "size": "E4B",
+    "repo": "nvidia/NVIDIA-Nemotron-3.5-Bolt-E4B-4GB",
+    "revision": "f42033d1f1cbbb6c01610ee05d33644e7a611f49",
+    "file": "Nemotron-3.5-Bolt-E4B-Q4_K_M.gguf",
+    "bytes": 6180446624,
+    "sha256": "813360d24b7a366bd376f6ad479d4064d33c00568a9ca69eee514832f31f6514"
+  },
+  "q3": {
+    "name": "Qwen3 8B",
+    "size": "8B",
+    "repo": "Qwen/Qwen3-8B-GGUF",
+    "revision": "7c41481f57cb95916b40956ab2f0b139b296d974",
+    "file": "Qwen3-8B-Q4_K_M.gguf",
+    "bytes": 5027783488,
+    "sha256": "d98cdcbd03e17ce47681435b5150e34c1417f50b5c0019dd560e4882c5745785"
+  },
+  "lf25": {
+    "name": "LFM2.5 2.6B",
+    "size": "2.6B",
+    "repo": "LiquidAI/LFM2.5-2.6B-GGUF",
+    "revision": "e7caca5d835a3901a8e0d63e94009429bafafdfc",
+    "file": "LFM2.5-2.6B-Q4_K_M.gguf",
+    "bytes": 1674455040,
+    "sha256": "02a8b7e17487d326e46d68ce0ba24211e1b80a14c4cd0597fa73c1cd697f52ed"
+  },
+  "vl": {
+    "name": "LFM3 VL 2B",
+    "size": "2B",
+    "repo": "LiquidAI/LFM3-VL-2B-GGUF",
+    "revision": "1add221a5ea6c047fcf1eaaf2d247939d7cf8849",
+    "file": "LFM3-VL-2B-Q4_K_M.gguf",
+    "bytes": 1099627808,
+    "sha256": "56dac2e192ff0d9ab8507f4f1aeb4aed0463449bbbefaac79497f041c95f21eb"
+  }
+}

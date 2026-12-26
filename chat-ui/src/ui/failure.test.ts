@@ -30,6 +30,14 @@ describe("a failed answer says why in a sentence; the host's code only goes unde
     ["ValueError: engine_silent", /stopped responding/],
     ["ValueError: thinking_budget", /thinking time/],
     ["ValueError: project_context_too_large", /too long for the model/],
+    ["cloud_response_limit", /answer length/],
+    ["cloud_auth", /denied access/],
+    ["cloud_credit", /credit/],
+    ["cloud_rate_limit", /usage limit/],
+    ["cloud_unavailable", /unavailable/],
+    ["cloud_rejected", /rejected/],
+    ["cloud_budget", /daily budget/],
+    ["cloud_not_sent", /could not be sent/],
     ["local_model_unreachable", ENGINE],
   ])("engine up, %s: its own sentence, never the code", (raw, sentence) => {
     const f = failureOf(raw, false);

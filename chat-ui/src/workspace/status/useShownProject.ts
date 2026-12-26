@@ -4,7 +4,7 @@ import { useRoute } from "@/state/route";
 import { projectIdOfDir, useProjectName, useRenamed } from "@/state/projects";
 import { useStore } from "@/state/store";
 import { project } from "../api";
-import { chatJobs } from "../jobs";
+import { latestProjectJob } from "../jobs";
 import { statusProject } from "../project";
 
 /**
@@ -14,7 +14,7 @@ import { statusProject } from "../project";
 export function useShownProject() {
   const route = useRoute();
   const conv = useStore((s) => (s.conv && s.conv.conversation.id === route ? s.conv : null));
-  const job = chatJobs(conv)[0] ?? null;
+  const job = latestProjectJob(conv);
   const id = conv?.conversation.id ?? null;
   const [read, setRead] = useState<{ id: string; info: ProjectInfo | null } | null>(null);
   // A move (the chat's own project) asks the host again too: its answer then names the new folder.

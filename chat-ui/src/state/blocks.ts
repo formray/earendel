@@ -61,6 +61,7 @@ export const TOOL_LABEL: Record<string, string> = {
   fetch_url: "Reading a web page",
   run_command: "Running a command",
   start_project: "Starting the project",
+  delegate_edit: "Delegating an edit to Codex",
   ask_person: "Asking you",
   remember: "Proposing a memory",
 };
@@ -80,6 +81,7 @@ export const TOOL_DONE: Record<string, [string, string, string]> = {
   fetch_url: ["Read a web page", "Read 2 web pages", "Read {n} web pages"],
   run_command: ["Ran a command", "Ran 2 commands", "Ran {n} commands|chat"],
   start_project: ["Started the project", "Started the project twice", "Started the project {n} times"],
+  delegate_edit: ["Delegated an edit to Codex", "Delegated two edits to Codex", "Delegated {n} edits to Codex"],
   ask_person: ["Asked you", "Asked you twice", "Asked you {n} times"],
   remember: ["Proposed a memory", "Proposed 2 memories", "Proposed {n} memories"],
 };
@@ -112,9 +114,9 @@ export const PHASE_LABEL: Record<string, string> = {
   export: "Packing the delivery",
 };
 
-export type Live = { label: string; since: number; round?: number; limit?: number };
+export type Live = { label: string; since: number; round?: number; limit?: number; preparingJob?: string };
 
-type ActiveJob = Pick<Job, "progress" | "status"> & Partial<Pick<Job, "steps">>;
+type ActiveJob = Pick<Job, "progress" | "status"> & Partial<Pick<Job, "steps" | "id">>;
 
 /** Generation includes time spent reasoning before any file or edit is proposed. */
 export function jobPhaseLabel(job: ActiveJob): string {
@@ -150,8 +152,11 @@ export function liveActivity(
     if (job.status === "stopping") return { label: "Stopping", since };
     const pr = job.progress;
     const label = jobPhaseLabel(job);
-    if (!pr?.round) return { label, since };
-    return pr.round_limit ? { label, since, round: pr.round, limit: pr.round_limit } : { label, since, round: pr.round };
+    const live: Live = { label, since };
+    if (pr?.round) live.round = pr.round;
+    if (pr?.round_limit) live.limit = pr.round_limit;
+    if (job.id && (pr?.phase === "preparing_file" || pr?.phase === "preparing_edit")) live.preparingJob = job.id;
+    return live;
   }
   if (preparingFile && m.status === "running") return { label: "Preparing a file", since };
   if (!last) return { label: "Thinking", since };

@@ -86,8 +86,8 @@ pub fn query_table_tool() -> Value {
                                "exact results. Use it for every total, count, ranking, filter or grouping on a table, and answer from ",
                                "its result. If there is a currency column, filter or group by currency; if the result carries a warning, report it."),
         "parameters": {"type": "object", "properties": {
-            "sql": {"type": "string", "description": "One DuckDB SELECT. Use the exact table name listed on the card after FROM, especially for each Excel sheet. Double-quote column names."},
-            "file": {"type": "string", "description": "The file's name, for a SELECT when several tables are attached"},
+            "sql": {"type": "string", "description": "One DuckDB SELECT. For CSV and TSV use FROM t. For other tables and spreadsheet sheets use the exact name on the card. Omit sql to request the card. Double-quote column names."},
+            "file": {"type": "string", "description": "Attachment file name when several tables are attached. File names belong here only, outside SQL."},
             "limit": {"type": "integer", "description": "Optional: how many rows to show, at most 200"}
         }}}})
 }
@@ -520,6 +520,18 @@ mod tests {
         assert!(!incomplete_pdf_body("Partial quote (edited)\n\n[...]"));
         assert!(!incomplete_pdf_body("Partial quote (edited)\n[…]\nnext section"));
         assert!(!incomplete_pdf_body("Partial quote (edited"));
+    }
+
+    #[test]
+    fn inline_csv_exposes_the_sql_relation_even_without_a_card() {
+        // Small CSVs reach the model verbatim. Their file name selects
+        // an attachment, whereas the DuckDB relation has a fixed name.
+        let tool = query_table_tool();
+        let fields = &tool["function"]["parameters"]["properties"];
+        let sql = fields["sql"]["description"].as_str().unwrap();
+        assert!(sql.contains("CSV") && sql.contains("TSV") && sql.contains("FROM t"), "{sql}");
+        assert!(sql.contains("card") && sql.contains("sheet"));
+        assert!(fields["file"]["description"].as_str().unwrap().contains("file"));
     }
 
     #[test]

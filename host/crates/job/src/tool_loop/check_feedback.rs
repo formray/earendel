@@ -243,6 +243,9 @@ impl Job {
     }
 
     pub async fn run_one_check(&self, h: &Host<'_>, check: &Value, turn: i64, origin: &str) -> JR<Value> {
+        // A helper can be working in a disposable copy. Its evidence belongs to the
+        // helper even if a matching path happens to exist in the parent project.
+        let project_check = !matches!(origin, "previous" | "helper");
         // A whole-project compile is also a precise recheck when the project
         // contains a single Python source. Keep its actual scope in the receipt.
         let single_source = || {
@@ -253,7 +256,7 @@ impl Job {
             sources.next().is_none().then_some(pair)
         };
         let target = if self.experience.is_some() && check["profile"] == "python_check"
-            && check["path"] == "" && origin != "previous" {
+            && check["path"] == "" && project_check {
             single_source()
         } else { None };
         // A later finish can reuse this exact check only against the same source bytes.
@@ -263,7 +266,7 @@ impl Job {
                 return Ok(json!({"profile":check["profile"], "path":check["path"], "ok":false,
                     "reason":crate::command_approval::DENIED, "detail":earendel_i18n::tr(crate::command_approval::DENIED_DETAIL)}));
             }
-            Some(self.source_state(h)?)
+            if project_check { Some(self.source_state(h)?) } else { None }
         } else { None };
         let checking = monotonic();
         let raw = async {
@@ -278,11 +281,12 @@ impl Job {
         }
         let row = py::merge(&Value::from_iter([("profile", get(check, "profile").clone()), ("path", get(check, "path").clone())]), &result);
         // cargo_build writes build/app too: a Cargo package is not rebuilt before every run of it.
-        if matches!(get(check, "profile").as_str().and_then(CheckProfile::from_name), Some(CheckProfile::RustBuild | CheckProfile::CargoBuild)) && py::truthy(get(&result, "ok")) && origin != "previous" {
+        if matches!(get(check, "profile").as_str().and_then(CheckProfile::from_name), Some(CheckProfile::RustBuild | CheckProfile::CargoBuild)) && py::truthy(get(&result, "ok")) && project_check {
             let state = if result["local_executable"].is_string() { None } else { Some(self.source_state(h)?) };
             self.tl(|t| t.app_state = state);
         }
-        let mut history_row = json!({"step": turn, "phase": "check", "origin": origin});
+        let phase = if origin == "helper" { "helper_check" } else { "check" };
+        let mut history_row = json!({"step": turn, "phase": phase, "origin": origin});
         if let Some((path, _)) = target.filter(|before| row["ok"] == true && single_source().as_ref() == Some(before)) {
             history_row["checked_source"] = s(&path);
         }

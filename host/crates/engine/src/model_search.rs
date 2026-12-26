@@ -106,15 +106,19 @@ pub fn files(base: &str, repo: &str) -> Result<Value, String> {
     Ok(result)
 }
 
-// A leading marker or a dedicated directory indicates a separate draft. Keep complete
+// DSpark and DFlash can also follow the model name (e.g. LFM2.5-VL-3B-DSpark-F16).
+// For MTP only a leading marker or a dedicated directory indicates a separate draft. Keep complete
 // models with an integrated head such as Qwen3.6-35B-A3B-MTP-Q8_0. Local inspection
 // checks the actual GGUF structure independently of this filename heuristic.
-fn looks_like_draft(lower_path: &str) -> bool {
+pub(crate) fn auxiliary(lower_path: &str) -> bool {
     let mut parts = lower_path.rsplit('/');
     let file = parts.next().unwrap_or_default();
-    matches!(file.split(['-', '_', '.']).next(), Some("mtp" | "draft"))
-        || parts.any(|dir| matches!(dir, "mtp" | "draft"))
-        || file.split(['-', '_', '.']).any(|s| matches!(s, "dflash" | "dflash2"))
+    // imatrix can also be a quantization suffix and a merged LoRA can be a
+    // complete model. Only filter explicit standalone accessory names.
+    matches!(file.split(['-', '_', '.']).next(), Some("mtp" | "draft" | "imatrix"))
+        || matches!(file, "adapter_model.gguf" | "adapter.gguf" | "lora.gguf" | "lora-adapter.gguf" | "lora_adapter.gguf")
+        || parts.any(|dir| matches!(dir, "mtp" | "draft" | "dspark"))
+        || file.split(['-', '_', '.']).any(|s| matches!(s, "dflash" | "dflash2" | "dspark"))
 }
 
 pub fn files_of_tree(repo: &str, revision: &str, tree: &Value) -> Value {
@@ -127,13 +131,13 @@ pub fn files_of_tree(repo: &str, revision: &str, tree: &Value) -> Value {
             continue;
         }
         let lower = path.to_ascii_lowercase();
-        if looks_like_draft(&lower) {
+        if auxiliary(&lower) {
             continue;
         }
         let row = json!({"file": path, "size_bytes": size, "sha256": sha});
         if lower.contains("mmproj") { projectors.push(row) } else { models.push(row) }
     }
-    json!({"repo": repo, "revision": revision, "files": models, "projectors": projectors, "tried_by_earendel": false})
+    json!({"repo": repo, "revision": revision, "files": models, "projectors": projectors, "supports_split": true, "tried_by_earendel": false})
 }
 
 /// `POST /earendel/models/inspect {gguf, mmproj?}`: a GGUF on this Mac, measured for each level.
@@ -202,6 +206,24 @@ mod tests {
         let files: Vec<_> = v["files"].as_array().unwrap().iter().map(|m| m["file"].as_str().unwrap()).collect();
         assert_eq!(files, ["Qwen3.6-35B-A3B-MTP-Q8_0.gguf", "drafting.gguf"]);
         assert_eq!(v["projectors"][0]["file"], "mmproj-Qwen-MTP.gguf");
+    }
+
+    #[test]
+    fn dspark_drafters_are_not_downloadable_model_variants() {
+        let tree: Vec<_> = [
+            "dspark-Inkling-2-Mini-Q8_0.gguf", "dspark-Inkling-2-Mini-Q8_0_Old.gguf",
+            "dspark/dspark-Inkling-2-Mini-BF16.gguf", "other/DSpark/old/head.gguf",
+            "LFM2.5-VL-3B-DSpark-F16.gguf", "other/DSpark_head.gguf",
+            "imatrix.gguf", "imatrix-Q4.gguf", "adapter_model.gguf", "lora-adapter.gguf",
+            "Inkling-2-Mini-UD-Q4_K_M.gguf", "MindSpark-Q8_0.gguf", "mmproj-F16.gguf",
+            "Big-Q4_K_M-imatrix.gguf", "Merged-LoRA-Q8_0.gguf",
+        ].into_iter().map(|path| json!({"path":path,"lfs":{"oid":"a".repeat(64),"size":5000}})).collect();
+        let v = files_of_tree("org/m", &"d".repeat(40), &json!(tree));
+        let files: Vec<_> = v["files"].as_array().unwrap().iter().map(|m| m["file"].as_str().unwrap()).collect();
+        assert_eq!(files, ["Inkling-2-Mini-UD-Q4_K_M.gguf", "MindSpark-Q8_0.gguf",
+                           "Big-Q4_K_M-imatrix.gguf", "Merged-LoRA-Q8_0.gguf"]);
+        assert_eq!(v["supports_split"], true);
+        assert_eq!(v["projectors"][0]["file"], "mmproj-F16.gguf");
     }
 
     #[test]

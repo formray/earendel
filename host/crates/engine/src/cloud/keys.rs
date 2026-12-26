@@ -12,6 +12,17 @@ use std::sync::Mutex;
 
 pub const SERVICE: &str = "it.formray.earendel.cloud";
 
+fn service(private: bool) -> &'static str {
+    if private { "it.formray.earendel.cloud.preview080" } else { SERVICE }
+}
+
+#[test]
+fn preview_chatgpt_and_provider_keys_use_a_separate_service() {
+    assert_eq!(service(false), SERVICE);
+    assert_eq!(service(true), "it.formray.earendel.cloud.preview080");
+    assert_ne!(service(true), SERVICE);
+}
+
 pub trait KeyStore: Send + Sync {
     fn get(&self, p: Provider) -> Option<String>;
     fn set(&self, p: Provider, key: &str) -> Result<(), String>;
@@ -71,7 +82,7 @@ pub struct Keychain {
 
 impl Keychain {
     pub fn new() -> Keychain {
-        Keychain::with_service(SERVICE)
+        Keychain::with_service(service(earendel_host::connectors::keychain::preview()))
     }
 
     pub fn with_service(service: &str) -> Keychain {

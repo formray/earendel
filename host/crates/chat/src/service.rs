@@ -18,6 +18,13 @@ use tokio::sync::{mpsc, oneshot, watch};
 /// Fetches a page: (bytes, media type, name), or why not.
 pub type Fetch = Box<dyn Fn(&str) -> Result<(Vec<u8>, String, String), String> + Send + Sync>;
 
+/// Review routes for the chat's Codex edit. Presence does not imply sign-in or consent.
+#[derive(Clone, Copy)]
+pub struct DelegationReviewers {
+    pub claude: bool,
+    pub grok: bool,
+}
+
 /// What the host lends the chat: its version, readiness, models, settings it owns and fetching.
 pub struct Config {
     pub host_version: String,
@@ -52,6 +59,8 @@ pub struct Config {
     /// The person's terminal level (`terminal_level` of Arc's settings: "open", "protected", "ask"),
     /// read at each terminal's start; None: open.
     pub terminal_level: Option<Box<dyn Fn() -> String + Send + Sync>>,
+    /// Local discovery for proposals only. None means the editor itself is unavailable.
+    pub delegation_reviewers: Box<dyn Fn() -> Option<DelegationReviewers> + Send + Sync>,
     /// Fences a terminal's shell at a fenced level; None: such a terminal is refused.
     pub terminal_fence: Option<Arc<dyn TerminalFence>>,
     /// Lists a project folder for the `@` picker (`GET /conversations/{id}/project/files`):
@@ -432,6 +441,7 @@ impl Default for Config {
             activity: None,
             shell: None,
             terminal_level: None,
+            delegation_reviewers: Box::new(crate::terminal::assignments::installed_reviewers),
             terminal_fence: None,
             project_files: None,
             project_folder: None,
@@ -465,6 +475,9 @@ pub struct TurnOptions {
     /// The tools the send chose (`tools.ids`, 1.53.0); None: those `default_on`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tool_ids: Option<Vec<String>>,
+    /// Explicit action for the initial launch only. Never restore it from an assistant message.
+    #[serde(skip)]
+    pub project_job: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub references: Vec<Reference>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -548,6 +561,9 @@ pub struct Inner {
     pub(crate) tickets: Mutex<Vec<(String, Instant)>>,
     /// The chat's terminals (§4.3); hung up when the service goes.
     pub(crate) terminals: crate::terminal::Terminals,
+    pub(crate) assignments: crate::terminal::assignments::Assignments,
+    /// Serialize project selection with explicit external work and project notes.
+    pub(crate) project_actions: Mutex<()>,
     /// The skills read from Open WebUI, kept while unchanged there (1.37.0).
     pub(crate) skill_cache: crate::composer::SkillCache,
     /// The import of a 0.5 install's chats (1.51.0, §9): running, or how the last one ended.
@@ -563,6 +579,9 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+mod project_memory;
+mod coordination;
+mod delegated_preview;
 mod restart;
 
 pub const RESTARTED: &str = "Earendel restarted while this answer was being written.";
@@ -632,12 +651,16 @@ impl ChatService {
             indexer: Mutex::new(None),
             tickets: Mutex::new(Vec::new()),
             terminals: Default::default(),
+            assignments: Default::default(),
+            project_actions: Mutex::new(()),
             skill_cache: Default::default(),
             import: Mutex::new(None),
             max_tokens_open_webui: Default::default(),
         }));
         service.recover()?;
         let _ = service.archive_idle();
+        // Check the final archive state before any authorized handoff.
+        service.recover_assignments()?;
         service.archive_every(ARCHIVE_EVERY);
         Ok(service)
     }
@@ -1003,6 +1026,8 @@ impl ChatService {
         self.check_model(cmd.model.as_ref().and_then(|m| m.as_deref()))?;
         let store = &*self.store_of(id);
         let temporary = is_temporary(id);
+        let _scope = cmd.project.as_ref().map(|_| lock(&self.0.project_actions));
+        let mut changed_project = false;
         if temporary && (cmd.archived.is_some() || cmd.pinned.is_some() || cmd.folder_id.is_some()) {
             return Err(StoreError::invalid("a temporary chat is not saved: it cannot be archived, pinned or put in a folder"));
         }
@@ -1059,6 +1084,7 @@ impl ChatService {
                 conv.pinned = p;
             }
             if let Some(p) = cmd.project {
+                changed_project = conv.project != p;
                 conv.project = p;
             }
             if let Some(m) = cmd.model {
@@ -1103,10 +1129,14 @@ impl ChatService {
             tx.emit(Some(id), EventBody::ConversationUpdated(conv));
             Ok(())
         })?;
+        if changed_project {
+            self.cancel_assignments(id);
+        }
         store.read(|c| store::get_conversation(c, id))
     }
 
     pub fn delete_conversation(&self, id: &str) -> R<()> {
+        let _scope = lock(&self.0.project_actions);
         let store = &*self.store_of(id);
         store.read(|c| store::get_conversation(c, id))?;
         if let Some(active) = lock(&self.0.turns).get_mut(id) {
@@ -1153,6 +1183,7 @@ impl ChatService {
             );
             Ok(orphans)
         })?;
+        self.cancel_assignments(id);
         for sha in orphans {
             let _ = std::fs::remove_file(store.bytes_path(&sha));
         }
@@ -1199,7 +1230,19 @@ impl ChatService {
         let assignment = paired_assignment(conversation_id, &cmd.client_message_id);
         let resume = !assignment && resume_requested(&cmd.text);
         let check = check_source(&cmd.client_message_id).map(str::to_owned);
-        if (assignment || resume || check.is_some()) && turns.contains_key(conversation_id) {
+        let project_job = restart.is_none() && cmd.tools.as_ref().is_some_and(|t| t.project_job == Some(true));
+        if project_job {
+            if is_temporary(conversation_id) {
+                return Err(StoreError::invalid("a project job requires a saved chat"));
+            }
+            if cmd.text.trim().is_empty() {
+                return Err(StoreError::invalid("a project job needs a request"));
+            }
+            if assignment || resume || check.is_some() {
+                return Err(StoreError::invalid("choose only one project action"));
+            }
+        }
+        if (assignment || resume || check.is_some() || project_job) && turns.contains_key(conversation_id) {
             return Err(StoreError::new("busy", "A turn is already running in this chat."));
         }
         let options = TurnOptions {
@@ -1207,6 +1250,7 @@ impl ChatService {
             reasoning: cmd.reasoning.clone(),
             web_search: cmd.tools.as_ref().and_then(|t| t.web_search),
             tool_ids: cmd.tools.as_ref().and_then(|t| t.ids.clone()),
+            project_job,
             references: cmd.references.clone(),
             client_id: cmd.client_id.clone(),
         };
@@ -1371,6 +1415,7 @@ impl ChatService {
             reasoning: cmd.reasoning.clone(),
             web_search: cmd.tools.as_ref().and_then(|t| t.web_search),
             tool_ids: cmd.tools.as_ref().and_then(|t| t.ids.clone()),
+            project_job: false,
             references: cmd.references.clone(),
             client_id: cmd.client_id.clone(),
         };
@@ -1502,7 +1547,7 @@ impl ChatService {
             Ok((id, m))
         })?;
         if assistant.status == MessageStatus::Running {
-            self.launch(&mut turns, &conversation_id, message_id);
+            self.launch(&mut turns, &conversation_id, message_id, false);
         }
         Ok(SendResult { user: None, assistant })
     }
@@ -1947,7 +1992,7 @@ impl ChatService {
             Ok((value, assistant.id))
         })?;
         if idle {
-            self.launch(turns, conversation_id, &assistant_id);
+            self.launch(turns, conversation_id, &assistant_id, options.project_job);
         }
         Ok((202, value))
     }
@@ -1988,7 +2033,7 @@ impl ChatService {
     // Turns
 
     /// Registers the running turn of `message_id` and starts its task.
-    fn launch(&self, turns: &mut HashMap<String, Active>, conversation_id: &str, message_id: &str) {
+    fn launch(&self, turns: &mut HashMap<String, Active>, conversation_id: &str, message_id: &str, project_job: bool) {
         let (stop, stop_rx) = watch::channel(false);
         turns.insert(
             conversation_id.to_string(),
@@ -2004,7 +2049,8 @@ impl ChatService {
         let message_id = message_id.to_string();
         tokio::spawn(async move {
             let end = match svc.turn_input(&conversation_id, &message_id) {
-                Ok(input) => {
+                Ok(mut input) => {
+                    input.options.project_job = project_job;
                     let sink = TurnSink {
                         svc: svc.clone(),
                         conversation_id: conversation_id.clone(),
@@ -2201,7 +2247,7 @@ impl ChatService {
             Ok(Some(id))
         });
         match next {
-            Ok(Some(id)) => self.launch(turns, conversation_id, &id),
+            Ok(Some(id)) => self.launch(turns, conversation_id, &id, false),
             Ok(None) => {}
             Err(e) => eprintln!(
                 "earendel-chat: could not start the next turn: {}",
@@ -2373,6 +2419,7 @@ impl ChatService {
             question: ask.question,
             options: ask.options,
             text: ask.text,
+            delegation: ask.delegation,
             answer: None,
         };
         let store = &*conversation_id.map_or(&self.0.disk, |c| self.store_of(c));
@@ -3130,6 +3177,7 @@ async fn until_stopped(rx: &mut watch::Receiver<bool>) {
 // What a runner writes through
 
 /// The assistant message a runner writes: deltas, parts, files, cards and jobs.
+#[derive(Clone)]
 pub struct TurnSink {
     svc: ChatService,
     pub conversation_id: String,
@@ -3148,6 +3196,7 @@ pub struct Ask {
     pub question: Option<String>,
     pub options: Option<Vec<String>>,
     pub text: Option<String>,
+    pub delegation: Option<DelegationConsentInfo>,
 }
 
 impl TurnSink {
@@ -3214,16 +3263,21 @@ impl TurnSink {
     /// The project a job made becomes the conversation's own, announced as any change of it: a chat's
     /// project is a stored fact, never inferred from its jobs (Giuseppe 2026-12-10, option A).
     pub fn set_project(&self, project: &str) -> R<()> {
+        let _scope = lock(&self.svc.0.project_actions);
         let store = &(*self.svc.store_of(&self.conversation_id));
         store.write(|tx| {
             let mut conv = store::get_conversation(&tx.tx, &self.conversation_id)?;
             if conv.project.as_deref() == Some(project) {
-                return Ok(());
+                return Ok(false);
             }
             conv.project = Some(project.to_string());
             store::save_conversation(&tx.tx, &conv)?;
             tx.emit(Some(&self.conversation_id), EventBody::ConversationUpdated(conv));
-            Ok(())
+            Ok(true)
+        }).map(|changed| {
+            if changed {
+                self.svc.cancel_assignments(&self.conversation_id);
+            }
         })
     }
 
@@ -3552,6 +3606,7 @@ impl TurnSink {
             question: ask.question,
             options: ask.options,
             text: ask.text,
+            delegation: ask.delegation,
             answer: None,
         };
         let (answered, answer_rx) = oneshot::channel();

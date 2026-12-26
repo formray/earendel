@@ -2,6 +2,116 @@
 
 ## Unreleased
 
+## 0.8.0-rc.1 — 2026-12-26
+
+- When you explicitly ask Auto for a new web project on this Mac, you can keep editing it in the same chat even if the whole page fits in a single HTML file.
+- The model picker uses local initials for six publishers without a documented redistribution licence for their avatars.
+- Arc now gets a reminder after six inspection turns on unchanged files during editing. Read-only reviews and run-only requests are excluded.
+
+- Compare Light, Medium and Heavy models in a single view. Switch between quick picks and the library. Sort by recommendation for this Mac, RAM, disk space, context, image support or name. Open a row for file details and controls.
+- Cloud settings show recent requests, sub-cent costs and whether each amount came from the provider, token counts or an estimate. Added Claude 5.6 pricing and corrected cache charges and streamed Grok totals.
+- Eligible cloud projects can retry with the same provider after renewed consent. Chat explains refusals, keeps explicit web search choices and respects Claude output limits.
+- Archive updates survive reconnects with decimal preferences. Initial project ZIPs keep generated binaries and executable permissions.
+
+- Hugging Face groups available downloads by size and precision. Turn image support on separately, see the combined size or choose exact files under Advanced options. Downloads show progress, cancellation and errors next to the selection. The private preview keeps new files in its own storage. Shared weights stay read-only.
+- On the Mac now includes every Light comparison file, including Nemotron Bolt Q8_0, plus Nano Q8_0.
+- Cloud settings check addresses and budgets before saving. A compatible endpoint works without a key, and users can disconnect it. Failed writes leave the last saved selection visible.
+- Use the arrow on any cloud provider to open and close its settings in place.
+- On disk includes files imported from Hugging Face. When a level changes, the row shows progress and locks conflicting actions until the change finishes.
+- Hugging Face now shows the model logo, distributor, download count and description together. Open a row for files, variants and download controls. Search sits above the list. Escape returns to the selected size band. Cloud providers, Subagents and Fallback share the model library layout.
+
+- Local model settings open with the three assigned levels. Select one to see alternatives or use **Help me choose** to get one suggestion for an activity. The library keeps every file, its specifications and download controls. Model logos work offline.
+
+- Settings now includes a Light guide. Each entry has a suggested use, an example, sources and an indication of availability for that exact file.
+
+- Long chats keep the latest known delegation result available to Arc when earlier activity leaves the recent history.
+- LFM2.5 2.6B is available as an optional local text model. The app recognizes its name when the GGUF metadata supplies a placeholder.
+
+- Arc skips background preparation if the engine cannot confirm its model list. This prevents a failed check from loading a large model into an idle Mac.
+- Local models with only “Hf” in their metadata now show their catalog name or filename in the chat.
+
+- The Mac sidebar fits more project folders and chats at the same text size. Compact remains available in Appearance.
+- Long replies group completed steps under **What Arc did**. Files, errors and requests for permission stay in the conversation.
+- Cloud delegation now separates editing a copy, reviewing it and approving individual changes in a connected app.
+
+- Arc now shows who edits a copy and who reviews it, plus the time of the last real agent event. The full brief, review and successful connector calls expand on demand. A short status question can use the current chat's assignment record even if it waited in the queue.
+- A local request can name an enabled Mac app without enabling unrelated connectors. When connector access is off, the composer shows a shortcut to change it. Choose **Named apps only**, **All enabled connectors** or **Off** in the + menu. An approved delegation can start a temporary Blender scene when no verified scene is listening. Connector writes still require individual consent. The reviewer's access is read-only.
+
+- The chat's table tool explains how to query a small CSV or TSV even when the file is shown directly without a table card.
+- A saved, unsent new chat now restores its local model and compatible reasoning level when reopened. If the slot holds a different model, Arc leaves the draft on the current default.
+- **Free memory** now keeps idle models out of RAM until another request in the same session. At startup Arc waits for your first request if loading the installed model would exceed reclaimable memory.
+- Arc can suggest an installed coding agent and an independent reviewer. The consent card explains the proposed work, who would receive it and whether a second review is included.
+
+- Open **Try with Arc** beside **Suggested** on a new chat to explore 30 illustrated examples for Light, Medium, Heavy, local agents and cloud delegation. Search in English or Italian, preview the expected result and choose a prompt to edit before sending. If you have a draft, you can copy the example and keep your text.
+
+- Chat and job settings now use the reasoning levels offered by each local model. Muse Glimmer 1.5 uses Low, Medium, High and Extra high. Automatic starts at Medium. A previous Off selection becomes Low because this model always reasons.
+- Fixed a startup failure when Muse received an unsupported reasoning setting. A failed readiness check now names the model that received the request, including when a larger model took over from Light.
+
+- When you enable Connectors and name a service in a chat request, its tools can follow a confirmed Codex delegation. The editor asks before each change to a connected app. Claude Code can inspect the same service during review. Chat records each agent, tool and outcome.
+- Ask for Astra to select GPT-6.3 Astra for the delegated Codex editor. A connector can export text files for the same review and apply flow as the other proposed changes.
+
+- Files can open standalone HTML games whose bundled scripts mention a quoted source in a message. Earendel previously mistook that text for an external module.
+- A completed Claude review with no reported issues lets you apply the latest files directly in chat. You can still inspect the differences. After applying, the chat shows what changed, and a static web page opens when its file check passes.
+- Start a supported Python or Node service from chat in a temporary local copy. Earendel opens it after an HTTP response succeeds. Stop it from the same chat. Project files and preview data stay separate.
+- A cloud delegation now shows who is working, elapsed time, the review and the next decision in chat. The status bar distinguishes a local chat from an active cloud agent.
+- When you confirm a Codex edit with Claude Code review, Arc can send reported defects to Codex for one correction and ask Claude to review the revised files. Only you can apply them. Previously authorized tasks keep their earlier scope.
+- Open a temporary preview of an applied web page or show the project files. A confirmed follow-up uses the earlier project request for the folder name.
+
+- Asking for an app that prints PDFs or exports spreadsheets keeps both project work and a delegation proposal available. Sending work to the cloud still needs confirmation.
+- During file preparation the chat shows how long ago Arc last reported progress and how many files have already changed.
+- Automatic model selection carries the engine's working model into local projects, even if a larger model from an earlier memory budget is still installed.
+
+- In Delegate, choose **Ask for advice** for a read-only reply or **Prepare changes** for a proposal on a copy. See who works on this Mac, who uses the cloud and who reviews the changes. Each choice keeps a separate draft. The panel brings the new task into view after sending.
+- Under Models, **This Mac** now distinguishes the model selected in chat from models in RAM. **Free up RAM** releases idle models and leaves downloaded files on disk.
+
+- In a saved local chat with an Open terminal, Arc can propose a Codex edit and a Claude Code or Grok review. Read the brief and confirm the recipients before sending. Review the result in that chat. Applying and undoing each require a separate confirmation.
+- After applying a proposal, Earendel opens HTML in WebKit, checks Python and JavaScript syntax and parses JSON on a separate local copy. It compares the filtered files with the checked revision. Other formats still need manual verification.
+- An approved review waiting to start can continue after a restart. Earendel records dispatch before launch and never automatically resends work that may already have reached an external service. Stop blocks pending steps. It cannot recall data already sent.
+- From **+ → Delegate → Edit a copy**, ask Codex to prepare changes to up to eight text files. Optionally authorize Claude Code or Grok to review the resulting copy. Inspect the proposal before applying it. Undo checks the affected files for later changes.
+- **+ → Project memory** shows four recent activities and declared decisions. With memory enabled, a new local chat can also retrieve relevant older checks, files, numeric results, interruptions and review status from the same project. Short, explicit project decisions use their source messages. Follow the source chat or turn its memory off to hide the activity. Old jobs without a record of consent stay out.
+- In a project, automatic session search stays within authorized conversations. Pending and declined memory exchanges and their titles are withheld. The sidebar can still search across projects.
+- The transcript identifies automatic restart messages. The project history recognizes a host restart and short program output with an explicit exit report. A command-line delivery beside an old page can now describe the program that actually ran.
+- ChatGPT diagnostics now show the tools offered to a model, its requests, whether those requests were available and which actions the project recorded. External assignments have individual entries with technical outcomes. Inspect a case locally before choosing to send it.
+
+- Arc can start project work directly from a chat request. The hammer is gone. An admitted job gets verified copies of that message's local uploads. A question can stay in chat, and a missing project folder produces a visible error.
+- Cloud settings separate a ChatGPT plan for Arc, API access and external agent accounts. Delegate a read-only review to Grok Build from a project chat or open a separate interactive Grok terminal session.
+- Chat labels project progress updates so they remain recognizable after delivery and on reopening a conversation.
+
+- Claude Code reviews and new Claude Code terminal sessions use the macOS account identity for the login Keychain. The private preview keeps its own Claude configuration.
+
+- From a saved project chat with the Open terminal level, request a read-only review from local Codex, Codex or Claude Code. Stop an active review, inspect previous replies and add one to the draft. Local Codex uses the selected local model. Other agents may send files to their providers and use account quota.
+- Save, inspect and remove project notes from the chat composer. With memory enabled, local chats in the same project can use those notes across sessions. Temporary chats, cloud requests and external reviews do not receive notes automatically.
+
+- In Terminal → Sessions, start or reconnect a named project shell, Codex, Claude or Hermes. A persistent session uses Homebrew tmux and the Open terminal level. Closing its tab disconnects the client. Ordinary tabs retain their previous behavior.
+- Open a persistent shell on a known SSH destination. Inspect a failed connection and review the destination before retrying. Remote programs can keep running after disconnection.
+- Select up to 8,000 characters in a terminal to append a quoted block to the current project's chat draft. Review and send it yourself.
+
+- Free memory now pauses automatic loads for all waiting models for 15 minutes. A new request can still load its model.
+- Open the latest output and listening TCP ports for an individual service in Agents. Display its recent text on demand with common credentials masked. The terminal panel shows when the starting folder belongs to a different project and offers a new shell in the selected folder.
+- Arc can wait for output or completion, read the last lines again and send a line or EOF to a background program started with interactive input in the Open terminal.
+- Recover orphaned Open services at the next host start after a crash. Sweep the services before cleaning shared scratch files.
+
+- Stop a single background process in Agents while the rest of the job continues. In the Open terminal, Arc can explicitly pair two services and read or stop each one by id.
+- Run delegated experiments in disposable project copies. Concurrent saves, additions and deletions stay in the original project and out of the experiment’s undo history.
+
+- Show project tool outcomes, commands and checks in the diagnostic preview. Distinguish the job log’s local model from a chat receipt and highlight refused edits.
+- Inspect the local action log from a job card in Activity. Filter to problems and missing outcomes, refresh manually and distinguish helper checks, stops and timeouts.
+- Review the correct job and folder before undoing changes. Historical cards identify newer changes and show the affected sequence before confirmation.
+- A Stop accepted during a builder’s final check prevents both a merge and unfinished copies. Checks and commands run in a helper’s copy stay separate from the parent’s results.
+- List the current job’s background commands and pending output with `command_status` and `id="all"`. Listing preserves the output cursor. Stop still requires a single numeric ID.
+- Keep file creation available after refusing a rewrite on a different file.
+- Read Excel inputs in project work as sheets and rows. Larger tables have a queryable summary in place of raw binary output.
+- Local input copies stay in the project and are omitted from automatic delivery ZIPs.
+- Inspect a single chat response in Settings → Diagnostics → ChatGPT. Review the timeline locally and optionally send only the preview and symptom using an authorized ChatGPT plan.
+- Track model calls, tools, projects, file creation, attachments, downloads and in-app opening separately. Missing evidence stays visible.
+- Render PDF pages with PDFKit and read scanned pages locally with Vision for chat and search.
+- Flag mixed signs in table columns used for net totals.
+- Restore preview login on Macs where the isolated home could not find the login Keychain.
+- Allow authorized plan chats with files while retaining the separate consent check for project work.
+
+- Add Nanbeige 4.3 3B, K2 Horizon 3.7B and two optional NVIDIA Nemotron downloads to Light, plus Muse Glimmer 1.5 30B for text in Heavy.
+- Keep high-contrast focus on the rounded message box without crossing the toolbar.
+
 ## 0.7.0-rc.8 — 2026-12-21
 
 - Open a dedicated Chrome window for an explicit dashboard read with one HTTPS address. Ask before reading, and explain browser capabilities without opening a site when the user asks for an explanation only.

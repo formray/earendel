@@ -6,18 +6,18 @@
   <a href="#quick-start">Quick start</a> ·
   <a href="docs/guide/en.md">English guide</a> ·
   <a href="docs/guide/italiano.md">Guida italiana</a> ·
-  <a href="docs/releases/0.7.0-rc.8.md">0.7.0 RC8</a> ·
+  <a href="docs/releases/0.8.0-rc.1.md">0.8.0 RC1</a> ·
   <a href="ROADMAP.md">Roadmap</a> ·
   <a href="docs/LEARNINGS.md">What we learned</a>
 </p>
 
 Earendel is a local agent harness for your Mac. Its assistant, **Arc**, runs open-weight models on the Mac
 itself: it answers in the chat, reads your documents, and builds or changes programs in your
-projects. Local chat is meant to work offline after the model download; this alpha was not tried without a network.
+projects. For offline work, download your models and dependencies first, then choose a local model and turn off web search.
 
 ## Release status
 
-[Download Earendel 0.7.0 RC8](https://github.com/formray/earendel/releases/tag/v0.7.0-rc.8) for Apple Silicon. Ask Arc about a running project, edit documents, work with MIDI and WAV files, or open a recently mentioned page in Chrome. [Changes and known issues](docs/releases/0.7.0-rc.8.md)
+[Download Earendel 0.8.0 RC1](https://github.com/formray/earendel/releases/tag/v0.8.0-rc.1) for Apple Silicon. Compare local models, choose a Hugging Face download and edit a project across multiple turns. Optional cloud settings show recent usage and cost estimates. [Changes and known issues](docs/releases/0.8.0-rc.1.md)
 
 The 0.3.1 alpha was tried on one 64 GB MacBook Pro M2 Max. A previous candidate returned an existing file through Download, delivered playable video and audio, and answered with each selected local model. A generated HTML guide opened and worked but missed explicit content requirements. Earlier builds were used for the broader 29-case acceptance run and the clean first-start measurements. [Trial results and known limits](docs/releases/0.3.1-alpha.md)
 
@@ -48,7 +48,7 @@ You look at the result, and if something is off you say so in the same chat and 
 
 You need a Mac with Apple Silicon and macOS 14 or later. The alpha was tried on macOS 27.
 
-1. Download `Earendel-0.7.0-rc.8.zip` and `Earendel-0.7.0-rc.8.zip.sha256` from the [GitHub prerelease](https://github.com/formray/earendel/releases/tag/v0.7.0-rc.8). In the download folder, run `shasum -a 256 -c Earendel-0.7.0-rc.8.zip.sha256` and check for `OK` before extracting.
+1. Download `Earendel-0.8.0-rc.1.zip` and `Earendel-0.8.0-rc.1.zip.sha256` from the [GitHub prerelease](https://github.com/formray/earendel/releases/tag/v0.8.0-rc.1). In the download folder, run `shasum -a 256 -c Earendel-0.8.0-rc.1.zip.sha256` and check for `OK` before extracting.
 2. Unzip the archive, copy `Earendel.app` to Applications and open it.
 3. Setup downloads models for your Mac. Allow about 72 GB of disk on a 64 GB Mac. Voice weights download separately when needed.
 4. Ask a question or attach a file. Try a project in a disposable folder first. Open terminal access and web search are enabled by default. Review Security and Capabilities before granting access to other windows.
@@ -64,7 +64,7 @@ The default models are Gemma 4 E4B (Light), Inkling 2 Mini (Medium) and Qwen4 35
 
 Settings › Models shows alternatives and context estimates for your Mac. [Model catalog](host/crates/engine/src/catalog.rs)
 
-The chat and engine are bundled. A job uses the tools available to the Mac's terminal. When a job needs Node.js, Rust or Apple's command-line tools and they are missing, Arc asks in the chat whether to download them; this was not tried on a clean Mac. Offline projects need their dependencies to be present locally. A job can take minutes and report completion with an incorrect file. Open and use the result before relying on it. [Known limits](docs/releases/0.7.0-rc.8.md#before-testing)
+The chat and engine are bundled. A job uses the tools available to the Mac's terminal. When a job needs Node.js, Rust or Apple's command-line tools and they are missing, Arc asks in the chat whether to download them; this was not tried on a clean Mac. Offline projects need their dependencies to be present locally. A job can take minutes and report completion with an incorrect file. Open and use the result before relying on it. [Known limits](docs/releases/0.8.0-rc.1.md#before-testing)
 
 ## Developing Earendel
 

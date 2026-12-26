@@ -22,7 +22,7 @@ const HEAVY: &str = "qwen3.6:35b-coding";
 
 /// The engine: `/earendel/downloads` (Heavy is the working model), `/earendel/reasoning` (Heavy's row
 /// as the engine describes Qwen4: `chat_default` high) and `/api/chat`, whose bodies are kept.
-fn engine() -> (u16, Arc<Mutex<Vec<Value>>>) {
+fn engine(muse: bool) -> (u16, Arc<Mutex<Vec<Value>>>) {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let port = listener.local_addr().unwrap().port();
     let seen = Arc::new(Mutex::new(Vec::new()));
@@ -59,6 +59,10 @@ fn engine() -> (u16, Arc<Mutex<Vec<Value>>>) {
                 if first.starts_with("GET /earendel/reasoning") {
                     let row = json!({"family": "qwen4", "control": "effort", "named_levels": true, "chat_default": "high", "job_default": "auto",
                         "levels": [{"id": "spento"}, {"id": "low"}, {"id": "high"}, {"id": "xhigh"}]});
+                    let row = if muse {
+                        earendel_core::thinking::describe(earendel_core::thinking::FAMILIES.iter()
+                            .find(|f| f.id == "muse-glimmer").unwrap())
+                    } else { row };
                     return reply(&mut stream, "application/json", json!({"models": {HEAVY: row}}).to_string());
                 }
                 if !first.starts_with("POST /api/chat") {
@@ -100,11 +104,15 @@ async fn ended(svc: &ChatService, conv: &str, id: &str) -> (Value, Value) {
 }
 
 async fn turn(dir: &std::path::Path, settings: Value, send: Value) -> (Value, Value) {
+    local_turn(dir, settings, send, false).await
+}
+
+async fn local_turn(dir: &std::path::Path, settings: Value, send: Value, muse: bool) -> (Value, Value) {
     let (support, home, projects) = (dir.join("support"), dir.join("home"), dir.join("projects"));
     for d in [&support, &home, &projects] {
         std::fs::create_dir_all(d).unwrap();
     }
-    let (port, seen) = engine();
+    let (port, seen) = engine(muse);
     std::env::set_var("EARENDEL_TEST_ISOLATION", "1");
     std::env::set_var("EARENDEL_SUPPORT_DIR", &support);
     std::env::set_var("EARENDEL_PROJECTS_DIR", &projects);
@@ -167,5 +175,17 @@ async fn auto_holds_the_level_the_page_shows() {
     let (chat, answer) = turn(&base.join("off"), Value::Null, json!({"reasoning": "off"})).await;
     assert_eq!(chat["think"], json!(false));
     assert_eq!(answer["reasoning"], json!({"chosen": "off", "used": "off"}), "{answer}");
+
+    // Replace the model in the same slot. Preserve what was requested in
+    // history while sending and reporting the level that is actually possible.
+    let (chat, answer) = local_turn(&base.join("muse-old"), Value::Null, json!({"reasoning":"spento"}), true).await;
+    assert_eq!(chat["think"], "low");
+    assert_eq!(answer["reasoning"], json!({"chosen":"spento","used":"low"}));
+    let (chat, answer) = local_turn(&base.join("muse-person"), json!({"reasoning_default":"spento"}), Value::Null, true).await;
+    assert_eq!(chat["think"], "low");
+    assert_eq!(answer["reasoning"], json!({"chosen":null,"used":"low"}));
+    let (chat, answer) = local_turn(&base.join("muse-auto"), Value::Null, Value::Null, true).await;
+    assert_eq!(chat["think"], "medium");
+    assert_eq!(answer["reasoning"], json!({"chosen":null,"used":"medium"}));
     let _ = std::fs::remove_dir_all(&base);
 }

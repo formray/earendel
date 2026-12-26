@@ -20,6 +20,7 @@
 //! requirements.txt: mcp 1.27.2, pyyaml 6.0.3), and docutils, pinned here from PyPI. SHA-256s
 //! checked on the downloaded files on 2026-11-01.
 
+pub mod scene;
 pub mod unity;
 
 use super::install::{sha256_hex, Pin};

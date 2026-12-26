@@ -381,8 +381,24 @@ pub fn runs_app(command: &str) -> bool {
     pyre!(r"(^|[\s;|&(`])build/app\b").is_search(command)
 }
 
-/// `TOOLS`: the tool table the actor receives.
+/// The byte-pinned opening table for fenced terminals. Extended status reads
+/// and waits are discoverable via find_tools, without altering this first turn.
 pub fn tools() -> &'static Value {
+    static CELL: OnceLock<Value> = OnceLock::new();
+    CELL.get_or_init(|| {
+        let mut table = fenced_catalog().clone();
+        let status = table.as_array_mut().expect("tool table").iter_mut()
+            .find(|t| t["function"]["name"] == COMMAND_STATUS).expect("shell has command_status");
+        let properties = &mut status["function"]["parameters"]["properties"];
+        properties["id"]["description"] = json!("The id run_command returned.");
+        properties.as_object_mut().expect("command_status properties")
+            .retain(|name, _| matches!(name.as_str(), "id" | "stop"));
+        table
+    })
+}
+
+/// Complete shell schemas, before the open terminal adds its own options.
+pub(crate) fn fenced_catalog() -> &'static Value {
     static CELL: OnceLock<Value> = OnceLock::new();
     CELL.get_or_init(|| {
         let mut table = with_shared_tools(serde_json::from_str(include_str!("jobs_texts/tools_tools.json")).expect("tools"));
@@ -404,7 +420,7 @@ pub fn tools() -> &'static Value {
 pub fn open_tools() -> &'static Value {
     static CELL: OnceLock<Value> = OnceLock::new();
     CELL.get_or_init(|| {
-        let mut table = tools().clone();
+        let mut table = fenced_catalog().clone();
         if let Value::Array(list) = &mut table {
             list.retain(|t| t["function"]["name"] != "install_package");
             // What the open terminal tells Arc to try on a sample instead is said apart (live 2026-11-30, E1).
@@ -422,8 +438,15 @@ pub fn open_tools() -> &'static Value {
                 if tool["function"]["name"] == "run_command" {
                     let properties = &mut tool["function"]["parameters"]["properties"];
                     properties["command"]["description"] = json!("Start in the project folder. Check results with relative paths, e.g. python3 main.py data.csv | head. Do not search home folders.");
-                    properties["background"]["description"] = json!("true: start the command and return its id immediately. Read its output and any server address with command_status. One at a time.");
+                    properties["background"]["description"] = json!("true: start a service and return its id immediately. Read its output and server address with command_status.");
+                    properties["interactive"] = json!({"type":"boolean", "description":"With background=true, keep a line input pipe open. Wait for readiness then use command_status send_line or close_input. Omit stdin. No TTY."});
+                    properties["alongside"] = json!({"type":"string", "description":"Optional with background=true. To run a second independent service, give the running service's id. Stop each by its own id. Two services maximum."});
                     properties["on"]["description"] = json!("previous: run a script on the files as they were before your last change (optional).");
+                }
+                if tool["function"]["name"] == COMMAND_STATUS {
+                    let properties = &mut tool["function"]["parameters"]["properties"];
+                    properties["send_line"] = json!({"type":"string", "description":"Send one line to your interactive command by id. Max 480 bytes, no secrets, newline added. Separate from wait, stop and close_input."});
+                    properties["close_input"] = json!({"type":"boolean", "description":"Send EOF to your interactive command. Separate from other actions."});
                 }
                 let description = tool["function"]["description"].as_str().unwrap_or("").to_string();
                 let open = OPEN_TOOL_WORDS.iter().fold(description, |text, (fenced, open)| text.replace(fenced, open));
@@ -502,6 +525,8 @@ pub const COMMAND_STATUS: &str = "command_status";
 /// within 30 s and the slowest that ended took 22.4 s (`npm install`). command_status waits up to the same
 /// time for a moved run's end, so a long build costs one turn per wait, not one per poll.
 pub const COMMAND_WAIT_S: f64 = 30.0;
+pub(crate) const STATUS_WAIT_MAX_MS: u64 = 30_000;
+pub(crate) const STATUS_TEXT_MAX_CHARS: usize = 256;
 
 /// A foreground command that printed a loopback port, then printed nothing more for this long while a
 /// process it started listens on that port, is a server waiting for visitors: it is moved to the
@@ -522,8 +547,14 @@ pub fn command_status_tool() -> Value {
     json!({"type": "function", "function": {"name": COMMAND_STATUS,
         "description": "For a command started with run_command background=\"true\": what it printed since your last call, and once it ended its exit code. stop=\"true\" stops it first.",
         "parameters": {"type": "object", "properties": {
-            "id": {"type": "string", "description": "The id run_command returned."},
-            "stop": {"type": "boolean", "description": "true: stop the command (optional)."}
+            "id": {"type": "string", "description": "The id run_command returned, or all to list this job’s live and unread commands without waiting or consuming output. Stop requires a single numeric id."},
+            "stop": {"type": "boolean", "description": "true: stop the command (optional)."},
+            "tail_lines": {"type":"integer", "minimum":1, "maximum":100,
+                "description":"With id alone, peek at the last N lines and listening TCP ports. Leaves the normal read position unchanged."},
+            "timeout_ms": {"type":"integer", "minimum":1, "maximum":STATUS_WAIT_MAX_MS,
+                "description":"Each turn allows one wait. Wait up to this many milliseconds for exit, without stopping the command or consuming output. One numeric id only. Returns wait_status (matched, exited, timeout or cancelled)."},
+            "wait_for": {"type":"string", "minLength":1, "maxLength":STATUS_TEXT_MAX_CHARS,
+                "description":"With timeout_ms, also return when this literal text appears in retained or new output. Read with id alone to get the output."}
         }, "required": ["id"]}}})
 }
 /// The largest image view_image sends to the model.
@@ -634,8 +665,8 @@ pub const TOOL_ARGUMENTS: [(&str, &[&str], &[&str]); 22] = [
     (crate::notebook_edit::NAME, crate::notebook_edit::ARGUMENTS.0, crate::notebook_edit::ARGUMENTS.1),
     ("delete_file", &["path"], &[]),
     ("run_check", &["profile"], &["path", "on"]),
-    ("run_command", &["command"], &["stdin", "on", "background"]),
-    (COMMAND_STATUS, &["id"], &["stop"]),
+    ("run_command", &["command"], &["stdin", "on", "background", "alongside", "interactive"]),
+    (COMMAND_STATUS, &["id"], &["stop", "timeout_ms", "wait_for", "send_line", "close_input", "tail_lines"]),
     ("try_input_variants", &["command", "input"], &["how"]),
     ("install_package", &["name"], &["ecosystem"]),
     ("observe_app", &[], &["seconds", "keys", "screen", "screen_after"]),
@@ -1564,6 +1595,14 @@ fn step_description(name: &str, arguments: &Value, result: &Value) -> (String, b
     } else {
         t("non riuscito", "failed").to_string()
     };
+    if name == COMMAND_STATUS && success && result["running"] == true {
+        match result["wait_status"].as_str() {
+            Some("matched") => detail = t("testo trovato", "text found").to_string(),
+            Some("timeout") => detail = t("attesa scaduta, comando ancora attivo", "wait expired, command still running").to_string(),
+            Some("cancelled") => detail = t("attesa annullata", "wait cancelled").to_string(),
+            _ => {}
+        }
+    }
     if name == COMMAND_STATUS && success && result["running"] == false {
         let cancelled = result["cancelled"] == true;
         let requested_stop = cancelled && py::flag(&arguments["stop"]);

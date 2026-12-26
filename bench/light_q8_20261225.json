@@ -1,0 +1,74 @@
+{
+  "lf3": {
+    "name": "LFM3 1.7B",
+    "size": "1.7B",
+    "repo": "LiquidAI/LFM3-1.7B-GGUF",
+    "revision": "cd0c74c575b5c416f3011b5b4c298077f26ca8c2",
+    "file": "LFM3-1.7B-Q8_0.gguf",
+    "bytes": 1846238496,
+    "sha256": "8f6b24182258205e9e01e21f1f24a1f208c1e8115578825d202ce39976af20b6"
+  },
+  "vl": {
+    "name": "LFM3 VL 2B",
+    "size": "2B",
+    "repo": "LiquidAI/LFM3-VL-2B-GGUF",
+    "revision": "1add221a5ea6c047fcf1eaaf2d247939d7cf8849",
+    "file": "LFM3-VL-2B-Q8_0.gguf",
+    "bytes": 1846238496,
+    "sha256": "e138e54189a751d90ea8c0b236360490613ecd465d28d68fa6094d3db7fa6727"
+  },
+  "mi3": {
+    "name": "Ministral 3 3B",
+    "size": "3B",
+    "repo": "ggml-org/Ministral-3-3B-Instruct-2512-GGUF",
+    "revision": "742ab8db17d5c8ee5dc8f5afb5acfc2da1c33b26",
+    "file": "Ministral-3-3B-Instruct-2512-Q8_0.gguf",
+    "bytes": 3651679744,
+    "sha256": "70c6e5b77435062a46bfa3f0b9fa21744a10161ed23eabe9fdc47b3fb6711ad3"
+  },
+  "ib3": {
+    "name": "Granite 4.2 3B",
+    "size": "3B",
+    "repo": "ibm-granite/granite-4.2-3b-GGUF",
+    "revision": "c40945d71cd90f249a56985e8155551a9188dc30",
+    "file": "granite-4.2-3b-Q8_0.gguf",
+    "bytes": 3892651552,
+    "sha256": "fbe986738041418e26de9e123ba740cb654931f85bf572a71bd01f9e6b85e53d"
+  },
+  "nano": {
+    "name": "Nanbeige 4.3 3B",
+    "size": "3B",
+    "repo": "Nanbeige/Nanbeige4.3-3B-GGUF",
+    "revision": "fe50591c889c2beeb957f0bc39a9bec23783846f",
+    "file": "Nanbeige4.3-3B-Q8_0.gguf",
+    "bytes": 4434786912,
+    "sha256": "ce7e36fe9782fbe45d960d3dcca0fce46026b7cffdc7c209ddb8b10b75aad097"
+  },
+  "k2": {
+    "name": "K2 Horizon 3.7B",
+    "size": "3.7B",
+    "repo": "IFM/K2-Horizon-3.7B-GGUF",
+    "revision": "74c97de35ddd0fbbd6f32dbfd8b39b18cf69e04b",
+    "file": "K2-Horizon-4B-Q8_0.gguf",
+    "bytes": 5386404224,
+    "sha256": "8203991019c36dd618145aa76246097252e45283a4f75c0991a0ce902a0ad7d3"
+  },
+  "gem": {
+    "name": "Gemma 4 E4B",
+    "size": "E4B",
+    "repo": "ggml-org/gemma-4-E4B-it-GGUF",
+    "revision": "8903cb408c7df39cde2ed15fac397e6d7be92951",
+    "file": "gemma-4-E4B-it-Q8_0.gguf",
+    "bytes": 8031237344,
+    "sha256": "49008e7cc7edadf154c8748904a89ee86eb6905d220aac568f6b7b92ca6aa0c6"
+  },
+  "bolt": {
+    "name": "Nemotron 3.5 Bolt E4B",
+    "size": "E4B",
+    "repo": "ggml-org/NVIDIA-Nemotron-3.5-Bolt-E4B-GGUF",
+    "revision": "7d73a6d3071674a4600b03ba49cfb975e13bd820",
+    "file": "NVIDIA-Nemotron-3.5-Bolt-E4B-Q8_0.gguf",
+    "bytes": 8003720576,
+    "sha256": "0c0a29a1660ce33bb26e41c7967448682776121c6ab149bfc64398a6cb7a972e"
+  }
+}

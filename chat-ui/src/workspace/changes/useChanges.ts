@@ -5,7 +5,7 @@ import { useT } from "@/i18n/i18n";
 import { useStore } from "@/state/store";
 import { review as reviewApi } from "../api";
 import { useWorkspace } from "../store";
-import { chatJobs } from "../jobs";
+import { latestProjectJob } from "../jobs";
 import type { Refusal, Review } from "../types";
 import { undoRefusal } from "../undo/plan";
 import { refusalOf } from "../undo/source";
@@ -23,7 +23,7 @@ export type Changes =
 export function useChanges(request: (job: Job) => string): Changes {
   const t = useT();
   const conv = useStore((s) => s.conv);
-  const job = chatJobs(conv)[0] ?? null;
+  const job = latestProjectJob(conv);
   const [answer, setAnswer] = useState<{ key: string; review: Review | null; refused?: { status: number } & Refusal } | null>(null);
   const jobId = job?.id;
   const restores = useWorkspace((s) => s.restores);
@@ -51,5 +51,6 @@ export function useChanges(request: (job: Job) => string): Changes {
   if (!answer || answer.key !== key) return { kind: "message", text: t("Loading…") };
   if (answer.refused) return { kind: "message", text: undoRefusal(t, answer.refused.status, answer.refused) };
   const rows = answer.review ? reviewRows(answer.review) : jobRows(job);
-  return { kind: "rows", job, request: answer.review?.request || request(job), rows, review: answer.review };
+  const title = answer.review && answer.review.job_id !== job.id ? answer.review.request ?? "" : answer.review?.request || request(job);
+  return { kind: "rows", job, request: title, rows, review: answer.review };
 }

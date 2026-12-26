@@ -1,5 +1,42 @@
 use super::*;
 
+/// New read arguments may all succeed without changing a project. This is
+/// advisory only. Shell syntax is not used to authorize or block any call.
+#[derive(Default)]
+pub(super) struct InspectionRun {
+    version: String,
+    turns: usize,
+}
+
+impl InspectionRun {
+    pub(super) fn observe(&mut self, before: &str, after: &str, calls: &[Value]) -> Option<usize> {
+        if self.version != before || before != after {
+            self.turns = 0;
+            self.version = after.to_owned();
+        }
+        if before != after || calls.is_empty() || !calls.iter().all(is_inspection) {
+            self.turns = 0;
+            return None;
+        }
+        self.turns += 1;
+        (self.turns % 6 == 0).then_some(self.turns)
+    }
+}
+
+fn is_inspection(call: &Value) -> bool {
+    let f = &call["function"];
+    match f["name"].as_str() {
+        Some("read_file" | "list_files" | "search_files") => true,
+        Some("run_command") => {
+            let cmd = f["arguments"]["command"].as_str().unwrap_or_default();
+            let head = cmd.split_ascii_whitespace().next().unwrap_or_default().rsplit('/').next();
+            matches!(head, Some("cat" | "head" | "tail" | "ls" | "nl" | "wc" | "sed" | "awk"
+                | "grep" | "rg" | "diff" | "find" | "stat"))
+        }
+        _ => false,
+    }
+}
+
 /// Count turns, not individual images. Rendering a new preview can be a
 /// successful command even when the version to be delivered has not changed.
 #[derive(Default)]

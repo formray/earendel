@@ -14,11 +14,19 @@ use crate::host::HostError;
 use crate::workspace::{digest, executable_file, Error, Kind, Marker, Result, Row, Workspace};
 use crate::{WorkspaceError, MAX_ARCHIVE_BYTES};
 
+/// Chat inputs remain usable by the project, but are never automatic exports.
+/// Match just the reserved top-level staging directory, not similarly named files.
+pub fn is_chat_input(path: &str) -> bool {
+    path.split_once('/').and_then(|(first, _)| first.strip_prefix("earendel-inputs-"))
+        .is_some_and(|id| id.len() == 32 && id.bytes().all(|b| b.is_ascii_hexdigit()))
+}
+
 /// Only compare bounded, regular files. The archive is never extracted or forwarded.
 fn project_copy<'a>(bytes: &[u8], rows: impl Iterator<Item = &'a Row>, limit: usize) -> bool {
     use std::{collections::BTreeMap, io::{Cursor, Read}};
     let mut expected: BTreeMap<_, _> = rows.map(|r| (r.path.as_str(), r)).collect();
-    if expected.is_empty() || expected.values().map(|r| r.bytes).sum::<u64>() > limit as u64 { return false; }
+    if expected.values().all(|r| r.kind == Kind::Artifact)
+        || expected.values().map(|r| r.bytes).sum::<u64>() > limit as u64 { return false; }
     let Ok(mut zip) = zip::ZipArchive::new(Cursor::new(bytes)) else { return false };
     let mut prefix = None;
     for i in 0..zip.len() {
@@ -39,7 +47,9 @@ fn project_copy<'a>(bytes: &[u8], rows: impl Iterator<Item = &'a Row>, limit: us
         let mut content = Vec::new();
         if member.take(row.bytes + 1).read_to_end(&mut content).is_err() || digest(&content) != row.sha256 { return false; }
     }
-    expected.is_empty()
+    // The host can seal a native build after the program created its ZIP.
+    // The canonical export retains it. No workspace asset may be missing.
+    expected.values().all(|r| r.kind == Kind::Artifact)
 }
 
 /// The Mach-O magics `_record_artifact` and `package_app` accept.
@@ -556,7 +566,8 @@ impl Workspace {
     }
 
     /// Build the host's canonical archive. Omit a job-created delivery ZIP only if its
-    /// contents exactly duplicate the other exported files, optionally under one folder.
+    /// contents exactly duplicate the project's files, optionally under one folder.
+    /// Host-verified build artifacts are also included in the canonical export.
     pub fn export_project_zip(&self, declared: Option<(&str, &str)>) -> Result<(Vec<u8>, bool)> {
         if self.busy() {
             return Err(WorkspaceError::WorkspaceBusy.into());
@@ -564,6 +575,8 @@ impl Workspace {
         let mut rows = self.artifacts()?;
         let (_, _, max_archive) = self.limits();
         let mut others = self.other_files()?;
+        rows.retain(|row| !is_chat_input(&row.path));
+        others.retain(|row| !is_chat_input(&row.path));
         let matched = declared.is_some_and(|(path, hash)| {
             let all = rows.iter().chain(&others);
             let Some(copy) = all.clone().find(|row| row.path == path && row.sha256 == hash) else { return false };
@@ -594,7 +607,7 @@ impl Workspace {
             // Each file read back by its level's rule ([`Workspace::named`]): at the open level the
             // listing holds hidden names (`.util.py`) the fenced rule refuses.
             let internal = row.kind == Kind::Artifact || self.named(&row.path)?;
-            let payload = self.root.bytes(&row.path, internal, MAX_ARCHIVE_BYTES)?;
+            let (payload, executable) = self.root.bytes_with_executable(&row.path, internal, MAX_ARCHIVE_BYTES)?;
             if digest(&payload) != row.sha256 {
                 return Err(WorkspaceError::ArtifactChanged.into());
             }
@@ -603,7 +616,7 @@ impl Workspace {
             archive.add(
                 &row.path,
                 &payload,
-                if row.executable { 0o755 } else { 0o644 },
+                if row.executable || (row.kind != Kind::Artifact && executable) { 0o755 } else { 0o644 },
             )?;
         }
         let value = archive.finish();
@@ -627,6 +640,9 @@ impl Workspace {
         let mut contents = Vec::new();
         let (_, _, max_archive) = self.limits();
         for row in &before {
+            if is_chat_input(&row.path) {
+                continue;
+            }
             if row
                 .path
                 .split('/')

@@ -37,6 +37,7 @@ struct Fake {
     download_states: Vec<(String, String)>,
     /// The level the engine keeps for work (`working`); `None`: an engine that does not say (Heavy).
     working_level: Option<&'static str>,
+    defer_startup_load: Option<bool>,
     dual: Option<bool>,
     embedded: bool,
     /// The engine says Light yields its room to Heavy (memory plan).
@@ -157,8 +158,15 @@ impl Prepare for Fake {
         *self.sleeps.borrow_mut() += 1;
     }
 
-    fn working(&self) -> &'static str {
-        self.working_level.unwrap_or(HEAVY)
+    fn startup_status(&self) -> Option<Val> {
+        let mut fields = Vec::new();
+        if let Some(level) = self.working_level {
+            fields.push(("working", py::s(level)));
+        }
+        if let Some(defer) = self.defer_startup_load {
+            fields.push(("defer_startup_load", Val::Bool(defer)));
+        }
+        Some(py::dict(fields))
     }
 
     fn download_row(&self, model: &str) -> Option<Val> {
@@ -783,6 +791,57 @@ fn test_embedded_engine_with_heavy_on_disk_warms_heavy_and_light() {
 }
 
 #[test]
+fn only_the_startup_plan_requests_the_memory_check() {
+    let server = FakeServer::start(|request, stream| {
+        let body = serde_json::json!({
+            "working": MEDIUM,
+            "defer_startup_load": request.path == "/earendel/downloads?startup=1",
+            "models": [{"name": MEDIUM, "title": "Muse"}],
+        });
+        respond(stream, 200, body.to_string().as_bytes());
+    });
+    let native = Native { config: Fake::new(&server.url).cfg(), sys: SetupSystem, over: Overrides::none() };
+    assert_eq!(native.startup_plan(), (MEDIUM, true));
+    assert_eq!(native.title(MEDIUM), "Muse");
+    let requests = server.requests();
+    assert_eq!(requests.iter().map(|r| r.path.as_str()).collect::<Vec<_>>(), ["/earendel/downloads?startup=1", "/earendel/downloads"]);
+}
+
+#[test]
+fn deferred_startup_skips_both_probes_for_an_installed_working_level() {
+    for level in [HEAVY, MEDIUM, LIGHT] {
+        let mut fake = Fake::new(&closed_url());
+        fake.embedded = true;
+        fake.working_level = Some(level);
+        fake.defer_startup_load = Some(true);
+        fake.installed_fixed = Some(models(&[(LIGHT, "gguf"), (MEDIUM, "gguf"), (HEAVY, "gguf")]));
+        fake.loaded = Some(vec![]);
+        fake.prepare().unwrap();
+        assert_eq!(*fake.pull_calls.borrow(), vec![LIGHT]);
+        assert!(fake.warm_calls.borrow().is_empty() && fake.touch_calls.borrow().is_empty(), "{level}");
+        let reports = fake.reports.borrow();
+        assert!(!reports.iter().any(|r| r.0 == "loading"));
+        let last = reports.last().unwrap();
+        assert_eq!((last.0.as_str(), last.1.as_str()), ("ready", "La chat è pronta."));
+        assert!(last.2.contains("prima richiesta"), "{last:?}");
+    }
+}
+
+#[test]
+fn deferred_startup_still_checks_light_while_the_working_level_downloads() {
+    let mut fake = Fake::new(&closed_url());
+    fake.embedded = true;
+    fake.working_level = Some(HEAVY);
+    fake.defer_startup_load = Some(true);
+    fake.installed_fixed = Some(models(&[(LIGHT, "gguf"), (HEAVY, "pending")]));
+    fake.loaded = Some(vec![py::s(LIGHT)]);
+    fake.prepare().unwrap();
+    assert_eq!(*fake.warm_calls.borrow(), vec![LIGHT]);
+    assert_eq!(*fake.touch_calls.borrow(), vec![LIGHT]);
+    assert_eq!(fake.reports.borrow().last().unwrap().1, "Arc Light pronto.");
+}
+
+#[test]
 fn test_embedded_engine_failed_light_download_stops_startup_with_its_reason() {
     let pull: PullFn = Box::new(|_| Err(PyExc::new("RuntimeError", "Download di Arc Light non riuscito: nessuna connessione")));
     let (fake, result) = run_embedded(pull, &[], &[]);
@@ -1020,6 +1079,26 @@ fn setup_probe_refusal_uses_the_actual_actor_and_checks_the_resident() {
         } else {
             assert_eq!(&*fake.touch_calls.borrow(), &[working, LIGHT]);
         }
+    }
+}
+
+#[test]
+fn setup_probe_template_error_names_the_model_that_answered_for_light() {
+    for working in [HEAVY, MEDIUM] {
+        let mut fake = Fake::new(&closed_url());
+        fake.embedded = true;
+        fake.working_level = Some(working);
+        fake.pull_override = Some(Box::new(|_| Ok(())));
+        *fake.installed.borrow_mut() = vec![Ok(models(&[(LIGHT, "gguf"), (working, "gguf")]))].into();
+        let actual = named(label(working).unwrap(), "Muse Glimmer 1.5 30B");
+        let reason = "Unsupported reasoning_effort: none";
+        let body = serde_json::json!({"error":reason,"probe_model":actual}).to_string().into_bytes();
+        let failed = PyExc::http_error("http://127.0.0.1:11434/api/generate", 500, "Internal Server Error", body);
+        *fake.touch_errors.borrow_mut() = vec![None, Some(failed)].into();
+        let error = fake.prepare().unwrap_err();
+        assert_eq!(error.message, not_loaded(&actual, reason));
+        assert_eq!(&*fake.touch_calls.borrow(), &[working, LIGHT]);
+        assert_eq!(*fake.sleeps.borrow(), 0);
     }
 }
 

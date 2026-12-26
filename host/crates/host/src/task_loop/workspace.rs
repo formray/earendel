@@ -939,6 +939,19 @@ async fn agents_route(host: &Arc<Host>, account: &Path, auth: &Headers, chat_ses
         payload["chat"] = json!(chat_rows(host, auth, monotonic(), downloads.as_ref()));
         return writer.write(&reply(200, payload)).await;
     }
+    if method == "GET" {
+        let id = route.strip_prefix("/earendel/agents/").and_then(|r| r.strip_suffix("/output")).unwrap_or("");
+        if id.starts_with("cmd-") && chat_id_ok(id) {
+            let id = id.to_owned();
+            let found = tokio::task::spawn_blocking(move || boards.iter().find_map(|board| board.command_output(&id))).await;
+            if let Ok(Some(value)) = found {
+                let body = text(&value);
+                let response = format!("HTTP/1.1 200\r\nContent-Type: application/json\r\nCache-Control: no-store\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+                return writer.write(response.as_bytes()).await;
+            }
+        }
+        return writer.write(&reply(404, json!({}))).await;
+    }
     let id = route.strip_prefix("/earendel/agents/").and_then(|r| r.strip_suffix("/stop")).unwrap_or("");
     if method != "POST" || !chat_id_ok(id) {
         return writer.write(&reply(404, json!({}))).await;
@@ -950,6 +963,11 @@ async fn agents_route(host: &Arc<Host>, account: &Path, auth: &Headers, chat_ses
             _ => reply(409, json!({"reason": "already_ended"})),
         })
         .await;
+    }
+    // A process may have exited after the panel refreshed. Its Stop must
+    // never fall through to a conversation or an entire job.
+    if id.starts_with("cmd-") {
+        return writer.write(&reply(404, json!({}))).await;
     }
     let Some(board) = boards.iter().find(|b| b.job_id() == id) else { return writer.write(&reply(404, json!({}))).await };
     // A new chat's job stops as its conversation's Stop does (`POST /conversations/{id}/stop`).
@@ -1516,6 +1534,103 @@ mod tests {
 
     /// The Agenti panel: only the signed-in account's jobs, a stop per subagent, and the words
     /// the app draws (no subagent model, no real job: boards as the native host registers them).
+    #[test]
+    fn agents_route_stops_one_live_command_without_stopping_the_job_or_the_other_process() {
+        use super::super::testing::{host_with, ok, quiet_services, scratch};
+        use earendel_job::{agent_board::{remember, Board, Status}, job_runner::RustWs, jobs_host::{monotonic, Workspace}};
+        use std::time::{Duration, Instant};
+        let dir = scratch("command-route");
+        let (host, _) = host_with(&dir, quiet_services(), Box::new(|call| match call.path.as_str() {
+            "/api/v1/auths/" => ok(200, br#"{"id": "test-command-owner"}"#),
+            _ => ok(404, b"{}"),
+        }));
+        let projects = dir.join("Projects");
+        let folder = projects.join(&pycompat::text::sha256_hex(b"test-command-owner")[..24]).join("test");
+        let board = Arc::new(Board::default());
+        board.begin(Some(&folder), None, None, "qwen3.6:35b-coding", "Controllo dei processi nel progetto di prova");
+        remember(&board);
+        let config = earendel_sandbox::HostConfig { python: "/usr/bin/python3".into(), support_dir: None };
+        let ws = RustWs::open_at(&folder, &config, None, Default::default(), "open").unwrap();
+        let launch = |n| {
+            let cmd = format!("exec /usr/bin/python3 -u service.py {n}");
+            let handle = ws.start_shell(&cmd, 40.0, None).unwrap().unwrap();
+            board.command(n, monotonic(), Arc::downgrade(&handle));
+            handle
+        };
+        // Release the two test workers even on a failed assertion.
+        struct Release(std::path::PathBuf);
+        impl Drop for Release {
+            fn drop(&mut self) { let _ = std::fs::write(&self.0, "1"); }
+        }
+        let _release = Release(folder.join("go"));
+        std::fs::write(folder.join("service.py"), r#"import http.server, sys, time, threading
+from pathlib import Path
+n = sys.argv[1]
+with http.server.ThreadingHTTPServer(('127.0.0.1', 0), http.server.SimpleHTTPRequestHandler) as server:
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    print('servizio-' + n, 'http://127.0.0.1:%s/' % server.server_port)
+    print('API_KEY=synthetic-private-value')
+    print('READY-' + n)
+    Path('ready-' + n).write_text(str(server.server_port))
+    until = time.monotonic() + 35
+    while not Path('go').exists() and time.monotonic() < until:
+        time.sleep(0.05)
+    if Path('go').exists():
+        Path('result-' + n).write_text('ok\n')
+"#).unwrap();
+        let first = launch(1);
+        let second = launch(2);
+        let wait = |ready: &dyn Fn() -> bool| {
+            let start = Instant::now();
+            while !ready() {
+                assert!(start.elapsed() < Duration::from_secs(8), "missing process signal");
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        };
+        wait(&|| folder.join("ready-1").exists() && folder.join("ready-2").exists());
+        let get = || ask(&host, &projects, "GET", AGENTS).1;
+        let initial = get();
+        let rows = initial["jobs"][0]["commands"].as_array().unwrap();
+        assert_eq!(rows.len(), 2);
+        let id = rows[0]["id"].as_str().unwrap();
+        assert!(!initial.to_string().contains("READY-"));
+        let output = format!("{AGENTS}/{id}/output");
+        let (code, snapshot) = ask(&host, &projects, "GET", &output);
+        assert_eq!(code, 200);
+        assert_eq!(snapshot["id"], id);
+        assert_eq!(snapshot["running"], true);
+        assert_eq!(snapshot["redacted"], true);
+        assert!(!snapshot.to_string().contains("synthetic-private-value"));
+        assert!(snapshot["output"].as_str().unwrap().contains("READY-1"));
+        assert!(!snapshot.to_string().contains("READY-2"));
+        assert_eq!(ask(&host, &projects, "GET", &output).1, snapshot);
+        assert_eq!(ask(&host, &projects, "POST", &output).0, 404);
+        let other = dir.join("other-projects");
+        assert_eq!(ask(&host, &other, "GET", &output).0, 404);
+        let port = |n| std::fs::read_to_string(folder.join(format!("ready-{n}"))).unwrap().parse::<u16>().unwrap();
+        assert_eq!(snapshot["ports"], json!([port(1)]));
+        assert_eq!(ask(&host, &projects, "GET", &format!("{AGENTS}/{}/output", rows[1]["id"].as_str().unwrap())).1["ports"], json!([port(2)]));
+        eprintln!("Two local servers, separate ports {} and {}. Re-reading is stable, credentials masked, outside access refused.", port(1), port(2));
+        let route = format!("{AGENTS}/{id}/stop");
+        assert_eq!(ask(&host, &projects, "POST", &route).0, 200);
+        wait(&|| first.finished().is_some());
+        assert_eq!(first.finished().unwrap()["cancelled"], true);
+        let live = get();
+        assert!(board.running() && second.finished().is_none());
+        assert_eq!(live["jobs"][0]["commands"].as_array().unwrap().len(), 1);
+        assert_eq!(live["jobs"][0]["commands"][0]["id"], rows[1]["id"]);
+        assert_eq!(ask(&host, &projects, "POST", &route).0, 404);
+        assert_eq!(ask(&host, &projects, "GET", &output).0, 404);
+        std::fs::write(folder.join("go"), "1").unwrap();
+        wait(&|| second.finished().is_some());
+        assert_eq!(std::fs::read_to_string(folder.join("result-2")).unwrap(), "ok\n");
+        assert!(!folder.join("result-1").exists());
+        assert!(board.running());
+        eprintln!("Two processes started. First cancelled, stale Stop rejected, job still running, only second wrote its output.");
+        board.end(Status::Done, "");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
     #[test]
     fn the_agents_routes_list_the_accounts_trees_and_stop_one_subagent() {
         use super::super::testing::{host_with, ok, quiet_services, scratch};

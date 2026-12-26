@@ -26,7 +26,12 @@ pub(super) fn find(job: &Job, h: &Host<'_>, query: &str) -> Value {
             continue;
         }
         let description = spec["description"].as_str().unwrap_or("");
+        // An exact parameter lookup should surface only a tool that actually
+        // offers the option in this workspace. Preserve normal free-text rank.
+        let parameter = spec["parameters"]["properties"].as_object()
+            .is_some_and(|fields| fields.keys().any(|key| query.eq_ignore_ascii_case(key)));
         let (score, extra) = rank(&asked, name, description, query.eq_ignore_ascii_case(name));
+        let score = if parameter { score.max(usize::MAX - 1) } else { score };
         names.push(s(name));
         if score > 0 {
             let mut item = spec.clone();

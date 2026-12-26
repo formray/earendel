@@ -1,5 +1,60 @@
 use super::*;
 
+pub(super) struct CommandWait<'a> {
+    pub id: u64,
+    pub timeout_ms: u64,
+    pub text: Option<&'a str>,
+}
+
+/// Check the request before scalar coercion (a boolean is not a literal),
+/// and at dispatch for callers that supply their own argument map.
+pub(super) fn command_wait(args: &Value) -> JR<Option<CommandWait<'_>>> {
+    if py::has(args, "tail_lines") {
+        let n = py::str_of(get(args, "tail_lines")).trim().parse::<usize>().ok();
+        let id = py::str_of(get(args, "id")).trim().parse::<u64>().ok();
+        if !matches!(n, Some(1..=100)) || !id.is_some_and(|id| id > 0) || args.as_object().map_or(0, |m| m.len()) != 2 {
+            return Err(JobError::value(Reason::InvalidArgumentValue.as_str()).with("detail",
+                s("Use tail_lines from 1 to 100 and a single numeric id alone.")));
+        }
+        return Ok(None);
+    }
+    if py::has(args, "send_line") || py::has(args, "close_input") {
+        let sending = py::has(args, "send_line");
+        if (sending && (!args["send_line"].is_string() || py::has(args, "close_input")))
+            || (!sending && py::flag_value(get(args, "close_input")) != Some(true))
+            || ["stop", "wait_for", "timeout_ms"].iter().any(|key| py::has(args, key))
+        {
+            return Err(JobError::value(Reason::InvalidArgumentValue.as_str()).with("detail",
+                s("Send one text line or close_input=true in its own call with a single id.")));
+        }
+        return Ok(None);
+    }
+    if !py::has(args, "wait_for") && !py::has(args, "timeout_ms") {
+        return Ok(None);
+    }
+    let invalid = |detail: &str| JobError::value(Reason::InvalidArgumentValue.as_str()).with("detail", s(detail));
+    if py::has(args, "stop") && py::flag_value(get(args, "stop")) != Some(false) {
+        return Err(invalid("Wait and stop are separate calls. Omit stop when waiting."));
+    }
+    // The usual argument normalisation represents integer fields as decimal strings.
+    let integer = |v: &Value| v.as_u64().or_else(|| {
+        let digits = v.as_str()?.trim();
+        digits.bytes().all(|b| b.is_ascii_digit()).then(|| digits.parse::<u64>().ok()).flatten()
+    });
+    let id = integer(get(args, "id")).filter(|n| *n > 0)
+        .ok_or_else(|| invalid("Wait requires a single positive command id."))?;
+    let timeout_ms = integer(get(args, "timeout_ms")).filter(|ms| (1..=dt::STATUS_WAIT_MAX_MS).contains(ms))
+        .ok_or_else(|| invalid(&format!("Wait requires timeout_ms, an integer from 1 to {}.", dt::STATUS_WAIT_MAX_MS)))?;
+    let text = if py::has(args, "wait_for") {
+        Some(get(args, "wait_for").as_str()
+            .filter(|t| !t.trim().is_empty() && t.chars().count() <= dt::STATUS_TEXT_MAX_CHARS)
+            .ok_or_else(|| invalid(&format!("wait_for requires nonblank literal text up to {} characters.", dt::STATUS_TEXT_MAX_CHARS)))?)
+    } else {
+        None
+    };
+    Ok(Some(CommandWait { id, timeout_ms, text }))
+}
+
 impl Job {
     /// A tool behind a switch (delegate, report_environment) is known only to a job that offers it.
     pub(crate) fn offers_switched(&self, name: &str) -> bool {
@@ -51,6 +106,9 @@ impl Job {
         }
         if name == dt::USER_MESSAGE && !arguments["message"].is_string() {
             return Err(JobError::value(Reason::InvalidArguments.as_str()));
+        }
+        if name == dt::COMMAND_STATUS {
+            command_wait(&arguments)?;
         }
         if name == "update_plan" {
             if let Some(steps) = arguments["steps"].as_str() {

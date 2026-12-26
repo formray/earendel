@@ -46,7 +46,7 @@ export function ChangesPanel() {
             )}
           </div>
           {changes.kind === "rows" && (
-            <button type="button" onClick={() => setUndoing(jobUndo(changes.job.id))} className="inline-flex shrink-0 items-center gap-1 rounded-button px-2 py-1 text-small text-accent hover:bg-panel">
+            <button type="button" onClick={() => setUndoing(jobUndo(changes.job.id, changes.job.project_dir, changes.review?.job_id ?? changes.review?.redo?.job_id ?? changes.job.id))} className="inline-flex shrink-0 items-center gap-1 rounded-button px-2 py-1 text-small text-accent hover:bg-panel">
               <RotateCcw size={12} />
               {t("Undo this job…")}
             </button>

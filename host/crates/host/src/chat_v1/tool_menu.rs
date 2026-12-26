@@ -7,7 +7,7 @@
 //! In the native turn the two servers are the host's own code, not MCP over HTTP: Connectors through
 //! [`crate::connectors::routes::chat_call`], as Open WebUI's client reaches it (a write still waits
 //! for the person on the Connectors page), and the sessions search through
-//! [`crate::session_search::call`].
+//! `crate::session_search::native_call`.
 
 use crate::language::tr;
 use earendel_chat::model::{ToolEntry, ToolKind};
@@ -44,7 +44,7 @@ pub fn chosen(ids: Option<&[String]>, id: &str) -> bool {
     }
 }
 
-fn function(spec: &Value) -> Value {
+pub(super) fn function(spec: &Value) -> Value {
     json!({"type": "function", "function": {"name": spec["name"], "description": spec["description"], "parameters": spec["inputSchema"]}})
 }
 
@@ -85,9 +85,9 @@ pub fn sessions_tool() -> Value {
 }
 
 /// `cerca_sessioni` for the person of this Mac, asked from conversation `chat`.
-pub fn sessions_call(args: &Value, chat: &str) -> (bool, String) {
+pub fn sessions_call(args: &Value, chat: &earendel_chat::model::Conversation) -> (bool, String) {
     let user = crate::task_loop::identity::local_id();
-    match crate::session_search::call(&crate::session_search::Sources::from_env(), &user, Some(chat), args) {
+    match crate::session_search::native_call(&crate::session_search::Sources::from_env(), &user, chat, args) {
         Ok(text) => (true, text),
         Err(error) => {
             eprintln!("[earendel-host] session search: {error}");

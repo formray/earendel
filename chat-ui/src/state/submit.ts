@@ -11,7 +11,7 @@ import { readyPending, sentPending, useTemporary } from "./temporary";
 import { sentModel, sentReasoning, turnModel } from "./turnModel";
 
 /** `skills`: the Open WebUI skills named with «$» (1.37.0); always sent, empty when none (a host before 1.37.0 ignores it). */
-export type Outgoing = { text: string; parentId?: string; checkJob?: string; attachments?: string[]; references?: Reference[]; skills?: string[]; webSearch?: boolean; toolIds?: string[] | null };
+export type Outgoing = { text: string; parentId?: string; checkJob?: string; projectJob?: boolean; attachments?: string[]; references?: Reference[]; skills?: string[]; webSearch?: boolean; webManual?: boolean; toolIds?: string[] | null };
 
 // Claim both settings before the first await. A new draft can already be using the same stores
 // while the host creates this conversation. A retry may restore only settings nobody has touched.
@@ -65,7 +65,11 @@ export async function submit(conversation: Conversation | null, out: Outgoing): 
       skills: out.skills ?? [],
       model: sentModel(use, choice.model),
       reasoning,
-      tools: { web_search: out.webSearch ?? useStore.getState().settings?.web_search_default ?? true, ...(out.toolIds ? { ids: out.toolIds } : {}) },
+      tools: {
+        web_search: out.webSearch ?? useStore.getState().settings?.web_search_default ?? true,
+        ...(out.projectJob ? { project_job: true } : {}),
+        ...(out.toolIds ? { ids: out.toolIds } : {}),
+      },
       client_id: CLIENT_ID,
     });
   } catch (error) {
@@ -76,7 +80,9 @@ export async function submit(conversation: Conversation | null, out: Outgoing): 
     // The web search toggle of its first message stays the new chat's, as a later message's stays its chat's (rc.20
     // gate: turned off in a new chat, it was on again in the chat the message made).
     const web = out.webSearch;
-    if (typeof web === "boolean" && web !== (useStore.getState().settings?.web_search_default ?? true)) saveChips(conversationId, { ...chipsOf(conversationId), web });
+    if (typeof web === "boolean" && (out.webManual || web !== (useStore.getState().settings?.web_search_default ?? true))) {
+      saveChips(conversationId, { ...chipsOf(conversationId), web, webManual: out.webManual });
+    }
     sentPending(conversationId);
     // The host accepted this message. Only its original draft may follow it into the saved chat.
     if (ownsDraft()) {

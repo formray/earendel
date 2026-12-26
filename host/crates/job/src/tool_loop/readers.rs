@@ -124,29 +124,49 @@ impl Job {
     }
 
     /// `query_table` (docs/design/big-tables.md): the card of a table the job can read, or one SQL
-    /// query over it, by the host's DuckDB off the job's loop. The file is never read whole.
-    pub(super) async fn query_table(&self, h: &Host<'_>, path: &str, sql: &str, limit: &str, listed: bool) -> JR<Value> {
+    /// query over it, by the host's DuckDB off the job's loop. A read_file request (None)
+    /// also returns the complete rows of a small workbook when they fit.
+    pub(super) async fn query_table(&self, h: &Host<'_>, path: &str, listed: bool, query: Option<(String, String)>) -> JR<Value> {
         if !earendel_tables::is_table(path) {
             return Ok(Reason::NotATable.at_path(path, "Give a .csv, .tsv, .txt, .xlsx, .xlsm, .xls, .ods, .xml, .json, .jsonl, .parquet or SQLite (.sqlite, .db) file."));
         }
         let Some(file) = self.table_file(h, path, listed)? else {
             return Ok(Reason::FileMissing.at_path(path, "No such table among the project's files or the person's files in build/in/."));
         };
-        let (sql, limit) = (sql.trim().to_string(), limit.trim().parse::<usize>().ok());
+        let read_file = query.is_none();
         let mut out = tokio::task::spawn_blocking(move || {
             let tables = earendel_tables::Tables::shared();
-            if !sql.is_empty() {
-                return tables.query(&file, &sql, limit);
+            if let Some((sql, limit)) = query {
+                if !sql.trim().is_empty() {
+                    return tables.query(&file, sql.trim(), limit.trim().parse::<usize>().ok());
+                }
             }
             let card = tables.card(&file);
             if card["ok"] != json!(true) {
                 return card;
             }
-            json!({"ok": true, "card": earendel_tables::card_text(&card)})
+            let mut out = json!({"ok": true, "card": earendel_tables::card_text(&card)});
+            if read_file {
+                if let Some(sheets) = tables.small_workbook_rows(&file) {
+                    out["worksheets"] = sheets;
+                }
+            }
+            out
         })
         .await
         .map_err(|e| JobError::raise("RuntimeError", e.to_string()))?;
         out["path"] = s(path);
+        if read_file && out["ok"] == true {
+            let guidance = if out.get("worksheets").is_some() {
+                "Use the complete rows in worksheets for every relevant sheet."
+            } else {
+                "Query every relevant table or sheet before using its data."
+            };
+            out["detail"] = s(&format!(
+                "The card shows sample rows. {guidance} Use query_table with path {} and a SQL SELECT for exact results.",
+                json!(path)
+            ));
+        }
         Ok(out)
     }
 

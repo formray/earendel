@@ -1,4 +1,5 @@
 import type { ModelChoice, ModelList } from "@/contract";
+import { availableLevel } from "@/ui/modelLabel";
 import { useStore } from "./store";
 
 /**
@@ -49,9 +50,11 @@ export const chatTurnModel = (chosen: string | null | undefined): string | null 
 
 /**
  * The reasoning level a turn is sent with: the one chosen, or Auto (null) when the model that answers has
- * levels and that one is not among them, as its menu then reads (a chat saved with another model's level).
+ * levels and that one is missing. A local model with mandatory reasoning takes its minimum for Off.
  */
 export function sentReasoning(use: TurnModel | null, chosen: string | null): string | null {
-  const levels = use && (use.kind === "chosen" || use.kind === "default") ? use.model?.reasoning : undefined;
-  return chosen != null && levels?.length && !levels.some((l) => l.id === chosen) ? null : chosen;
+  const model = use && (use.kind === "chosen" || use.kind === "default") ? use.model : null;
+  if (chosen == null || !model?.reasoning.length) return chosen;
+  if (model.cloud) return model.reasoning.some((l) => l.id === chosen) ? chosen : null;
+  return availableLevel(chosen, model.reasoning);
 }

@@ -20,8 +20,10 @@ export const levelName = (role: string) => ({ light: "Light", medium: "Medium", 
 
 export type Choice = {
   title: string;
+  vision?: boolean;
   role: string;
   quant: string;
+  rank?: number;
   window: number;
   gb: number;
   diskBytes?: number;
@@ -44,12 +46,22 @@ export type Choice = {
 };
 export type Transfer = { state: string; done: number; total: number; error?: string };
 export type Offer = {
+  recommended?: boolean;
+  borrowed?: boolean;
   repo?: string;
   role: Role;
   name: string;
   about: string;
   file: string;
+  sha256?: string;
   size: number;
+  /** A publisher reference must go through the opt-in Hugging Face flow. */
+  publisherState?: "checking" | "ready" | "pending" | "error";
+  publisher?: { repo: string; revision: string; sha256: string };
+  sample?: { passed: number; total: number; medianMs: number };
+  needGB?: number;
+  context?: number;
+  quant?: string;
   license: string;
   params: string;
   fits?: boolean;
@@ -58,6 +70,7 @@ export type Offer = {
   installed: boolean;
   path?: string;
   mmprojPath?: string;
+  vision?: boolean;
   mtp: boolean;
   inUse: boolean;
   /** The level whose own model this is, in Arc's file: nothing to download. */
@@ -74,7 +87,7 @@ export type Offer = {
 /** Settings › Models › External models folder: the folder chosen and whether its disk is plugged in. */
 export type External = { path?: string; connected: boolean; modelsFolder?: { path: string; externalDisk: boolean } };
 
-export function parseCatalog(v: unknown): { choices: Choice[]; offers: Offer[]; external: External | null } | null {
+export function parseCatalog(v: unknown): { choices: Choice[]; offers: Offer[]; previewPrivate?: boolean; external: External | null } | null {
   const o = obj(v);
   if (!Array.isArray(o.offers)) return null;
   const choices = arr(o.choices).flatMap((c): Choice[] => {
@@ -86,6 +99,8 @@ export function parseCatalog(v: unknown): { choices: Choice[]; offers: Offer[]; 
         title,
         role,
         quant: str(r.quant) ?? "",
+        rank: num(r.rank),
+        ...(num(obj(r.projector_cost).gb) !== undefined ? { vision: num(obj(r.projector_cost).gb)! > 0 } : {}),
         window: num(r.window) ?? 0,
         gb: num(r.gb) ?? 0,
         diskBytes: num(r.disk_bytes),
@@ -102,10 +117,18 @@ export function parseCatalog(v: unknown): { choices: Choice[]; offers: Offer[]; 
       },
     ];
   });
-  const offers = arr(o.offers).flatMap((x): Offer[] => {
+  const curated = o.offers;
+  const offers = [...curated, ...arr(o.publisher_models)].flatMap((x, index): Offer[] => {
     const r = obj(x);
     const [name, file] = [str(r.name), str(r.file)];
     if (!isRole(r.role) || !name || !file) return [];
+    const sample = obj(r.light_sample);
+    const passed = num(sample.passed), total = num(sample.total), medianMs = num(sample.median_ms);
+    const publisher = index >= curated.length;
+    const repo = str(r.repo) ?? "";
+    const revision = str(r.revision) ?? "";
+    const sha256 = str(r.sha256) ?? "";
+    if (publisher && (!/^[\w.-]+\/[\w.-]+$/.test(repo) || !/^[a-f0-9]{40}$/.test(revision) || !/^[a-f0-9]{64}$/.test(sha256) || !str(r.license))) return [];
     const d = r.download === undefined || r.download === null ? undefined : obj(r.download);
     return [
       {
@@ -114,14 +137,25 @@ export function parseCatalog(v: unknown): { choices: Choice[]; offers: Offer[]; 
         about: str(r.about) ?? "",
         ...(str(r.repo) ? { repo: str(r.repo) } : {}),
         file,
+        sha256: /^[a-f0-9]{64}$/.test(sha256) ? sha256 : undefined,
         size: num(r.size_bytes) ?? 0,
-        license: (str(r.license) ?? "").toUpperCase().replace("APACHE-2.0", "Apache 2.0"),
+        sample: r.role === "light" && total === 12 && passed !== undefined && Number.isInteger(passed) && passed >= 0 && passed <= total && medianMs && medianMs > 0
+          ? { passed, total, medianMs } : undefined,
+        needGB: num(r.need_gb),
+        context: num(r.context),
+        // Older engines send the quantization only in the GGUF filename.
+        quant: str(r.quant) || /-(I?Q[0-9][A-Z0-9_]*|MXFP4)(?:-\d{5}-of-\d{5})?\.gguf$/i.exec(file)?.[1]?.toUpperCase(),
+        ...(publisher ? { publisher: { repo, revision, sha256 } } : {}),
+        license: publisher ? str(r.license)! : (str(r.license) ?? "").toUpperCase().replace("APACHE-2.0", "Apache 2.0"),
         params: str(r.params) ?? "",
         fits: bool(r.fits),
         badges: arr(r.badges).filter((b): b is string => typeof b === "string"),
+        ...(r.borrowed === true ? { borrowed: true } : {}),
         installed: bool(r.installed) ?? false,
         path: str(r.path),
         mmprojPath: str(r.mmproj_path),
+        vision: bool(r.vision),
+        ...(bool(r.recommended) !== undefined ? { recommended: bool(r.recommended) } : {}),
         mtp: bool(r.mtp) ?? false,
         inUse: bool(r.in_use) ?? false,
         arcLevel: isRole(r.arc_level) ? r.arc_level : undefined,
@@ -136,13 +170,13 @@ export function parseCatalog(v: unknown): { choices: Choice[]; offers: Offer[]; 
   // The models folder chosen in model-engine.json (`models_dir`), when one is: the page names where the models are.
   const f = o.models_folder === undefined || o.models_folder === null ? undefined : obj(o.models_folder);
   const modelsFolder = f && str(f.path) ? { path: str(f.path) as string, externalDisk: bool(f.external_disk) ?? false } : undefined;
-  return { choices, offers, external: x ? { path: str(x.path), connected: bool(x.connected) ?? false, ...(modelsFolder ? { modelsFolder } : {}) } : null };
+  return { choices, offers, ...(o.preview_private === true ? { previewPrivate: true } : {}), external: x ? { path: str(x.path), connected: bool(x.connected) ?? false, ...(modelsFolder ? { modelsFolder } : {}) } : null };
 }
 
 export const downloading = (o?: Offer) => o?.download?.state === "downloading" || o?.download?.state === "verifying";
 /** The level its action gives it: Arc's own model goes back to its level, any other to its own. */
 export const target = (o: Offer) => o.arcLevel ?? o.role;
-export const recommended = (o?: Offer) => !!o?.badges.includes("Consigliato");
+export const recommended = (o?: Offer) => o?.recommended ?? !!o?.badges.includes("Consigliato");
 
 /** The body of «Use as»: the file, its projector and its MTP head. */
 export function assignment(o: Offer, role: Role): Record<string, unknown> | undefined {
@@ -153,11 +187,13 @@ export function assignment(o: Offer, role: Role): Record<string, unknown> | unde
 /** One row of the library: the model as this Mac would run it, what can be done with it, the last word said on it. */
 export type LibraryModel = { id: string; name: string; role: string; choice?: Choice; offer?: Offer; note?: { text: string; problem: boolean } };
 
-/** Each choice with its offer (same file or same name), then the offers no choice names. */
+/** A title can identify several quantizations. Never transfer one file's sample to another. */
 export function joinLibrary(choices: Choice[], offers: Offer[], notes: Record<string, { text: string; problem: boolean }>): LibraryModel[] {
   const used = new Set<string>();
   const rows: LibraryModel[] = choices.map((choice) => {
-    const offer = offers.find((o) => (choice.file !== undefined && o.file === choice.file) || o.name === choice.title);
+    const matches = choice.file ? offers.filter((o) => o.file === choice.file)
+      : offers.filter((o) => o.name === choice.title && o.role === choice.role && (!choice.quant || !o.quant || o.quant === choice.quant));
+    const offer = matches.length === 1 ? matches[0] : undefined;
     if (offer) used.add(offer.file);
     const id = offer?.file ?? choice.file ?? choice.title;
     return { id, name: offer?.name ?? choice.title, role: levelName(choice.role), choice, offer, note: offer && notes[offer.file] };
@@ -169,6 +205,9 @@ export function joinLibrary(choices: Choice[], offers: Offer[], notes: Record<st
 export const fits = (m: LibraryModel) => m.choice?.fits ?? m.offer?.fits;
 export const compatible = (m: LibraryModel) => fits(m) !== false;
 
+/** Prefer the Mac's specific plan. An offer alone describes its reference window. */
+export const ramGB = (m: LibraryModel) => m.choice?.gb || m.offer?.needGB;
+export const quantization = (m: LibraryModel) => m.choice?.quant || m.offer?.quant;
 export type Metric = "ram" | "disk" | "context" | "quant";
 export const METRICS: { id: Metric; title: string }[] = [
   { id: "ram", title: "RAM" },
@@ -178,16 +217,20 @@ export const METRICS: { id: Metric; title: string }[] = [
 ];
 export function metric(m: LibraryModel, id: Metric, lang: Lang): string {
   switch (id) {
-    case "ram":
-      return m.choice ? memory(m.choice.gb, lang) : "—";
+    case "ram": {
+      const gb = ramGB(m);
+      return gb && gb > 0 ? (m.choice?.gb ? "" : "≈") + memory(gb, lang) : "—";
+    }
     case "disk": {
       const bytes = m.choice?.diskBytes ?? m.offer?.size;
-      return bytes === undefined ? "—" : size(bytes, lang);
+      return bytes && bytes > 0 ? size(bytes, lang) : "—";
     }
-    case "context":
-      return m.choice ? `${Math.floor(m.choice.window / 1024)}K` : "—";
+    case "context": {
+      const ctx = m.choice?.window || m.offer?.context;
+      return ctx && ctx > 0 ? k(ctx) : "—";
+    }
     case "quant":
-      return m.choice?.quant || "—";
+      return quantization(m) || "—";
   }
 }
 
@@ -226,8 +269,15 @@ export const installed = (rows: LibraryModel[]) => new Set(rows.flatMap((m) => (
 export const onExternalDisk = (m: LibraryModel) => [m.offer?.location, m.offer?.disk, m.choice?.location, m.choice?.disk].includes("external");
 /** Kept on a disk that is not connected now. */
 export const unplugged = (m: LibraryModel) => !!(m.offer?.disconnected || m.choice?.disconnected);
-const levelUses = (l: Level, m: LibraryModel) => !!l.path?.endsWith(`/${m.id}`) || l.model === m.name;
-export const loaded = (rows: LibraryModel[], levels: Level[]) => new Set(rows.flatMap((m) => (levels.some((l) => l.state === "loaded" && levelUses(l, m)) ? [m.id] : [])));
+function levelModel(rows: LibraryModel[], level: Level) {
+  const file = level.path?.split("/").at(-1);
+  const matches = rows.filter((m) => file ? file === m.id : level.model === m.name);
+  return matches.length === 1 ? matches[0] : undefined;
+}
+export const loaded = (rows: LibraryModel[], levels: Level[]) => new Set(levels.flatMap((l) => {
+  const m = l.state === "loaded" && levelModel(rows, l);
+  return m ? [m.id] : [];
+}));
 
 /** The level using an offer now: its own level, or the level whose file it is in This Mac's roles. */
 export function usedBy(o: Offer, machine?: Machine | null): Role | undefined {
@@ -245,7 +295,7 @@ export function selected(rows: LibraryModel[], levels: Level[], machine?: Machin
     if (by) out[levelName(by)] = m.id;
   }
   for (const l of levels) {
-    const m = rows.find((r) => levelUses(l, r));
+    const m = levelModel(rows, l);
     if (m) out[levelName(l.role)] = m.id;
   }
   return out;
@@ -287,22 +337,36 @@ export function badges(o: Offer, lang: Lang): Badge[] {
   return o.license ? [...out, { text: o.license, tone: "plain" }] : out;
 }
 
-export type Order = "recommended" | "name" | "size";
+export type Order = "recommended" | "name" | "size" | "ram";
 export const ORDERS: { id: Order; label: string }[] = [
   { id: "recommended", label: msg("Recommended for this Mac") },
   { id: "name", label: msg("Name A–Z") },
   { id: "size", label: msg("Download size") },
+  { id: "ram", label: msg("Lowest memory first") },
 ];
-/** A stable sort: ties keep the engine's capability order, then the catalog-only offers. */
+// Historical per-file detail only. This mixed quants with a plan at each file’s
+// own context. Never use it to rank the library or the controlled Light trials.
+export function historicalLightScore(m: LibraryModel): number | undefined {
+  const sample = m.offer?.sample;
+  const gb = ramGB(m);
+  if (!sample || !gb || gb < 0) return undefined;
+  return 0.5 * sample.passed / sample.total + 0.25 / (1 + sample.medianMs / 1000) + 0.25 / (1 + gb / 8);
+}
+
 export function sortLibrary(rows: LibraryModel[], order: Order, lang: Lang): LibraryModel[] {
-  const priority = (m: LibraryModel) => [fits(m) === true ? 0 : fits(m) === undefined ? 1 : 2, recommended(m.offer) ? 0 : 1];
-  const bytes = (m: LibraryModel) => (m.offer?.size ? m.offer.size : m.choice?.diskBytes ? m.choice.diskBytes : Infinity);
+  const fit = (m: LibraryModel) => fits(m) === true ? 0 : fits(m) === undefined ? 1 : 2;
+  const byRam = (a: LibraryModel, b: LibraryModel) => ((ramGB(a) || Infinity) - (ramGB(b) || Infinity)) || 0;
+  const byName = (a: LibraryModel, b: LibraryModel) => a.name.localeCompare(b.name, lang, { numeric: true, sensitivity: "base" });
+  const byRecommendation = (a: LibraryModel, b: LibraryModel) => Number(recommended(b.offer)) - Number(recommended(a.offer));
+  const bytes = (m: LibraryModel) => m.offer?.size || m.choice?.diskBytes || Infinity;
   const compare = {
-    recommended: (a: LibraryModel, b: LibraryModel) => {
-      const [x, y] = [priority(a), priority(b)];
-      return x[0]! - y[0]! || x[1]! - y[1]!;
-    },
-    name: (a: LibraryModel, b: LibraryModel) => a.name.localeCompare(b.name, lang, { numeric: true, sensitivity: "base" }),
+    recommended: (a: LibraryModel, b: LibraryModel) =>
+      fit(a) - fit(b) || Number(b.role === "Light") - Number(a.role === "Light")
+      || (a.role === "Light"
+        ? byRecommendation(a, b) || byName(a, b)
+        : (b.choice?.rank ?? 0) - (a.choice?.rank ?? 0) || byRecommendation(a, b) || byRam(a, b)),
+    ram: byRam,
+    name: byName,
     size: (a: LibraryModel, b: LibraryModel) => (bytes(a) === bytes(b) ? 0 : bytes(a) < bytes(b) ? -1 : 1),
   }[order];
   return [...rows].sort(compare);
@@ -316,12 +380,12 @@ export const FILTERS: { id: Filter; label: string }[] = [
   { id: "excluded", label: msg("Incompatible") },
 ];
 export function filterLibrary(rows: LibraryModel[], f: { role?: string; query: string; filter: Filter; onDisk: Set<string> }): LibraryModel[] {
-  const q = f.query.trim().toLocaleLowerCase();
+  const words = f.query.trim().toLocaleLowerCase().split(/\s+/).filter(Boolean);
   return rows.filter(
     (m) =>
       (!f.role || m.role === f.role) &&
-      (!q || [m.name, m.role, m.choice?.quant ?? ""].some((s) => s.toLocaleLowerCase().includes(q))) &&
-      (f.filter === "all" || (f.filter === "disk" && f.onDisk.has(m.id)) || (f.filter === "downloads" && downloading(m.offer)) || (f.filter === "excluded" && !compatible(m))),
+      words.every(q => [m.name, m.role, quantization(m) ?? ""].some(s => s.toLocaleLowerCase().includes(q))) &&
+      (f.filter === "all" || (f.filter === "disk" && f.onDisk.has(m.id)) || (f.filter === "downloads" && (downloading(m.offer) || m.offer?.publisherState === "pending")) || (f.filter === "excluded" && !compatible(m))),
   );
 }
 

@@ -66,7 +66,20 @@ describe("Open in browser from Files", () => {
     },
   );
 
-  it.each(['<style>body{background:url(../photo.png)}</style>', '<script type="module">import "./view.js"</script>'])(
+  it("plays a standalone classic script with quoted text that sounds like a module source", () => {
+    const source = '<script>console.warn(`Converting from "srgb-linear" to "display-p3"`)</script>';
+    show(source);
+    expect(browser.openHtml).toHaveBeenCalledWith(source, "index.html");
+    expect(request).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    '<style>body{background:url(../photo.png)}</style>',
+    '<script type="module">import "./view.js"</script>',
+    '<script type="module">import { mount } from "./view.js"</script>',
+    '<script>import("./view.js")</script>',
+    '<script>fetch("data.json")</script>',
+  ])(
     "loads relative resources in %s", async (text) => {
       request.mockResolvedValueOnce({ artifacts: [page] }).mockResolvedValueOnce({ url });
       show(text);

@@ -291,6 +291,8 @@ private func setupLine(_ line: String) -> String? {
     case "Lascia questa finestra aperta.": return L("Lascia questa finestra aperta.")
     case "Uso un modello alla volta per contenere la memoria.": return L("Uso un modello alla volta per contenere la memoria.")
     case "La chat è pronta.": return L("La chat è pronta.")
+    case "Per lasciare libera la memoria, caricherò il modello alla prima richiesta.":
+        return L("Per lasciare libera la memoria, caricherò il modello alla prima richiesta.")
     case "Ho aperto la chat nel browser. Puoi chiudere questa finestra.": return L("Ho aperto la chat nel browser. Puoi chiudere questa finestra.")
     case "La chat ora gira dentro l'app e Docker non serve più: apri Earendel senza EARENDEL_CHAT=docker.": return L("La chat ora gira dentro l'app e Docker non serve più: apri Earendel senza EARENDEL_CHAT=docker.")
     case "EARENDEL_CHAT può valere solo native.": return L("EARENDEL_CHAT può valere solo native.")

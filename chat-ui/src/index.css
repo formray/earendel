@@ -97,9 +97,9 @@
 
 /* Pressed: every button sinks a little while it is held, whoever drew it; it springs back in --motion-fast where its
    transition lists scale (kit Button and IconButton, the `transition` utility). A row as wide as its column stays flat
-   (its hover colour is its feedback), and so does the trigger of an open menu. In the base layer: a utility overrides it. */
+   (its hover colour is its feedback), as do disclosures and menu triggers so pointerup stays inside the hit area. In the base layer: a utility overrides it. */
 @layer base {
-  :where(button:not(:disabled, [class~="w-full"], [class~="flex-1"], [data-state="open"])):active { scale: 0.96; }
+  :where(button:not(:disabled, [class~="w-full"], [class~="flex-1"], [aria-expanded], [data-state="open"])):active { scale: 0.96; }
 }
 
 /* The window's top bar is the page's (no system title bar in the Tauri shell): 52 px, and the first
@@ -110,7 +110,7 @@
 /* Settings › Appearance › Density (useLook sets data-density on <html>). Compact tightens the sidebar's rows, the
    space between messages and around paragraphs, with 0.5's values (AppearanceSettings.swift: rows 4 px, messages
    .25rem apart, paragraphs .3em); rc.12 had no rule for it, and Compact changed nothing. */
-:root { --row-y: 0.375rem; --message-y: 0.5rem; --prose-gap: 0.6em; }
+:root { --row-y: 0.3125rem; --message-y: 0.5rem; --prose-gap: 0.6em; }
 [data-density="compact"] { --row-y: 0.25rem; --message-y: 0.125rem; --prose-gap: 0.3em; }
 :root { --topbar: 52px; --traffic-inset: 0px; }
 :root[data-shell] {
@@ -228,6 +228,9 @@ code, pre, kbd, samp, .font-mono { font-variant-ligatures: none; font-feature-se
    zoom (WebKit, Chromium) a zoomed body's 100% is still the window's height: dividing it by the scale left an empty band
    under the status bar (Giuseppe, 2026-12-04; dev/check-fill.mjs measures it at 1, 1.1 and 1.25 in both engines). */
 body { zoom: var(--ui-scale, 1); height: 100%; }
+/* xterm maps viewport pixels to its own cells. Zooming this grid would
+   select a different row. Its font follows the scale in shells.ts. */
+.earendel-terminal-grid { zoom: calc(1 / var(--ui-scale, 1)); }
 #root { height: 100%; }
 /* A menu, popover or tooltip is placed by Radix in the window's pixels: its wrapper undoes the zoom it inherits from
    body (else its place and size were scaled twice, and at 110% a menu opened over its own button), and what it holds

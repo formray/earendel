@@ -1,7 +1,7 @@
 // Generated from host/crates/chat/src/model.rs by `cargo run -p earendel-chat --features ts --bin chat-contract`.
 // Do not edit: change the Rust types (and docs/0.5.0/chat-protocol.md) and regenerate.
 
-export const PROTOCOL_VERSION = "1.66.0";
+export const PROTOCOL_VERSION = "1.67.0";
 
 export type Conversation = { id: string, title: string, created_at: number, updated_at: number, pinned: boolean, archived: boolean, folder_id?: string | null, project?: string | null, model?: string | null, reasoning?: string | null, current_message_id?: string | null, last_read_at?: number | null, 
 /**
@@ -194,7 +194,9 @@ export type ApprovalAnswer = { allow?: boolean | null, always?: boolean | null,
  */
 choice?: number | null, text?: string | null, answered_at: number, };
 
-export type Approval = { id: string, conversation_id?: string | null, message_id?: string | null, job_id?: string | null, kind: ApprovalKind, status: ApprovalStatus, created_at: number, expires_at: number, command?: string | null, reason?: string | null, outside_sandbox?: boolean | null, question?: string | null, options?: Array<string> | null, text?: string | null, answer?: ApprovalAnswer | null, };
+export type DelegationConsentInfo = { project: string, reviewer?: string | null, astra: boolean, connectors: Array<string>, can_write: boolean, review_reads: boolean, temporary_blender?: boolean | null, unavailable: Array<string>, };
+
+export type Approval = { id: string, conversation_id?: string | null, message_id?: string | null, job_id?: string | null, kind: ApprovalKind, status: ApprovalStatus, created_at: number, expires_at: number, command?: string | null, reason?: string | null, outside_sandbox?: boolean | null, question?: string | null, options?: Array<string> | null, text?: string | null, delegation?: DelegationConsentInfo | null, answer?: ApprovalAnswer | null, };
 
 export type MatchKind = "text" | "vector" | "both";
 
@@ -515,7 +517,7 @@ export type ToolChoice = { web_search?: boolean | null,
  * The tools of `GET /tools` the turn may offer the model (1.53.0); null or absent: those with
  * `default_on`. An empty list is none of them.
  */
-ids?: Array<string> | null, };
+ids?: Array<string> | null, project_job?: boolean | null, };
 
 export type ToolKind = "tool" | "server";
 

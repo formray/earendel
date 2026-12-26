@@ -4,6 +4,7 @@ import { msg, useT } from "@/i18n/i18n";
 import { errorText, refreshSystem, toast, useStore } from "@/state/store";
 import { Badge, Button, cx } from "@/kit";
 import { Group, NeedsApp, Page, Row, type Say } from "../controls";
+import { ChatGPTDiagnostics } from "../ChatGPTDiagnostics";
 import { EarendelCheck } from "../EarendelCheck";
 import { shellCall } from "../shell";
 import type { PageProps } from "./types";
@@ -18,7 +19,9 @@ const REASON: Record<string, string> = {
 export function Diagnostics({ sub, title, summary }: PageProps) {
   return (
     <Page title={title} summary={summary}>
-      {sub === 0 ? <Check /> : <Runtime />}
+      {sub === 0 && <Check />}
+      {sub === 1 && <Runtime />}
+      {sub === 2 && <ChatGPTDiagnostics />}
     </Page>
   );
 }

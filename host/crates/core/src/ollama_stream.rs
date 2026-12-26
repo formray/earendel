@@ -456,6 +456,8 @@ pub trait Sink {
     fn call_started(&mut self, _name: &str, _path: &str) -> Result<(), Fail> {
         Ok(())
     }
+    /// Only a notification. Complete calls are still counted once on delivery.
+    fn file_advanced(&mut self) {}
 }
 
 /// Lines a stream repeats (the model looping on the same text): a line, or a block of up to
@@ -665,6 +667,9 @@ impl ChatStream {
             _ => Vec::new(),
         };
         self.absorb(fragment, thinking, received, elapsed_ms, sink)?;
+        if dict_get(&response, "earendel_file_advanced") == Some(&Value::Bool(true)) {
+            sink.file_advanced();
+        }
         if let Some(call) = dict_get(&response, "earendel_call") {
             let name = dict_get(call, "name").and_then(Value::as_str).unwrap_or("");
             let path = dict_get(call, "path").and_then(Value::as_str).unwrap_or("");
@@ -1049,6 +1054,26 @@ mod tests {
         assert_eq!(s.firstcontent_ms, Some(55.0));
         assert_eq!(progress.0, [(0, 3), (2, 3)]);
         assert_eq!(s.metrics()["outputbytes"], 10, "keep the wire byte limit and diagnostic counter");
+    }
+
+    #[test]
+    fn file_progress_is_a_signal_not_an_output_or_a_second_call() {
+        #[derive(Default)]
+        struct Advances(usize);
+        impl Sink for Advances {
+            fn live(&mut self, _: &'static str, _: &str) { panic!("no text"); }
+            fn progress(&mut self, _: usize, _: usize) -> Result<(), Fail> { panic!("no output"); }
+            fn file_advanced(&mut self) { self.0 += 1; }
+        }
+        let mut s = ChatStream::new("m", None, MAX_PLAN_BYTES);
+        let mut sink = Advances::default();
+        for value in [json!(false), json!("yes"), json!(true), Value::Null] {
+            let frame = json!({"message":{"content":""},"done":false,"earendel_file_advanced":value});
+            s.feed(format!("{frame}\n").as_bytes(), 0.0, &mut sink).unwrap();
+        }
+        assert_eq!(sink.0, 1);
+        assert!(s.calls.is_empty());
+        assert_eq!(s.firstcontent_ms, None);
     }
 
     /// The embedded engine names a tool call when it begins (`earendel_call`): the sink hears it, and

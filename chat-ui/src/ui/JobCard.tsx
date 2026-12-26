@@ -10,7 +10,9 @@ import { plural, useLang, useT } from "@/i18n/i18n";
 import { jobPhaseLabel } from "@/state/blocks";
 import { chatProject, projectIdOfDir, useJobProjectName } from "@/state/projects";
 import { currentRoute } from "@/state/route";
+import { jobErrorText } from "@/state/restart";
 import { errorText, toast, useStore } from "@/state/store";
+import { supports } from "@/state/supports";
 import { useIdleComposer } from "@/state/idleComposer";
 import { FALLBACK_SLOTS } from "@/modelSlots";
 import { useViewMode } from "@/state/viewMode";
@@ -52,7 +54,7 @@ export function JobCard({ jobId, approvals, files, pinned = false, answerRunning
         <ApprovalList ids={approvals} />
         {job.delivery && <DeliveryView job={job} answerRunning={answerRunning} />}
         {/* A failed answer already explains its own error and offers Retry. Keep distinct project diagnostics. */}
-        {!job.delivery && job.error && job.status !== "stopped" && job.error.trim() !== answerError?.trim() && <p className="my-1 text-[13px] text-bad">{job.error}</p>}
+        {!job.delivery && job.error && job.status !== "stopped" && job.error.trim() !== answerError?.trim() && <p className="my-1 text-[13px] text-bad">{jobErrorText(job.error, t)}</p>}
         {!pinned && !job.delivery && !job.undone && (job.status === "failed" || job.status === "stopped") && <ResumeJob key={job.id} job={job} />}
         {extraFiles.length > 0 && (
           <div className="mt-1 flex flex-wrap gap-2">
@@ -123,16 +125,31 @@ function ResumeJob({ job }: { job: Job }) {
         conv.conversation.current_message_id !== message.id || conv.jobs[job.id] !== job ||
         !conv.conversation.project || chatProject(conv.conversation) !== projectIdOfDir(job.project_dir)) return false;
     const last = message.parts.findLast((p) => p.type === "job");
-    return last?.type === "job" && last.job_id === job.id && !Object.values(conv.messages).some((m) => m.parent_id === message.id);
+    if (last?.type !== "job" || last.job_id !== job.id || Object.values(conv.messages).some((m) => m.parent_id === message.id)) return false;
+    const chat = conv.conversation;
+    if (!chat.model?.startsWith("cloud/") && !message.model?.startsWith("cloud/") && !/\bcloud_/.test(job.error ?? "")) return true;
+
+    // Recovery is local only. Start a fresh cloud job only when the original
+    // request can be sent intact. The host asks for project consent again.
+    if (!supports(s.system?.protocol, "project_job") || chat.archived || chat.temporary ||
+        job.status !== "failed" || job.changes.length || job.updates?.length || chat.model !== message.model ||
+        !chat.model?.startsWith("cloud/") || !s.models?.models.some((m) => m.id === chat.model && m.cloud && m.available)) return false;
+    const question = message.parent_id && conv.messages[message.parent_id];
+    if (!question || question.conversation_id !== chat.id || question.role !== "user" || question.status !== "complete" ||
+        question.attachments.length || question.references?.length || question.skills?.length || question.parts.length !== 1) return false;
+    const part = question.parts[0];
+    return part?.type === "text" && part.text.trim() ? part.text : false;
   };
   const allowed = useStore(eligible);
+  const model = useStore((s) => s.models?.models.find((m) => m.id === s.conv?.conversation.model)?.name);
   if (!allowed || sender?.id !== job.conversation_id || submitted) return null;
-  const label = t("Resume the interrupted project job");
+  const cloud = typeof allowed === "string";
+  const label = cloud ? t("Retry with {model}", { model: model ?? "" }) : t("Resume the interrupted project job");
   const resume = async () => {
-    if (currentRoute() !== sender.id || useIdleComposer.getState().sender !== sender || !eligible(useStore.getState())) return;
+    if (currentRoute() !== sender.id || useIdleComposer.getState().sender !== sender || eligible(useStore.getState()) !== allowed) return;
     setSubmitted(true);
     try {
-      await sender.send(label, job.message_id);
+      await sender.send(cloud ? allowed : label, job.message_id, cloud);
     } catch (error) {
       setSubmitted(false);
       toast(errorText(error));

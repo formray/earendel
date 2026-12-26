@@ -235,6 +235,7 @@ fn card(q: &Value) -> Ask {
         reason: None,
         outside_sandbox: None,
         text: None,
+        delegation: None,
     }
 }
 

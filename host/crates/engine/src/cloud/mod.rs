@@ -37,30 +37,46 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
+/// A ChatGPT provider's identifier arrives after streaming starts. The
+/// facade keeps the same slot with the model applied to this call only.
+pub(crate) type ReportedModel = Arc<std::sync::OnceLock<String>>;
+
 /// Tracks only attempts to send this turn's inference payload, excluding sign-in and catalog requests.
 pub(crate) enum PayloadDispatch {
     NotAttempted,
     Unconfirmed,
-    HttpResponse,
+    BudgetRefused,
+    HttpResponse(&'static str),
 }
 
 impl PayloadDispatch {
     fn send(&mut self, request: &net::Request) -> net::PyResult<net::Response> {
         let response = net::urlopen(request);
         // Keep evidence from an earlier attempt (e.g. a 401 before a token refresh).
-        if response.as_ref().map_or_else(|e| e.http.is_some(), |_| true) {
-            *self = Self::HttpResponse;
-        } else if matches!(self, Self::NotAttempted) {
-            *self = Self::Unconfirmed;
+        match &response {
+            Ok(_) => *self = Self::HttpResponse("cloud_rejected"),
+            Err(e) if e.http.is_some() => *self = Self::HttpResponse(chat_refusal(e)),
+            Err(_) if matches!(self, Self::NotAttempted) => *self = Self::Unconfirmed,
+            Err(_) => {}
         }
         response
     }
 
+    // A native chat stores this error. Never forward provider text, headers or ids.
+    pub(crate) fn chat_error(&self) -> &'static str {
+        match self {
+            Self::BudgetRefused => "cloud_budget",
+            Self::NotAttempted => "cloud_not_sent",
+            Self::Unconfirmed => "cloud_unavailable",
+            Self::HttpResponse(code) => code,
+        }
+    }
+
     pub(crate) fn fallback_note(&self, reason: &str) -> String {
         match self {
-            Self::NotAttempted => trf!("_Richiesta non inviata al modello cloud. Risposta generata sul Mac. Motivo: {}._\n\n", reason),
+            Self::NotAttempted | Self::BudgetRefused => trf!("_Richiesta non inviata al modello cloud. Risposta generata sul Mac. Motivo: {}._\n\n", reason),
             Self::Unconfirmed => trf!("_Invio al modello cloud tentato. Ricezione non confermata. Risposta generata sul Mac. Motivo: {}._\n\n", reason),
-            Self::HttpResponse => trf!("_L’endpoint cloud ha risposto alla richiesta. Risposta generata sul Mac. Motivo: {}._\n\n", reason),
+            Self::HttpResponse(_) => trf!("_L’endpoint cloud ha risposto alla richiesta. Risposta generata sul Mac. Motivo: {}._\n\n", reason),
         }
     }
 }
@@ -147,6 +163,17 @@ pub fn name_of(p: Provider, model: &str) -> String {
     format!("{PREFIX}{}/{model}", p.id())
 }
 
+/// Only the first hop is known. A server listening on this Mac may itself be a proxy.
+fn loopback_endpoint(base: &str) -> bool {
+    let Some(rest) = base.strip_prefix("http://").or_else(|| base.strip_prefix("https://")) else { return false };
+    let authority = rest.split('/').next().unwrap_or("");
+    let host = match authority.rsplit_once(':') {
+        Some((host, port)) if port.parse::<u16>().is_ok() => host,
+        _ => authority,
+    };
+    host.eq_ignore_ascii_case("localhost") || matches!(host, "127.0.0.1" | "[::1]")
+}
+
 /// Written whole (temporary file in the same folder, then rename), mode 0600.
 pub fn write_private(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     use std::io::Write;
@@ -217,6 +244,8 @@ struct Ended {
     bytes_in: u64,
     input_tokens: u64,
     output_tokens: u64,
+    cost_in_usd_ticks: Option<u64>,
+    anthropic_cost: Option<f64>,
     request_id: String,
     outcome: &'static str,
     started: Instant,
@@ -290,6 +319,7 @@ impl Cloud {
     fn finish_plan(&self, r: &mut egress::Record, started: Instant, label: &str) {
         r.elapsed_ms = started.elapsed().as_millis() as u64;
         r.cost_usd = 0.0;
+        r.cost_source = "plan";
         self.egress.append(r);
         *self.last.lock().unwrap_or_else(|e| e.into_inner()) = Some(json!({
             "provider": chatgpt::LABEL, "model": label, "outcome": r.outcome, "cost_usd": 0.0, "plan": true,
@@ -316,10 +346,6 @@ impl Cloud {
     }
 
     fn has_key(&self, p: Provider) -> bool {
-        // An endpoint of one's own is usable with an address and no key.
-        if p == Provider::Custom && !self.config().custom.base_url.is_empty() {
-            return true;
-        }
         let mut known = self.has_key.lock().unwrap_or_else(|e| e.into_inner());
         *known.entry(p).or_insert_with(|| self.keys.get(p).is_some())
     }
@@ -369,7 +395,9 @@ impl Cloud {
         let mut out = vec![];
         for p in Provider::ALL {
             let pc = cfg.provider(p);
-            if !pc.enabled || !self.has_key(p) {
+            // An address makes a custom endpoint usable, not a saved Keychain credential.
+            let key_optional = p == Provider::Custom && !pc.base_url.is_empty();
+            if !pc.enabled || (!key_optional && !self.has_key(p)) {
                 continue;
             }
             for m in pc.models.iter().filter(|m| m.priced()) {
@@ -414,7 +442,19 @@ impl Cloud {
 
     /// `POST /earendel/cloud/config` (admin): the fields given replace the saved ones.
     pub fn set_config(&self, v: &Value) -> Result<Value, String> {
-        let mut next = self.config().merged(v)?;
+        let current = self.config();
+        let mut next = current.merged(v)?;
+        if v["custom"]["forget_address"] == true {
+            next.custom = CloudConfig::default().custom;
+        }
+        if current.custom.base_url != next.custom.base_url {
+            if self.has_key(Provider::Custom) {
+                return Err(earendel_i18n::pick("Prima rimuovi la chiave dell’endpoint.", "Remove the endpoint key first.").into());
+            }
+            if v["custom"]["models"].is_null() {
+                next.custom.models.clear();
+            }
+        }
         // Prices come from the verified table, never from the request (final26 point 25); a model the
         // table does not know costs the provider's highest known price.
         let custom_base = next.custom.base_url.clone();
@@ -555,8 +595,20 @@ impl Cloud {
         } else {
             e.price.clone()
         };
-        let cost = price.cost(e.input_tokens, e.output_tokens);
-        self.usage.settle(e.reservation, &name_of(e.provider, &e.price.id), cost, e.input_tokens, e.output_tokens, e.outcome != "failed_before_answer");
+        // https://docs.x.ai/developers/cost-tracking — the final usage frame
+        // is cumulative. Do not add a tariff estimate on top of the receipt.
+        use usage::CostSource;
+        let counted = e.outcome != "failed_before_answer";
+        let token_cost = e.anthropic_cost.filter(|_| !estimated).unwrap_or_else(|| price.cost(e.input_tokens, e.output_tokens));
+        let (cost, source, label) = match e.cost_in_usd_ticks {
+            Some(ticks) => (ticks as f64 / 10_000_000_000.0, CostSource::Provider, "provider"),
+            None if !counted => (0.0, CostSource::Estimated, "none"),
+            None if estimated || e.outcome == "interrupted" || e.provider == Provider::Custom =>
+                (token_cost, CostSource::Estimated, "estimated"),
+            None => (token_cost, CostSource::Calculated, "calculated"),
+        };
+        self.usage.settle_with_source(e.reservation, &name_of(e.provider, &e.price.id), cost,
+                                      e.input_tokens, e.output_tokens, counted, source);
         self.egress.append(&egress::Record {
             provider: e.provider.id().into(),
             model: e.price.id.clone(),
@@ -565,13 +617,15 @@ impl Cloud {
             input_tokens: e.input_tokens,
             output_tokens: e.output_tokens,
             cost_usd: cost,
+            cost_source: label,
+            cost_in_usd_ticks: e.cost_in_usd_ticks,
             request_id: e.request_id.clone(),
             outcome: e.outcome.into(),
             elapsed_ms: e.started.elapsed().as_millis() as u64,
             usage_estimated: estimated,
         });
         *self.last.lock().unwrap_or_else(|e| e.into_inner()) = Some(json!({
-            "provider": e.provider.label(), "model": e.price.label, "outcome": e.outcome, "cost_usd": cost,
+            "provider": e.provider.label(), "model": e.price.label, "outcome": e.outcome, "cost_usd": cost, "cost_source": label,
             "t": std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0),
         }));
     }
@@ -580,10 +634,10 @@ impl Cloud {
     /// or could not: `Err` is the reason the person reads, and the facade then answers locally.
     /// Once the provider has begun to answer, failures end the answer with a note instead.
     pub fn start(self: &Arc<Self>, name: &str, body: &Value, mode: Mode) -> Result<(Response, Value), String> {
-        self.start_tracked(name, body, mode, &mut PayloadDispatch::NotAttempted)
+        self.start_tracked(name, body, mode, &mut PayloadDispatch::NotAttempted, None)
     }
 
-    pub(crate) fn start_tracked(self: &Arc<Self>, name: &str, body: &Value, mode: Mode, dispatch: &mut PayloadDispatch) -> Result<(Response, Value), String> {
+    pub(crate) fn start_tracked(self: &Arc<Self>, name: &str, body: &Value, mode: Mode, dispatch: &mut PayloadDispatch, reported: Option<ReportedModel>) -> Result<(Response, Value), String> {
         let cfg = self.config();
         if name.starts_with(chatgpt::PREFIX) {
             if !cfg.enabled {
@@ -597,7 +651,7 @@ impl Cloud {
             } else {
                 body
             };
-            return self.chatgpt.start_tracked(self.clone(), name, body, mode, dispatch);
+            return self.chatgpt.start_tracked(self.clone(), name, body, mode, dispatch, reported);
         }
         let (provider, model_id) = parse_name(name).ok_or(tr("nome di modello cloud non valido"))?;
         if !cfg.enabled {
@@ -630,6 +684,13 @@ impl Cloud {
             Provider::Custom => openai::xai_request(body, &model_id),
         }
         .map_err(|e| trf!("richiesta non convertibile ({})", e))?;
+        // A streamed Grok response only includes its receipt if explicitly requested.
+        // Leave unmarked requests to third-party compatible endpoints alone.
+        if provider == Provider::XAI && (pc.base_url.trim_end_matches('/') == "https://api.x.ai"
+            || body[earendel_job::ollama::JOB_MARK] == true || body["options"][earendel_job::ollama::PERSON_MARK] == true)
+        {
+            payload["stream_options"] = json!({"include_usage": true});
+        }
         // The budget: the prompt at one token per 3 bytes (more than providers count for text) and
         // the answer's whole bound are reserved before anything leaves; the bound is lowered to
         // what the budget left pays for (usage.rs).
@@ -641,10 +702,11 @@ impl Cloud {
         let wanted = payload[bound_key].as_u64().unwrap_or(translate::DEFAULT_OUTPUT_TOKENS as u64);
         let prompt_tokens = (payload.to_string().len() / 3) as u64;
         // A long prompt may cost more (the model's price tier, config.rs).
-        let price = price.for_prompt(prompt_tokens);
-        let input_usd = price.cost(prompt_tokens, 0);
-        let per_token = price.output_per_mtok.unwrap_or(0.0) / 1e6;
-        let reservation = self.usage.reserve(cfg.daily_budget_usd, &name_of(provider, &model_id), input_usd, per_token, wanted)?;
+        let reserved_price = price.for_prompt(prompt_tokens);
+        let input_usd = reserved_price.cost(prompt_tokens, 0);
+        let per_token = reserved_price.output_per_mtok.unwrap_or(0.0) / 1e6;
+        let reservation = self.usage.reserve(cfg.daily_budget_usd, &name_of(provider, &model_id), input_usd, per_token, wanted)
+            .inspect_err(|_| *dispatch = PayloadDispatch::BudgetRefused)?;
         payload[bound_key] = json!(reservation.max_tokens);
         let bytes = payload.to_string().into_bytes();
         let base = pc.base_url.trim_end_matches('/');
@@ -667,7 +729,8 @@ impl Cloud {
         let request = net::Request { url, method: Some("POST".into()), data: Some(bytes.clone()), headers, timeout: Some(READ_TIMEOUT) };
         let started = Instant::now();
         let out_guard = self.out();
-        let mut ended = Ended { provider, price: price.clone(), bytes_out: bytes.len() as u64, bytes_in: 0, input_tokens: 0, output_tokens: 0,
+        let mut ended = Ended { provider, price: if provider == Provider::Anthropic { price.clone() } else { reserved_price },
+                                bytes_out: bytes.len() as u64, bytes_in: 0, input_tokens: 0, output_tokens: 0, cost_in_usd_ticks: None, anthropic_cost: None,
                                 request_id: String::new(), outcome: "failed_before_answer", started, reservation };
         let mut up = match dispatch.send(&request) {
             Ok(r) => r,
@@ -683,7 +746,13 @@ impl Cloud {
         drop(request);
         ended.request_id = up.header("request-id").or_else(|| up.header("x-request-id")).unwrap_or("").to_string();
         let identity = json!({"id": name, "model": price.label, "provider": provider.label()});
-        let notice = body["format"].is_null().then(|| trf!("_Risposta da {} ({}): la conversazione è uscita dal Mac._\n\n", price.label, provider.label()));
+        let notice = body["format"].is_null().then(|| {
+            if provider == Provider::Custom && loopback_endpoint(base) {
+                trf!("_Risposta da {} tramite un endpoint su questo Mac. L’endpoint può inoltrare i messaggi._\n\n", price.label)
+            } else {
+                trf!("_Risposta da {} ({}): la conversazione è uscita dal Mac._\n\n", price.label, provider.label())
+            }
+        });
         let streaming = body["stream"].as_bool().unwrap_or(true);
         let cloud = self.clone();
         let model_name = name.to_string();
@@ -732,6 +801,15 @@ impl Cloud {
                         if let Some(u) = v.get("usage").filter(|u| u.is_object()) {
                             ended.input_tokens = u["prompt_tokens"].as_u64().unwrap_or(ended.input_tokens);
                             ended.output_tokens = u["completion_tokens"].as_u64().unwrap_or(ended.output_tokens);
+                            if provider == Provider::XAI {
+                                // Some Grok models report reasoning outside completion_tokens.
+                                if let Some(total) = u["total_tokens"].as_u64() {
+                                    ended.output_tokens = ended.output_tokens.max(total.saturating_sub(ended.input_tokens));
+                                }
+                                if let Some(ticks) = u["cost_in_usd_ticks"].as_u64() {
+                                    ended.cost_in_usd_ticks = Some(ticks);
+                                }
+                            }
                         }
                         vec![v]
                     }
@@ -745,6 +823,7 @@ impl Cloud {
             if provider == Provider::Anthropic {
                 ended.input_tokens = events.input_tokens;
                 ended.output_tokens = events.output_tokens;
+                ended.anthropic_cost = Some(events.cost(&ended.price));
                 if ended.outcome == "failed_before_answer" {
                     ended.outcome = if events.refused { "refused_by_provider" } else { "ok" };
                 }
@@ -791,9 +870,9 @@ impl Cloud {
                 let result = run(&mut |f: Value| out.send(format!("{f}\n").as_bytes()), &mut ended);
                 match result {
                     Ok(mut s) => {
-                        let sent = out.send(format!("{}\n", s.finish()).as_bytes());
+                        // Publish the receipt before the UI can observe completion.
                         cloud.finish(ended);
-                        sent
+                        out.send(format!("{}\n", s.finish()).as_bytes())
                     }
                     Err(e) => {
                         // The caller went away: what was spent still counts.
@@ -852,6 +931,28 @@ fn request_id_of_error(e: &earendel_host::resident_model::io::PyExc) -> String {
     net::error_header(e, "request-id").or_else(|| net::error_header(e, "x-request-id")).unwrap_or("").to_string()
 }
 
+fn chat_refusal(e: &earendel_host::resident_model::io::PyExc) -> &'static str {
+    let Some((_, status, _, body)) = &e.http else { return "cloud_unavailable" };
+    match *status {
+        400 => {
+            let error = serde_json::from_slice::<Value>(body).unwrap_or_default();
+            let message = error["error"]["message"].as_str().unwrap_or("").to_ascii_lowercase();
+            if message.contains("max_tokens") && ["maximum", "exceed", "too large", "greater than", ">"].iter().any(|s| message.contains(*s)) {
+                "cloud_response_limit"
+            } else if message.contains("credit balance is too low") {
+                "cloud_credit"
+            } else {
+                "cloud_rejected"
+            }
+        }
+        401 | 403 => "cloud_auth",
+        402 => "cloud_credit",
+        429 => "cloud_rate_limit",
+        500..=599 => "cloud_unavailable",
+        _ => "cloud_rejected",
+    }
+}
+
 /// Why a call failed before any answer, in the person's words.
 fn failure(e: &earendel_host::resident_model::io::PyExc, p: Provider) -> String {
     let label = p.label();
@@ -898,4 +999,41 @@ pub fn connect_rows(p: Provider, listed: &Value, chosen: &[String]) -> Vec<Value
     unknown.sort_by(|a, b| a["id"].as_str().cmp(&b["id"].as_str()));
     known.append(&mut unknown);
     known
+}
+
+#[test]
+fn loopback_endpoint_matches_the_host_not_a_prefix_or_path() {
+    for base in ["http://127.0.0.1:8000", "https://localhost/api", "http://[::1]", "https://[::1]:4000/proxy"] {
+        assert!(loopback_endpoint(base), "{base}");
+    }
+    for base in ["https://localhost.example", "https://127.0.0.1.example", "https://localhost@elsewhere", "https://remote/localhost"] {
+        assert!(!loopback_endpoint(base), "{base}");
+    }
+}
+
+#[test]
+fn custom_endpoint_status_distinguishes_a_saved_key_from_a_usable_address() {
+    let dir = std::env::temp_dir().join(format!("earendel-endpoint-status-{}", std::process::id()));
+    std::fs::create_dir(&dir).unwrap();
+    let cloud = Cloud::new(&dir, Box::new(keys::MemoryKeys::default()), String::new());
+    let without = cloud.set_config(&json!({
+        "enabled": true,
+        "custom": {"enabled": true, "base_url": "http://localhost:1234", "models": [{"id": "local-model", "label": "Local"}]}
+    })).unwrap();
+    let with = cloud.set_key(&json!({"provider": "custom", "key": "fake-key-for-this-test-only"})).unwrap();
+    assert!(cloud.set_config(&json!({"custom":{"forget_address":true}})).is_err());
+    let removed = cloud.set_key(&json!({"provider": "custom", "remove": true})).unwrap();
+    let changed = cloud.set_config(&json!({"custom":{"base_url":"http://127.0.0.1:8899"}})).unwrap();
+    assert_eq!(changed["providers"]["custom"]["models"], json!([]));
+    let reset = cloud.set_config(&json!({"custom":{"forget_address":true}})).unwrap();
+    assert_eq!(reset["providers"]["custom"]["base_url"], "");
+    assert_eq!(reset["providers"]["custom"]["enabled"], false);
+    assert_eq!(reset["providers"]["custom"]["models"], json!([]));
+    assert_eq!(reset["providers"]["openai"], without["providers"]["openai"]);
+    std::fs::remove_dir_all(&dir).unwrap();
+    for (status, saved) in [(without, false), (with, true), (removed, false)] {
+        let endpoint = &status["providers"]["custom"];
+        assert_eq!(endpoint["has_key"], saved);
+        assert_eq!(endpoint["models"][0]["usable"], true);
+    }
 }

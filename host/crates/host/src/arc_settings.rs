@@ -83,7 +83,33 @@ pub struct ArcSettings {
     pub job_thinking: std::collections::BTreeMap<String, String>,
 }
 
+/// A stored choice may be from the previous model in the same slot. An unavailable
+/// table must not discard a valid choice. Match the composer when a table is present.
+pub(crate) fn available_level<'a>(value: &'a str, row: &'a Value) -> Option<&'a str> {
+    use earendel_core::thinking::{AUTO, OFF, ON};
+    let id = value.strip_prefix("effort:").unwrap_or(value);
+    if id.is_empty() || id == AUTO { return None; }
+    let Some(levels) = row["levels"].as_array() else { return Some(id) };
+    let id = match id { "off" | "none" | "false" => OFF, "on" | "true" => ON, other => other };
+    if levels.iter().any(|l| l["id"] == id) { return Some(id); }
+    // The engine orders named efforts from lowest to highest.
+    if id == OFF {
+        return levels.first()?.get("id")?.as_str().filter(|l| *l != ON);
+    }
+    None
+}
+
 impl ArcSettings {
+    pub(crate) fn job_level_in(&self, chosen: Option<&str>, model: &str, row: &Value) -> Option<String> {
+        let default = row["job_default"].as_str();
+        if !row["levels"].is_array() { return self.job_level(chosen, model, default); }
+        use earendel_core::thinking::{OFF, ON, OLD_LEVELS};
+        [chosen, self.job_thinking.get(model).map(String::as_str), default].into_iter().flatten()
+            .filter(|l| level_shape(l) && !OLD_LEVELS.contains(l))
+            .find_map(|l| available_level(l, row))
+            .map(|l| if l == OFF || l == ON { l.to_string() } else { format!("effort:{l}") })
+    }
+
     /// The level a job thinks at: the one the person chose for it in the chat (`chosen`, not
     /// Automatico), else this model's in Impostazioni › Modelli, else the model's line of the
     /// engine's table (`table_default`, earendel_core::thinking `job_default`), else none (the
@@ -191,6 +217,18 @@ mod tests {
 
     /// Impostazioni › Modelli › «Quanto pensa Arc mentre lavora» (2026-11-29): the chat's choice for the
     /// job first, then the model's, else the measured rules.
+    #[test]
+    fn old_reasoning_choices_follow_the_new_model_in_the_slot() {
+        let row = earendel_core::thinking::describe(earendel_core::thinking::FAMILIES.iter()
+            .find(|f| f.id == "muse-glimmer").unwrap());
+        let settings = ArcSettings::from_value(&json!({"job_thinking":{"heavy":"spento"}}));
+        assert_eq!(settings.job_level_in(None, "heavy", &row).as_deref(), Some("effort:low"));
+        assert_eq!(settings.job_level_in(Some("effort:max"), "heavy", &row).as_deref(), Some("effort:low"));
+        assert_eq!(settings.job_level_in(Some("effort:high"), "heavy", &row).as_deref(), Some("effort:high"));
+        assert_eq!(ArcSettings::default().job_level_in(Some("acceso"), "heavy", &row).as_deref(), Some("effort:medium"));
+        assert_eq!(settings.job_level_in(None, "heavy", &Value::Null).as_deref(), Some("spento"));
+    }
+
     #[test]
     fn a_jobs_level_is_the_chats_choice_then_the_models_then_none() {
         let s = ArcSettings::from_value(&json!({"job_thinking": {"qwen3.6:35b-coding": "acceso", "qwen3.5:9b": "auto", "x": "../etc", "y": 3}}));

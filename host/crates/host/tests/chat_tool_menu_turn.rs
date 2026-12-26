@@ -5,7 +5,7 @@
 //!
 //! A loopback engine answers the chat calls; what each call offered is checked.
 
-use earendel_chat::{api, Body, ChatService, Config, Request};
+use earendel_chat::{api, service::DelegationReviewers, Body, ChatService, Config, Request};
 use earendel_host::chat_v1::runner::ArcRunner;
 use serde_json::{json, Value};
 use std::io::{BufRead, BufReader, Read, Write};
@@ -13,8 +13,7 @@ use std::net::TcpListener;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-/// `/api/chat`: a question with «[cerca]» first asks for `cerca_sessioni`, then answers; every
-/// other call answers at once. The bodies are kept.
+/// `/api/chat`: scripted search, proposed review, or a direct answer. Keep each request.
 fn engine() -> (u16, Arc<Mutex<Vec<Value>>>) {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let port = listener.local_addr().unwrap().port();
@@ -54,7 +53,11 @@ fn engine() -> (u16, Arc<Mutex<Vec<Value>>>) {
                 let messages = request["messages"].as_array().cloned().unwrap_or_default();
                 let asks = messages.iter().any(|m| m["role"] == "user" && m["content"].as_str().is_some_and(|c| c.contains("[cerca]")));
                 let answered = messages.iter().any(|m| m["role"] == "tool");
-                let message = if asks && !answered {
+                let review = messages.iter().any(|m| m["role"] == "user" && m["content"].as_str().is_some_and(|c| c.contains("[review]")));
+                let message = if review && !answered {
+                    json!({"role":"assistant","content":"","tool_calls":[{"function":{"name":"delegate_edit",
+                        "arguments":{"task":"Crea un convertitore di date.","reviewer":"claude"}}}]})
+                } else if asks && !answered {
                     json!({"role": "assistant", "content": "", "tool_calls": [{"function": {"name": "cerca_sessioni", "arguments": {"query": "treno stazione"}}}]})
                 } else {
                     json!({"role": "assistant", "content": "Fatto."})
@@ -118,8 +121,14 @@ async fn a_turn_offers_the_tools_the_menu_chose() {
     std::env::set_var(earendel_address::PORT_ENV, port.to_string());
     std::fs::create_dir_all(support.join("chat")).unwrap();
     std::fs::write(support.join("chat/person.json"), r#"{"id":"test-person","from":"local"}"#).unwrap();
-    let runner = ArcRunner { projects, engine_port: Some(port), web: None };
-    let config = Config { tools: Some(Box::new(earendel_host::chat_v1::tool_menu::entries)), ..Config::default() };
+    let runner = ArcRunner { projects: projects.clone(), engine_port: Some(port), web: None };
+    let config = Config {
+        tools: Some(Box::new(earendel_host::chat_v1::tool_menu::entries)),
+        terminal_level: Some(Box::new(|| "open".into())),
+        delegation_reviewers: Box::new(|| Some(DelegationReviewers { claude: true, grok: false })),
+        project_folder: Some(Box::new(move |name| earendel_host::chat_v1::runner::named_folder(&projects, "test-person", Some(name)))),
+        ..Config::default()
+    };
     let svc = ChatService::open(&base.join("chat"), config, Arc::new(runner)).unwrap();
 
     // The menu, in Italian, with 0.5's defaults.
@@ -148,6 +157,68 @@ async fn a_turn_offers_the_tools_the_menu_chose() {
     assert_eq!(names, ["Write a file", "Connectors", "Past sessions"]);
     assert_eq!(list["tools"][0]["description"], "Makes a file in the chat, ready to download.");
     std::env::set_var("EARENDEL_LANGUAGE", "it");
+
+    // Inspect the first request to the loopback model, before it chooses any action.
+    // A feature of a project must not hide the delegation option. Actual document
+    // work and a read-only question must not gain it.
+    for (text, delegable) in [
+        ("Realizzami un'app per creare etichette e salvarle in PDF.", true),
+        ("Prepara un PDF per la mia app.", false),
+        ("Rispondi solo in chat. Come funziona la stampa?", false),
+    ] {
+        let (_, chat) = call(&svc, "POST", "/conversations", json!({})).await;
+        let id = chat["id"].as_str().unwrap();
+        let before = seen.lock().unwrap().len();
+        let (status, sent) = call(&svc, "POST", &format!("/conversations/{id}/messages"),
+            json!({"client_message_id": format!("menu-{id}"), "text": text})).await;
+        assert_eq!(status, 202, "{sent}");
+        ended(&svc, id, sent["assistant"]["id"].as_str().unwrap()).await;
+        let request = seen.lock().unwrap()[before].clone();
+        assert!(request["messages"].as_array().unwrap().iter().any(|m| m["role"] == "user"
+            && m["content"].as_str().is_some_and(|s| s.contains(text))), "missing user request: {text}");
+        let tools = offered(&request);
+        assert_eq!(tools.iter().any(|t| t == "delegate_edit"), delegable, "{text}: {tools:?}");
+        if delegable {
+            assert!(tools.iter().any(|t| t == "start_project"), "{text}: {tools:?}");
+            let tool = request["tools"].as_array().unwrap().iter().find(|t| t["function"]["name"] == "delegate_edit").unwrap();
+            assert_eq!(tool["function"]["parameters"]["properties"]["reviewer"]["enum"], json!(["none", "claude"]));
+            assert!(!tool.to_string().to_lowercase().contains("grok"));
+        } else if text.starts_with("Prepara") {
+            assert!(tools.iter().any(|t| t == "write_file"), "{text}: {tools:?}");
+        }
+    }
+
+    // The local model can propose a team without the person naming one. Its
+    // call cannot start an external agent, create a project or authorize a retry.
+    let (_, chat) = call(&svc, "POST", "/conversations", json!({})).await;
+    let id = chat["id"].as_str().unwrap();
+    let text = "[review] Crea un convertitore di date e fallo controllare da un secondo agente.";
+    let (status, sent) = call(&svc, "POST", &format!("/conversations/{id}/messages"),
+        json!({"client_message_id": "review", "text": text})).await;
+    assert_eq!(status, 202, "{sent}");
+    let assignments = || svc.store().conn().query_row(
+        "SELECT COUNT(*) FROM external_assignments WHERE conversation_id=?1", [id], |r| r.get::<_, i64>(0)).unwrap();
+    let card = tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let (_, snap) = call(&svc, "GET", &format!("/conversations/{id}"), Value::Null).await;
+            if let Some(card) = snap["approvals"].as_array().unwrap().iter().find(|a| a["reason"] == "delegate_edit") {
+                break card.clone();
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    }).await.expect("no delegation consent");
+    assert_eq!(card["kind"], "cloud_consent");
+    assert_eq!(card["status"], "pending");
+    let preview = card["text"].as_str().unwrap();
+    assert!(preview.starts_with("Codex → Claude Code") && preview.ends_with("Crea un convertitore di date."), "{preview}");
+    assert_eq!(assignments(), 0);
+    let (status, _) = call(&svc, "POST", &format!("/approvals/{}", card["id"].as_str().unwrap()),
+        json!({"answer_id":"decline", "allow":false})).await;
+    assert_eq!(status, 200);
+    let done = ended(&svc, id, sent["assistant"]["id"].as_str().unwrap()).await;
+    assert_eq!(done["status"], "complete", "{done}");
+    assert_eq!(assignments(), 0);
+    assert!(svc.store().conn().query_row("SELECT project IS NULL FROM conversations WHERE id=?1", [id], |r| r.get::<_, bool>(0)).unwrap());
 
     let (_, conv) = call(&svc, "POST", "/conversations", json!({})).await;
     let conv = conv["id"].as_str().unwrap().to_string();

@@ -12,6 +12,111 @@ fn with_sh(name: &str) -> earendel_chat::ChatService {
     service_with(name, Config { shell: Some("/bin/sh".into()), ..Config::default() }).0
 }
 
+const SESSIONS: &str = "/terminals/sessions";
+
+fn project_service(level: &'static str, dir: &std::path::Path) -> earendel_chat::ChatService {
+    let path = dir.to_path_buf();
+    service_with("session-server", Config {
+        terminal_level: Some(Box::new(move || level.to_owned())),
+        project_folder: Some(Box::new(move |name: &str| {
+            matches!(name, "one" | "two").then(|| (name.to_owned(), path.join(name)))
+        })),
+        ..Config::default()
+    }).0
+}
+
+async fn select(svc: &earendel_chat::ChatService, id: &str, name: &str) {
+    assert_eq!(call(svc, "PATCH", &format!("/conversations/{id}"), json!({"project": name})).await.0, 200);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn managed_sessions_never_open_without_a_project_or_escape_a_fenced_terminal() {
+    let dir = temp_dir("session-fences");
+    std::fs::create_dir(dir.join("one")).unwrap();
+    for level in ["protected", "ask", "open"] {
+        let svc = project_service(level, &dir);
+        let id = conversation(&svc).await;
+        let list = format!("{SESSIONS}?conversation_id={id}");
+        assert_eq!(call(&svc, "GET", &list, Value::Null).await.0, 409);
+        select(&svc, &id, "one").await;
+        if level != "open" {
+            assert_eq!(call(&svc, "GET", &list, Value::Null).await.0, 409);
+            assert_eq!(call(&svc, "POST", SESSIONS, json!({"conversation_id": id, "kind":"shell", "name":"one"})).await.0, 409);
+            assert_eq!(call(&svc, "POST", SESSIONS, json!({"conversation_id": id, "kind":"grok", "name":"review"})).await.0, 409);
+            assert_eq!(call(&svc, "POST", &format!("{SESSIONS}/stop"), json!({"conversation_id": id, "id":"other"})).await.0, 409);
+        } else {
+            for mut body in [
+                json!({"kind":"shell", "name":"x", "cwd":"/tmp"}),
+                json!({"kind":"codex", "name":"x", "command":"untrusted"}),
+                json!({"kind":"grok", "name":"x", "command":"untrusted"}),
+                json!({"kind":"grok", "name":"x", "host":"other"}),
+                json!({"kind":"grok", "name":"x", "env":{"GROK_HOME":"other"}}),
+                json!({"kind":"shell", "name":"x", "id":"stale"}),
+                json!({"kind":"shell", "name":"x", "env":{}}),
+                json!({"kind":"ssh", "name":"x", "host":"-t", "folder":"a"}),
+                json!({"kind":"ssh", "name":"x", "host":"worker", "folder":"a/../b"}),
+                json!({"kind":"unknown", "name":"x"}),
+                json!({"kind":"shell", "name":"x", "cols":0}),
+            ] {
+                body["conversation_id"] = json!(id);
+                assert_eq!(call(&svc, "POST", SESSIONS, body.clone()).await.0, 400, "{body}");
+            }
+        }
+        assert_eq!(call(&svc, "GET", "/terminals", Value::Null).await.1["terminals"], json!([]));
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn managed_sessions_recover_the_same_shell_in_a_new_host_and_enforce_ownership() {
+    let dir = temp_dir("session-continuity");
+    for name in ["one", "two"] { std::fs::create_dir(dir.join(name)).unwrap(); }
+    let svc = project_service("open", &dir);
+    let conv = conversation(&svc).await;
+    select(&svc, &conv, "one").await;
+    let list = format!("{SESSIONS}?conversation_id={conv}");
+    let (status, catalog) = call(&svc, "GET", &list, Value::Null).await;
+    assert_eq!(status, 200, "{catalog}");
+    if catalog["tmux"] == false {
+        assert_eq!(call(&svc, "POST", SESSIONS, json!({"conversation_id":conv, "kind":"shell","name":"offline"})).await.0, 503);
+        return;
+    }
+    let (status, client) = call(&svc, "POST", SESSIONS, json!({"conversation_id":conv, "kind":"shell","name":"My session"})).await;
+    assert_eq!(status, 201, "{client}");
+    let session = client["session_id"].as_str().unwrap();
+    let tab = client["id"].as_str().unwrap();
+    assert_ne!(session, tab);
+    let mut out = Stream::open(&svc, &format!("/terminals/{tab}/stream")).await;
+    assert_eq!(input(&svc, tab, "export CHECK_VALUE=123; echo token-$((CHECK_VALUE+1))\n").await, 204);
+    assert!(read_until(&mut out, "token-124").await.0.contains("token-124"));
+    drop(out);
+    assert_eq!(call(&svc, "DELETE", &format!("/terminals/{tab}"), Value::Null).await.0, 204);
+    drop(svc);
+    let svc = project_service("open", &dir);
+    let conv = conversation(&svc).await;
+    let list = format!("{SESSIONS}?conversation_id={conv}");
+    let request = json!({"conversation_id":conv, "id":session});
+    select(&svc, &conv, "two").await;
+    assert_eq!(call(&svc, "GET", &list, Value::Null).await.1["sessions"], json!([]));
+    for path in [SESSIONS, "/terminals/sessions/stop"] {
+        assert_eq!(call(&svc, "POST", path, request.clone()).await.0, 404);
+    }
+    select(&svc, &conv, "one").await;
+    assert_eq!(call(&svc, "GET", &list, Value::Null).await.1["sessions"][0]["id"], session);
+    let (status, next) = call(&svc, "POST", SESSIONS, request.clone()).await;
+    assert_eq!(status, 201, "{next}");
+    assert_ne!(next["id"], tab);
+    let tab = next["id"].as_str().unwrap();
+    let mut out = Stream::open(&svc, &format!("/terminals/{tab}/stream")).await;
+    assert_eq!(input(&svc, tab, "echo resumed-$((CHECK_VALUE+2))\n").await, 204);
+    let (text, _, _) = read_until(&mut out, "resumed-125").await;
+    let stop = call(&svc, "POST", "/terminals/sessions/stop", request.clone()).await;
+    assert_eq!(stop.0, 200, "{stop:?}");
+    assert!(text.contains("resumed-125"), "{text:?}");
+    assert_eq!(call(&svc, "POST", SESSIONS, request).await.0, 404);
+    assert_eq!(call(&svc, "GET", &list, Value::Null).await.1["sessions"], json!([]));
+    eprintln!("Preserved shell state across a new service. Other project and stale session rejected.");
+}
+
 fn decode(b64: &str) -> Vec<u8> {
     const T: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     let mut out = Vec::new();

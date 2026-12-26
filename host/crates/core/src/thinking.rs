@@ -114,7 +114,15 @@ pub const QWEN4_LEVELS: [Level; 3] = [
     level("xhigh", "Extra high", "Altissimo", "reasons longest", "ragiona più a lungo"),
 ];
 
-pub const FAMILIES: [Family; 7] = [
+/// Muse Glimmer 1.5 requires one of these four efforts. Its template rejects "none".
+pub const MUSE_LEVELS: [Level; 4] = [
+    level("low", "Low", "Basso", "reasons briefly", "ragiona poco"),
+    level("medium", "Medium", "Medio", "reasons more", "ragiona di più"),
+    level("high", "High", "Alto", "reasons at length", "ragiona a lungo"),
+    level("xhigh", "Extra high", "Altissimo", "reasons longest", "ragiona più a lungo"),
+];
+
+pub const FAMILIES: [Family; 8] = [
     Family { id: "qwen3.5", title: "Qwen3.5", architectures: &["qwen35"], names: &["qwen3.5"],
         control: Control::Switch { default_on: true }, server_default_on: true, chat_default: AUTO, job_default: AUTO,
         source: "tokenizer.chat_template of Qwen3.5-4B-Q8_0.gguf (ggml-org 8d43d974), read 2026-11-29; misura-ragionamento step 1" },
@@ -159,6 +167,9 @@ pub const FAMILIES: [Family; 7] = [
     Family { id: "qwen4", title: "Qwen4", architectures: &["qwen4exp", "qwen4_moe"], names: &["qwen4"],
         control: Control::SwitchEffort { values: &QWEN4_LEVELS }, server_default_on: true, chat_default: "high", job_default: AUTO,
         source: "tokenizer.chat_template of Qwen4-35B-A3B-Q8_0 (ggml-org 06c1bf24), read 2026-12-04" },
+    Family { id: "muse-glimmer", title: "Muse Glimmer", architectures: &["muse-glimmer"], names: &["muse-glimmer-1.5", "muse glimmer 1.5"],
+        control: Control::Effort { off: "low", off_floor: 0, values: &MUSE_LEVELS }, server_default_on: true, chat_default: "medium", job_default: "medium",
+        source: "tokenizer.chat_template of Muse-Glimmer-1.5-30B-Q8_0.gguf (unsloth 3fd47b68), read 2026-12-23" },
 ];
 
 /// The family of a GGUF from its metadata: a line of [`FAMILIES`] by architecture, then by name;
@@ -218,6 +229,10 @@ pub fn can_think(metadata: Option<&Map<String, Value>>, fallback: bool) -> bool 
 pub fn levels(control: Control) -> Vec<Level> {
     match control {
         Control::Effort { off, values, .. } if !values.is_empty() => {
+            // A minimum that is itself a named level cannot turn reasoning off.
+            if values.first().and_then(|l| l.effort) == Some(off) {
+                return values.to_vec();
+            }
             let mut all = vec![Level { effort: Some(off), ..OFF_LEVEL }];
             all.extend_from_slice(values);
             all
@@ -255,7 +270,8 @@ pub fn nearest(control: Control, from: Control, id: &str) -> &'static str {
         return l.id;
     }
     if id == OFF {
-        return to.iter().find(|l| l.id == OFF).map_or(AUTO, |l| l.id);
+        // A model that has named efforts but no Off starts at its lowest effort.
+        return to.first().filter(|l| l.effort.is_some()).map_or(AUTO, |l| l.id);
     }
     // On, carried to a model with named efforts: it decides per message.
     if id == ON {
@@ -308,8 +324,13 @@ pub fn apply(control: Control, think: &Value, cap: Option<u64>) -> Applied {
             Control::Switch { .. } | Control::SwitchEffort { .. } => {
                 vars.insert("enable_thinking".into(), json!(false));
             }
-            Control::Effort { off, .. } => {
+            Control::Effort { off, values, .. } => {
                 vars.insert("reasoning_effort".into(), json!(off));
+                if let Some(min) = values.first().filter(|l| l.effort == Some(off)) {
+                    // Startup, the router and old chats can still request Off.
+                    // Report what the template actually receives, also on the direct wire.
+                    return Applied { vars, effort: Some(off.into()), tokens: cap, level: min.id.into() };
+                }
             }
             Control::Unknown | Control::Both => {
                 vars.insert("enable_thinking".into(), json!(false));
@@ -468,7 +489,7 @@ mod tests {
         // Named efforts only where they were measured on this Mac (2026-11-29): Inkling 2 and Qwen3.8; on the
         // Qwen4 trial branch also Qwen4, whose «low» the trial measures (docs/models/qwen4-35b-a3b-trial.md).
         for f in FAMILIES {
-            assert_eq!(has_named_levels(f.control), ["inkling2", "qwen3.8", "qwen4"].contains(&f.id), "{}", f.id);
+            assert_eq!(has_named_levels(f.control), ["inkling2", "qwen3.8", "qwen4", "muse-glimmer"].contains(&f.id), "{}", f.id);
         }
         assert_eq!(FAMILIES.iter().find(|f| f.id == "gemma4").map(|f| (f.control, f.server_default_on)),
                    Some((Control::Switch { default_on: false }, true)), "template off, server on");
@@ -612,7 +633,8 @@ mod tests {
         assert_eq!(default("inkling2"), Some(("medium", "medium")));
         assert_eq!(default("qwen3.8"), Some(("medium", "medium")));
         assert_eq!(default("qwen4"), Some(("high", AUTO)), "a level change rewrites Qwen4's first prompt line");
-        for f in FAMILIES.iter().filter(|f| !["gemma4", "inkling2", "qwen3.8", "qwen4"].contains(&f.id)) {
+        assert_eq!(default("muse-glimmer"), Some(("medium", "medium")));
+        for f in FAMILIES.iter().filter(|f| !["gemma4", "inkling2", "qwen3.8", "qwen4", "muse-glimmer"].contains(&f.id)) {
             assert_eq!((f.chat_default, f.job_default), (AUTO, AUTO), "{}", f.id);
         }
         // Every job default with levels is one of the model's own levels.
@@ -640,5 +662,27 @@ mod tests {
         assert_eq!(Value::Object(on.vars), json!({"enable_thinking": true}));
         let ids: Vec<&str> = levels(qwen4.control).iter().map(|l| l.id).collect();
         assert_eq!(ids, [OFF, "low", "high", "xhigh"]);
+    }
+
+    #[test]
+    fn muse_glimmer_startup_and_chat_send_only_supported_efforts() {
+        let f = family_of(Some(&meta("muse-glimmer", "Muse-Glimmer-1.5-30B", "{{ reasoning_effort }}")));
+        let allowed = ["low", "medium", "high", "xhigh"];
+        for v in [json!(false), json!("spento"), json!("none"), json!("off"), json!("false")] {
+            let startup = apply(f.control, &v, None);
+            assert_eq!(Value::Object(startup.vars), json!({"reasoning_effort": "low"}), "{v}");
+            assert_eq!(startup.level, "low");
+            assert_eq!(startup.effort.as_deref(), Some("low"));
+        }
+        assert_eq!(levels(f.control).iter().map(|l| l.id).collect::<Vec<_>>(), allowed);
+        assert_eq!(nearest(f.control, Control::Unknown, OFF), "low");
+        for effort in allowed {
+            let sent = apply(f.control, &json!(effort), None);
+            assert_eq!(sent.level, effort);
+            assert_eq!(sent.effort.as_deref(), Some(effort));
+            assert_eq!(Value::Object(sent.vars), json!({"reasoning_effort":effort}));
+        }
+        assert_eq!((f.chat_default, f.job_default), ("medium", "medium"));
+        assert!(apply(f.control, &Value::Null, None).vars.is_empty());
     }
 }

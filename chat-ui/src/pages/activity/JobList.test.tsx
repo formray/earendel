@@ -21,6 +21,14 @@ const panel = (props: Partial<Parameters<typeof JobList>[0]> = {}) =>
   renderPage(<JobList jobs={[done, running]} now={NOW} heading={(j) => (j.id === "j-run" ? "Make a todo app" : "Add a footer")} density="compact" commands="all" {...props} />);
 
 describe("the shared job list (side panel, Arc's commands, the activity page)", () => {
+  it("translates only the known host restart in a job's own error", () => {
+    fakeHost(() => [200, { job_id: "x", commands: [] }]);
+    const failed = job({ status: "failed", error: "Earendel restarted while this answer was being written." });
+    renderPage(<JobList jobs={[failed, { ...failed, id: "other", error: "History" }]} now={NOW} heading={j => j.id} />, "it");
+    expect(screen.getByText("Earendel si è riavviato mentre Arc scriveva questa risposta.")).toBeTruthy();
+    expect(screen.getByText("History")).toBeTruthy();
+  });
+
   it("puts running work first, headed by the caller's words, with no Open the chat when not asked", () => {
     fakeHost(() => [200, { job_id: "x", commands: [] }]);
     panel();

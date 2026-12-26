@@ -4,12 +4,58 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import type { ChatApi } from "@/api/client";
 import type { Conversation } from "@/contract";
 import { emptyApp } from "@/state/app";
+import { fromSnapshot } from "@/state/conversation";
 import { useStore } from "@/state/store";
 import { useHostProjects } from "@/state/projects";
 import { FILES_EVENT } from "./Composer";
 import { ConversationView } from "./ConversationView";
 
 const trip: Conversation = { id: "c2", title: "Trip to Lisbon", created_at: 1, updated_at: 1, pinned: false, archived: false, personal_memory: true, params: {}, variables: {}, seq: 1, model: "light" };
+
+it("returns from the composer to the pending delegation, focusing the group without answering it", async () => {
+  const consent = vi.fn();
+  const scroll = vi.fn();
+  const original = Element.prototype.scrollIntoView;
+  Element.prototype.scrollIntoView = scroll;
+  vi.spyOn(HTMLElement.prototype, "offsetHeight", "get").mockReturnValue(400);
+  vi.spyOn(Element.prototype, "clientHeight", "get").mockReturnValue(400);
+  vi.spyOn(Element.prototype, "clientWidth", "get").mockReturnValue(600);
+  vi.stubGlobal("IntersectionObserver", class {
+    observe() {}
+    disconnect() {}
+  });
+  const chat = { ...trip, current_message_id: "a" };
+  useStore.setState({
+    api: { answer: consent, patchConversation: vi.fn(() => Promise.resolve(chat)) } as unknown as ChatApi,
+    models: { models: [{ id: "light", name: "light", available: true, reasoning: [], vision: false, cloud: false }], default: "light" },
+    app: { ...emptyApp(), conversations: { c2: chat } }, activeId: "c2", convError: undefined,
+    conv: fromSnapshot({
+      conversation: chat, seq: 1, jobs: [],
+      messages: [{ id: "a", conversation_id: "c2", role: "assistant", status: "running",
+        created_at: 100, updated_at: 300, attachments: [], parts: [
+          { type: "text", text: "Long preamble ".repeat(120) },
+          { type: "approval", approval_id: "ask" },
+        ] }],
+      approvals: [{ id: "ask", kind: "cloud_consent", reason: "delegate_edit", status: "pending",
+        created_at: 200, expires_at: Date.now() + 90_000, message_id: "a", conversation_id: "c2", text: "Permission" }],
+    }),
+  });
+  try {
+    render(<ConversationView id="c2" />, { wrapper: Tooltip.Provider });
+    const request = await screen.findByRole("group", { name: /Codex/ });
+    const reveal = screen.getByRole("button", { name: "Show request" });
+    reveal.focus();
+    fireEvent.click(reveal);
+    await waitFor(() => expect(document.activeElement).toBe(request));
+    expect(scroll.mock.instances).toContain(request.querySelector("[data-delegation-actions]"));
+    expect(consent).not.toHaveBeenCalled();
+  } finally {
+    cleanup();
+    vi.restoreAllMocks();
+    vi.unstubAllGlobals();
+    Element.prototype.scrollIntoView = original;
+  }
+});
 
 describe("switching chats never blinks the window's frame", () => {
   afterEach(cleanup);

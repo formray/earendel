@@ -6,7 +6,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 /// `PROTOCOL_VERSION` of the TypeScript contract and of `GET /system` and `hello`.
-pub const PROTOCOL: &str = "1.66.0";
+pub const PROTOCOL: &str = "1.67.0";
 /// The characters of a job's request ([`Job::request`]).
 pub const REQUEST_CHARS: usize = 500;
 /// The presentation's answer-language lines, exactly as it writes them in either language: a memory
@@ -613,6 +613,22 @@ pub struct ApprovalAnswer {
     pub answered_at: i64,
 }
 
+/// The host's proposed scope, independent of the wording of the brief.
+/// A possible connector write still requires separate consent for each call.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default)]
+pub struct DelegationConsentInfo {
+    pub project: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reviewer: Option<String>,
+    pub astra: bool,
+    pub connectors: Vec<String>,
+    pub can_write: bool,
+    pub review_reads: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub temporary_blender: Option<bool>,
+    pub unavailable: Vec<String>,
+}
+
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 pub struct Approval {
     pub id: String,
@@ -638,6 +654,8 @@ pub struct Approval {
     pub options: Option<Vec<String>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub text: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delegation: Option<DelegationConsentInfo>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub answer: Option<ApprovalAnswer>,
 }
@@ -1080,6 +1098,9 @@ pub struct ToolChoice {
     /// `default_on`. An empty list is none of them.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ids: Option<Vec<String>>,
+    // Ask for project work on this send only (1.67.0). Grants no additional permissions.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project_job: Option<bool>,
 }
 
 /// What a tool of `GET /tools` is (1.53.0): one function, or a server of several.
@@ -2501,7 +2522,7 @@ pub enum EventBody {
 }
 
 /// One frame of a stream: `data:` of the SSE event.
-#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+#[derive(Serialize, Clone, Debug, PartialEq)]
 pub struct Event {
     /// Absent only on `hello`, which is not numbered.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -2513,6 +2534,25 @@ pub struct Event {
     pub body: EventBody,
 }
 
+}
+
+// Serde buffers flattened fields with deserialize_any. With serde_json's arbitrary_precision,
+// that buffer represents decimals as private maps, which a typed f64 cannot read directly.
+// Recover JSON numbers at the envelope boundary before decoding the tagged payload.
+impl<'de> Deserialize<'de> for Event {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        struct Frame {
+            seq: Option<i64>,
+            conversation_id: Option<String>,
+            at: i64,
+            #[serde(flatten)]
+            body: Value,
+        }
+        let Frame { seq, conversation_id, at, body } = Frame::deserialize(d)?;
+        let body = serde_json::from_value(body).map_err(serde::de::Error::custom)?;
+        Ok(Self { seq, conversation_id, at, body })
+    }
 }
 
 impl EventBody {
@@ -2767,4 +2807,49 @@ pub const TEMPORARY: &str = "temporary:";
 
 pub fn is_temporary(conversation_id: &str) -> bool {
     conversation_id.starts_with(TEMPORARY)
+}
+
+#[cfg(test)]
+#[test]
+fn delegation_scope_survives_approval_events_and_legacy_cards_remain_unchanged() {
+    use serde_json::json;
+    let old = json!({
+        "id": "test", "kind": "cloud_consent", "reason": "delegate_edit",
+        "status": "pending", "created_at": 1, "expires_at": 2, "text": "Original brief"
+    });
+    let legacy: Approval = serde_json::from_value(old.clone()).unwrap();
+    assert_eq!(json!(legacy), old);
+    for reviewer in [None, Some("claude"), Some("grok")] {
+        let mut current = old.clone();
+        let mut scope = json!({
+            "project":"Example", "astra":true, "connectors":["Studio"],
+            "can_write":true, "review_reads":reviewer == Some("claude"), "unavailable":["Other"]
+        });
+        if let Some(name) = reviewer {
+            scope["reviewer"] = json!(name);
+        }
+        current["delegation"] = scope;
+        let card: Approval = serde_json::from_value(current.clone()).unwrap();
+        assert_eq!(json!(EventBody::ApprovalRequested(card.clone()))["data"], current);
+        assert_eq!(json!(EventBody::ApprovalResolved(card))["data"], current);
+    }
+}
+
+#[test]
+fn persisted_events_keep_decimal_fields_and_large_values_across_replay() {
+    // Decimal preferences, turn speeds and sampling controls all pass through the same envelope.
+    for wire in [
+        r#"{"type":"preferences.updated","data":{"EarendelSidebarWidth":260.5},"at":1}"#,
+        r#"{"at":2,"type":"turn.finished","data":{"message_id":"m","status":"complete","usage":{"tokens_per_second":38.75}}}"#,
+        r#"{"at":3,"type":"conversation.updated","data":{"id":"c","title":"test","created_at":1,"updated_at":2,"seq":1,"pinned":false,"archived":false,"params":{"temperature":0.3},"variables":{"n":18446744073709551616}}}"#,
+    ] {
+        let saved: Value = serde_json::from_str(wire).unwrap();
+        let event: Event = serde_json::from_str(wire).unwrap();
+        let decoded = serde_json::to_value(event).unwrap();
+        for (name, value) in saved["data"].as_object().unwrap() {
+            assert_eq!(decoded["data"][name], *value, "{name}");
+        }
+    }
+    let invalid = r#"{"at":4,"type":"preferences.updated","data":{"EarendelSidebarWidth":"invalid"}}"#;
+    assert!(serde_json::from_str::<Event>(invalid).is_err());
 }

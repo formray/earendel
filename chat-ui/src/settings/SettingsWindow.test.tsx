@@ -3,6 +3,8 @@ import { Tooltip } from "radix-ui";
 import type { ReactNode } from "react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { runCommand } from "@/frame/shell";
+import { ChatApi } from "@/api/client";
+import { useStore } from "@/state/store";
 import { hostPrefsInTest } from "./hostPrefsInTest";
 import { usePrefs } from "./prefs";
 import { SettingsWindow, targetOf } from "./SettingsWindow";
@@ -17,6 +19,36 @@ const inApp = (ui: ReactNode) => render(<Tooltip.Provider>{ui}</Tooltip.Provider
 const escape = () => act(() => fireEvent.keyDown(document.activeElement ?? document.body, { key: "Escape", code: "Escape" }));
 
 describe("where a menu or a page opens Settings", () => {
+  it("highlights a provider even when the host answers after the search result opens", async () => {
+    const previous = useStore.getState().api;
+    const scroll = Element.prototype.scrollIntoView;
+    const scrollTo = Element.prototype.scrollTo;
+    Element.prototype.scrollIntoView = vi.fn();
+    Element.prototype.scrollTo = vi.fn();
+    const api = new ChatApi({ base: "/earendel" });
+    vi.spyOn(api, "host").mockReturnValue(api);
+    const request = vi.spyOn(api, "request").mockResolvedValue({ providers: {} });
+    useStore.setState({ api });
+    try {
+      inApp(<SettingsWindow target={{ section: "shortcuts" }} onClose={vi.fn()} />);
+      const field = screen.getByRole("textbox", { name: "Search settings" });
+      fireEvent.change(field, { target: { value: "OpenAI API key" } });
+      fireEvent.keyDown(field, { key: "Enter" });
+      const provider = await screen.findByRole("button", { name: "Open OpenAI" });
+      expect(provider.closest("[data-found]")?.getAttribute("data-provider")).toBe("openai");
+      expect(request).toHaveBeenCalledWith("GET", "/cloud");
+      expect(Element.prototype.scrollIntoView).toHaveBeenCalledWith({ block: "center" });
+      fireEvent.change(field, { target: { value: "Codex" } });
+      fireEvent.keyDown(field, { key: "Enter" });
+      expect(screen.getByText("Codex, Claude Code and Grok").closest("[data-found]")).toBeTruthy();
+      expect(provider.closest("[data-found]")).toBeNull();
+    } finally {
+      useStore.setState({ api: previous });
+      Element.prototype.scrollIntoView = scroll;
+      Element.prototype.scrollTo = scrollTo;
+    }
+  });
+
   it("is a section by its name, a row by its id, or an older page name", () => {
     expect(targetOf("shortcuts")).toEqual({ section: "shortcuts" });
     expect(targetOf("models")).toEqual({ section: "models" });
@@ -37,6 +69,28 @@ describe("Esc in the Settings window", () => {
     escape();
     expect(onClose).not.toHaveBeenCalled();
     expect(redo.textContent).toBe("⇧⌘Z");
+  });
+
+  it("clears a Hugging Face query before leaving the Models window", async () => {
+    const onClose = vi.fn();
+    const previous = useStore.getState().api;
+    const api = new ChatApi({ base: "/earendel" });
+    vi.spyOn(api, "host").mockReturnValue(api);
+    vi.spyOn(api, "request").mockResolvedValue({});
+    useStore.setState({ api });
+    try {
+      await act(async () => { inApp(<SettingsWindow target={{ section: "models", sub: 4 }} onClose={onClose} />); });
+      const field = screen.getByRole("textbox", { name: "Search Hugging Face" }) as HTMLInputElement;
+      field.focus();
+      fireEvent.change(field, { target: { value: "Gemma" } });
+      escape();
+      expect(field.value).toBe("");
+      expect(onClose).not.toHaveBeenCalled();
+      escape();
+      expect(onClose).toHaveBeenCalledOnce();
+    } finally {
+      useStore.setState({ api: previous });
+    }
   });
 
   it("in the search field clears the search first, then closes", () => {

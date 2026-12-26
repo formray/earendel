@@ -43,6 +43,130 @@ fn wait_for(live: &Arc<Mutex<Live>>, text: &str, limit: Duration) -> bool {
     false
 }
 
+/// Run the crash and the restart in separate test processes. Neither shares a
+/// ledger with the app or sets the process-global ledger of other tests.
+#[test]
+fn recover_open_services_after_host_crash() {
+    use earendel_sandbox::{live, terminal::Terminal};
+    use std::{fs, net::TcpListener, os::unix::process::ExitStatusExt, process::{Child, Command}};
+    const MODE: &str = "EARENDEL_TEST_PRIVATE_SERVICE_HOST";
+    if let Some(mode) = std::env::var_os(MODE) {
+        let root = std::env::current_dir().unwrap();
+        assert!(root.file_name().unwrap().to_string_lossy().starts_with("earendel-background-"));
+        live::set_ledger(root.join("private-ledger"));
+        if mode == "restart" {
+            let swept = live::sweep_orphans_now();
+            assert_eq!(swept.orphans, 2, "two distinct service records");
+            assert_eq!(swept.roots, [root.join("project").to_string_lossy().into_owned()]);
+            assert_eq!(live::sweep_orphans_now().orphans, 0);
+            return;
+        }
+        assert_eq!(mode, "host");
+        let config = HostConfig { python: "/usr/bin/python3".into(), support_dir: None };
+        let ws = Workspace::new_at(&root.join("project"), &config, Terminal::Open).unwrap();
+        let mut threads = Vec::new();
+        for name in ["first", "second"] {
+            let mut runner = ws.command_runner(Default::default());
+            threads.push(std::thread::spawn(move || {
+                let line = format!("exec python3 -I -S serve.py {name}");
+                runner.run_shell(Some(&line), None, 45.0, &Input::None).unwrap()
+            }));
+        }
+        for thread in threads {
+            let report = thread.join().unwrap();
+            assert!(report.ok, "{report:?}");
+        }
+        return;
+    }
+
+    let (temp, mut other) = project();
+    let dir = temp.0.join("project");
+    fs::create_dir(&dir).unwrap();
+    // Both real listeners must still own their ports when the host dies.
+    // The test alone can release their pending writes. A panic or timeout
+    // independently ends each listener even on the pre-fix implementation.
+    let service = r#"import os, socket, sys, time
+name = sys.argv[1]
+with socket.socket() as sock:
+    sock.bind(("127.0.0.1", 0))
+    sock.listen()
+    with open(name + ".tmp", "w") as f:
+        f.write(str(sock.getsockname()[1]))
+    os.replace(name + ".tmp", name + ".port")
+    deadline = time.monotonic() + 30
+    while os.path.exists("serve.py") and time.monotonic() < deadline:
+        if os.path.exists("abort"):
+            break
+        if os.path.exists("release"):
+            with open(name + ".done", "x") as f:
+                f.write("completed")
+            break
+        time.sleep(0.01)
+"#;
+    fs::write(dir.join("serve.py"), service).unwrap();
+    other.set_terminal(Terminal::Open);
+    other.write_file("serve.py", service).unwrap();
+    let mut runner = other.command_runner(Default::default());
+    let child = |mode: &str| {
+        Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "recover_open_services_after_host_crash", "--nocapture"])
+            .current_dir(&temp.0).env(MODE, mode).spawn().unwrap()
+    };
+    struct Guard<'a> {
+        host: Child,
+        root: &'a Path,
+        stop: Event,
+    }
+    impl Drop for Guard<'_> {
+        fn drop(&mut self) {
+            self.stop.set();
+            let _ = fs::write(self.root.join("project/abort"), b"stop");
+            let _ = self.host.kill();
+            let _ = self.host.wait();
+        }
+    }
+    let mut guard = Guard { host: child("host"), root: &temp.0, stop: Event::new() };
+    let stop = guard.stop.clone();
+    let control = std::thread::spawn(move || {
+        runner.run_shell(Some("exec python3 -I -S serve.py control"), Some(&stop), 45.0, &Input::None).unwrap()
+    });
+    let port = |path: PathBuf| {
+        let deadline = Instant::now() + Duration::from_secs(15);
+        while !path.exists() {
+            assert!(Instant::now() < deadline, "listener never opened: {path:?}");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        fs::read_to_string(path).unwrap().parse::<u16>().unwrap()
+    };
+    let ports = [port(dir.join("first.port")), port(dir.join("second.port"))];
+    let survivor = port(temp.0.join("control.port"));
+    let occupied = |port: u16| TcpListener::bind(("127.0.0.1", port)).is_err_and(|e| e.kind() == std::io::ErrorKind::AddrInUse);
+    assert!(ports.into_iter().all(occupied) && occupied(survivor));
+    fs::write(dir.join("pending.txt"), "operator edit").unwrap();
+    guard.host.kill().unwrap();
+    assert_eq!(guard.host.wait().unwrap().signal(), Some(libc::SIGKILL));
+    assert!(ports.into_iter().all(occupied), "test must start with two orphans");
+    let start = Instant::now();
+    assert!(child("restart").wait().unwrap().success());
+    let recovered = start.elapsed();
+    assert!(occupied(survivor), "a different host's service must survive");
+    for port in ports {
+        while occupied(port) && start.elapsed() < Duration::from_secs(5) {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        TcpListener::bind(("127.0.0.1", port)).expect("orphaned service still listening");
+    }
+    for root in [&dir, &temp.0] {
+        fs::write(root.join("release"), b"go").unwrap();
+    }
+    assert!(control.join().unwrap().ok);
+    assert!(temp.0.join("control.done").exists());
+    assert!(!dir.join("first.done").exists() && !dir.join("second.done").exists());
+    assert_eq!(fs::read_to_string(dir.join("pending.txt")).unwrap(), "operator edit");
+    assert_eq!(fs::read_dir(temp.0.join("private-ledger")).unwrap().count(), 0);
+    eprintln!("Restart and recovery: {recovered:?}, two ports released, control service and pending edit preserved");
+}
+
 #[test]
 fn a_background_run_streams_output_blocks_a_second_run_and_stops_on_cancel() {
     let (_temp, mut workspace) = project();
@@ -77,15 +201,163 @@ fn a_background_run_streams_output_blocks_a_second_run_and_stops_on_cancel() {
     assert!(after.ok && after.stdout == "again\n", "{after:?}");
 }
 
+/// Stop a live parent and child in the job's open terminal. The child can write only
+/// after the caller releases it, so even a slow startup cannot race the assertion.
+#[test]
+fn harness_stop_reaps_child_prevents_late_write_and_reuses_runner() {
+    use rustix::process::{test_kill_process, Pid};
+    let (temp, mut workspace) = project();
+    workspace.set_terminal(earendel_sandbox::terminal::Terminal::Open);
+    workspace.write_file("worker.py", r#"import os, sys, time
+if os.fork():
+    _, status = os.wait()
+    sys.exit(0 if status == 0 else 1)
+print(os.getppid(), os.getpid(), "armed", flush=True)
+deadline = time.monotonic() + 30
+while not os.path.exists("release"):
+    if time.monotonic() >= deadline:
+        sys.exit(2)
+    time.sleep(0.02)
+with open(sys.argv[1], "x") as f:
+    f.write("completed")
+"#).unwrap();
+    let live = Arc::new(Mutex::new(Live::default()));
+    let mut runner = workspace.command_runner(live.clone());
+    let stop = Event::new();
+    let signal = stop.clone();
+    let running = std::thread::spawn(move || {
+        let report = runner.run_shell(Some("exec python3 -I -S worker.py late.txt"), Some(&signal), 40.0, &Input::None);
+        (runner, report)
+    });
+
+    // Poll the same output stream the host uses. Check both PIDs before sending Stop.
+    let ready = wait_for(&live, "armed", Duration::from_secs(15));
+    let output = live.lock().unwrap().since(0).0;
+    let pids: Vec<Pid> = output.split_whitespace().filter_map(|s| s.parse().ok()).filter_map(Pid::from_raw).collect();
+    let both_live = ready && pids.len() == 2 && pids[0] != pids[1] && pids.iter().all(|&pid| test_kill_process(pid).is_ok());
+    let group = live.lock().unwrap().process_group();
+    let asked = Instant::now();
+    stop.set();
+    let (mut runner, report) = running.join().unwrap();
+    let elapsed = asked.elapsed();
+    // If the child survived cancellation, it now has permission to leave evidence.
+    std::fs::write(temp.0.join("release"), b"go").unwrap();
+    let report = report.unwrap();
+    assert!(both_live, "expected two live PIDs before Stop: {output:?}, {report:?}");
+    assert_eq!(group, Some(pids[0].as_raw_nonzero().get()));
+    assert_eq!(live.lock().unwrap().process_group(), None);
+    assert!(report.cancelled && !report.ok && !report.timed_out, "{report:?}");
+    assert!(elapsed < Duration::from_secs(10), "Stop took {elapsed:?}");
+    let gone = || pids.iter().all(|&pid| test_kill_process(pid) == Err(rustix::io::Errno::SRCH));
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while !gone() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(gone(), "processes still present after Stop: {pids:?}");
+    assert!(!workspace.running());
+    assert_eq!(workspace.state().background_ports(), None);
+    assert!(!temp.0.join("late.txt").try_exists().unwrap());
+
+    // Positive control: the same runner, child and release marker must now produce a file.
+    let again = runner.run_shell(Some("exec python3 -I -S worker.py next.txt"), Some(&Event::new()), 10.0, &Input::None).unwrap();
+    assert!(again.ok && !again.cancelled, "{again:?}");
+    assert_eq!(std::fs::read(temp.0.join("next.txt")).unwrap(), b"completed");
+    assert!(!temp.0.join("late.txt").try_exists().unwrap());
+    assert!(!workspace.running());
+    eprintln!("Stop returned in {elapsed:?}, both PIDs gone, no late write, same runner passed the control");
+}
+
 #[test]
 fn live_output_keeps_a_tail_and_counts_what_it_dropped() {
     let mut live = Live::default();
     live.push(b"abc");
+    assert_eq!(live.tail_bytes(8), (b"abc".to_vec(), 3));
     assert_eq!(live.since(1), ("bc".to_string(), 3, 0));
     live.push(&vec![b'x'; Live::KEEP]);
     let (text, next, missed) = live.since(0);
     assert_eq!((text.len(), next, missed), (Live::KEEP, Live::KEEP + 3, 3));
     assert_eq!(live.since(next + 10), (String::new(), next, 0));
+    live.push(b"yz");
+    assert_eq!(live.tail_bytes(3), (b"xyz".to_vec(), next + 2));
+    assert_eq!(live.tail_bytes(0), (vec![], next + 2));
+}
+
+#[test]
+fn open_background_input_is_opt_in_atomic_and_ends_on_eof() {
+    use std::io::ErrorKind;
+    let (_temp, mut workspace) = project();
+    workspace.set_terminal(earendel_sandbox::terminal::Terminal::Open);
+    let live = Arc::new(Mutex::new(Live::default()));
+    let mut runner = workspace.command_runner(live.clone());
+    live.lock().unwrap().enable_input();
+    let thread = std::thread::spawn(move || {
+        let report = runner.run_shell(Some("echo ready; cat; echo eof"), None, 10.0, &Input::None).unwrap();
+        (runner, report)
+    });
+    assert!(wait_for(&live, "ready", Duration::from_secs(5)));
+    let boundary = "é".repeat(240);
+    {
+        let mut io = live.lock().unwrap();
+        for invalid in ["two\nlines", "a\rb", "a\tb", "\0", "\u{7f}", "\u{85}", "\u{2028}", "\u{2029}", &format!("{boundary}!")] {
+            assert_eq!(io.submit_line(invalid).unwrap_err().kind(), ErrorKind::InvalidInput);
+        }
+        io.submit_line("first $HOME").unwrap();
+    }
+    assert!(wait_for(&live, "first $HOME\n", Duration::from_secs(3)));
+    {
+        let mut io = live.lock().unwrap();
+        io.submit_line(&boundary).unwrap();
+        assert!(io.close_input());
+        assert!(!io.close_input());
+        assert!(io.submit_line("late").is_err());
+    }
+    let (mut runner, report) = thread.join().unwrap();
+    assert!(report.ok, "{report:?}");
+    assert_eq!(report.stdout, format!("ready\nfirst $HOME\n{boundary}\neof\n"));
+
+    // The opt-in applies to one run. A conventional byte input wins even if requested together.
+    let absent = runner.run_shell(Some("cat; echo eof"), None, 5.0, &Input::None).unwrap();
+    assert!(absent.ok && absent.stdout == "eof\n", "{absent:?}");
+    live.lock().unwrap().enable_input();
+    let bytes = runner.run_shell(Some("cat"), None, 5.0, &Input::Bytes(b"unchanged".to_vec())).unwrap();
+    assert!(bytes.ok && bytes.stdout == "unchanged", "{bytes:?}");
+    live.lock().unwrap().enable_input();
+    assert!(runner.run_shell(Some("echo end"), None, 5.0, &Input::None).unwrap().ok);
+    let mut io = live.lock().unwrap();
+    assert!(!io.close_input(), "exit releases the writer without requiring an explicit close");
+    assert!(io.submit_line("late").is_err());
+}
+
+#[test]
+fn open_background_input_survives_backpressure_and_a_closed_reader() {
+    use std::io::ErrorKind;
+    let (_temp, mut workspace) = project();
+    workspace.set_terminal(earendel_sandbox::terminal::Terminal::Open);
+    let live = Arc::new(Mutex::new(Live::default()));
+    let mut runner = workspace.command_runner(live.clone());
+    live.lock().unwrap().enable_input();
+    let stop = Event::new();
+    let child_stop = stop.clone();
+    let thread = std::thread::spawn(move || {
+        let line = r#"exec python3 -I -S -c 'import os,time
+print("waiting", flush=True)
+while not os.path.exists("close.txt"): time.sleep(.01)
+os.close(0)
+print("closed", flush=True)
+time.sleep(10)'"#;
+        runner.run_shell(Some(line), Some(&child_stop), 15.0, &Input::None).unwrap()
+    });
+    assert!(wait_for(&live, "waiting", Duration::from_secs(6)));
+    let row = "x".repeat(480);
+    let first_error = (0..4096).find_map(|_| live.lock().unwrap().submit_line(&row).err()).unwrap();
+    assert_eq!(first_error.kind(), ErrorKind::WouldBlock);
+    workspace.write_file("close.txt", "close").unwrap();
+    assert!(wait_for(&live, "closed", Duration::from_secs(3)));
+    let error = live.lock().unwrap().submit_line("discard").unwrap_err();
+    stop.set();
+    assert!(thread.join().unwrap().cancelled);
+    assert_eq!(error.kind(), ErrorKind::BrokenPipe);
+    assert!(!live.lock().unwrap().close_input());
 }
 
 #[test]

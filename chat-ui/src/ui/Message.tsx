@@ -1,11 +1,15 @@
-import { Fragment, memo, useEffect, useState } from "react";
+import { Fragment, memo, useEffect, useRef, useState } from "react";
 import { DropdownMenu, Popover } from "radix-ui";
-import { AlertTriangle, Box, Check, ChevronLeft, ChevronRight, Copy, Database, FileCode2, FileText, Folder, GitBranch, Globe, Info, MessagesSquare, MoreHorizontal, Pencil, RotateCcw, StepForward, ThumbsDown, ThumbsUp, Wrench, X } from "lucide-react";
+import { AlertTriangle, Box, Check, ChevronLeft, ChevronRight, Clock3, Copy, Database, FileCode2, FileText, Folder, GitBranch, Globe, Info, ListChecks, MessagesSquare, MoreHorizontal, Pencil, RotateCcw, StepForward, ThumbsDown, ThumbsUp, Wrench, X } from "lucide-react";
 import type { Message, Part, Rating as RatingValue, ReasoningUsed, Reference } from "@/contract";
 import { newId } from "@/api/client";
-import { levelName, useLang, useT } from "@/i18n/i18n";
-import { groupParts, toolLabel, toolsDone } from "@/state/blocks";
+import { levelName, plural, useLang, useT } from "@/i18n/i18n";
+import { groupParts, toolLabel, toolsDone, type Block } from "@/state/blocks";
+import { delegatedTools, delegation, delegationCall, receipt } from "@/state/delegation";
+import { ConnectorActivity, DelegationCard } from "./Delegation";
+import { delegationTarget, useProposalOpener } from "@/state/idleComposer";
 import { navigate } from "@/state/route";
+import { isAutomaticResume } from "@/state/restart";
 import { chatTurnModel } from "@/state/turnModel";
 import { api, CLIENT_ID, errorText, patchLocalConversation, putLocalMessage, toast, useStore } from "@/state/store";
 import { supports, type Feature } from "@/state/supports";
@@ -23,7 +27,7 @@ import { failureOf } from "./failure";
 import { answerModel } from "./modelLabel";
 import { isTemporary } from "@/state/temporary";
 import { askSkillNames, useSkillNames } from "@/state/skills";
-import { Activity, usePinnedActivity } from "./LivePill";
+import { Activity, useDelegationRequest, usePinnedActivity } from "./LivePill";
 import { ReadAloud } from "./ReadAloud";
 import { commandReply } from "./commandReply";
 
@@ -140,12 +144,14 @@ function SkillChips({ ids }: { ids: string[] }) {
 const JobUpdates = memo(function JobUpdates({ jobId, after }: { jobId: string; after: string }) {
   const updates = useStore((s) => s.conv?.jobs[jobId]?.updates);
   const lang = useLang();
+  const t = useT();
   return (
     <div aria-live="polite" aria-relevant="additions" className="min-w-0 self-stretch text-left">
       {updates?.map((update, i) => update.after_message_id === after && (
         <div key={i} className="mt-3">
-          <div className="mb-1 flex items-baseline gap-2 text-[12px]">
+          <div className="mb-1 flex flex-wrap items-baseline gap-x-2 text-[12px]">
             <span className="font-medium text-accent">Arc</span>
+            <span className="text-muted">{t("Progress update")}</span>
             <span className="text-faint tabular-nums">{when(update.at, lang)}</span>
           </div>
           <p className="whitespace-pre-wrap wrap-anywhere" dir="auto">{update.text}</p>
@@ -160,7 +166,26 @@ function UserMessage({ m }: { m: Message }) {
   const lang = useLang();
   const avatar = useStore((s) => s.settings?.avatar);
   const correctionOf = useStore((s) => s.conv?.corrections[m.id]);
+  const automatic = useStore((s) => isAutomaticResume(s.conv, m));
   const [editing, setEditing] = useState(false);
+  if (automatic) {
+    const title = t("Automatic resume");
+    return (
+      <div role="note" aria-label={title} className="py-(--message-y)" data-message-id={m.id}>
+        <div className="flex items-start gap-2 rounded-xl border border-line bg-panel px-3 py-2 text-[13px]">
+          <RotateCcw className="mt-0.5 shrink-0 text-accent" size={15} aria-hidden />
+          <div>
+            <div className="flex flex-wrap items-baseline gap-x-2">
+              <span className="font-medium">{title}</span>
+              <span className="text-[11.5px] text-muted">{when(m.created_at, lang)}</span>
+              <Siblings m={m} />
+            </div>
+            <p>{t("After restarting, Earendel asked Arc to continue the interrupted project job.")}</p>
+          </div>
+        </div>
+      </div>
+    );
+  }
   const text = textOf(m);
   return (
     <div className="group/msg flex flex-col items-end py-(--message-y)" data-message-id={m.id}>
@@ -267,14 +292,83 @@ function EditBox({ m, initial, onDone }: { m: Message; initial: string; onDone: 
   );
 }
 
+// A virtualized transcript can keep an earlier, completed step in view
+// while the active step or the actual permission controls are off screen.
+function useVisibleDelegation(message: string, target?: string) {
+  const root = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    if (!target || !root.current) return;
+    const node = delegationTarget(root.current)?.watch;
+    if (!node) return;
+    const show = () => useProposalOpener.setState({ visibleMessage: message });
+    const hide = () => {
+      if (useProposalOpener.getState().visibleMessage === message) useProposalOpener.setState({ visibleMessage: null });
+    };
+    if (typeof IntersectionObserver === "undefined") {
+      show();
+      return hide;
+    }
+    let active = true;
+    const threshold = 0.6;
+    const observer = new IntersectionObserver(entries => {
+      if (!active) return;
+      const last = entries.at(-1);
+      if (last?.isIntersecting && last.intersectionRatio >= threshold) show();
+      else hide();
+    }, { threshold });
+    observer.observe(node);
+    return () => { active = false; observer.disconnect(); hide(); };
+  }, [message, target]);
+  return root;
+}
+
+// Delegation has its own receipt. Keep the internal envelopes out of both
+// the count and the tool details, even in the technical transcript.
+const visibleTool = (p: ToolPart) => p.name !== "delegate_edit" && p.name !== "delegate_connector";
+
+/** One disclosure per long reply. Reveal the original rows in place so
+ * files, text and pending decisions never move out of sequence. As on a
+ * project card the count is actions, excluding reasoning turns. */
+function compactActivity(blocks: Block[], running: boolean, open: boolean): (Block | { kind: "history"; steps: number })[] {
+  const folded = new Set<Block>();
+  let steps = 0;
+  for (const b of blocks) {
+    if (b.kind === "thinking" && (!running || b.part.duration_ms != null)) folded.add(b);
+    if (b.kind === "tools" && b.parts.every(p => visibleTool(p) && p.status === "ok")) {
+      folded.add(b);
+      steps += b.parts.length;
+    }
+  }
+  if (!steps || folded.size < 3) return blocks;
+  const first = blocks.findIndex(b => folded.has(b));
+  const rows = open ? blocks : blocks.filter(b => !folded.has(b));
+  return [...rows.slice(0, first), { kind: "history", steps }, ...rows.slice(first)];
+}
+
 function AssistantMessage({ m }: { m: Message }) {
   const t = useT();
+  const lang = useLang();
   const [editing, setEditing] = useState(false);
+  const [historyOpen, setHistoryOpen] = useState(false);
   const look = useTranscript();
   const pinned = usePinnedActivity(m);
   const command = commandReply(m);
+  const delegate = delegationCall(m);
+  const link = delegate && receipt(delegate);
+  const feed = useProposalOpener(s => link && s.target?.id === m.conversation_id && s.feed?.conversation === m.conversation_id && s.feed.project === s.target.project ? s.feed : null);
+  const flow = feed && link ? delegation(feed, link.id) : null;
+  const activity = delegatedTools(m, flow);
+  // Keep the pending decision by the composer when a long receipt grows.
+  const decision = useDelegationRequest(m);
+  const permission = decision?.reason === "delegate_connector" ? decision.id : null;
+  const tools = { ...activity, waiting: !!permission };
+  const connector = activity.calls.findLast(c => c.status === "running");
+  const target = decision ? "approval-" + decision.id : connector ? "connector-" + connector.id
+    : flow?.active ? "step-" + flow.active.id : flow?.pending ? "pending-" + flow.latest.id : undefined;
+  const root = useVisibleDelegation(m.id, pinned ? target : undefined);
   const blocks = groupParts(m.parts);
   const running = m.status === "running" || m.status === "queued";
+  const rows = look.reasoningOpen || look.stepsOpen ? blocks : compactActivity(blocks, running, historyOpen);
   const lastText = [...blocks].reverse().find((b) => b.kind === "text");
   const sources = sourcesOf(m);
   if (editing) {
@@ -285,16 +379,30 @@ function AssistantMessage({ m }: { m: Message }) {
     );
   }
   return (
-    <div className="group/msg py-(--message-y)" data-message-id={m.id}>
-      {blocks.map((b) => {
+    <div ref={root} className="group/msg py-(--message-y)" data-message-id={m.id}>
+      {rows.map((b) => {
         switch (b.kind) {
+          case "history":
+            return (
+              <button key="history" type="button" aria-expanded={historyOpen} onClick={() => setHistoryOpen(!historyOpen)}
+                className="focus-ring my-1 flex min-h-7 max-w-full items-center gap-1.5 rounded-control px-1 text-left text-[12.5px] text-muted hover:bg-panel hover:text-ink">
+                <ListChecks size={14} className="shrink-0" aria-hidden />
+                <span>{t("What Arc did")} · {plural(lang, b.steps, "1 step", "{n} steps")}</span>
+                <ChevronRight size={13} className={cx("shrink-0 transition-transform motion-reduce:transition-none", historyOpen && "rotate-90")} aria-hidden />
+              </button>
+            );
           case "thinking": {
             const live = running && b.part.duration_ms == null;
             return <Thinking key={`${b.index}:${look.reasoningOpen}`} text={b.part.text} ms={b.part.duration_ms ?? null} live={live} open={look.reasoningOpen} />;
           }
-          case "tools":
-            return <ToolGroup key={`${b.index}:${look.stepsOpen}`} parts={b.parts} evidence={command?.evidence} open={look.stepsOpen} technical={look.technical} detail={look.toolDetail} />;
+          case "tools": {
+            const parts = b.parts.filter(visibleTool);
+            return parts.length ? <ToolGroup key={`${b.index}:${look.stepsOpen}`} parts={parts} evidence={command?.evidence} open={look.stepsOpen} technical={look.technical} detail={look.toolDetail} /> : null;
+          }
           case "text":
+            // The runner's fixed progress sentence belongs to the original
+            // delivery. Once a live receipt exists, it supersedes that sentence.
+            if (flow && delegate?.call_id === "delegate-" + flow.original.id) return null;
             return (
               <div key={b.index} className="my-1">
                 {command?.literal ? (
@@ -307,7 +415,7 @@ function AssistantMessage({ m }: { m: Message }) {
           case "file":
             return (
               <div key={b.index}>
-                <FileCard id={b.attachment_id} provisional={running} />
+                <FileCard message={m.id} id={b.attachment_id} provisional={running} />
               </div>
             );
           case "job":
@@ -318,7 +426,7 @@ function AssistantMessage({ m }: { m: Message }) {
               </Fragment>
             );
           case "approval":
-            return <ApprovalCard key={b.index} id={b.approval_id} />;
+            return b.approval_id === permission ? null : <ApprovalCard key={b.index} id={b.approval_id} />;
           case "notice":
             return (
               <p key={b.index} className={cx("my-1 flex items-start gap-1.5 text-[12.5px]", b.level === "error" ? "text-bad" : b.level === "warning" ? "text-warn" : "text-muted")}>
@@ -328,8 +436,21 @@ function AssistantMessage({ m }: { m: Message }) {
             );
         }
       })}
+      {flow ? <DelegationCard flow={flow} tools={tools} /> : <>
+        <ConnectorActivity tools={tools} />
+        {link && <ProposalLink {...link} conversation={m.conversation_id} />}
+      </>}
+      {permission && <ApprovalCard id={permission} />}
       <SourcesRow sources={sources} messageId={m.id} />
-      {running && !pinned && <Activity m={m} />}
+      {m.status === "queued" && <div role="status" className="my-1.5 flex items-center text-[13px] leading-5 text-muted">
+        <Tip text={t("Arc will read this message after the previous answer.")}>
+          <span tabIndex={0} className="focus-ring inline-flex cursor-help items-center gap-1.5 rounded-control py-0.5 font-medium">
+            <Clock3 size={14} aria-hidden />{t("Queued")}
+          </span>
+        </Tip>
+        <span className="sr-only">{t("Arc will read this message after the previous answer.")}</span>
+      </div>}
+      {m.status === "running" && !pinned && !flow && <Activity m={m} />}
       {!running && <Ending m={m} />}
       {!running && (
         <div className="mt-1 flex items-center gap-0.5 opacity-0 transition-opacity group-hover/msg:opacity-100 focus-within:opacity-100">
@@ -667,22 +788,35 @@ function Failed({ m }: { m: Message }) {
   );
 }
 
+// A restart can leave a started tool with no final output. In either case
+// the live project panel looks up the assignment again, never trust chat text.
+function ProposalLink({ id, delivered, conversation }: { id: string; delivered: boolean; conversation: string }) {
+  const t = useT();
+  const target = useProposalOpener(s => s.target);
+  if (!target || target.id !== conversation) return null;
+  return <div className="my-2">
+    <Button size="sm" onClick={() => target.show(id)}>
+      <FileCode2 size={15} aria-hidden />{delivered ? t("Review proposal") : t("Open delegation")}
+    </Button>
+  </div>;
+}
+
 /** `technical`: tools named as they are; `detail`: the data each got and gave (Settings › Appearance › Chat). */
 function ToolGroup({ parts, open: first, technical, detail, evidence }: { parts: ToolPart[]; open: boolean; technical: boolean; detail: boolean; evidence?: string }) {
   const t = useT();
   const [open, setOpen] = useState(first);
-  const running = parts.some((p) => p.status === "running");
-  const failed = parts.filter((p) => p.status === "error").length;
+  const failed = parts.find((p) => p.status === "error");
   // While a step runs, what it does now; then what Arc did, in words per kind (3.16, as 0.5): the tool's own name
   // only in the opened list, in the Technical view.
   const now = parts.find((p) => p.status === "running");
-  const label = now ? t(toolLabel(now.name)) : toolsDone(parts.map((p) => p.name)).map(([key, n]) => t(key, { n })).join(" · ");
+  const label = now ? t(toolLabel(now.name)) : failed ? null : toolsDone(parts.map((p) => p.name)).map(([key, n]) => t(key, { n })).join(" · ");
   return (
     <div className="my-1 text-[12.5px]">
-      <button type="button" onClick={() => setOpen(!open)} className="flex min-w-0 items-center gap-1.5 rounded px-1 py-0.5 text-muted hover:bg-panel">
-        {running ? <Spinner className="text-accent" /> : <Wrench size={13} className={failed ? "text-bad" : "text-faint"} />}
-        <span>{label}</span>
-        <ChevronRight size={13} className={cx("transition-transform", open && "rotate-90")} />
+      <button type="button" aria-expanded={open} onClick={() => setOpen(!open)} className="focus-ring flex max-w-full min-w-0 items-center gap-1.5 rounded px-1 py-0.5 text-left text-muted hover:bg-panel">
+        {now ? <Spinner className="text-accent" /> : failed ? <AlertTriangle size={13} className="shrink-0 text-bad" aria-hidden /> : <Wrench size={13} className="shrink-0 text-faint" aria-hidden />}
+        {label && <span>{label}</span>}
+        {failed && <span className="text-bad">{t("Error")} · {t(toolLabel(failed.name))}</span>}
+        <ChevronRight size={13} aria-hidden className={cx("shrink-0 transition-transform", open && "rotate-90")} />
       </button>
       {open && (
         <ul className="mt-0.5 ml-5 space-y-1.5">

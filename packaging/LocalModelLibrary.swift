@@ -10,10 +10,10 @@ struct LibraryModel: Identifiable, Equatable {
     var role: String { levelName(choice?.role ?? offer?.tier ?? "") }
     var fits: Bool? { choice?.fits ?? offer?.fits }
     var compatible: Bool { fits != false }
-    var quant: String { choice?.quant ?? "—" }
-    var ram: String { choice.map { MachineInfo.gb($0.gb) } ?? "—" }
+    var quant: String { (choice?.quant ?? offer?.quant).flatMap { $0.isEmpty ? nil : $0 } ?? "—" }
+    var ram: String { choice.map { MachineInfo.gb($0.gb) } ?? offer?.estimatedGB.map { "≈" + MachineInfo.gb($0) } ?? "—" }
     var disk: String { (choice?.diskBytes ?? offer?.size).map(L10n.size) ?? "—" }
-    var context: String { choice.map { "\($0.window / 1024)K" } ?? "—" }
+    var context: String { (choice?.window ?? offer?.referenceWindow).map { "\($0 / 1024)K" } ?? "—" }
     var isDefault: Bool { choice?.isDefault == true }
     var reason: String { L("Serve un Mac più grande") + " · " + ram }
 }
@@ -167,7 +167,7 @@ struct LibraryRoles: View {
 
     private func purpose(_ role: String) -> String {
         switch role {
-        case "Light": return L("Smistamento rapido")
+        case "Light": return L("Attività quotidiane")
         case "Medium": return L("Lavori e chat lunghe")
         default: return L("Lavori impegnativi")
         }

@@ -50,6 +50,7 @@ pub fn typescript() -> String {
         ApprovalKind,
         ApprovalStatus,
         ApprovalAnswer,
+        DelegationConsentInfo,
         Approval,
         MatchKind,
         DocumentHit,

@@ -113,6 +113,44 @@ impl Tables {
         }
     }
 
+    /// A binary workbook opened through read_file needs the actual data when
+    /// small. Never describe a sample, a cut-off cell or a subset as complete.
+    /// Use the same typed sheets and limits as query_table, without including
+    /// any workbook data in a system prompt or an automatic upload.
+    pub fn small_workbook_rows(&self, path: &Path) -> Option<Value> {
+        const MAX_BYTES: usize = 6_000;
+        const MAX_SHEETS: usize = 8;
+        let (db, card, _) = self.prepare(path).ok()?;
+        let tables = card["tables"].as_array()?;
+        if tables.is_empty() || tables.len() > MAX_SHEETS {
+            return None;
+        }
+        let mut remaining = MAX_ROWS;
+        let mut data = Vec::new();
+        for table in tables {
+            let count = usize::try_from(table["rows"].as_u64()?).ok()?;
+            remaining = remaining.checked_sub(count)?;
+            if table["columns"].as_array()?.len() > 32 {
+                return None;
+            }
+            let name = table["name"].as_str()?;
+            let sql = format!("SELECT * FROM \"{}\"", name.replace('"', "\"\""));
+            let result = self.run(&db, &sql, count.max(1)).ok()?;
+            let rows = result["rows"].as_array()?;
+            if result["truncated"] != false || rows.len() != count || rows.iter()
+                .flat_map(|row| row.as_array().into_iter().flatten())
+                .any(|cell| cell.as_str().is_some_and(|s| s.chars().count() >= CELL_CHARS))
+            {
+                return None;
+            }
+            data.push(json!({"sheet": table["sheet"].as_str()?, "name": name, "columns": result["columns"], "rows": rows}));
+            if serde_json::to_vec(&data).ok()?.len() > MAX_BYTES {
+                return None;
+            }
+        }
+        Some(Value::Array(data))
+    }
+
     /// One SQL statement over the table(s) in `path`: `{ok, sql, columns, rows, row_count,
     /// truncated, ms}`, values as text (exact decimals, ISO dates), at most `limit` rows.
     pub fn query(&self, path: &Path, sql: &str, limit: Option<usize>) -> Value {
@@ -1182,6 +1220,15 @@ pub fn card_text(card: &Value) -> String {
             }
             if let (Some(min), Some(max)) = (c["min"].as_str(), c["max"].as_str()) {
                 line.push_str(&format!(", {min} .. {max}"));
+                // The first rows can all have one sign. Describe the full column
+                // without adding records to the sample or changing any query.
+                if matches!(c["type"].as_str(), Some("integer" | "number"))
+                    && min.parse::<f64>().is_ok_and(|n| n < 0.0)
+                    && max.parse::<f64>().is_ok_and(|n| n > 0.0)
+                {
+                    let col = ident(c["name"].as_str().unwrap_or(""));
+                    line.push_str(&format!(", both signs already stored. For a net total use SUM({col}) directly. Do not subtract negative values again."));
+                }
             }
             if let Some(values) = c["values"].as_array() {
                 let shown: Vec<&str> = values.iter().filter_map(|v| v.as_str()).map(|v| head_str(v, 30)).collect();

@@ -121,6 +121,135 @@ fn titles(hits: &[Hit]) -> Vec<&str> {
 }
 
 #[test]
+fn native_project_session_search_is_scoped_before_ranking_and_opening_by_id() {
+    let dir = scratch("project-boundary");
+    let sources = sources(&dir.0);
+    let store = native(&dir.0);
+    project(&dir.0, ANNA, "studio");
+    project(&dir.0, ANNA, "other");
+    let legacy = webui(&dir.0);
+    put_chat(&legacy, "web", ANNA, "legacy-only", 100, &["quartz"]);
+    for (id, project, enabled, imported) in [
+        ("here", Some("studio"), true, None),
+        ("sibling", Some("studio"), true, None),
+        ("elsewhere", Some("other"), true, None),
+        ("off", Some("studio"), false, None),
+        ("optout", Some("studio"), true, Some("old-off")),
+        ("global", None, true, None),
+    ] {
+        let body = if id == "sibling" { "quartz eligible description behind several higher ranking rows" } else { "quartz" };
+        put_conversation(
+            &store,
+            id,
+            id,
+            100,
+            imported,
+            &[native_message(&format!("message-{id}"), None, "user", json!([{"type":"text","text":body}]))],
+        );
+        store.conn().execute("UPDATE conversations SET project=?2,personal_memory=?3 WHERE id=?1", params![id, project, enabled]).unwrap();
+    }
+    let profile = crate::personal_memory::path_for_key(&sources.memory, &crate::personal_memory::key(ANNA)).unwrap();
+    crate::personal_memory::set_chat_enabled(&profile, "old-off", false).unwrap();
+    let search = |chat, args: Value| call(&sources, ANNA, Some(chat), &args).unwrap();
+    // Prime the shared index. Unassigned chats still search outside a project.
+    assert!(search("global", json!({"query":"quartz","limite":5})).contains("elsewhere"));
+    let scoped = search("here", json!({"query":"quartz","limite":1,"project":"other"}));
+    assert!(scoped.contains("sibling"), "unrelated hits must not consume the limit: {scoped}");
+    for other in ["here", "elsewhere", "off", "optout", "global", "web"] {
+        let opened = search("here", json!({"sessione":other}));
+        assert!(!opened.contains("quartz"), "{other}: {opened}");
+    }
+    let open = || search("here", json!({"sessione":"sibling"}));
+    assert!(open().contains("eligible description"));
+    // Revocation and moving a source chat must work even when its index
+    // timestamp, branch and content have not changed.
+    store.conn().execute("UPDATE conversations SET personal_memory=0 WHERE id='sibling'", []).unwrap();
+    assert!(!open().contains("eligible description"));
+    store.conn().execute("UPDATE conversations SET personal_memory=1,project='other' WHERE id='sibling'", []).unwrap();
+    assert!(!open().contains("eligible description"));
+    assert!(!search("here", json!({"query":"quartz"})).contains(" id: "));
+    assert!(search("global", json!({"sessione":"sibling"})).contains("eligible description"));
+}
+
+#[test]
+fn project_session_search_never_falls_back_to_global_on_missing_or_changed_scope() {
+    let dir = scratch("project-fail-closed");
+    let sources = sources(&dir.0);
+    let store = native(&dir.0);
+    let root = project(&dir.0, ANNA, "studio");
+    project(&dir.0, ANNA, "elsewhere");
+    put_conversation(&store, "asker", "current", 100, None, &[]);
+    store.conn().execute("UPDATE conversations SET project='studio' WHERE id='asker'", []).unwrap();
+    let turn = earendel_chat::store::get_conversation(&store.conn(), "asker").unwrap();
+    let search = |sources: &Sources| native_call(sources, ANNA, &turn, &json!({"query":"quartz"}));
+    assert!(search(&sources).is_ok());
+    let mut missing = sources.clone();
+    missing.chat_db = dir.0.join("missing.db");
+    assert!(search(&missing).is_err());
+    let mut other = sources.clone();
+    other.chat_owner = Some(BRUNO.into());
+    assert!(search(&other).is_err());
+    let profile = crate::personal_memory::path_for_key(&sources.memory, &crate::personal_memory::key(ANNA)).unwrap();
+    crate::personal_memory::set_chat_enabled(&profile, "asker", false).unwrap();
+    assert!(search(&sources).is_err());
+    crate::personal_memory::set_chat_enabled(&profile, "asker", true).unwrap();
+    store.conn().execute("UPDATE conversations SET personal_memory=0 WHERE id='asker'", []).unwrap();
+    assert!(search(&sources).is_err());
+    for changed in [Some("elsewhere"), None] {
+        store.conn().execute("UPDATE conversations SET personal_memory=1, project=?1 WHERE id='asker'", [changed]).unwrap();
+        assert!(search(&sources).is_err());
+    }
+    store.conn().execute("UPDATE conversations SET project='studio' WHERE id='asker'", []).unwrap();
+    std::fs::rename(root, dir.0.join("moved")).unwrap();
+    assert!(search(&sources).is_err());
+    store.conn().execute("DELETE FROM conversations WHERE id='asker'", []).unwrap();
+    assert!(search(&sources).is_err());
+}
+
+#[test]
+fn pending_or_denied_memory_never_returns_through_a_project_search_or_its_title() {
+    let dir = scratch("project-card");
+    let sources = sources(&dir.0);
+    let store = native(&dir.0);
+    project(&dir.0, ANNA, "studio");
+    put_conversation(&store, "asker", "current", 100, None, &[]);
+    put_conversation(&store, "global", "unassigned", 100, None, &[]);
+    put_conversation(
+        &store,
+        "past",
+        "cinnabar from the first request",
+        100,
+        None,
+        &[
+            native_message("q1", None, "user", json!([{"type":"text","text":"cinnabar original"}])),
+            native_message("a1", Some("q1"), "assistant", json!([{"type":"text","text":"vermillion response"}])),
+            native_message("q2", Some("a1"), "user", json!([{"type":"text","text":"turquoise unrelated question"}])),
+            native_message("a2", Some("q2"), "assistant", json!([{"type":"text","text":"other context"}])),
+        ],
+    );
+    store.conn().execute("UPDATE conversations SET project='studio' WHERE id!='global'", []).unwrap();
+    let ask = |chat, args: Value| call(&sources, ANNA, Some(chat), &args).unwrap();
+    let open = || ask("asker", json!({"sessione":"past"}));
+    assert!(open().contains("cinnabar"));
+    for (status, allow) in [("pending", None), ("answered", Some(false)), ("withdrawn", None), ("expired", None), ("answered", Some(true))] {
+        let approval: earendel_chat::model::Approval = serde_json::from_value(json!({
+            "id":"card", "conversation_id":"past", "message_id":"a1", "kind":"memory",
+            "status":status, "created_at":1, "expires_at":2, "text":"private suggestion",
+            "answer":allow.map(|v|json!({"allow":v, "answered_at":2})),
+        }))
+        .unwrap();
+        store.write(|tx| earendel_chat::store::save_approval(&tx.tx, &approval, Some("unrelated"))).unwrap();
+        let whole = open();
+        assert!(whole.contains("turquoise"), "keep the unrelated exchange");
+        assert_eq!(whole.contains("cinnabar"), allow == Some(true), "{status}: {whole}");
+        assert_eq!(whole.contains("vermillion"), allow == Some(true), "{status}: {whole}");
+        let matched = ask("asker", json!({"query":"cinnabar vermillion"}));
+        assert_eq!(matched.contains("id: past"), allow == Some(true), "{status}: {matched}");
+        assert!(ask("global", json!({"sessione":"past"})).contains("cinnabar"));
+    }
+}
+
+#[test]
 fn the_sqlite_build_has_fts5_with_bm25_and_diacritics_folding() {
     let db = Connection::open_in_memory().unwrap();
     db.execute_batch("CREATE VIRTUAL TABLE t USING fts5(body, tokenize='unicode61 remove_diacritics 2'); INSERT INTO t VALUES ('Perché il parser CSV fallisce');").unwrap();

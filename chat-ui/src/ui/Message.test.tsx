@@ -1,7 +1,7 @@
 import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { Tooltip } from "radix-ui";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import type { Conversation, Message } from "@/contract";
+import type { Approval, Conversation, Message, Part } from "@/contract";
 import type { ChatApi } from "@/api/client";
 import { applyEvent, fromSnapshot } from "@/state/conversation";
 import { putLocalMessage, useStore } from "@/state/store";
@@ -13,7 +13,7 @@ const msg = (id: string, role: "user" | "assistant", parent: string | null, extr
   parts: [{ type: "text", text: role === "user" ? "Hi" : "Hello there." }], attachments: [], ...extra,
 });
 
-function setup(protocol: string, answer: Partial<Message> = {}, more: Message[] = []) {
+function setup(protocol: string, answer: Partial<Message> = {}, more: Message[] = [], approvals: Approval[] = []) {
   const calls = {
     contentUrl: (id: string) => `/content/${id}`,
     rate: vi.fn((id: string, r: { rating: string | null }) => Promise.resolve({ ...msg(id, "assistant", "u1"), feedback: r.rating ? { rating: r.rating, at: 3 } : null })),
@@ -25,7 +25,7 @@ function setup(protocol: string, answer: Partial<Message> = {}, more: Message[] 
   useStore.setState({
     api: calls as unknown as ChatApi,
     system: { protocol } as never,
-    conv: fromSnapshot({ conversation, messages, jobs: [], approvals: [], seq: 1 }),
+    conv: fromSnapshot({ conversation, messages, jobs: [], approvals, seq: 1 }),
   });
   render(
     <Tooltip.Provider>
@@ -70,6 +70,10 @@ describe("Arc's project updates", () => {
     check();
     act(() => useStore.setState({ conv: fromSnapshot({ ...snapshot, jobs: [{ ...job, status: "stopped", updates: [first, reply] }], seq: 3 }) }));
     check();
+    expect(screen.getAllByText("Progress update")).toHaveLength(2);
+    act(() => useStore.setState({ conv: fromSnapshot({ ...snapshot, jobs: [{ ...job, status: "delivered", updates: [first, reply] }], seq: 4 }) }));
+    check();
+    expect(screen.getAllByText("Progress update")).toHaveLength(2);
   });
 });
 
@@ -404,6 +408,72 @@ describe("a round's tool steps in words (6c, rc.1 3.16, as 0.5)", () => {
     say("it");
     setup("1.14.0", thought(1200));
     expect(screen.getByRole("button", { name: "Ha pensato per 1 secondo" })).toBeTruthy();
+  });
+});
+
+describe("a reply with interleaved steps", () => {
+  const thought = (n: number): Part => ({ type: "thinking", text: "Round " + n, duration_ms: n * 1000 });
+  const tool = (id: string, name: string, status: "ok" | "running" | "error" = "ok"): Part =>
+    ({ type: "tool_call", call_id: id, name, status, arguments: {}, started_at: 1, output: "Result " + id });
+  const steps = [thought(1), tool("1", "write_file"), thought(2), tool("2", "search_document"), thought(3)];
+  beforeEach(() => {
+    localStorage.clear();
+    useStore.setState({ settings: { language: "en", tool_calls: "technical" } as never });
+  });
+  afterEach(() => {
+    cleanup();
+    useStore.setState({ attachments: {} });
+  });
+
+  it("counts actions once, keeps downloads and text visible, and restores each step in place", () => {
+    useStore.setState({ attachments: {
+      csv: { id: "csv", name: "hours.csv", media_type: "text/csv", size: 132, sha256: "", created_at: 2, source: "arc", text_status: "none", message_id: "a1" },
+    } });
+    setup("1.67.0", { parts: [
+      ...steps.slice(0, 2), { type: "file", attachment_id: "csv" }, ...steps.slice(2), { type: "text", text: "15:05 | 255" },
+    ] });
+    const history = screen.getByRole("button", { name: "What Arc did · 2 steps", expanded: false });
+    expect(screen.queryByRole("button", { name: /Thought for|Wrote a file|Searched the documents/ })).toBeNull();
+    const file = screen.getByRole("link", { name: /^Download/ });
+    expect(file.getAttribute("download")).toBe("hours.csv");
+    const answer = screen.getByText("15:05 | 255");
+    fireEvent.click(history);
+    expect(history.getAttribute("aria-expanded")).toBe("true");
+    const write = screen.getByRole("button", { name: "Wrote a file", expanded: false });
+    const search = screen.getByRole("button", { name: "Searched the documents" });
+    expect(write.compareDocumentPosition(file) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+    expect(file.compareDocumentPosition(search) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+    expect(search.compareDocumentPosition(answer) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+    fireEvent.click(search);
+    fireEvent.click(screen.getByRole("button", { name: "Thought for 3 seconds" }));
+    expect(screen.getByText("Result 2")).toBeTruthy();
+    expect(screen.getByText("Round 3")).toBeTruthy();
+    fireEvent.click(history);
+    expect(screen.queryByText("Round 3")).toBeNull();
+    expect(screen.getByRole("link", { name: /^Download/ })).toBe(file);
+    expect(screen.getByText("15:05 | 255")).toBe(answer);
+  });
+
+  it("leaves failures, notices, active tools, live reasoning and pending choices outside the summary", () => {
+    setup("1.67.0", { status: "running", parts: [
+      ...steps, tool("3", "search_web", "error"), { type: "notice", level: "warning", text: "Offline" },
+      { type: "thinking", text: "Now" }, tool("4", "run_command", "running"), { type: "approval", approval_id: "ask" },
+    ] }, [], [{ id: "ask", kind: "command", status: "pending", command: "pwd", created_at: 3, expires_at: Date.now() + 60_000, message_id: "a1", conversation_id: "c1" }]);
+    expect(screen.getByRole("button", { name: "What Arc did · 2 steps", expanded: false })).toBeTruthy();
+    expect(screen.getByRole("button", { name: /Error.*Searching the web/ })).toBeTruthy();
+    expect(screen.getByText("Offline")).toBeTruthy();
+    expect(screen.getByRole("button", { name: "Reasoning" })).toBeTruthy();
+    expect(screen.getByRole("button", { name: "Running a command" })).toBeTruthy();
+    expect(screen.getByRole("button", { name: "Allow" })).toBeTruthy();
+  });
+
+  it("localizes the count and respects the explicit tool transcript", () => {
+    useStore.setState({ settings: { language: "it", tool_calls: "simple" } as never });
+    setup("1.67.0", { parts: [...steps.slice(0, 3), { type: "text", text: "Fatto." }] });
+    expect(screen.getByRole("button", { name: "Cosa ha fatto Arc · 1 passo" })).toBeTruthy();
+    act(() => useStore.setState({ settings: { language: "it", tool_calls: "transcript" } as never }));
+    expect(screen.queryByRole("button", { name: /Cosa ha fatto Arc/ })).toBeNull();
+    expect(screen.getByText("Result 1")).toBeTruthy();
   });
 });
 

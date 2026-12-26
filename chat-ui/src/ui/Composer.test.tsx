@@ -6,6 +6,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { ChatApi } from "@/api/client";
 import type { Conversation, ModelChoice, ModelDefaults, SystemInfo } from "@/contract";
 import { newChatIn } from "@/state/projects";
+import { useTools } from "@/state/tools";
 import { useDraftMemory } from "@/state/personalMemory";
 import { emptyApp } from "@/state/app";
 import { chipsOf, draftKey, draftOf, saveChips, saveDraft } from "@/state/drafts";
@@ -16,7 +17,8 @@ import { useSkills } from "@/state/skills";
 import { useKnowledge } from "@/state/knowledge";
 import { FLUSH_DRAFT_EVENT as FLUSH_DRAFT_EVENT_NAME, setTemporary, useTemporary } from "@/state/temporary";
 import { useDraftChoice } from "@/state/choice";
-import { Composer, FILES_EVENT } from "./Composer";
+import { CheckDraft } from "@/state/checkDraft";
+import { COMPOSE_EVENT, Composer, FILES_EVENT } from "./Composer";
 
 const model = (id: string, available: boolean): ModelChoice => ({ id, name: id, available, reasoning: [], vision: false, cloud: false });
 const chat: Conversation = { id: "c1", title: "Greeter", created_at: 1, updated_at: 1, pinned: false, archived: false, personal_memory: true, params: {}, variables: {}, seq: 1, model: "light" };
@@ -309,11 +311,138 @@ describe("the chat's project (today's «Auto · Project» menu)", () => {
   });
 });
 
+describe("the host decides when a chat message needs project work", () => {
+  const plan = { ...model("cloud/chatgpt/test", true), cloud: true };
+  const custom = { ...model("workspace", true), base: "light" };
+  const system = (protocol: string) => ({ protocol } as SystemInfo);
+  const noProjectToggle = () => {
+    expect(screen.queryByRole("button", { name: /Work in project|Lavora nel progetto/ })).toBeNull();
+    expect(document.querySelector(".lucide-hammer")).toBeNull();
+  };
+  const show = (current = chat, language = "en") => {
+    const send = vi.fn().mockResolvedValue({});
+    useStore.setState({
+      api: { send, upload: async () => { throw new Error("upload failed"); }, request: async () => ({ tools: [] }), host: () => ({ request: async () => ({}) }), activity: async () => ({}) } as unknown as ChatApi,
+      settings: { language, web_search_default: false } as never, system: system("1.67.0"),
+      app: { ...emptyApp(), conversations: { c1: current } }, conv: null,
+      models: { models: [model("light", true), plan, custom], default: "light" },
+    });
+    render(<Shown />, { wrapper: Tooltip.Provider });
+    return send;
+  };
+  const change = (current: Conversation, running = false) => act(() => useStore.setState({
+    app: { ...emptyApp(), conversations: { c1: current }, running: running ? { c1: ["a"] } : {} },
+  }));
+  const enter = async (value: string) => {
+    const box = screen.getByRole("textbox");
+    fireEvent.change(box, { target: { value } });
+    await act(async () => fireEvent.keyDown(box, { key: "Enter" }));
+  };
+  beforeEach(() => {
+    const before = useStore.getState();
+    localStorage.clear();
+    return () => {
+      cleanup();
+      useStore.setState(before, true);
+      localStorage.clear();
+    };
+  });
+
+  it("sends a request and a follow-up without forcing a job, keeping the cloud choice and attachments", async () => {
+    saveChips("c1", { files: [{ id: "sheet", name: "stock.xlsx", size: 12 }, { id: "doc", name: "brief.pdf", size: 6 }], refs: [] });
+    const send = show({ ...chat, model: plan.id });
+    noProjectToggle();
+    expect(screen.getByLabelText("Project: Auto")).toBeTruthy();
+    expect(send).not.toHaveBeenCalled();
+    await enter("Build the app");
+    expect(send).toHaveBeenCalledWith("c1", expect.objectContaining({
+      text: "Build the app", model: plan.id, attachments: ["sheet", "doc"], tools: { web_search: false },
+    }));
+    noProjectToggle();
+    fireEvent.click(screen.getByRole("button", { name: "Web search" }));
+    await enter("Explain");
+    expect(send.mock.calls[1]?.[1]).toMatchObject({ text: "Explain", model: plan.id, attachments: [] });
+    expect(send.mock.calls[1]?.[1].tools).toEqual({ web_search: true });
+  });
+
+  it("keeps the project's name in Italian without making the folder a command to work", async () => {
+    const send = show({ ...chat, project: "chat/teatro-123456" }, "it");
+    noProjectToggle();
+    expect(screen.getByLabelText("Progetto: Teatro")).toBeTruthy();
+    await enter("Descrivi il progetto");
+    await enter("Correggi il calcolo del prezzo in biglietti.ts");
+    expect(send.mock.calls.map(([, message]) => message.tools)).toEqual([{ web_search: false }, { web_search: false }]);
+  });
+
+  it("blocks an incomplete upload and restores a rejected draft without forcing a job on retry", async () => {
+    const send = show({ ...chat, project: "chat/teatro-123456" });
+    act(() => window.dispatchEvent(new CustomEvent(FILES_EVENT, { detail: [new File(["x"], "input.pdf")] })));
+    await screen.findByTitle("upload failed");
+    await enter("Build");
+    expect(send).not.toHaveBeenCalled();
+    expect(screen.getByRole("alert").textContent).toBe("Remove failed attachments before sending. You can then attach them again.");
+    fireEvent.click(screen.getByRole("button", { name: "Remove input.pdf" }));
+    send.mockRejectedValueOnce(new Error("Busy"));
+    await act(async () => fireEvent.click(screen.getByRole("button", { name: "Send" })));
+    expect(send.mock.calls[0]?.[1].tools).toEqual({ web_search: false });
+    expect((screen.getByRole("textbox") as HTMLTextAreaElement).value).toBe("Build");
+    await act(async () => fireEvent.click(screen.getByRole("button", { name: "Send" })));
+    expect(send.mock.calls[1]?.[1].text).toBe("Build");
+    expect(send.mock.calls[1]?.[1].tools).toEqual({ web_search: false });
+  });
+
+  it("never adds a project override across runs, model or project changes, temporary chats or old hosts", async () => {
+    const send = show();
+    change(chat, true);
+    noProjectToggle();
+    change({ ...chat, model: custom.id });
+    noProjectToggle();
+    await enter("Question for Workspace");
+    expect(send.mock.calls[0]?.[1].model).toBe(custom.id);
+    change({ ...chat, project: "chat/other" });
+    noProjectToggle();
+    await enter("Update the documentation");
+    change({ ...chat, temporary: true });
+    noProjectToggle();
+    await enter("Question");
+    act(() => useStore.setState({ system: system("1.66.0") }));
+    change(chat);
+    noProjectToggle();
+    await enter("Read this");
+    expect(send).toHaveBeenCalledTimes(4);
+    for (const [, message] of send.mock.calls) expect(message.tools).toEqual({ web_search: false });
+  });
+
+  it("keeps a reviewed check separate and sends it through the existing local retry path", async () => {
+    const send = show({ ...chat, project: "p" });
+    act(() => window.dispatchEvent(new CheckDraft(COMPOSE_EVENT, "Run this check", { chat: "c1", project: "p", job: "previous" })));
+    noProjectToggle();
+    await act(async () => fireEvent.click(screen.getByRole("button", { name: "Send" })));
+    expect(send).toHaveBeenCalledWith("c1", expect.objectContaining({
+      client_message_id: expect.stringMatching(/^check_previous_/), tools: { web_search: false },
+    }));
+  });
+});
+
 describe("the composer's models by the model each level holds (protocol 1.25.0)", () => {
   afterEach(cleanup);
   const lv = (...ids: string[]) => ids.map((id) => ({ id, name: id }));
   const medium = { ...model("qwen3.8:27b", true), slot: "medium", name: "Qwen3.8 27B", label: "Arc Medium", quant: "Q8_0", reasoning: lv("spento", "low", "medium", "xhigh") } as ModelChoice;
   const heavy = { ...model("qwen3.6:35b-coding", true), slot: "heavy", name: "Inkling 2 Mini", label: "Arc Heavy", quant: "Q8_0", reasoning: lv("spento", "low", "medium", "high", "max") } as ModelChoice;
+
+  it("shows Low for a saved Off when the replacement model requires reasoning", async () => {
+    const muse = { ...heavy, name: "Muse Glimmer 1.5 30B", reasoning: lv("low", "medium", "high", "xhigh") };
+    useStore.setState({
+      api: { host: () => ({ request: () => Promise.resolve({}) }) } as unknown as ChatApi,
+      models: { models: [muse], default: muse.id },
+      app: { ...emptyApp(), conversations: { c1: { ...chat, model: muse.id, reasoning: "spento" } } },
+    });
+    render(<Shown />, { wrapper: Tooltip.Provider });
+    const trigger = screen.getByRole("button", { name: "Reasoning: Low" });
+    fireEvent.keyDown(trigger, { key: "Enter" });
+    expect((await screen.findByRole("menuitemradio", { name: "Low" })).getAttribute("aria-checked")).toBe("true");
+    expect(screen.queryByRole("menuitemradio", { name: /^(Off|On)$/ })).toBeNull();
+  });
 
   it("names the model as «Arc Medium · Qwen3.8 27B Q8» and carries the chat's level to the nearest one the next model has", async () => {
     const patchConversation = vi.fn(() => Promise.resolve(chat));
@@ -366,6 +495,136 @@ describe("the person's Workspace models in the model menu (host 1.37.0)", () => 
     await waitFor(() => expect(screen.getByRole("button", { name: "Model: Letter writer" })).toBeTruthy());
     cleanup();
     expect(chipsOf("c1").selection).toEqual({ tools: [], skills: ["plain-english"], filters: [] });
+  });
+});
+
+describe("Web search when picking a model", () => {
+  const local = { ...model("light", true), defaults: { skills: [], web_search: false } };
+  const hosted = { ...model("cloud/one", true), name: "Hosted", cloud: true, defaults: { skills: [], web_search: true } };
+  const models = { models: [local, hosted], default: local.id };
+  const web = () => screen.getByRole("button", { name: "Web search" });
+  const show = () => render(<Composer conversation={null} />, { wrapper: Tooltip.Provider });
+
+  beforeEach(() => {
+    localStorage.clear();
+    useDraftChoice.setState({ project: null, model: null, reasoning: null });
+    useDraftMemory.setState({ on: true });
+    useStore.setState({
+      api: {
+        activity: async () => ({}), host: () => ({ request: async () => ({}) }),
+        request: async () => ({ fields: [], tools: [] }), models: async () => models,
+        createConversation: async () => ({ id: "temporary:one" }), patchConversation: vi.fn(async () => ({})),
+        send: vi.fn(async () => ({ assistant: { id: "a1" } })),
+      } as unknown as ChatApi,
+      settings: { web_search_default: true } as never, system: { protocol: "1.67.0" } as SystemInfo,
+      models, app: emptyApp(),
+    });
+  });
+  afterEach(() => {
+    cleanup();
+    useDraftChoice.setState({ project: null, model: null, reasoning: null });
+    useDraftMemory.setState({ on: true });
+    useTemporary.setState({ on: false, pending: {}, live: {} });
+    useStore.setState({ system: undefined });
+    localStorage.clear();
+    location.hash = "";
+  });
+
+  it("keeps explicit opt-outs through Auto → cloud and the first temporary send", async () => {
+    const { send, patchConversation } = useStore.getState().api!;
+    show();
+    act(() => setTemporary(true));
+    fireEvent.click(web());
+    fireEvent.click(screen.getByRole("button", { name: /Personal memory on/ }));
+    await pick("Auto · light", "Hosted");
+    expect(web().getAttribute("aria-pressed")).toBe("false");
+    expect(useDraftMemory.getState().on).toBe(false);
+    const box = screen.getByRole("textbox");
+    fireEvent.change(box, { target: { value: "Hello" } });
+    fireEvent.keyDown(box, { key: "Enter" });
+    await waitFor(() => expect(send).toHaveBeenCalledOnce());
+    expect(patchConversation).toHaveBeenCalledWith("temporary:one", { personal_memory: false });
+    expect(patchConversation).toHaveBeenCalledBefore(vi.mocked(send));
+    expect(send).toHaveBeenCalledWith("temporary:one", expect.objectContaining({ model: hosted.id, tools: { web_search: false } }));
+    expect(chipsOf("temporary:one").web).toBe(false);
+  });
+
+  it("follows model defaults across a remount until the person makes a choice, even one equal to their global default", async () => {
+    const view = show();
+    await pick("Auto · light", "light");
+    expect(web().getAttribute("aria-pressed")).toBe("false");
+    view.unmount();
+    const again = show();
+    await pick("light", "Hosted");
+    expect(web().getAttribute("aria-pressed")).toBe("true");
+    fireEvent.click(web());
+    fireEvent.click(web());
+    again.unmount();
+    show();
+    await pick("Hosted", "light");
+    expect(web().getAttribute("aria-pressed")).toBe("true");
+  });
+});
+
+describe("a new chat's local model after a restart", () => {
+  const qwen: ModelChoice = { ...model("heavy", true), name: "Qwen4", slot: "heavy", quant: "Q8_0", reasoning: [{ id: "high", name: "High" }] };
+  const send = vi.fn();
+  const show = (choice = qwen) => {
+    useStore.setState({
+      api: { send, activity: async () => ({}), host: () => ({ request: async () => ({}) }), request: async () => ({ fields: [] }) } as unknown as ChatApi,
+      models: { models: [model("light", true), choice], default: "light" }, app: emptyApp(),
+      settings: { web_search_default: true } as never, system: { protocol: "1.39.0" } as SystemInfo,
+    });
+    return render(<Composer conversation={null} />, { wrapper: Tooltip.Provider });
+  };
+  const leaveDraft = (choice = qwen, text = "Build it locally") => {
+    useDraftChoice.setState({ project: "a", model: choice.id, reasoning: "high" });
+    const first = show(choice);
+    fireEvent.change(screen.getByRole("textbox"), { target: { value: text } });
+    fireEvent.click(screen.getByRole("button", { name: "Web search" }));
+    first.unmount();
+    useDraftChoice.setState({ model: null, reasoning: null });
+    sessionStorage.clear();
+  };
+  beforeEach(() => localStorage.clear());
+  afterEach(() => {
+    cleanup();
+    useTemporary.setState({ on: false });
+    useDraftChoice.setState({ project: null, model: null, reasoning: null });
+    useStore.setState({ system: undefined });
+    localStorage.clear();
+    expect(send).not.toHaveBeenCalled();
+  });
+
+  it("restores that draft's local model and effort without resetting Web or changing empty chats", () => {
+    leaveDraft();
+    show({ ...qwen, defaults: { skills: [], web_search: true } });
+    expect((screen.getByRole("textbox") as HTMLTextAreaElement).value).toBe("Build it locally");
+    expect(screen.getByRole("button", { name: /Model: Arc Heavy · Qwen4/ })).toBeTruthy();
+    expect(useDraftChoice.getState()).toMatchObject({ model: "heavy", reasoning: "high" });
+    expect(screen.getByRole("button", { name: "Web search" }).getAttribute("aria-pressed")).toBe("false");
+    expect(sessionStorage.getItem("earendel.chat.lastModel")).toBeNull();
+    act(() => useDraftChoice.setState({ project: "b" }));
+    expect(useDraftChoice.getState()).toMatchObject({ model: null, reasoning: null });
+  });
+
+  it("drops unsupported reasoning and ignores a different or unavailable model in the same slot", () => {
+    leaveDraft();
+    const changed = show({ ...qwen, reasoning: [{ id: "medium", name: "Medium" }] });
+    expect(useDraftChoice.getState()).toMatchObject({ model: "heavy", reasoning: null });
+    changed.unmount();
+    const replaced = show({ ...qwen, name: "Another model" });
+    expect(useDraftChoice.getState().model).toBeNull();
+    replaced.unmount();
+    leaveDraft();
+    show({ ...qwen, available: false });
+    expect(useDraftChoice.getState().model).toBeNull();
+  });
+
+  it.each(["temporary", "cloud", "blank"])("never persists the model of a %s draft", (which) => {
+    useTemporary.setState({ on: which === "temporary" });
+    leaveDraft(which === "cloud" ? { ...qwen, id: "cloud/model", cloud: true } : qwen, which === "blank" ? "  " : "Draft");
+    expect(chipsOf(draftKey(null, "a"))).not.toHaveProperty("localModel");
   });
 });
 
@@ -564,6 +823,37 @@ describe("personal memory per chat (today's «+» › Personal memory, protocol 
     fireEvent.keyDown(trigger, { key: "Enter" });
     return screen.findByRole("menuitemcheckbox", { name: /Personal memory/ });
   };
+
+  it("makes named apps, all connectors and an explicit opt-out distinguishable", async () => {
+    const tools = [{ id: "earendel-connettori", name: "Connectors", description: "", kind: "server" as const, default_on: false, local_only: true }];
+    const prev = useTools.getState().tools;
+    try {
+      setup({ request: async () => ({ tools }) } as unknown as Partial<ChatApi>);
+      act(() => { useTools.setState({ tools }); useStore.setState({ system: system("1.53.0") }); });
+      await openPlus();
+      const entry = () => screen.getByRole("menuitem", { name: /Connectors/ });
+      expect(entry().textContent).toContain("Named apps only");
+      expect(screen.queryByRole("button", { name: "Connectors off", hidden: true })).toBeNull();
+      fireEvent.keyDown(entry(), { key: "ArrowRight" });
+      fireEvent.click(await screen.findByRole("menuitemradio", { name: "Off" }));
+      const off = await screen.findByRole("button", { name: "Connectors off" });
+      off.focus();
+      fireEvent.keyDown(off, { key: "Enter" });
+      expect((await screen.findByRole("menuitemradio", { name: "Off" })).getAttribute("aria-checked")).toBe("true");
+      fireEvent.click(screen.getByRole("menuitemradio", { name: "Named apps only" }));
+      await waitFor(() => expect(screen.queryByRole("button", { name: "Connectors off" })).toBeNull());
+      await openPlus();
+      expect(entry().textContent).toContain("Named apps only");
+      fireEvent.keyDown(entry(), { key: "ArrowRight" });
+      fireEvent.click(await screen.findByRole("menuitemradio", { name: "Off" }));
+      await openPlus();
+      expect(entry().textContent).toContain("Off");
+      fireEvent.keyDown(entry(), { key: "ArrowRight" });
+      fireEvent.click(await screen.findByRole("menuitemradio", { name: "All enabled connectors" }));
+      await openPlus();
+      expect(entry().textContent).toContain("On");
+    } finally { act(() => useTools.setState({ tools: prev })); }
+  });
 
   it("keeps Web search an icon-only circle matching Personal memory, even when toggled", () => {
     setup({});

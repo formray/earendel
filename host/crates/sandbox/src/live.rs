@@ -25,7 +25,7 @@ use serde_json::{json, Value};
 struct Live {
     id: u64,
     marker: String,
-    group: i32,
+    group: Option<i32>,
     root: String,
 }
 
@@ -51,6 +51,29 @@ pub struct LiveRun(u64);
 
 /// Hold the run whose profile carries `marker`, whose process group is `group`, in `root`.
 pub fn enter(marker: &str, group: i32, root: &str) -> LiveRun {
+    let run = register(marker, Some(group), root);
+    let _ = record(marker, root);
+    run
+}
+
+/// Record a managed service before it can start. If its host configured a
+/// ledger and it cannot be written, do not launch an untraceable service.
+/// A failed spawn drops this reservation in the usual way.
+pub(crate) fn prepare_service(marker: &str, root: &str) -> std::io::Result<LiveRun> {
+    let run = register(marker, None, root);
+    record(marker, root)?;
+    Ok(run)
+}
+
+impl LiveRun {
+    pub(crate) fn started(&self, group: i32) {
+        if let Some(run) = live().1.iter_mut().find(|r| r.id == self.0) {
+            run.group = Some(group);
+        }
+    }
+}
+
+fn register(marker: &str, group: Option<i32>, root: &str) -> LiveRun {
     let id = {
         let mut st = live();
         st.0 += 1;
@@ -58,11 +81,13 @@ pub fn enter(marker: &str, group: i32, root: &str) -> LiveRun {
         st.1.push(Live { id, marker: marker.to_string(), group, root: root.to_string() });
         id
     };
-    if let Some(dir) = LEDGER.get() {
-        let record = json!({"owner": std::process::id(), "marker": marker, "root": root});
-        let _ = write_record(dir, &record_path(dir, marker), record.to_string().as_bytes());
-    }
     LiveRun(id)
+}
+
+fn record(marker: &str, root: &str) -> std::io::Result<()> {
+    let Some(dir) = LEDGER.get() else { return Ok(()) };
+    let record = json!({"owner": std::process::id(), "marker": marker, "root": root});
+    write_record(dir, &record_path(dir, marker), record.to_string().as_bytes())
 }
 
 /// The markers of the runs in flight in `root` (a run's own sweep spares the others: a command
@@ -100,18 +125,21 @@ impl Drop for LiveRun {
 /// The host is ending on a signal: kill every run's process group, sweep every run's marker and
 /// remove the runs' host files and records. The number of runs ended.
 pub fn end_all() -> usize {
-    let runs: Vec<(String, i32, String)> = live().1.iter().map(|r| (r.marker.clone(), r.group, r.root.clone())).collect();
+    // Leave a launch in progress to the next start: its group is not known yet.
+    let runs: Vec<(String, i32, String)> = live().1.iter().filter_map(|r| Some((r.marker.clone(), r.group?, r.root.clone()))).collect();
     end_runs(&runs);
     runs.len()
 }
 
 /// [`end_all`] for these runs: (marker, process group, root).
 fn end_runs(runs: &[(String, i32, String)]) {
-    for (marker, group, root) in runs {
+    for (marker, group, _) in runs {
         if let Some(pid) = rustix::process::Pid::from_raw(*group) {
             let _ = rustix::process::kill_process_group(pid, rustix::process::Signal::KILL);
         }
         crate::sweep::sweep_marker(marker);
+    }
+    for (marker, _, root) in runs {
         clean_root(Path::new(root));
         if let Some(dir) = LEDGER.get() {
             let _ = std::fs::remove_file(record_path(dir, marker));
@@ -153,6 +181,7 @@ pub fn sweep_orphans(dir: &Path, alive: &dyn Fn(i32) -> bool, kill: &dyn Fn(&str
     // keeps its files.
     let mut busy: Vec<String> = records.iter().filter(|(_, r)| owner(r).is_some_and(alive)).filter_map(|(_, r)| r["root"].as_str().map(str::to_string)).collect();
     busy.extend(live().1.iter().map(|r| r.root.clone()));
+    let mut swept = Vec::new();
     for (path, record) in &records {
         if owner(record).is_some_and(alive) {
             continue;
@@ -161,12 +190,19 @@ pub fn sweep_orphans(dir: &Path, alive: &dyn Fn(i32) -> bool, kill: &dyn Fn(&str
         if let Some(marker) = record["marker"].as_str().filter(|m| crate::policy::policy_marker(&format!("(allow mach-lookup (global-name \"{m}\"))")).is_some()) {
             kill(marker);
         }
-        if let Some(root) = record["root"].as_str() {
-            if !busy.iter().any(|b| b == root) && !out.roots.iter().any(|r| r == root) {
-                clean_root(Path::new(root));
-                out.roots.push(root.to_string());
-            }
+        swept.push(path);
+        if let Some(root) = record["root"].as_str().filter(|root| !out.roots.iter().any(|r| r == *root)) {
+            out.roots.push(root.to_string());
         }
+    }
+    // Both services can still be using the same project's scratch files.
+    // Complete every marker sweep before cleaning even the first root.
+    busy.extend(live().1.iter().map(|r| r.root.clone()));
+    out.roots.retain(|root| !busy.contains(root));
+    for root in &out.roots {
+        clean_root(Path::new(root));
+    }
+    for path in swept {
         let _ = std::fs::remove_file(path);
     }
     out
@@ -301,6 +337,29 @@ mod tests {
         killed.borrow_mut().clear();
         sweep_orphans(&ledger, &|pid| pid == 42, &|m| killed.borrow_mut().push(m.to_string()));
         assert!(killed.borrow().is_empty());
+    }
+
+    #[test]
+    fn both_service_markers_are_swept_before_removing_shared_scratch() {
+        let ledger = scratch("pair-ledger");
+        let root = scratch("pair-project");
+        project(&root);
+        for hex in ["a", "b"] {
+            let marker = format!("{}{}", crate::policy::RUN_MARKER_PREFIX, hex.repeat(32));
+            let record = json!({"owner": 41, "marker": marker, "root": root});
+            write_record(&ledger, &record_path(&ledger, &marker), record.to_string().as_bytes()).unwrap();
+        }
+        let scratch_file = root.join(format!(".earendel/policy-{HEX}"));
+        let seen = RefCell::new(Vec::new());
+        let swept = sweep_orphans(&ledger, &|_| false, &|marker| {
+            assert!(scratch_file.is_file(), "another service can still be using this project");
+            seen.borrow_mut().push(marker.to_string());
+        });
+        assert_eq!(seen.borrow().len(), 2);
+        assert_eq!(swept.orphans, 2);
+        assert_eq!(swept.roots.len(), 1);
+        assert!(!scratch_file.exists());
+        assert!(root.join("src/main.rs").exists());
     }
 
     /// On a signal the host ends a run: its whole process group, and its host files in the project.

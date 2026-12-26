@@ -116,3 +116,29 @@ async fn a_chat_taken_back_from_the_archive_stays_out() {
     later.store(8 * DAY, Ordering::SeqCst);
     assert_eq!(svc.archive_idle().unwrap(), vec![old], "untouched again for the days chosen");
 }
+
+/// A window resuming from the last conversation creation must see both the preference
+/// change and the resulting archive notification, even if they committed before it read.
+#[tokio::test]
+async fn a_resuming_window_replays_the_archive_preference_and_its_effect() {
+    let (svc, _, later) = ahead("archive-replay");
+    let old = conversation(&svc).await;
+    let before = svc.store().stream_seq(earendel_chat::store::APP).unwrap();
+    later.store(8 * DAY, Ordering::SeqCst);
+    let (status, saved) = call(&svc, "PATCH", "/preferences", json!({"EarendelAutoArchiveDays": 7, "EarendelSidebarWidth": 264.5})).await;
+    assert_eq!(status, 200);
+    assert_eq!(archived(&svc).await, vec![old.clone()]);
+
+    let mut app = Stream::open(&svc, &format!("/stream?after={before}")).await;
+    assert_eq!(app.next().await.unwrap().1, "hello");
+    let prefs = app.next().await.unwrap();
+    assert_eq!(prefs.1, "preferences.updated", "{prefs:?}");
+    assert_eq!(prefs.0, Some(before + 1));
+    assert_eq!(prefs.2["data"], saved);
+    assert_eq!(saved["EarendelSidebarWidth"], 264.5);
+    let change = app.next().await.unwrap();
+    assert_eq!(change.1, "conversation.updated", "{change:?}");
+    assert_eq!(change.0, Some(before + 2));
+    assert_eq!(change.2["data"]["id"], old);
+    assert_eq!(change.2["data"]["archived"], true);
+}

@@ -61,6 +61,14 @@ describe("UndoDialog (UndoJob.swift) on any source of reviews", () => {
     expect(source.undo).toHaveBeenCalledWith("j2", { through_job_id: "j1" });
   });
 
+  it("never offers a redo after a mismatched undo receipt", async () => {
+    const source = stub({ undo: async () => ({ project_id: "other", job_id: "j2", restored: [] }) });
+    render(<UndoDialog source={source} onClose={() => {}} />);
+    fireEvent.click(await screen.findByRole("button", { name: "Undo this job" }));
+    await screen.findByText(/did not confirm the result/);
+    expect(screen.queryByRole("button", { name: "Redo" })).toBeNull();
+  });
+
   it("says a refusal in words from the reason the host sent in its body (the projects routes)", async () => {
     const source = stub({ review: () => Promise.reject(new ApiError(409, "http_409", "", { reason: "project_busy" })) });
     render(<UndoDialog source={source} onClose={() => {}} />);

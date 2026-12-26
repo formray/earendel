@@ -1,6 +1,7 @@
 import { msg, translate, type Lang } from "@/i18n/i18n";
 import { arr, bool, num, obj, str } from "./host";
 import { engineLabel } from "./machine";
+import { decimal, macosGB } from "./units";
 
 // Diagnostics › Earendel check (VerificationWindow.swift): the host's verification runner,
 // `GET /earendel/verification` (its report while it is this account's, `{"state":"idle"|"busy"}` otherwise;
@@ -106,12 +107,20 @@ export function refusalText(answer: unknown, lang: Lang): string {
 export const refusalReason = (answer: unknown) => str(obj(answer).reason);
 
 /** What «Free memory» did, and whether the button stays for another try. */
-export function freedText(answer: unknown, lang: Lang): { text: string; again: boolean } {
+export function freedText(answer: unknown, lang: Lang, page: "diagnostics" | "library" = "diagnostics"): { text: string; again: boolean } {
   const o = obj(answer);
   const names = (x: unknown) => arr(x).flatMap((n) => (typeof n === "string" ? [engineLabel(n, lang)] : []));
   const unloaded = names(o.unloaded).join(", ");
   const refused = names(o.not_unloaded).join(", ");
-  const freed = new Intl.NumberFormat(lang, { minimumFractionDigits: 1, maximumFractionDigits: 1 }).format(num(o.freed_gb) ?? 0);
+  // The engine reports decimal GB. Match the RAM readout in This Mac.
+  const freed = decimal(macosGB(num(o.freed_gb) ?? 0), 1, lang);
+  if (page === "library") {
+    if (!Array.isArray(o.unloaded) || num(o.freed_gb) === undefined)
+      return { text: translate(lang, "Could not confirm the change. Refresh memory usage."), again: true };
+    if (refused) return { text: translate(lang, "Freed {gb} GB. Some models could not be unloaded.", { gb: freed }), again: true };
+    if (!unloaded) return { text: translate(lang, "No idle models to unload. Try again when work has finished."), again: true };
+    return { text: translate(lang, "Freed {gb} GB. Your files are still on disk.", { gb: freed }), again: false };
+  }
   if (refused)
     return {
       text: unloaded

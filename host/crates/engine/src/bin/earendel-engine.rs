@@ -358,7 +358,16 @@ fn serve() -> i32 {
     if server.is_file() {
         cfg.measure = Some(Arc::new(move |f: &earendel_engine::role_files::RoleFile, kv: &str, c: &[(u32, u32)]| earendel_engine::role_files::measure_with_server(&server, f, kv, c)));
     }
-    if !s.allow_pull {
+    // A private preview borrows the installed files. Even on restart with a
+    // missing settings file, neither the downloader nor automatic repair owns them.
+    let shared_weights = earendel_host::connectors::keychain::preview();
+    if shared_weights {
+        cfg.read_only_models = true;
+        // The preview shell and its helpers use a dedicated port. Never
+        // serve on a neighbour while they wait on the occupied one.
+        cfg.listen_tries = 1;
+    }
+    if shared_weights || !s.allow_pull {
         cfg.registry = String::new();
     } else {
         // Progressive start (EAR-132): startup waits only for Light; the rest downloads here in
@@ -549,7 +558,7 @@ fn serve() -> i32 {
         if !verify {
             return;
         }
-        let found = verify_all(&models, &vs, true);
+        let found = verify_all(&models, &vs, !shared_weights);
         let kept_out = after_verify(&models, &found, &*repair);
         if !found.is_empty() {
             vb.lock().unwrap().extend(kept_out);
@@ -651,8 +660,25 @@ fn guard(args: &[String]) -> i32 {
     }
 }
 
+#[path = "earendel-engine/preview.rs"]
+mod preview;
+
 fn main() {
     let args: Vec<String> = std::env::args().collect();
+    // Only the engine server needs the account's login keychain. Keep the
+    // app, host, WebKit and the engine's own support directory in the
+    // isolated profile. Set HOME once, before starting any engine thread.
+    if args.get(1).map(String::as_str) == Some("serve") && earendel_host::connectors::keychain::preview() {
+        let home = PathBuf::from(std::env::var_os("HOME").expect("preview home"));
+        let support = PathBuf::from(std::env::var_os("EARENDEL_SUPPORT_DIR").expect("preview support"));
+        let account = preview::account(&home, &support).expect("engine requires the isolated preview profile");
+        std::env::set_var("HOME", account);
+        assert_eq!(settings::support_dir(), support);
+        assert_eq!(earendel_address::support_dir(), support);
+        #[cfg(target_os = "macos")]
+        eprintln!("[earendel-engine] preview: default Keychain available = {}",
+            security_framework::os::macos::keychain::SecKeychain::default().is_ok());
+    }
     let code = match args.get(1).map(String::as_str) {
         Some("guard") => guard(&args[2..]),
         Some("serve") => serve(),
@@ -826,8 +852,15 @@ mod tests {
         }
         let store = Store::new(own.clone(), None);
         let models: Vec<Resolved> = [&corrupt, &fine].iter().map(|e| store.resolve(e).expect("size and marker match")).collect();
-        let bad = verify_all_with(&models, &store, &dir.join("verified.json"), true);
         let heavy = corrupt.hf.as_ref().unwrap().path(&own);
+        // Preview: keep a mismatch out of the router without removing or
+        // replacing the person's model or marker. No repair is scheduled.
+        let protected = verify_all_with(&models, &store, &dir.join("verified.json"), false);
+        assert!(protected.contains(&heavy));
+        assert_eq!(after_verify(&models, &protected, &|_, _| panic!("unexpected download")), protected);
+        assert_eq!(std::fs::read(&heavy).unwrap(), bad_bytes);
+        assert!(heavy.with_extension("gguf.sha256").is_file());
+        let bad = verify_all_with(&models, &store, &dir.join("verified.json"), true);
         assert_eq!(bad, [heavy.clone()].into_iter().collect::<BTreeSet<PathBuf>>());
         assert!(!heavy.exists() && !heavy.with_extension("gguf.sha256").exists(), "the corrupt level and its marker are removed");
         assert!(store.resolve(&corrupt).is_err(), "Heavy reads as missing, so it downloads again");

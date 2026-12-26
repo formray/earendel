@@ -658,6 +658,14 @@ pub async fn chat_turn(t: &ChatTurn, sink: &mut dyn Sink, cancel: impl Future<Ou
     chat_turn_with_budget(t, sink, cancel, None, None, None, None).await
 }
 
+/// Tie a native chat call to its engine receipt using the existing top-level
+/// answer field. Never mix a per-call identifier into the person's controls.
+pub async fn observed_chat_turn(
+    t: &ChatTurn, sink: &mut dyn Sink, cancel: impl Future<Output = ()>, observation: &str,
+) -> Result<(Value, Map<String, Value>), Raised> {
+    chat_turn_with_budget(t, sink, cancel, None, None, None, Some(observation)).await
+}
+
 pub(crate) async fn chat_turn_with_budget(
     t: &ChatTurn, sink: &mut dyn Sink, cancel: impl Future<Output = ()>, budget: Option<u32>, chat: Option<&str>, job_id: Option<&str>, answer: Option<&str>,
 ) -> Result<(Value, Map<String, Value>), Raised> {

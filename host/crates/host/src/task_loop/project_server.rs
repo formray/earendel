@@ -14,6 +14,20 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Stdio};
 use std::time::{Duration, Instant};
 
+mod delegated;
+
+/// Explicitly opened services from applied files never run in the real project.
+pub(super) fn start_delegated(
+    files: std::collections::BTreeMap<String, String>,
+    entry: &str,
+    path: &str,
+) -> Option<(ProjectServer, String)> {
+    if !terminal_open() {
+        return None;
+    }
+    delegated::launch(files, entry, path, record_file().as_deref())
+}
+
 /// How long a project's server has to answer on its port before the static preview is used instead.
 pub const READY: Duration = Duration::from_secs(6);
 
@@ -27,13 +41,26 @@ const SCRIPT_BYTES: u64 = 1024 * 1024;
 pub struct ProjectServer {
     child: Child,
     record: Option<PathBuf>,
+    // Kept until the process group stops, then removed by its Drop.
+    snapshot: Option<delegated::Snapshot>,
 }
 
 impl ProjectServer {
+    pub(super) fn alive(&mut self) -> bool {
+        matches!(self.child.try_wait(), Ok(None))
+    }
+
     /// Ends the server's process group (npm and the node it started): SIGTERM, then SIGKILL; its record
     /// goes with it.
-    pub fn stop(mut self) {
+    pub fn stop(self) {
+        drop(self);
+    }
+}
+
+impl Drop for ProjectServer {
+    fn drop(&mut self) {
         end_group(&mut self.child, self.record.as_deref());
+        drop(self.snapshot.take());
     }
 }
 
@@ -72,6 +99,13 @@ fn recorded(record: &Path) -> Option<(i32, u128)> {
     let value: serde_json::Value = serde_json::from_slice(&std::fs::read(record).ok()?).ok()?;
     let pgid = i32::try_from(value["pgid"].as_i64()?).ok().filter(|pgid| *pgid > 1)?;
     Some((pgid, u128::from(value["started_us"].as_u64()?)))
+}
+
+fn write_record(record: &Path, group: i32) -> Option<PathBuf> {
+    let started = started_us(group)?;
+    let _ = std::fs::create_dir_all(record.parent()?);
+    std::fs::write(record, serde_json::json!({"pgid": group, "started_us": started as u64}).to_string()).ok()?;
+    Some(record.to_path_buf())
 }
 
 /// At the host's start: stops the project server an earlier host left running (killed with SIGKILL, it
@@ -139,12 +173,7 @@ fn launch(root: &Path, path: &str, record: Option<&Path>) -> Option<(ProjectServ
         }
     };
     let group = child.id() as i32;
-    let record = record.and_then(|record| {
-        let started = started_us(group)?;
-        let _ = std::fs::create_dir_all(record.parent()?);
-        std::fs::write(record, serde_json::json!({"pgid": group, "started_us": started as u64}).to_string()).ok()?;
-        Some(record.to_path_buf())
-    });
+    let record = record.and_then(|record| write_record(record, group));
     let deadline = Instant::now() + READY;
     let mut looked = Instant::now();
     while Instant::now() < deadline {
@@ -154,13 +183,13 @@ fn launch(root: &Path, path: &str, record: Option<&Path>) -> Option<(ProjectServ
             return None;
         }
         if answers(port, &path, deadline) {
-            return Some((ProjectServer { child, record }, format!("http://127.0.0.1:{port}{path}")));
+            return Some((ProjectServer { child, record, snapshot: None }, format!("http://127.0.0.1:{port}{path}")));
         }
         // A server that ignores PORT: the ports its process group listens on, twice a second.
         if looked.elapsed() >= Duration::from_millis(500) {
             looked = Instant::now();
             if let Some(own) = listening_ports(group).into_iter().filter(|p| *p != port).find(|p| answers(*p, &path, deadline)) {
-                return Some((ProjectServer { child, record }, format!("http://127.0.0.1:{own}{path}")));
+                return Some((ProjectServer { child, record, snapshot: None }, format!("http://127.0.0.1:{own}{path}")));
             }
         }
         std::thread::sleep(Duration::from_millis(100));

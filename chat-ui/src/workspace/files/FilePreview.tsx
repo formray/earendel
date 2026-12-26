@@ -26,7 +26,15 @@ function needsProject(text: string) {
       if (relative(match[1]!)) return true;
     }
     if (el.tagName !== "SCRIPT") continue;
-    for (const match of (el.textContent ?? "").matchAll(/\b(?:import\s*(?:\(\s*)?|from\s+|fetch\(\s*)["']([^"']+)["']/g)) {
+    // Static imports and re-exports only resolve in modules. A bundled classic script
+    // can contain prose such as 'from "srgb-linear"' with no files to serve.
+    const source = el.textContent ?? "";
+    if (el.getAttribute("type")?.trim().toLowerCase() === "module") {
+      for (const match of source.matchAll(/\b(?:import\s*|from\s*)["']([^"']+)["']/g)) {
+        if (relative(match[1]!)) return true;
+      }
+    }
+    for (const match of source.matchAll(/\b(?:import|fetch)\s*\(\s*["']([^"']+)["']/g)) {
       if (relative(match[1]!)) return true;
     }
   }

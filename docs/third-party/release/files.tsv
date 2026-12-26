@@ -2,8 +2,8 @@ path	distribution
 AppIcon.icns	Earendel repository / build-mac-app.sh
 brand/favicon.svg	Earendel repository / build-mac-app.sh
 chat-cards.js	Earendel repository / build-mac-app.sh
-chat-ui/assets/FilesPanel-CFL23t7A.js	chat-ui @codemirror/autocomplete 6.20.4 | chat-ui @codemirror/commands 6.11.2 | chat-ui @codemirror/lang-cpp 6.0.3 | chat-ui @codemirror/lang-css 6.3.1 | chat-ui @codemirror/lang-go 6.0.1 | chat-ui @codemirror/lang-html 6.4.12 | chat-ui @codemirror/lang-java 6.0.2 | chat-ui @codemirror/lang-javascript 6.2.5 | chat-ui @codemirror/lang-json 6.0.2 | chat-ui @codemirror/lang-markdown 6.5.3 | chat-ui @codemirror/lang-python 6.2.1 | chat-ui @codemirror/lang-rust 6.0.2 | chat-ui @codemirror/lang-sql 6.10.0 | chat-ui @codemirror/lang-xml 6.1.0 | chat-ui @codemirror/lang-yaml 6.1.3 | chat-ui @codemirror/language 6.13.1 | chat-ui @codemirror/legacy-modes 6.5.5 | chat-ui @codemirror/search 6.7.3 | chat-ui @codemirror/state 6.7.6 | chat-ui @codemirror/streamparser 6.0.0 | chat-ui @codemirror/view 6.44.2 | chat-ui @lezer/common 1.5.7 | chat-ui @lezer/cpp 1.1.6 | chat-ui @lezer/css 1.3.9 | chat-ui @lezer/go 1.0.2 | chat-ui @lezer/highlight 1.2.5 | chat-ui @lezer/html 1.3.13 | chat-ui @lezer/java 1.2.2 | chat-ui @lezer/javascript 1.5.7 | chat-ui @lezer/json 1.0.3 | chat-ui @lezer/lr 1.4.13 | chat-ui @lezer/markdown 1.8.3 | chat-ui @lezer/python 1.1.21 | chat-ui @lezer/rust 1.0.3 | chat-ui @lezer/xml 1.0.6 | chat-ui @lezer/yaml 1.0.4 | chat-ui @marijn/find-cluster-break 1.0.4 | chat-ui @radix-ui/react-context-menu 2.4.1 | chat-ui crelt 1.0.7 | chat-ui lucide-react 1.87.0 | chat-ui style-mod 4.1.5 | chat-ui w3c-keyname 2.2.8
 chat-ui/assets/FilesPanel-UYDygJxJ.css	Earendel repository / build-mac-app.sh
+chat-ui/assets/FilesPanel-ljeufuk1.js	chat-ui @codemirror/autocomplete 6.20.4 | chat-ui @codemirror/commands 6.11.2 | chat-ui @codemirror/lang-cpp 6.0.3 | chat-ui @codemirror/lang-css 6.3.1 | chat-ui @codemirror/lang-go 6.0.1 | chat-ui @codemirror/lang-html 6.4.12 | chat-ui @codemirror/lang-java 6.0.2 | chat-ui @codemirror/lang-javascript 6.2.5 | chat-ui @codemirror/lang-json 6.0.2 | chat-ui @codemirror/lang-markdown 6.5.3 | chat-ui @codemirror/lang-python 6.2.1 | chat-ui @codemirror/lang-rust 6.0.2 | chat-ui @codemirror/lang-sql 6.10.0 | chat-ui @codemirror/lang-xml 6.1.0 | chat-ui @codemirror/lang-yaml 6.1.3 | chat-ui @codemirror/language 6.13.1 | chat-ui @codemirror/legacy-modes 6.5.5 | chat-ui @codemirror/search 6.7.3 | chat-ui @codemirror/state 6.7.6 | chat-ui @codemirror/streamparser 6.0.0 | chat-ui @codemirror/view 6.44.2 | chat-ui @lezer/common 1.5.7 | chat-ui @lezer/cpp 1.1.6 | chat-ui @lezer/css 1.3.9 | chat-ui @lezer/go 1.0.2 | chat-ui @lezer/highlight 1.2.5 | chat-ui @lezer/html 1.3.13 | chat-ui @lezer/java 1.2.2 | chat-ui @lezer/javascript 1.5.7 | chat-ui @lezer/json 1.0.3 | chat-ui @lezer/lr 1.4.13 | chat-ui @lezer/markdown 1.8.3 | chat-ui @lezer/python 1.1.21 | chat-ui @lezer/rust 1.0.3 | chat-ui @lezer/xml 1.0.6 | chat-ui @lezer/yaml 1.0.4 | chat-ui @marijn/find-cluster-break 1.0.4 | chat-ui @radix-ui/react-context-menu 2.4.1 | chat-ui crelt 1.0.7 | chat-ui lucide-react 1.87.0 | chat-ui style-mod 4.1.5 | chat-ui w3c-keyname 2.2.8
 chat-ui/assets/JetBrainsMonoNerdFontMono-Bold-BEUeg24L.ttf	bundled JetBrains Mono Nerd Font Mono v3.4.0
 chat-ui/assets/JetBrainsMonoNerdFontMono-Regular-DEjLHGha.ttf	bundled JetBrains Mono Nerd Font Mono v3.4.0
 chat-ui/assets/KaTeX_AMS-Regular-BQhdFMY1.woff2	bundled-font KaTeX font KaTeX_AMS-Regular Version 1.1
@@ -65,23 +65,23 @@ chat-ui/assets/KaTeX_Size4-Regular-Dl5lxZxV.woff2	bundled-font KaTeX font KaTeX_
 chat-ui/assets/KaTeX_Typewriter-Regular-C0xS9mPB.woff	bundled-font KaTeX font KaTeX_Typewriter-Regular Version 1.1
 chat-ui/assets/KaTeX_Typewriter-Regular-CO6r4hn1.woff2	bundled-font KaTeX font KaTeX_Typewriter-Regular Version 1.1
 chat-ui/assets/KaTeX_Typewriter-Regular-D3Ib7_Hf.ttf	bundled-font KaTeX font KaTeX_Typewriter-Regular Version 1.1
-chat-ui/assets/TerminalPanel-GJ1s88cl.js	chat-ui lucide-react 1.87.0
+chat-ui/assets/TerminalPanel-C_M7pPSP.js	chat-ui lucide-react 1.87.0
 chat-ui/assets/abap-qETOJ2sU.js	chat-ui @shikijs/langs 4.6.0
 chat-ui/assets/actionscript-3-N2H7Zaw9.js	chat-ui @shikijs/langs 4.6.0
 chat-ui/assets/ada-Dys0Yumi.js	chat-ui @shikijs/langs 4.6.0
 chat-ui/assets/ahk-CMu31kNN.js	chat-ui @shikijs/langs 4.6.0
 chat-ui/assets/ahk2-CtHi1fB-.js	chat-ui @shikijs/langs 4.6.0
 chat-ui/assets/andromeeda-CRccZwsm.js	chat-ui @shikijs/themes 4.6.0
-chat-ui/assets/angular-html-BBVlyoI7.js	chat-ui @shikijs/langs 4.6.0
-chat-ui/assets/angular-ts-xS4bLrfY.js	chat-ui @shikijs/langs 4.6.0
+chat-ui/assets/angular-html-BVs_kt40.js	chat-ui @shikijs/langs 4.6.0
+chat-ui/assets/angular-ts-CveyjZ3U.js	chat-ui @shikijs/langs 4.6.0
 chat-ui/assets/apache-Dj6SunJ6.js	chat-ui @shikijs/langs 4.6.0
 chat-ui/assets/apex-COXSzv4V.js	chat-ui @shikijs/langs 4.6.0
-chat-ui/assets/apl-BHklb7W6.js	chat-ui @shikijs/langs 4.6.0
+chat-ui/assets/apl-CpnwRMrp.js	chat-ui @shikijs/langs 4.6.0
 chat-ui/assets/applescript-DskuXudD.js	chat-ui @shikijs/langs 4.6.0
 chat-ui/assets/ara-eP91nceB.js	chat-ui @shikijs/langs 4.6.0
 chat-ui/assets/asciidoc-D-TUJC6F.js	chat-ui @shikijs/langs 4.6.0
 chat-ui/assets/asm-Dj6BGZ3e.js	chat-ui @shikijs/langs 4.6.0
-chat-ui/assets/astro-37v9w33V.js	chat-ui @shikijs/langs 4.6.0
+chat-ui/assets/astro-BVzLc5Pv.js	chat-ui @shikijs/langs 4.6.0
 chat-ui/assets/aurora-x-TYyP0Rmz.js	chat-ui @shikijs/themes 4.6.0
 chat-ui/assets/awk-CljjsNXN.js	chat-ui @shikijs/langs 4.6.0
 chat-ui/assets/ayu-dark-ClFKx5ZL.js	chat-ui @shikijs/themes 4.6.0
@@ -94,9 +94,9 @@ chat-ui/assets/berry-DV5jaGab.js	chat-ui @shikijs/langs 4.6.0
 chat-ui/assets/bibtex-DMtLkLLO.js	chat-ui @shikijs/langs 4.6.0
 chat-ui/assets/bicep-Dq5Z5RLp.js	chat-ui @shikijs/langs 4.6.0
 chat-ui/assets/bird2-D_18ZDo7.js	chat-ui @shikijs/langs 4.6.0
-chat-ui/assets/blade-DZIO4Ogf.js	chat-ui @shikijs/langs 4.6.0
+chat-ui/assets/blade-DMub_1v-.js	chat-ui @shikijs/langs 4.6.0
 chat-ui/assets/bsl-Dhhe4RAR.js	chat-ui @shikijs/langs 4.6.0
-chat-ui/assets/c-BC4Ig4Zq.js	chat-ui @shikijs/langs 4.6.0
+chat-ui/assets/c-DwEcTgvy.js	chat-ui @shikijs/langs 4.6.0
 chat-ui/assets/c3-Q4QIcH4C.js	chat-ui @shikijs/langs 4.6.0
 chat-ui/assets/cadence-FokiFLOB.js	chat-ui @shikijs/langs 4.6.0
 chat-ui/assets/cairo-Cz9Wowbt.js	chat-ui @shikijs/langs 4.6.0
@@ -104,20 +104,20 @@ chat-ui/assets/catppuccin-frappe-DhY9FQ47.js	chat-ui @shikijs/themes 4.6.0
 chat-ui/assets/catppuccin-latte-C0bcVPMl.js	chat-ui @shikijs/themes 4.6.0
 chat-ui/assets/catppuccin-macchiato-CQZJ9DTh.js	chat-ui @shikijs/themes 4.6.0
 chat-ui/assets/catppuccin-mocha-BTetSLKn.js	chat-ui @shikijs/themes 4.6.0
-chat-ui/assets/chapel-CwTdtOl-.js	chat-ui @shikijs/langs 4.6.0
+chat-ui/assets/chapel-BsEFTlkk.js	chat-ui @shikijs/langs 4.6.0
 chat-ui/assets/clarity-CBVlZbRS.js	chat-ui @shikijs/langs 4.6.0
 chat-ui/assets/clojure-k8KZdCbk.js	chat-ui @shikijs/langs 4.6.0
 chat-ui/assets/cmake-D0KDc_HZ.js	chat-ui @shikijs/langs 4.6.0
-chat-ui/assets/cobol-QP_l_2js.js	chat-ui @shikijs/langs 4.6.0
+chat-ui/assets/cobol-BirW0BXQ.js	chat-ui @shikijs/langs 4.6.0
 chat-ui/assets/codeowners-B3hb-JlD.js	chat-ui @shikijs/langs 4.6.0
 chat-ui/assets/codeql-DB6-ux6J.js	chat-ui @shikijs/langs 4.6.0
-chat-ui/assets/coffee-BmDrTcJK.js	chat-ui @shikijs/langs 4.6.0
+chat-ui/assets/coffee-BJO0g8FJ.js	chat-ui @shikijs/langs 4.6.0
 chat-ui/assets/common-lisp-C41ldFfb.js	chat-ui @shikijs/langs 4.6.0
 chat-ui/assets/coq-e0aE5IWo.js	chat-ui @shikijs/langs 4.6.0
-chat-ui/assets/cpp-P46HPMta.js	chat-ui @shikijs/langs 4.6.0
-chat-ui/assets/crystal-CuY-u-Hk.js	chat-ui @shikijs/langs 4.6.0
+chat-ui/assets/cpp-EzGQhuJH.js	chat-ui @shikijs/langs 4.6.0
+chat-ui/assets/crystal-BCpT2lU-.js	chat-ui @shikijs/langs 4.6.0
 chat-ui/assets/csharp-Dmtf1GOe.js	chat-ui @shikijs/langs 4.6.0
-chat-ui/assets/css-BRX4iDtE.js	chat-ui @shikijs/langs 4.6.0
+chat-ui/assets/css-Cu9a5p3I.js	chat-ui @shikijs/langs 4.6.0
 chat-ui/assets/csv-CZb6xMrL.js	chat-ui @shikijs/langs 4.6.0
 chat-ui/assets/cue-C9Y6etZP.js	chat-ui @shikijs/langs 4.6.0
 chat-ui/assets/cypher-B5xxAt58.js	chat-ui @shikijs/langs 4.6.0
@@ -127,17 +127,17 @@ chat-ui/assets/dart-Vs-4rfBX.js	chat-ui @shikijs/langs 4.6.0
 chat-ui/assets/dax-BhLJcOJB.js	chat-ui @shikijs/langs 4.6.0
 chat-ui/assets/desktop-bMmuSBUn.js	chat-ui @shikijs/langs 4.6.0
 chat-ui/assets/diff-DVMKp0BU.js	chat-ui @shikijs/langs 4.6.0
-chat-ui/assets/dist-C8Syc0nd.js	chat-ui @shikijs/core 4.6.0 | chat-ui @shikijs/engine-javascript 4.6.0 | chat-ui @shikijs/engine-oniguruma 4.6.0 | chat-ui @shikijs/primitive 4.6.0 | chat-ui @shikijs/types 4.6.0 | chat-ui @shikijs/vscode-textmate 10.1.0 | chat-ui character-entities-html4 2.1.0 | chat-ui character-entities-legacy 3.0.0 | chat-ui hast-util-to-html 9.0.7 | chat-ui html-void-elements 3.0.0 | chat-ui oniguruma-parser 0.12.2 | chat-ui oniguruma-to-es 4.3.6 | chat-ui regex 6.1.0 | chat-ui regex-recursion 6.0.2 | chat-ui regex-utilities 2.3.0 | chat-ui shiki 4.6.0 | chat-ui stringify-entities 4.0.5 | chat-ui zwitch 2.0.4
+chat-ui/assets/dist-jkXNYalB.js	chat-ui @shikijs/core 4.6.0 | chat-ui @shikijs/engine-javascript 4.6.0 | chat-ui @shikijs/engine-oniguruma 4.6.0 | chat-ui @shikijs/primitive 4.6.0 | chat-ui @shikijs/types 4.6.0 | chat-ui @shikijs/vscode-textmate 10.1.0 | chat-ui character-entities-html4 2.1.0 | chat-ui character-entities-legacy 3.0.0 | chat-ui hast-util-to-html 9.0.7 | chat-ui html-void-elements 3.0.0 | chat-ui oniguruma-parser 0.12.2 | chat-ui oniguruma-to-es 4.3.6 | chat-ui regex 6.1.0 | chat-ui regex-recursion 6.0.2 | chat-ui regex-utilities 2.3.0 | chat-ui shiki 4.6.0 | chat-ui stringify-entities 4.0.5 | chat-ui zwitch 2.0.4
 chat-ui/assets/docker-6UhNcceD.js	chat-ui @shikijs/langs 4.6.0
 chat-ui/assets/dotenv-DDlekYsW.js	chat-ui @shikijs/langs 4.6.0
 chat-ui/assets/dracula-CpSQWufe.js	chat-ui @shikijs/themes 4.6.0
 chat-ui/assets/dracula-soft-b2bjs7sn.js	chat-ui @shikijs/themes 4.6.0
 chat-ui/assets/dream-maker-Dtp9y2Jo.js	chat-ui @shikijs/langs 4.6.0
-chat-ui/assets/edge-jOZouqKG.js	chat-ui @shikijs/langs 4.6.0
-chat-ui/assets/elixir-Do8pcv1m.js	chat-ui @shikijs/langs 4.6.0
-chat-ui/assets/elm-RsyfDUl3.js	chat-ui @shikijs/langs 4.6.0
+chat-ui/assets/edge-BzcPN3O3.js	chat-ui @shikijs/langs 4.6.0
+chat-ui/assets/elixir-GVPOOywa.js	chat-ui @shikijs/langs 4.6.0
+chat-ui/assets/elm-P1IaC8vr.js	chat-ui @shikijs/langs 4.6.0
 chat-ui/assets/emacs-lisp-SjAjB-Ml.js	chat-ui @shikijs/langs 4.6.0
-chat-ui/assets/erb-BhRon2bC.js	chat-ui @shikijs/langs 4.6.0
+chat-ui/assets/erb-wfc2WZfz.js	chat-ui @shikijs/langs 4.6.0
 chat-ui/assets/erlang-DIrs98hx.js	chat-ui @shikijs/langs 4.6.0
 chat-ui/assets/everforest-dark-Cybsjwpj.js	chat-ui @shikijs/themes 4.6.0
 chat-ui/assets/everforest-light-DSJdiOcS.js	chat-ui @shikijs/themes 4.6.0
@@ -153,7 +153,7 @@ chat-ui/assets/gdshader-TgIxRbVe.js	chat-ui @shikijs/langs 4.6.0
 chat-ui/assets/genie-Ncs_RE0X.js	chat-ui @shikijs/langs 4.6.0
 chat-ui/assets/gherkin-DilQq3Tv.js	chat-ui @shikijs/langs 4.6.0
 chat-ui/assets/git-commit-IWiHc1KS.js	chat-ui @shikijs/langs 4.6.0
-chat-ui/assets/git-rebase-CYOLGHWD.js	chat-ui @shikijs/langs 4.6.0
+chat-ui/assets/git-rebase-BhJr4Ios.js	chat-ui @shikijs/langs 4.6.0
 chat-ui/assets/github-dark-Cv7KKSJt.js	chat-ui @shikijs/themes 4.6.0
 chat-ui/assets/github-dark-default-DaJQhtFF.js	chat-ui @shikijs/themes 4.6.0
 chat-ui/assets/github-dark-dimmed-fJNZ0KPf.js	chat-ui @shikijs/themes 4.6.0
@@ -162,13 +162,13 @@ chat-ui/assets/github-light-D6b1tvww.js	chat-ui @shikijs/themes 4.6.0
 chat-ui/assets/github-light-default-DFmfruD5.js	chat-ui @shikijs/themes 4.6.0
 chat-ui/assets/github-light-high-contrast-D7_GGnXM.js	chat-ui @shikijs/themes 4.6.0
 chat-ui/assets/gleam-3ORthKgA.js	chat-ui @shikijs/langs 4.6.0
-chat-ui/assets/glimmer-js-Cu_r8dW4.js	chat-ui @shikijs/langs 4.6.0
-chat-ui/assets/glimmer-ts-Ch0rLDmZ.js	chat-ui @shikijs/langs 4.6.0
-chat-ui/assets/glsl-Cj8WRl_T.js	chat-ui @shikijs/langs 4.6.0
+chat-ui/assets/glimmer-js-BthRQO26.js	chat-ui @shikijs/langs 4.6.0
+chat-ui/assets/glimmer-ts-C_qXZbiy.js	chat-ui @shikijs/langs 4.6.0
+chat-ui/assets/glsl-CfHGmhKm.js	chat-ui @shikijs/langs 4.6.0
 chat-ui/assets/gn-KLZGfQCh.js	chat-ui @shikijs/langs 4.6.0
 chat-ui/assets/gnuplot-mxT3xZe-.js	chat-ui @shikijs/langs 4.6.0
 chat-ui/assets/go-DegxYRnX.js	chat-ui @shikijs/langs 4.6.0
-chat-ui/assets/graphql-CTOG-55L.js	chat-ui @shikijs/langs 4.6.0
+chat-ui/assets/graphql-CeO7XUcT.js	chat-ui @shikijs/langs 4.6.0
 chat-ui/assets/groovy-CXi72WVD.js	chat-ui @shikijs/langs 4.6.0
 chat-ui/assets/gruvbox-dark-hard-6s4NTJQx.js	chat-ui @shikijs/themes 4.6.0
 chat-ui/assets/gruvbox-dark-medium-5XUjA6-b.js	chat-ui @shikijs/themes 4.6.0
@@ -176,9 +176,9 @@ chat-ui/assets/gruvbox-dark-soft-p08dDD7b.js	chat-ui @shikijs/themes 4.6.0
 chat-ui/assets/gruvbox-light-hard-C7pUoyiK.js	chat-ui @shikijs/themes 4.6.0
 chat-ui/assets/gruvbox-light-medium-DAcTlVA5.js	chat-ui @shikijs/themes 4.6.0
 chat-ui/assets/gruvbox-light-soft-DCsiX3fe.js	chat-ui @shikijs/themes 4.6.0
-chat-ui/assets/hack-DwCeio8G.js	chat-ui @shikijs/langs 4.6.0
-chat-ui/assets/haml-Bm6OtJYT.js	chat-ui @shikijs/langs 4.6.0
-chat-ui/assets/handlebars-CqsUhj6S.js	chat-ui @shikijs/langs 4.6.0
+chat-ui/assets/hack-_rIiowFu.js	chat-ui @shikijs/langs 4.6.0
+chat-ui/assets/haml-BQNUXyyI.js	chat-ui @shikijs/langs 4.6.0
+chat-ui/assets/handlebars-65pyW_C-.js	chat-ui @shikijs/langs 4.6.0
 chat-ui/assets/haskell-Dh_fbbaS.js	chat-ui @shikijs/langs 4.6.0
 chat-ui/assets/haxe-B7JVBW_Q.js	chat-ui @shikijs/langs 4.6.0
 chat-ui/assets/hcl-CdYYhNnb.js	chat-ui @shikijs/langs 4.6.0
@@ -187,29 +187,29 @@ chat-ui/assets/hlsl-CAgGSeD-.js	chat-ui @shikijs/langs 4.6.0
 chat-ui/assets/horizon-C60sLEXE.js	chat-ui @shikijs/themes 4.6.0
 chat-ui/assets/horizon-bright-BJiEvHlG.js	chat-ui @shikijs/themes 4.6.0
 chat-ui/assets/houston-C9yLsfha.js	chat-ui @shikijs/themes 4.6.0
-chat-ui/assets/html-derivative-B3K78Dh0.js	chat-ui @shikijs/langs 4.6.0
-chat-ui/assets/html-DWqlKt-A.js	chat-ui @shikijs/langs 4.6.0
-chat-ui/assets/http-B79NI7fd.js	chat-ui @shikijs/langs 4.6.0
-chat-ui/assets/hurl-hbKopgyY.js	chat-ui @shikijs/langs 4.6.0
+chat-ui/assets/html-CyZe_dtU.js	chat-ui @shikijs/langs 4.6.0
+chat-ui/assets/html-derivative-DHuF-0LX.js	chat-ui @shikijs/langs 4.6.0
+chat-ui/assets/http-B6jgxOv7.js	chat-ui @shikijs/langs 4.6.0
+chat-ui/assets/hurl-BSG51oqa.js	chat-ui @shikijs/langs 4.6.0
 chat-ui/assets/hxml-D0ND1mjU.js	chat-ui @shikijs/langs 4.6.0
 chat-ui/assets/hy-UjVffx7V.js	chat-ui @shikijs/langs 4.6.0
 chat-ui/assets/imba-BIBKIGr5.js	chat-ui @shikijs/langs 4.6.0
-chat-ui/assets/index-CUK_qN4k.js	chat-ui @floating-ui/core 1.8.0 | chat-ui @floating-ui/dom 1.8.0 | chat-ui @floating-ui/react-dom 2.1.9 | chat-ui @floating-ui/utils 0.2.12 | chat-ui @radix-ui/number 1.1.3 | chat-ui @radix-ui/primitive 1.2.0 | chat-ui @radix-ui/react-alert-dialog 1.2.1 | chat-ui @radix-ui/react-arrow 1.1.17 | chat-ui @radix-ui/react-collection 1.2.0 | chat-ui @radix-ui/react-compose-refs 1.1.5 | chat-ui @radix-ui/react-context 1.3.0 | chat-ui @radix-ui/react-dialog 1.3.1 | chat-ui @radix-ui/react-direction 1.2.0 | chat-ui @radix-ui/react-dismissable-layer 1.2.1 | chat-ui @radix-ui/react-dropdown-menu 2.2.1 | chat-ui @radix-ui/react-focus-guards 1.2.0 | chat-ui @radix-ui/react-focus-scope 1.3.1 | chat-ui @radix-ui/react-id 1.1.4 | chat-ui @radix-ui/react-menu 2.2.1 | chat-ui @radix-ui/react-popover 1.3.1 | chat-ui @radix-ui/react-popper 1.4.0 | chat-ui @radix-ui/react-portal 1.2.0 | chat-ui @radix-ui/react-presence 1.1.11 | chat-ui @radix-ui/react-primitive 2.2.0 | chat-ui @radix-ui/react-radio-group 1.5.1 | chat-ui @radix-ui/react-roving-focus 1.2.1 | chat-ui @radix-ui/react-select 2.4.1 | chat-ui @radix-ui/react-slot 1.5.0 | chat-ui @radix-ui/react-switch 1.4.1 | chat-ui @radix-ui/react-tabs 1.2.1 | chat-ui @radix-ui/react-tooltip 1.4.1 | chat-ui @radix-ui/react-use-callback-ref 1.1.5 | chat-ui @radix-ui/react-use-controllable-state 1.3.0 | chat-ui @radix-ui/react-use-effect-event 0.0.5 | chat-ui @radix-ui/react-use-is-hydrated 0.1.3 | chat-ui @radix-ui/react-use-layout-effect 1.1.4 | chat-ui @radix-ui/react-use-size 1.1.5 | chat-ui @radix-ui/react-visually-hidden 1.2.13 | chat-ui @tanstack/react-virtual 3.14.32 | chat-ui @tanstack/virtual-core 3.19.17 | chat-ui @ungap/structured-clone 1.4.0 | chat-ui @yogesharc/thinking-orbs 0.1.2 | chat-ui aria-hidden 1.2.6 | chat-ui bail 2.0.2 | chat-ui ccount 2.0.1 | chat-ui comma-separated-tokens 2.0.3 | chat-ui decode-named-character-reference 1.3.0 | chat-ui devlop 1.1.0 | chat-ui escape-string-regexp 5.0.0 | chat-ui estree-util-is-identifier-name 3.0.0 | chat-ui extend 3.0.2 | chat-ui get-nonce 1.0.1 | chat-ui hast-util-from-dom 5.0.1 | chat-ui hast-util-from-html-isomorphic 2.0.0 | chat-ui hast-util-parse-selector 4.0.0 | chat-ui hast-util-to-jsx-runtime 2.3.7 | chat-ui hast-util-to-text 4.0.5 | chat-ui hast-util-whitespace 3.0.0 | chat-ui hastscript 9.0.3 | chat-ui html-url-attributes 3.0.1 | chat-ui inline-style-parser 0.2.9 | chat-ui is-plain-obj 4.1.0 | chat-ui katex 0.19.1 | chat-ui longest-streak 3.1.0 | chat-ui lucide-react 1.87.0 | chat-ui markdown-table 3.1.0 | chat-ui mdast-util-find-and-replace 3.0.5 | chat-ui mdast-util-from-markdown 2.1.0 | chat-ui mdast-util-gfm 3.1.0 | chat-ui mdast-util-gfm-autolink-literal 2.1.2 | chat-ui mdast-util-gfm-footnote 2.1.0 | chat-ui mdast-util-gfm-strikethrough 2.0.1 | chat-ui mdast-util-gfm-table 2.0.1 | chat-ui mdast-util-gfm-task-list-item 2.0.1 | chat-ui mdast-util-math 3.0.0 | chat-ui mdast-util-newline-to-break 2.0.0 | chat-ui mdast-util-phrasing 4.1.0 | chat-ui mdast-util-to-hast 13.2.2 | chat-ui mdast-util-to-markdown 2.2.5 | chat-ui mdast-util-to-string 4.0.0 | chat-ui micromark 4.0.3 | chat-ui micromark-core-commonmark 2.0.4 | chat-ui micromark-extension-gfm 3.0.0 | chat-ui micromark-extension-gfm-autolink-literal 2.1.0 | chat-ui micromark-extension-gfm-footnote 2.1.0 | chat-ui micromark-extension-gfm-strikethrough 2.1.0 | chat-ui micromark-extension-gfm-table 2.1.2 | chat-ui micromark-extension-gfm-task-list-item 2.1.0 | chat-ui micromark-extension-math 3.1.0 | chat-ui micromark-factory-destination 2.0.1 | chat-ui micromark-factory-label 2.0.1 | chat-ui micromark-factory-space 2.1.0 | chat-ui micromark-factory-title 2.0.1 | chat-ui micromark-factory-whitespace 2.0.1 | chat-ui micromark-util-character 2.1.1 | chat-ui micromark-util-chunked 2.0.1 | chat-ui micromark-util-classify-character 2.0.1 | chat-ui micromark-util-combine-extensions 2.0.1 | chat-ui micromark-util-decode-numeric-character-reference 2.0.2 | chat-ui micromark-util-decode-string 2.0.1 | chat-ui micromark-util-edit-map 1.0.0 | chat-ui micromark-util-html-tag-name 2.0.1 | chat-ui micromark-util-normalize-identifier 2.0.1 | chat-ui micromark-util-resolve-all 2.0.1 | chat-ui micromark-util-sanitize-uri 2.0.1 | chat-ui micromark-util-subtokenize 2.1.0 | chat-ui property-information 7.2.0 | chat-ui react 19.3.1 | chat-ui react-dom 19.3.1 | chat-ui react-markdown 10.1.0 | chat-ui react-remove-scroll 2.7.2 | chat-ui react-remove-scroll-bar 2.3.8 | chat-ui react-style-singleton 2.2.3 | chat-ui rehype-katex 7.0.1 | chat-ui remark-breaks 4.0.0 | chat-ui remark-gfm 4.0.1 | chat-ui remark-math 6.0.0 | chat-ui remark-parse 11.0.0 | chat-ui remark-rehype 11.1.2 | chat-ui scheduler 0.28.0 | chat-ui space-separated-tokens 2.0.2 | chat-ui style-to-object 2.0.2 | chat-ui trim-lines 3.0.1 | chat-ui trough 2.2.0 | chat-ui tslib 2.9.1 | chat-ui unified 11.0.5 | chat-ui unist-util-is 6.0.1 | chat-ui unist-util-position 5.0.0 | chat-ui unist-util-stringify-position 4.0.0 | chat-ui unist-util-visit 5.2.0 | chat-ui unist-util-visit-parents 6.1.0 | chat-ui use-callback-ref 1.3.3 | chat-ui use-sidecar 1.1.3 | chat-ui vfile 6.0.3 | chat-ui vfile-message 4.0.4 | chat-ui web-namespaces 2.0.1 | chat-ui zustand 5.1.0
-chat-ui/assets/index-DaNJMBm9.css	Earendel repository / build-mac-app.sh | chat-ui tailwindcss 4.3.5 | chat-ui katex 0.19.1
+chat-ui/assets/index-DR6pQPM6.css	Earendel repository / build-mac-app.sh | chat-ui tailwindcss 4.3.5 | chat-ui katex 0.19.1
+chat-ui/assets/index-VSbTkA7m.js	Earendel repository / build-mac-app.sh | bundled @lobehub/icons-static-svg 1.107.0 | chat-ui @floating-ui/core 1.8.0 | chat-ui @floating-ui/dom 1.8.0 | chat-ui @floating-ui/react-dom 2.1.9 | chat-ui @floating-ui/utils 0.2.12 | chat-ui @radix-ui/number 1.1.3 | chat-ui @radix-ui/primitive 1.2.0 | chat-ui @radix-ui/react-alert-dialog 1.2.1 | chat-ui @radix-ui/react-arrow 1.1.17 | chat-ui @radix-ui/react-collection 1.2.0 | chat-ui @radix-ui/react-compose-refs 1.1.5 | chat-ui @radix-ui/react-context 1.3.0 | chat-ui @radix-ui/react-dialog 1.3.1 | chat-ui @radix-ui/react-direction 1.2.0 | chat-ui @radix-ui/react-dismissable-layer 1.2.1 | chat-ui @radix-ui/react-dropdown-menu 2.2.1 | chat-ui @radix-ui/react-focus-guards 1.2.0 | chat-ui @radix-ui/react-focus-scope 1.3.1 | chat-ui @radix-ui/react-id 1.1.4 | chat-ui @radix-ui/react-menu 2.2.1 | chat-ui @radix-ui/react-popover 1.3.1 | chat-ui @radix-ui/react-popper 1.4.0 | chat-ui @radix-ui/react-portal 1.2.0 | chat-ui @radix-ui/react-presence 1.1.11 | chat-ui @radix-ui/react-primitive 2.2.0 | chat-ui @radix-ui/react-radio-group 1.5.1 | chat-ui @radix-ui/react-roving-focus 1.2.1 | chat-ui @radix-ui/react-select 2.4.1 | chat-ui @radix-ui/react-slot 1.5.0 | chat-ui @radix-ui/react-switch 1.4.1 | chat-ui @radix-ui/react-tabs 1.2.1 | chat-ui @radix-ui/react-tooltip 1.4.1 | chat-ui @radix-ui/react-use-callback-ref 1.1.5 | chat-ui @radix-ui/react-use-controllable-state 1.3.0 | chat-ui @radix-ui/react-use-effect-event 0.0.5 | chat-ui @radix-ui/react-use-is-hydrated 0.1.3 | chat-ui @radix-ui/react-use-layout-effect 1.1.4 | chat-ui @radix-ui/react-use-size 1.1.5 | chat-ui @radix-ui/react-visually-hidden 1.2.13 | chat-ui @tanstack/react-virtual 3.14.32 | chat-ui @tanstack/virtual-core 3.19.17 | chat-ui @ungap/structured-clone 1.4.0 | chat-ui @yogesharc/thinking-orbs 0.1.2 | chat-ui aria-hidden 1.2.6 | chat-ui bail 2.0.2 | chat-ui ccount 2.0.1 | chat-ui comma-separated-tokens 2.0.3 | chat-ui decode-named-character-reference 1.3.0 | chat-ui devlop 1.1.0 | chat-ui escape-string-regexp 5.0.0 | chat-ui estree-util-is-identifier-name 3.0.0 | chat-ui extend 3.0.2 | chat-ui get-nonce 1.0.1 | chat-ui hast-util-from-dom 5.0.1 | chat-ui hast-util-from-html-isomorphic 2.0.0 | chat-ui hast-util-parse-selector 4.0.0 | chat-ui hast-util-to-jsx-runtime 2.3.7 | chat-ui hast-util-to-text 4.0.5 | chat-ui hast-util-whitespace 3.0.0 | chat-ui hastscript 9.0.3 | chat-ui html-url-attributes 3.0.1 | chat-ui inline-style-parser 0.2.9 | chat-ui is-plain-obj 4.1.0 | chat-ui katex 0.19.1 | chat-ui longest-streak 3.1.0 | chat-ui lucide-react 1.87.0 | chat-ui markdown-table 3.1.0 | chat-ui mdast-util-find-and-replace 3.0.5 | chat-ui mdast-util-from-markdown 2.1.0 | chat-ui mdast-util-gfm 3.1.0 | chat-ui mdast-util-gfm-autolink-literal 2.1.2 | chat-ui mdast-util-gfm-footnote 2.1.0 | chat-ui mdast-util-gfm-strikethrough 2.0.1 | chat-ui mdast-util-gfm-table 2.0.1 | chat-ui mdast-util-gfm-task-list-item 2.0.1 | chat-ui mdast-util-math 3.0.0 | chat-ui mdast-util-newline-to-break 2.0.0 | chat-ui mdast-util-phrasing 4.1.0 | chat-ui mdast-util-to-hast 13.2.2 | chat-ui mdast-util-to-markdown 2.2.5 | chat-ui mdast-util-to-string 4.0.0 | chat-ui micromark 4.0.3 | chat-ui micromark-core-commonmark 2.0.4 | chat-ui micromark-extension-gfm 3.0.0 | chat-ui micromark-extension-gfm-autolink-literal 2.1.0 | chat-ui micromark-extension-gfm-footnote 2.1.0 | chat-ui micromark-extension-gfm-strikethrough 2.1.0 | chat-ui micromark-extension-gfm-table 2.1.2 | chat-ui micromark-extension-gfm-task-list-item 2.1.0 | chat-ui micromark-extension-math 3.1.0 | chat-ui micromark-factory-destination 2.0.1 | chat-ui micromark-factory-label 2.0.1 | chat-ui micromark-factory-space 2.1.0 | chat-ui micromark-factory-title 2.0.1 | chat-ui micromark-factory-whitespace 2.0.1 | chat-ui micromark-util-character 2.1.1 | chat-ui micromark-util-chunked 2.0.1 | chat-ui micromark-util-classify-character 2.0.1 | chat-ui micromark-util-combine-extensions 2.0.1 | chat-ui micromark-util-decode-numeric-character-reference 2.0.2 | chat-ui micromark-util-decode-string 2.0.1 | chat-ui micromark-util-edit-map 1.0.0 | chat-ui micromark-util-html-tag-name 2.0.1 | chat-ui micromark-util-normalize-identifier 2.0.1 | chat-ui micromark-util-resolve-all 2.0.1 | chat-ui micromark-util-sanitize-uri 2.0.1 | chat-ui micromark-util-subtokenize 2.1.0 | chat-ui property-information 7.2.0 | chat-ui react 19.3.1 | chat-ui react-dom 19.3.1 | chat-ui react-markdown 10.1.0 | chat-ui react-remove-scroll 2.7.2 | chat-ui react-remove-scroll-bar 2.3.8 | chat-ui react-style-singleton 2.2.3 | chat-ui rehype-katex 7.0.1 | chat-ui remark-breaks 4.0.0 | chat-ui remark-gfm 4.0.1 | chat-ui remark-math 6.0.0 | chat-ui remark-parse 11.0.0 | chat-ui remark-rehype 11.1.2 | chat-ui scheduler 0.28.0 | chat-ui space-separated-tokens 2.0.2 | chat-ui style-to-object 2.0.2 | chat-ui trim-lines 3.0.1 | chat-ui trough 2.2.0 | chat-ui tslib 2.9.1 | chat-ui unified 11.0.5 | chat-ui unist-util-is 6.0.1 | chat-ui unist-util-position 5.0.0 | chat-ui unist-util-stringify-position 4.0.0 | chat-ui unist-util-visit 5.2.0 | chat-ui unist-util-visit-parents 6.1.0 | chat-ui use-callback-ref 1.3.3 | chat-ui use-sidecar 1.1.3 | chat-ui vfile 6.0.3 | chat-ui vfile-message 4.0.4 | chat-ui web-namespaces 2.0.1 | chat-ui zustand 5.1.0
 chat-ui/assets/ini-DwCGDJXy.js	chat-ui @shikijs/langs 4.6.0
-chat-ui/assets/java-DLNuLjsM.js	chat-ui @shikijs/langs 4.6.0
-chat-ui/assets/javascript-i3KFqGOb.js	chat-ui @shikijs/langs 4.6.0
-chat-ui/assets/jinja-CEWgUgPR.js	chat-ui @shikijs/langs 4.6.0
-chat-ui/assets/jison-B5HMoxft.js	chat-ui @shikijs/langs 4.6.0
-chat-ui/assets/json-BI83_whD.js	chat-ui @shikijs/langs 4.6.0
+chat-ui/assets/java-C6Sudm3h.js	chat-ui @shikijs/langs 4.6.0
+chat-ui/assets/javascript-CzYKMDkP.js	chat-ui @shikijs/langs 4.6.0
+chat-ui/assets/jinja-DFhqTlTR.js	chat-ui @shikijs/langs 4.6.0
+chat-ui/assets/jison-ALP8fJgp.js	chat-ui @shikijs/langs 4.6.0
+chat-ui/assets/json-BqVA3H_h.js	chat-ui @shikijs/langs 4.6.0
 chat-ui/assets/json5-DHRluad0.js	chat-ui @shikijs/langs 4.6.0
 chat-ui/assets/jsonc-1auXU2S3.js	chat-ui @shikijs/langs 4.6.0
 chat-ui/assets/jsonl-Guv8icrk.js	chat-ui @shikijs/langs 4.6.0
 chat-ui/assets/jsonnet-CzyTaVEJ.js	chat-ui @shikijs/langs 4.6.0
 chat-ui/assets/jssm-CH4G3MKT.js	chat-ui @shikijs/langs 4.6.0
-chat-ui/assets/jsx-CB2MeTt9.js	chat-ui @shikijs/langs 4.6.0
-chat-ui/assets/julia-CEfs4bG7.js	chat-ui @shikijs/langs 4.6.0
-chat-ui/assets/just-kdpoznsB.js	chat-ui @shikijs/langs 4.6.0
+chat-ui/assets/jsx-CVUwRQqY.js	chat-ui @shikijs/langs 4.6.0
+chat-ui/assets/julia-BElMNKvS.js	chat-ui @shikijs/langs 4.6.0
+chat-ui/assets/just-Dg4QzZJp.js	chat-ui @shikijs/langs 4.6.0
 chat-ui/assets/kanagawa-dragon-DK-ZZFNk.js	chat-ui @shikijs/themes 4.6.0
 chat-ui/assets/kanagawa-lotus-CQs23Dud.js	chat-ui @shikijs/themes 4.6.0
 chat-ui/assets/kanagawa-wave-RHmphqHt.js	chat-ui @shikijs/themes 4.6.0
@@ -217,28 +217,29 @@ chat-ui/assets/kdl-f7jILrI1.js	chat-ui @shikijs/langs 4.6.0
 chat-ui/assets/kotlin-D4KwT_nb.js	chat-ui @shikijs/langs 4.6.0
 chat-ui/assets/kusto-SY13mIUN.js	chat-ui @shikijs/langs 4.6.0
 chat-ui/assets/laserwave-jHXT3wqx.js	chat-ui @shikijs/themes 4.6.0
-chat-ui/assets/latex-BT0BdJSW.js	chat-ui @shikijs/langs 4.6.0
+chat-ui/assets/latex-CZP13zy-.js	chat-ui @shikijs/langs 4.6.0
 chat-ui/assets/lean-D9GmhC66.js	chat-ui @shikijs/langs 4.6.0
 chat-ui/assets/less-DWodsDfE.js	chat-ui @shikijs/langs 4.6.0
 chat-ui/assets/light-plus-BJUjgv-k.js	chat-ui @shikijs/themes 4.6.0
-chat-ui/assets/liquid-BD9IPoP_.js	chat-ui @shikijs/langs 4.6.0
+chat-ui/assets/liquid-Ckf2NJVy.js	chat-ui @shikijs/langs 4.6.0
 chat-ui/assets/llvm-CkLzAwlD.js	chat-ui @shikijs/langs 4.6.0
 chat-ui/assets/log-Dq2trdra.js	chat-ui @shikijs/langs 4.6.0
 chat-ui/assets/logo-CP9SpiFj.js	chat-ui @shikijs/langs 4.6.0
-chat-ui/assets/lua-DKlThdba.js	chat-ui @shikijs/langs 4.6.0
+chat-ui/assets/lua-DglIusVy.js	chat-ui @shikijs/langs 4.6.0
 chat-ui/assets/luau-Bt9SDmD8.js	chat-ui @shikijs/langs 4.6.0
 chat-ui/assets/make-DkWMSfO1.js	chat-ui @shikijs/langs 4.6.0
 chat-ui/assets/markdown-Dr7A3L4B.js	chat-ui @shikijs/langs 4.6.0
-chat-ui/assets/marko-BBbVgit3.js	chat-ui @shikijs/langs 4.6.0
+chat-ui/assets/marko-DIGWpAnK.js	chat-ui @shikijs/langs 4.6.0
 chat-ui/assets/material-theme-BRtfnlx8.js	chat-ui @shikijs/themes 4.6.0
 chat-ui/assets/material-theme-darker-BZwnt-e5.js	chat-ui @shikijs/themes 4.6.0
 chat-ui/assets/material-theme-lighter-DIbMrmw6.js	chat-ui @shikijs/themes 4.6.0
 chat-ui/assets/material-theme-ocean-OLX2_OdQ.js	chat-ui @shikijs/themes 4.6.0
 chat-ui/assets/material-theme-palenight-cmIs2q8K.js	chat-ui @shikijs/themes 4.6.0
 chat-ui/assets/matlab-BQAo3fvu.js	chat-ui @shikijs/langs 4.6.0
-chat-ui/assets/mdc-Bb0qUqeh.js	chat-ui @shikijs/langs 4.6.0
+chat-ui/assets/mdc-DhTPILyT.js	chat-ui @shikijs/langs 4.6.0
 chat-ui/assets/mdx-D8mcntso.js	chat-ui @shikijs/langs 4.6.0
 chat-ui/assets/mermaid-BTpFUWhS.js	chat-ui @shikijs/langs 4.6.0
+chat-ui/assets/meta-DjXqXA8M.svg	bundled @lobehub/icons-static-svg 1.107.0
 chat-ui/assets/min-dark-R_CTgqVC.js	chat-ui @shikijs/themes 4.6.0
 chat-ui/assets/min-light-CA_eKkuz.js	chat-ui @shikijs/themes 4.6.0
 chat-ui/assets/mipsasm-TSGS8Q9S.js	chat-ui @shikijs/langs 4.6.0
@@ -249,10 +250,10 @@ chat-ui/assets/move-CIsz7xZG.js	chat-ui @shikijs/langs 4.6.0
 chat-ui/assets/narrat-Bvqw8-Re.js	chat-ui @shikijs/langs 4.6.0
 chat-ui/assets/nextflow-DL0KS4_m.js	chat-ui @shikijs/langs 4.6.0
 chat-ui/assets/nextflow-groovy-e-O4WSav.js	chat-ui @shikijs/langs 4.6.0
-chat-ui/assets/nginx-CLqpGhPT.js	chat-ui @shikijs/langs 4.6.0
+chat-ui/assets/nginx-D0GSFmav.js	chat-ui @shikijs/langs 4.6.0
 chat-ui/assets/night-owl-CG1EZKUc.js	chat-ui @shikijs/themes 4.6.0
 chat-ui/assets/night-owl-light-DwU7CEdF.js	chat-ui @shikijs/themes 4.6.0
-chat-ui/assets/nim-BYJxr3QR.js	chat-ui @shikijs/langs 4.6.0
+chat-ui/assets/nim-u4f-HZFj.js	chat-ui @shikijs/langs 4.6.0
 chat-ui/assets/nix-B4gVk_3i.js	chat-ui @shikijs/langs 4.6.0
 chat-ui/assets/nord-CTRXqDfE.js	chat-ui @shikijs/themes 4.6.0
 chat-ui/assets/nsis-YMuLbUUL.js	chat-ui @shikijs/langs 4.6.0
@@ -264,10 +265,10 @@ chat-ui/assets/odin-CcqFy1Sm.js	chat-ui @shikijs/langs 4.6.0
 chat-ui/assets/one-dark-pro-DwABxKpL.js	chat-ui @shikijs/themes 4.6.0
 chat-ui/assets/one-light-BhKwEr1c.js	chat-ui @shikijs/themes 4.6.0
 chat-ui/assets/openscad-nCnSphmz.js	chat-ui @shikijs/langs 4.6.0
-chat-ui/assets/org-ChCKdIg1.js	chat-ui @shikijs/langs 4.6.0
+chat-ui/assets/org-ChcM2XD0.js	chat-ui @shikijs/langs 4.6.0
 chat-ui/assets/pascal-BDP7fuBg.js	chat-ui @shikijs/langs 4.6.0
-chat-ui/assets/perl-BPWQmkOB.js	chat-ui @shikijs/langs 4.6.0
-chat-ui/assets/php-CTEcFqzL.js	chat-ui @shikijs/langs 4.6.0
+chat-ui/assets/perl-CjrH_K4D.js	chat-ui @shikijs/langs 4.6.0
+chat-ui/assets/php-BvOwIhgY.js	chat-ui @shikijs/langs 4.6.0
 chat-ui/assets/pkl-cRGPU12U.js	chat-ui @shikijs/langs 4.6.0
 chat-ui/assets/plastic-D4fycn7X.js	chat-ui @shikijs/themes 4.6.0
 chat-ui/assets/plsql-C2JAfogB.js	chat-ui @shikijs/langs 4.6.0
@@ -280,21 +281,21 @@ chat-ui/assets/powershell-7VAl85zz.js	chat-ui @shikijs/langs 4.6.0
 chat-ui/assets/prisma-B_CVoEpc.js	chat-ui @shikijs/langs 4.6.0
 chat-ui/assets/prolog-B2t2AYyV.js	chat-ui @shikijs/langs 4.6.0
 chat-ui/assets/proto-CLnS7GxY.js	chat-ui @shikijs/langs 4.6.0
-chat-ui/assets/pug-87UxdcEM.js	chat-ui @shikijs/langs 4.6.0
+chat-ui/assets/pug-DjQfpqIW.js	chat-ui @shikijs/langs 4.6.0
 chat-ui/assets/puppet-D7e_cxL7.js	chat-ui @shikijs/langs 4.6.0
 chat-ui/assets/purescript-BcdT7h36.js	chat-ui @shikijs/langs 4.6.0
 chat-ui/assets/python-cqrCINuL.js	chat-ui @shikijs/langs 4.6.0
-chat-ui/assets/qml-1Y5kApjy.js	chat-ui @shikijs/langs 4.6.0
+chat-ui/assets/qml-BtxMn0cw.js	chat-ui @shikijs/langs 4.6.0
 chat-ui/assets/qmldir-BTnj74-U.js	chat-ui @shikijs/langs 4.6.0
 chat-ui/assets/qss-CFtyLg9m.js	chat-ui @shikijs/langs 4.6.0
-chat-ui/assets/r-GD0v9bUL.js	chat-ui @shikijs/langs 4.6.0
+chat-ui/assets/r-CHB6KIMf.js	chat-ui @shikijs/langs 4.6.0
 chat-ui/assets/racket-DpUClPhl.js	chat-ui @shikijs/langs 4.6.0
 chat-ui/assets/raku-CDtzS_ZO.js	chat-ui @shikijs/langs 4.6.0
-chat-ui/assets/razor-CZflKc6C.js	chat-ui @shikijs/langs 4.6.0
+chat-ui/assets/razor-D11ssze6.js	chat-ui @shikijs/langs 4.6.0
 chat-ui/assets/rbs-DDhpmh3k.js	chat-ui @shikijs/langs 4.6.0
 chat-ui/assets/red-B35Thy8G.js	chat-ui @shikijs/themes 4.6.0
 chat-ui/assets/reg-CCvYGS8-.js	chat-ui @shikijs/langs 4.6.0
-chat-ui/assets/regexp-BTeuNN8d.js	chat-ui @shikijs/langs 4.6.0
+chat-ui/assets/regexp-CnynrPD9.js	chat-ui @shikijs/langs 4.6.0
 chat-ui/assets/rel-B5XNKjp9.js	chat-ui @shikijs/langs 4.6.0
 chat-ui/assets/riscv-C6DdPUcm.js	chat-ui @shikijs/langs 4.6.0
 chat-ui/assets/ron-DeHh25ae.js	chat-ui @shikijs/langs 4.6.0
@@ -302,20 +303,20 @@ chat-ui/assets/rose-pine-DLFYJe1P.js	chat-ui @shikijs/themes 4.6.0
 chat-ui/assets/rose-pine-dawn-GWiyfX8s.js	chat-ui @shikijs/themes 4.6.0
 chat-ui/assets/rose-pine-moon-BU_U5WkR.js	chat-ui @shikijs/themes 4.6.0
 chat-ui/assets/rosmsg-DVDZKeO5.js	chat-ui @shikijs/langs 4.6.0
-chat-ui/assets/rst-B_Vl_acW.js	chat-ui @shikijs/langs 4.6.0
-chat-ui/assets/ruby-25PbJTq5.js	chat-ui @shikijs/langs 4.6.0
+chat-ui/assets/rst-2rq3dG4N.js	chat-ui @shikijs/langs 4.6.0
+chat-ui/assets/ruby-Cda0YSal.js	chat-ui @shikijs/langs 4.6.0
 chat-ui/assets/rust-dwTFhpke.js	chat-ui @shikijs/langs 4.6.0
-chat-ui/assets/sas-DSg0sN_c.js	chat-ui @shikijs/langs 4.6.0
+chat-ui/assets/sas-C5rTAboQ.js	chat-ui @shikijs/langs 4.6.0
 chat-ui/assets/sass-gFJk1v75.js	chat-ui @shikijs/langs 4.6.0
 chat-ui/assets/scala-07kjvOaz.js	chat-ui @shikijs/langs 4.6.0
 chat-ui/assets/scheme-Bw7pd2S9.js	chat-ui @shikijs/langs 4.6.0
-chat-ui/assets/scss-CqbZQ175.js	chat-ui @shikijs/langs 4.6.0
+chat-ui/assets/scss-C45W2y-J.js	chat-ui @shikijs/langs 4.6.0
 chat-ui/assets/sdbl-Bqk7Wypw.js	chat-ui @shikijs/langs 4.6.0
 chat-ui/assets/shaderlab-Bbu7tBFd.js	chat-ui @shikijs/langs 4.6.0
 chat-ui/assets/shells-BrP-ENHg.css	Earendel repository / build-mac-app.sh | chat-ui @xterm/xterm 6.0.0
-chat-ui/assets/shells-DCq4rP7s.js	chat-ui @xterm/addon-fit 0.11.0 | chat-ui @xterm/addon-unicode11 0.9.0 | chat-ui @xterm/xterm 6.0.0
-chat-ui/assets/shellscript-BK1lw469.js	chat-ui @shikijs/langs 4.6.0
-chat-ui/assets/shellsession-hS4AB4SQ.js	chat-ui @shikijs/langs 4.6.0
+chat-ui/assets/shells-DTF741ms.js	chat-ui @xterm/addon-fit 0.11.0 | chat-ui @xterm/addon-unicode11 0.9.0 | chat-ui @xterm/xterm 6.0.0
+chat-ui/assets/shellscript-CileW6dE.js	chat-ui @shikijs/langs 4.6.0
+chat-ui/assets/shellsession-VQYKwT_4.js	chat-ui @shikijs/langs 4.6.0
 chat-ui/assets/slack-dark-BalRsb_I.js	chat-ui @shikijs/themes 4.6.0
 chat-ui/assets/slack-ochin-BIvE-HyJ.js	chat-ui @shikijs/themes 4.6.0
 chat-ui/assets/smalltalk-CisiOIW4.js	chat-ui @shikijs/langs 4.6.0
@@ -324,15 +325,15 @@ chat-ui/assets/snazzy-light-BuTeZMgo.js	chat-ui @shikijs/themes 4.6.0
 chat-ui/assets/solarized-dark-DYzv_WVq.js	chat-ui @shikijs/themes 4.6.0
 chat-ui/assets/solarized-light-BWTG0kSs.js	chat-ui @shikijs/themes 4.6.0
 chat-ui/assets/solidity-zx9sZ3VL.js	chat-ui @shikijs/langs 4.6.0
-chat-ui/assets/soy-Bo6pfimL.js	chat-ui @shikijs/langs 4.6.0
+chat-ui/assets/soy-Ce0KYWAM.js	chat-ui @shikijs/langs 4.6.0
 chat-ui/assets/sparql-DqMXNYMD.js	chat-ui @shikijs/langs 4.6.0
 chat-ui/assets/splunk-BfjmK6V5.js	chat-ui @shikijs/langs 4.6.0
-chat-ui/assets/sql-zUiNdn5v.js	chat-ui @shikijs/langs 4.6.0
+chat-ui/assets/sql-D4VnnB2R.js	chat-ui @shikijs/langs 4.6.0
 chat-ui/assets/ssh-config-U7MAaPXX.js	chat-ui @shikijs/langs 4.6.0
-chat-ui/assets/stata-DfT6W2xK.js	chat-ui @shikijs/langs 4.6.0
+chat-ui/assets/stata-nxI5wYGv.js	chat-ui @shikijs/langs 4.6.0
 chat-ui/assets/stylus-B6ddEJyh.js	chat-ui @shikijs/langs 4.6.0
-chat-ui/assets/surrealql-CEQn30zH.js	chat-ui @shikijs/langs 4.6.0
-chat-ui/assets/svelte-COHgcwVq.js	chat-ui @shikijs/langs 4.6.0
+chat-ui/assets/surrealql-gDAFEpzX.js	chat-ui @shikijs/langs 4.6.0
+chat-ui/assets/svelte-DB7U4PSD.js	chat-ui @shikijs/langs 4.6.0
 chat-ui/assets/swift-rzTAR-vF.js	chat-ui @shikijs/langs 4.6.0
 chat-ui/assets/synthwave-84-C7a2mVGj.js	chat-ui @shikijs/themes 4.6.0
 chat-ui/assets/system-verilog-DpEAvgPv.js	chat-ui @shikijs/langs 4.6.0
@@ -340,19 +341,19 @@ chat-ui/assets/systemd-f9KrvStp.js	chat-ui @shikijs/langs 4.6.0
 chat-ui/assets/talonscript-BCzEesLR.js	chat-ui @shikijs/langs 4.6.0
 chat-ui/assets/tasl-Cqe1xH0R.js	chat-ui @shikijs/langs 4.6.0
 chat-ui/assets/tcl-DE2ocrCD.js	chat-ui @shikijs/langs 4.6.0
-chat-ui/assets/templ-BRiBb058.js	chat-ui @shikijs/langs 4.6.0
+chat-ui/assets/templ-BRxbC7E2.js	chat-ui @shikijs/langs 4.6.0
 chat-ui/assets/terraform-BazedF3I.js	chat-ui @shikijs/langs 4.6.0
-chat-ui/assets/tex-T6d_B3q9.js	chat-ui @shikijs/langs 4.6.0
+chat-ui/assets/tex-DnU_Z7du.js	chat-ui @shikijs/langs 4.6.0
 chat-ui/assets/tokyo-night-CGt4xbnN.js	chat-ui @shikijs/themes 4.6.0
 chat-ui/assets/toml-BqMDg7KH.js	chat-ui @shikijs/langs 4.6.0
-chat-ui/assets/ts-tags-BwPnGYx1.js	chat-ui @shikijs/langs 4.6.0
+chat-ui/assets/ts-tags-BHetqsPA.js	chat-ui @shikijs/langs 4.6.0
 chat-ui/assets/tsv-DNl6kA2m.js	chat-ui @shikijs/langs 4.6.0
-chat-ui/assets/tsx-sfKd7KZi.js	chat-ui @shikijs/langs 4.6.0
+chat-ui/assets/tsx-ADNm22M2.js	chat-ui @shikijs/langs 4.6.0
 chat-ui/assets/turtle-CYbdt22C.js	chat-ui @shikijs/langs 4.6.0
-chat-ui/assets/twig-CMy1T_DH.js	chat-ui @shikijs/langs 4.6.0
-chat-ui/assets/typescript-C53kHPt1.js	chat-ui @shikijs/langs 4.6.0
+chat-ui/assets/twig-ILoEQN44.js	chat-ui @shikijs/langs 4.6.0
+chat-ui/assets/typescript-JcTp6xpN.js	chat-ui @shikijs/langs 4.6.0
 chat-ui/assets/typespec-BHCqOdCD.js	chat-ui @shikijs/langs 4.6.0
-chat-ui/assets/typst-BdhjGR_c.js	chat-ui @shikijs/langs 4.6.0
+chat-ui/assets/typst-B0MCHIvu.js	chat-ui @shikijs/langs 4.6.0
 chat-ui/assets/v-4-Nkos_H.js	chat-ui @shikijs/langs 4.6.0
 chat-ui/assets/vala-Bkc-_BaS.js	chat-ui @shikijs/langs 4.6.0
 chat-ui/assets/vb-DFTGTvo8.js	chat-ui @shikijs/langs 4.6.0
@@ -363,9 +364,9 @@ chat-ui/assets/viml-DhPHHlJ4.js	chat-ui @shikijs/langs 4.6.0
 chat-ui/assets/vitesse-black-lAjq9Kca.js	chat-ui @shikijs/themes 4.6.0
 chat-ui/assets/vitesse-dark-DfXyHikI.js	chat-ui @shikijs/themes 4.6.0
 chat-ui/assets/vitesse-light-I5pryB2R.js	chat-ui @shikijs/themes 4.6.0
-chat-ui/assets/vue-B0oPXWbz.js	chat-ui @shikijs/langs 4.6.0
-chat-ui/assets/vue-html-CfQBtIB5.js	chat-ui @shikijs/langs 4.6.0
-chat-ui/assets/vue-vine-CuOAKlD-.js	chat-ui @shikijs/langs 4.6.0
+chat-ui/assets/vue-CVZn9yLk.js	chat-ui @shikijs/langs 4.6.0
+chat-ui/assets/vue-html-CrbAJntT.js	chat-ui @shikijs/langs 4.6.0
+chat-ui/assets/vue-vine-C7oOAE6L.js	chat-ui @shikijs/langs 4.6.0
 chat-ui/assets/vyper-CZFrziYZ.js	chat-ui @shikijs/langs 4.6.0
 chat-ui/assets/wasm-B6AWuj-R.js	chat-ui @shikijs/langs 4.6.0
 chat-ui/assets/wasm-Qg7ALq3X.js	chat-ui @shikijs/engine-oniguruma 4.6.0
@@ -374,12 +375,13 @@ chat-ui/assets/wgsl-DOL9GI3e.js	chat-ui @shikijs/langs 4.6.0
 chat-ui/assets/wikitext-SOjIWquM.js	chat-ui @shikijs/langs 4.6.0
 chat-ui/assets/wit-Jgn055KM.js	chat-ui @shikijs/langs 4.6.0
 chat-ui/assets/wolfram-DhY27tMb.js	chat-ui @shikijs/langs 4.6.0
-chat-ui/assets/xml-BgCm0xNb.js	chat-ui @shikijs/langs 4.6.0
-chat-ui/assets/xsl-ANcg4FXC.js	chat-ui @shikijs/langs 4.6.0
-chat-ui/assets/yaml-Cvmc1jgp.js	chat-ui @shikijs/langs 4.6.0
+chat-ui/assets/xml-DNCBQhic.js	chat-ui @shikijs/langs 4.6.0
+chat-ui/assets/xsl-CfTe66uL.js	chat-ui @shikijs/langs 4.6.0
+chat-ui/assets/yaml-g6WGWYt3.js	chat-ui @shikijs/langs 4.6.0
 chat-ui/assets/zenscript-1r-9ai34.js	chat-ui @shikijs/langs 4.6.0
 chat-ui/assets/zig-BSUBKoQI.js	chat-ui @shikijs/langs 4.6.0
 chat-ui/index.html	Earendel repository / build-mac-app.sh
+chat-ui/licenses/lobe-icons-MIT.txt	bundled @lobehub/icons-static-svg 1.107.0
 chat-ui/licenses/thinking-orbs.txt	chat-ui @yogesharc/thinking-orbs 0.1.2
 code-editor/code-editor.js	bundled CodeMirror 6 view 6.40.0, state 6.6.0, language 6.12.2 (all packages and versions in the notice; packaging/code-editor/package-lock.json)
 composer.js	Earendel repository / build-mac-app.sh

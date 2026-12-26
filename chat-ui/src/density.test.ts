@@ -20,6 +20,17 @@ function tokens(selector: string): Record<string, string> {
 }
 
 describe("Settings › Appearance › Density", () => {
+  it("uses smaller section breaks and the same readable line height across sidebar rows", () => {
+    expect(tokens(":root")["--row-y"]).toBe("0.3125rem");
+    for (const source of [sidebar, places, projectRows]) {
+      const rowLines = source.split("\n").filter((line) => line.includes("py-(--row-y)"));
+      expect(rowLines.length).toBeGreaterThan(0);
+      for (const line of rowLines) expect(line).toContain("leading-[18px]");
+    }
+    for (const source of [sidebar, projectRows]) expect(source).toContain("mt-1.5");
+    expect(projectRows).toContain("gap-0.5");
+  });
+
   it("Compact tightens the sidebar's rows, the messages and the text's paragraphs, as 0.5 did", () => {
     // rc.12: useLook sets data-density on <html> and no rule read it; Compact changed nothing.
     const base = tokens(":root");

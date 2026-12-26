@@ -418,6 +418,266 @@ fn guarded(job: &Job, h: &Host<'_>, name: &str, arguments: Value, turn: i64) -> 
     block(job.guarded_call(h, name, &arguments, turn)).unwrap().0
 }
 
+#[test]
+fn paired_services_require_the_live_id_and_stop_independently_on_the_open_terminal() {
+    use crate::job_runner::RustWs;
+    use std::time::{Duration, Instant};
+    let temp = std::env::temp_dir().join(format!("earendel-pair-{}", crate::journal::new_job_id()));
+    let config = earendel_sandbox::HostConfig { python: "/usr/bin/python3".into(), support_dir: None };
+    let ws = RustWs::open_at(&temp, &config, None, Default::default(), "open").unwrap();
+    let cancel = Flag::default();
+    let h = host(&ws, &cancel, None, None, None);
+    let job = tool_job(contract("python"));
+    block(job.init(&h, Value::Null)).unwrap();
+    job.init_tool_loop(30);
+    let board = job.board();
+    board.begin(Some(&temp), None, None, "fixture", "paired services");
+    struct Cleanup<'a>(&'a Job, &'a Host<'a>, &'a Path);
+    impl Drop for Cleanup<'_> {
+        fn drop(&mut self) {
+            self.0.stop_background(self.1);
+            let _ = std::fs::remove_dir_all(self.2);
+        }
+    }
+    let _cleanup = Cleanup(&job, &h, &temp);
+    let run = |t, args| guarded(&job, &h, "run_command", args, t);
+    let service = |n| format!("echo running > ready-{n}; while [ ! -f go ]; do sleep 0.1; done; echo ok > result-{n}");
+    let starter = json!({"command":service(1), "background":true});
+    let paired = json!({"command":service(2), "background":true, "alongside":"1"});
+    assert_eq!(run(1, starter)["id"], 1);
+    assert_eq!(run(2, json!({"command":service(3),"background":true,"alongside":"9"}))["ok"], false);
+    let second = run(3, paired.clone());
+    assert_eq!(second["id"], 2, "{second}");
+    assert_eq!(run(4, json!({"command":service(4),"background":true,"alongside":"1"}))["ok"], false);
+    let wait = |ready: &dyn Fn() -> bool| {
+        let start = Instant::now();
+        while !ready() {
+            assert!(start.elapsed() < Duration::from_secs(8), "missing process signal");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    };
+    wait(&|| temp.join("ready-1").exists() && temp.join("ready-2").exists());
+    let rows = board.snapshot(crate::jobs_host::monotonic());
+    assert_eq!(rows["commands"].as_array().unwrap().len(), 2);
+    let id = rows["commands"][0]["id"].as_str().unwrap();
+    assert_eq!(board.stop(id), crate::agent_board::Stop::Asked);
+    wait(&|| job.background_running() == Some(2));
+    assert_eq!(job.command_status(&h, "1", false)["cancelled"], true);
+    assert_eq!(job.command_status(&h, "2", false)["running"], true);
+    std::fs::write(temp.join("go"), "1").unwrap();
+    wait(&|| job.background_running().is_none());
+    assert_eq!(job.command_status(&h, "2", false)["exit_code"], 0);
+    assert_eq!(std::fs::read_to_string(temp.join("result-2")).unwrap(), "ok\n");
+    assert!(!temp.join("result-1").exists());
+    assert!(!temp.join("ready-3").exists() && !temp.join("ready-4").exists());
+    assert_eq!(run(5, paired)["ok"], false, "expired id must never launch a replacement");
+    assert_eq!(run(6, json!({"command":"echo continued"}))["stdout"], "continued\n");
+    eprintln!("Job dispatch: two live commands, stopped #1, only #2 wrote its output. Wrong, third and expired launches refused. Same job continued.");
+}
+
+#[test]
+fn interactive_service_search_respects_what_the_terminal_can_offer() {
+    for level in ["open", "protected"] {
+        let ws = MemWs::with(&[]);
+        let cancel = Flag::default();
+        let h = host(&ws, &cancel, None, None, None);
+        let job = level_job(&ws, level, "python");
+        block(job.init(&h, Value::Null)).unwrap();
+        job.init_tool_loop(10);
+        for (key, tool, open_only) in [("send_line", "command_status", true), ("interactive", "run_command", true),
+                                     ("wait_for", "command_status", false), ("tail_lines", "command_status", false)] {
+            let result = guarded(&job, &h, "find_tools", json!({"query":key}), 1);
+            let offered = py::list(&result["matches"]).iter().any(|spec|
+                spec["name"] == tool && spec["parameters"]["properties"].get(key).is_some());
+            assert_eq!(offered, !open_only || level == "open", "{level}: {key}");
+        }
+    }
+}
+
+#[test]
+fn interactive_service_reads_only_explicit_lines_and_eof_on_its_own_input() {
+    let temp = std::env::temp_dir().join(format!("earendel-interactive-{}", crate::journal::new_job_id()));
+    let config = earendel_sandbox::HostConfig { python: "/usr/bin/python3".into(), support_dir: None };
+    let ws = crate::job_runner::RustWs::open_at(&temp, &config, None, Default::default(), "open").unwrap();
+    let cancel = Flag::default();
+    let h = host(&ws, &cancel, None, None, None);
+    let job = tool_job(contract("python"));
+    block(job.init(&h, Value::Null)).unwrap();
+    job.init_tool_loop(30);
+    struct Cleanup<'a>(&'a Job, &'a Host<'a>, &'a Path);
+    impl Drop for Cleanup<'_> {
+        fn drop(&mut self) {
+            self.0.stop_background(self.1);
+            let _ = std::fs::remove_dir_all(self.2);
+        }
+    }
+    let _cleanup = Cleanup(&job, &h, &temp);
+    let cmd = "echo READY; while IFS= read -r value; do echo ACK-$value; done; exit 7";
+    let run = |t, args| guarded(&job, &h, "run_command", args, t);
+    let status = |t, args| guarded(&job, &h, "command_status", args, t);
+    assert_eq!(run(1, json!({"command":cmd,"interactive":true}))["ok"], false);
+    assert_eq!(run(2, json!({"command":cmd,"background":true,"interactive":true,"stdin":"no"}))["ok"], false);
+    let started = run(3, json!({"command":cmd,"interactive":true,"background":true}));
+    assert_eq!(started["interactive"], true, "{started}");
+    assert_eq!(status(4, json!({"id":"1","wait_for":"READY","timeout_ms":8000}))["wait_status"], "matched");
+    assert_eq!(status(5, json!({"id":"all","send_line":"ignored"}))["ok"], false);
+    assert_eq!(status(6, json!({"id":"2","send_line":"ignored"}))["ok"], false);
+    assert_eq!(status(7, json!({"id":"1","send_line":"no\nsecond"}))["ok"], false);
+    assert!(job.tool_arguments("command_status", &json!({"id":"1","send_line":"no","timeout_ms":1})).is_err());
+    let sent = status(8, json!({"id":"1","send_line":"ciao"}));
+    assert_eq!(sent["submitted"], true, "{sent}");
+    assert!(!sent.to_string().contains("ciao"));
+    assert_eq!(status(9, json!({"id":"1","wait_for":"ACK-ciao","timeout_ms":8000}))["matched"], true);
+    let last = json!({"id":"1", "tail_lines":1});
+    let tail = status(9, last.clone());
+    assert_eq!(tail["tail"], "ACK-ciao\n", "{tail}");
+    assert_eq!(tail["truncated"], true);
+    assert_eq!(status(9, last), tail);
+    assert_eq!(status(10, json!({"id":"1","close_input":true}))["input_closed"], true);
+    assert_eq!(status(11, json!({"id":"1","timeout_ms":8000}))["exit_code"], 7);
+    let end = status(12, json!({"id":"1"}));
+    assert_eq!(end["output"], "READY\nACK-ciao\n", "{end}");
+    assert_eq!(end["exit_code"], 7);
+}
+
+#[test]
+fn command_status_wait_observes_a_real_service_without_consuming_its_output() {
+    let temp = std::env::temp_dir().join(format!("earendel-wait-{}", crate::journal::new_job_id()));
+    let config = earendel_sandbox::HostConfig { python: "/usr/bin/python3".into(), support_dir: None };
+    let ws = crate::job_runner::RustWs::open_at(&temp, &config, None, Default::default(), "open").unwrap();
+    let cancel = Flag::default();
+    let h = host(&ws, &cancel, None, None, None);
+    let job = tool_job(contract("python"));
+    block(job.init(&h, Value::Null)).unwrap();
+    job.init_tool_loop(30);
+    struct Cleanup<'a>(&'a Job, &'a Host<'a>, &'a Path);
+    impl Drop for Cleanup<'_> {
+        fn drop(&mut self) {
+            self.0.stop_background(self.1);
+            let _ = std::fs::remove_dir_all(self.2);
+        }
+    }
+    let _cleanup = Cleanup(&job, &h, &temp);
+    let service = "sleep 0.1; echo 'private ready[1]'; while [ ! -f release ]; do sleep 0.05; done; echo finished; exit 7";
+    let started = guarded(&job, &h, "run_command", json!({"command":service, "background":true}), 1);
+    assert_eq!(started["id"], 1, "{started}");
+    let status = |turn, args| guarded(&job, &h, "command_status", args, turn);
+    let ready = json!({"id":"1","wait_for":"ready[1]","timeout_ms":8000});
+    let found = status(2, ready.clone());
+    assert_eq!(found["wait_status"], "matched", "{found}");
+    assert_eq!(found["running"], true);
+    assert!(!found.to_string().contains("private"));
+    assert_eq!(status(3, ready.clone()), found);
+    let timeout = status(4, json!({"id":"1","wait_for":"ready.*","timeout_ms":25}));
+    assert_eq!(timeout["wait_status"], "timeout", "{timeout}");
+    assert_eq!(timeout["running"], true);
+    assert_eq!(status(5, json!({"id":"1"}))["output"], "private ready[1]\n");
+    assert_eq!(status(6, ready), found, "the observer sees retained bytes even after Arc's read");
+    assert_eq!(status(7, json!({"id":"1"}))["output"], "");
+    std::fs::write(temp.join("release"), "1").unwrap();
+    let exit = json!({"id":"1","timeout_ms":8000});
+    let done = status(8, exit.clone());
+    assert_eq!(done["wait_status"], "exited", "{done}");
+    assert_eq!(done["running"], false);
+    assert_eq!(done["exit_code"], 7);
+    assert_eq!(status(9, exit.clone()), done);
+    let final_read = status(10, json!({"id":"1"}));
+    assert_eq!(final_read["output"], "finished\n");
+    assert_eq!(final_read["exit_code"], 7);
+    assert_eq!(status(11, exit)["reason"], "unknown_command_id");
+}
+
+#[test]
+fn command_status_wait_validates_a_single_bounded_non_destructive_request() {
+    let job = tool_job(contract("python"));
+    for args in [
+        json!({"id":"all","tail_lines":1}),
+        json!({"id":"1","tail_lines":0}),
+        json!({"id":"1","tail_lines":101}),
+        json!({"id":"1","tail_lines":2,"stop":true}),
+        json!({"id":"1","tail_lines":2,"send_line":"no"}),
+        json!({"id":"all","timeout_ms":10}),
+        json!({"id":"1","timeout_ms":10,"stop":true}),
+        json!({"id":"1","wait_for":"ready"}),
+        json!({"id":"1","wait_for":" \t","timeout_ms":10}),
+        json!({"id":"1","wait_for":"a".repeat(257),"timeout_ms":10}),
+        json!({"id":"1","wait_for":true,"timeout_ms":10}),
+        json!({"id":"1","timeout_ms":null}),
+        json!({"id":"1","timeout_ms":-1}),
+        json!({"id":"1","timeout_ms":0}),
+        json!({"id":"1","timeout_ms":1.5}),
+        json!({"id":"1","timeout_ms":30001}),
+    ] {
+        assert!(job.tool_arguments("command_status", &args).is_err(), "{args}");
+    }
+    job.tool_arguments("command_status", &json!({"id":"1","timeout_ms":30000,"stop":false})).unwrap();
+}
+
+#[test]
+fn command_status_wait_yields_for_split_utf8_and_cancellation_without_stopping_the_command() {
+    let ws = MemWs::with(&[]);
+    let run = Arc::new(FakeRun::default());
+    *ws.background.lock().unwrap() = Some(run.clone());
+    let cancel = Flag::default();
+    let h = host(&ws, &cancel, None, None, None);
+    let job = tool_job(contract("python"));
+    block(job.init(&h, Value::Null)).unwrap();
+    job.init_tool_loop(30);
+    assert_eq!(guarded(&job, &h, "run_command", json!({"command":"python3 server.py","background":true}), 1)["id"], 1);
+    *run.raw.lock().unwrap() = b"ready \xc3".to_vec();
+    let wait = |args: Value| job.tool_arguments("command_status", &args).unwrap();
+    let text = wait(json!({"id":"1","wait_for":"ready è","timeout_ms":2000}));
+    let exit = wait(json!({"id":"1","timeout_ms":2000}));
+    block(async {
+        let (found, ()) = tokio::join!(job.guarded_call(&h, "command_status", &text, 2), async {
+            tokio::task::yield_now().await;
+            run.raw.lock().unwrap().extend_from_slice(b"\xa8\n");
+        });
+        assert_eq!(found.unwrap().0["wait_status"], "matched");
+        let (interrupted, ()) = tokio::join!(job.guarded_call(&h, "command_status", &exit, 3), async {
+            tokio::task::yield_now().await;
+            cancel.set();
+        });
+        assert_eq!(interrupted.unwrap().0["wait_status"], "cancelled");
+    });
+    assert!(!run.stopped.load(Ordering::SeqCst));
+    assert_eq!(job.command_status(&h, "1", false)["output"], "ready è\n");
+}
+
+#[test]
+fn background_inventory_is_scoped_read_only_and_preserves_pending_output() {
+    let ws = MemWs::with(&[("main.py", "print('ok')\n")]);
+    let run = Arc::new(FakeRun::default());
+    *ws.background.lock().unwrap() = Some(run.clone());
+    let cancel = Flag::default();
+    let h = host(&ws, &cancel, None, None, None);
+    let job = tool_job(contract("python"));
+    block(job.init(&h, Value::Null)).unwrap();
+    job.init_tool_loop(30);
+    let all = json!({"id":"all"});
+    let poll = |t| guarded(&job, &h, "command_status", all.clone(), t);
+    assert_eq!(poll(1)["commands"], json!([]));
+    let launched = guarded(&job, &h, "run_command", json!({"command":"python3 private-server.py","background":true}), 2);
+    assert_eq!(launched["id"], 1);
+    *run.printed.lock().unwrap() = "private output\n".into();
+    let listed = poll(3);
+    assert_eq!(listed["commands"][0]["id"], 1);
+    assert_eq!(listed["commands"][0]["running"], true);
+    assert!(!listed.to_string().contains("private"));
+    let other = tool_job(contract("python"));
+    other.init_tool_loop(30);
+    assert_eq!(other.command_status(&h, "all", false)["commands"], json!([]));
+    assert_eq!(guarded(&job, &h, "command_status", json!({"id":"all","stop":true}), 4)["ok"], false);
+    assert!(!run.stopped.load(Ordering::SeqCst));
+    *run.result.lock().unwrap() = Some(json!({"ok":false,"exit_code":7,"cancelled":false,"timed_out":false}));
+    let done = poll(5);
+    assert_eq!(done["commands"][0]["exit_code"], 7);
+    assert_eq!(done["commands"][0]["running"], false);
+    assert_eq!(poll(6), done);
+    assert_eq!(guarded(&job, &h, "command_status", json!({"id":"1"}), 7)["output"], "private output\n");
+    assert_eq!(poll(8)["commands"], json!([]));
+}
+
 /// Audit 2026-11-29: the second identical `command_status` was answered `repeated_call` («it would
 /// give the same result»), although it returns what was printed since the last read; the check
 /// refused with `background_running` stayed refused after the command ended; and the same `curl`
@@ -665,8 +925,11 @@ fn a_long_command_is_moved_to_the_background_not_stopped() {
 
     // A helper's command never moves (it would outlive the helper's report).
     let before = ws.start_limits.lock().unwrap().len();
+    let parent = job.with_state(|st| st.tl.ran.clone());
     let helper = block(job.call_tool_for_helper(&h, "run_command", &json!({"command": "python3 main.py"}), 7)).unwrap().0.unwrap();
     assert_eq!(helper["stdout"], json!("200\n"), "{helper}");
+    assert_eq!(job.with_state(|st| st.tl.ran.clone()), parent, "a helper run is not a parent run");
+    assert!(job.history().iter().any(|r| r["phase"] == "helper_command" && r["command"] == "python3 main.py"));
     assert_eq!(ws.start_limits.lock().unwrap().len(), before);
 }
 

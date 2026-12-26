@@ -5,11 +5,13 @@ import "@xterm/xterm/css/xterm.css";
 import { ApiError } from "@/api/client";
 import { afterSlide } from "@/kit";
 import { translate } from "@/i18n/i18n";
+import { chatProject } from "@/state/projects";
 import { useStore } from "@/state/store";
 import { terminals, token } from "../api";
 import { loadTerminalFont, TERMINAL_FONT } from "./font";
 import { inputSender } from "./input";
-import { shellRefusal } from "./refusals";
+import { sessionRefusal, shellRefusal } from "./refusals";
+import { SESSION_PROGRAM, stillHere, type SessionIntent } from "./session";
 import { useShells, type ShellTab } from "./tabs";
 import { TerminalStream } from "./stream";
 
@@ -25,8 +27,12 @@ const THEME: ITheme = {
 };
 
 /** A tab's screen and, once the host made it, its terminal (`host`), stream and input. */
-type Live = { term: Terminal; fit: FitAddon; element: HTMLDivElement; conversation: string | null; opened: boolean; host?: string; stream?: TerminalStream; send?: (data: string) => void };
+type Live = { term: Terminal; fit: FitAddon; element: HTMLDivElement; conversation: string | null; intent?: SessionIntent; opened: boolean; host?: string; stream?: TerminalStream; send?: (data: string) => void };
 const live = new Map<string, Live>();
+function terminalFontSize() {
+  const scale = Number(getComputedStyle(document.documentElement).getPropertyValue("--ui-scale"));
+  return 12.5 * (scale > 0 && Number.isFinite(scale) ? scale : 1);
+}
 let counter = 0;
 
 const t = (text: string, vars?: Record<string, string | number>) => translate(useStore.getState().settings?.language === "it" ? "it" : "en", text, vars);
@@ -35,7 +41,8 @@ const patch = (id: string, p: Partial<ShellTab>) => set((s) => ({ shells: s.shel
 
 function ended(id: string) {
   if (useShells.getState().shells.find((x) => x.id === id)?.ended) return;
-  live.get(id)?.term.write("\r\n" + t("[Shell ended. Close the tab or open another with +.]") + "\r\n");
+  const l = live.get(id);
+  l?.term.write("\r\n" + (l.intent ? t("[Disconnected. Open Sessions to check or reconnect.]") : t("[Shell ended. Close the tab or open another with +.]")) + "\r\n");
   patch(id, { ended: true });
 }
 
@@ -44,26 +51,41 @@ function ended(id: string) {
  * (home without one) at the person's level. The host's terminal is made when the tab is first shown,
  * at the screen's real size, so the shell's first prompt is never redrawn for a narrower panel.
  */
-export async function openShell(conversation: string | null) {
+export async function openShell(conversation: string | null, intent?: SessionIntent) {
+  const chat = useStore.getState().conv?.conversation;
+  const origin = chat && chat.id === conversation ? { chat: chat.id, project: chatProject(chat) } : undefined;
   await loadTerminalFont();
-  const term = new Terminal({ fontFamily: TERMINAL_FONT, fontSize: 12.5, lineHeight: 1.15, theme: THEME, scrollback: 10_000, cursorBlink: true, allowProposedApi: true });
+  if (intent && (!conversation || !stillHere(conversation, intent.project))) return;
+  const term = new Terminal({
+    fontFamily: TERMINAL_FONT, fontSize: terminalFontSize(), lineHeight: 1.15, theme: THEME,
+    scrollback: 10_000, cursorBlink: true, allowProposedApi: true,
+    // tmux and interactive agents can take the mouse. Keep Option-drag
+    // available to xterm, without sending cursor movement to the program.
+    macOptionClickForcesSelection: true, altClickMovesCursor: false,
+  });
   const fit = new FitAddon();
   term.loadAddon(fit);
   term.loadAddon(new Unicode11Addon());
   term.unicode.activeVersion = "11";
   const element = document.createElement("div");
-  element.className = "h-full w-full";
+  element.className = "earendel-terminal-grid h-full w-full";
   counter += 1;
   const id = `shell-${counter}`;
-  live.set(id, { term, fit, element, conversation, opened: false });
-  set((s) => ({ shells: [...s.shells, { id, title: `${t("Terminal")} ${counter}`, cwd: "", fenced: false, ended: false }], shown: id }));
+  live.set(id, { term, fit, element, conversation, intent, opened: false });
+  const session = intent?.session;
+  const title = session ? `${session.name} · ${SESSION_PROGRAM[session.kind]}` : `${t("Terminal")} ${counter}`;
+  set((s) => ({ shells: [...s.shells, { id, title, session, origin, cwd: "", fenced: false, ended: false }], shown: id }));
 }
 
 /** Makes the host's terminal for tab `id` at its screen's size and connects it. */
 async function start(id: string, l: Live) {
   const number = id.slice("shell-".length);
   try {
-    const info = await terminals.create({ conversation_id: l.conversation, cols: l.term.cols, rows: l.term.rows });
+    const { conversation, intent, term } = l;
+    if (intent && (!conversation || !stillHere(conversation, intent.project))) return closeShell(id);
+    const info = intent
+      ? await terminals.attach(conversation!, intent.session, term.cols, term.rows)
+      : await terminals.create({ conversation_id: conversation, cols: term.cols, rows: term.rows });
     if (live.get(id) !== l) return void terminals.close(info.id).catch(() => undefined);
     l.host = info.id;
     l.send = inputSender((data) => terminals.input(info.id, data));
@@ -75,16 +97,27 @@ async function start(id: string, l: Live) {
       onGone: () => ended(id),
     });
     l.term.onData(l.send);
+    l.term.onSelectionChange(() => {
+      const selected = l.term.hasSelection();
+      if (useShells.getState().shells.find(s => s.id === id)?.selected !== selected) patch(id, { selected });
+    });
     l.term.onResize(({ cols, rows }) => void terminals.resize(info.id, cols, rows).catch(() => undefined));
-    patch(id, { title: `${info.shell.split("/").pop() || "shell"} ${number}`, cwd: info.cwd, fenced: info.level === "protected" });
+    patch(id, { ...(!intent && { title: `${info.shell.split("/").pop() || "shell"} ${number}` }), cwd: info.cwd, fenced: info.level === "protected" });
     l.stream.start();
   } catch (e) {
-    l.term.write(shellRefusal(t, e) + "\r\n");
+    if (live.get(id) !== l) return;
+    l.term.write((l.intent ? t(sessionRefusal(e)) : shellRefusal(t, e)) + "\r\n");
     patch(id, { ended: true });
   }
 }
 
-/** Closes a shell's tab, hanging the shell up; the shown tab moves to the one before. */
+/** Only the explicit Add action reads selected text. Never inspect scrollback or the clipboard. */
+export function readSelection(id: string) {
+  const term = live.get(id)?.term;
+  return useShells.getState().shown === id && term?.hasSelection() ? term.getSelection() : "";
+}
+
+/** Closes just this PTY (for tmux this detaches its client). Ending a session is a separate, confirmed action. */
 export function closeShell(id: string) {
   const l = live.get(id);
   live.delete(id);
@@ -117,7 +150,10 @@ export function attachShell(id: string, container: HTMLElement) {
   if (!l) return () => {};
   container.appendChild(l.element);
   const resize = () => {
-    if (container.clientWidth > 0 && container.clientHeight > 0) l.fit.fit();
+    if (container.clientWidth <= 0 || container.clientHeight <= 0) return;
+    const size = terminalFontSize();
+    if (l.term.options.fontSize !== size) l.term.options.fontSize = size;
+    l.fit.fit();
   };
   if (!l.opened) {
     l.term.open(l.element);
@@ -130,6 +166,7 @@ export function attachShell(id: string, container: HTMLElement) {
   let wait = () => {};
   const observer = new ResizeObserver(() => (wait(), (wait = afterSlide(resize))));
   observer.observe(container);
+  observer.observe(l.element);
   return () => {
     wait();
     observer.disconnect();

@@ -450,15 +450,24 @@ pub trait Prepare {
         std::thread::sleep(std::time::Duration::from_secs_f64(seconds));
     }
 
-    /// The level the engine keeps for work (`working` in `GET /earendel/downloads`): Heavy where it
-    /// fits beside the apps (Qwen4 35B-A3B from 64 GB, founder 2026-12-05), Light on smaller Macs. Heavy
-    /// from an engine that does not say.
-    fn working(&self) -> &'static str {
-        let data = http::urlopen(&Request::get(format!("{}/earendel/downloads", self.config().ollama_url), 5.0))
+    /// Only the startup request asks the engine to sample reclaimable memory.
+    fn startup_status(&self) -> Option<Val> {
+        http::urlopen(&Request::get(format!("{}/earendel/downloads?startup=1", self.config().ollama_url), 5.0))
             .and_then(|mut r| r.read_all())
-            .and_then(|b| pyjson::loads_bytes(&b));
-        let named = data.ok().and_then(|d| d.get("working").cloned());
-        [LIGHT, MEDIUM, HEAVY].into_iter().find(|m| named.as_ref().is_some_and(|n| py_eq(n, &Val::Str((*m).into())))).unwrap_or(HEAVY)
+            .and_then(|b| pyjson::loads_bytes(&b))
+            .ok()
+    }
+
+    /// Read the planned level and its startup decision from the same engine snapshot.
+    /// Older engines default to probing the level, or Heavy if they do not name one.
+    fn startup_plan(&self) -> (&'static str, bool) {
+        let Some(data) = self.startup_status() else { return (HEAVY, false) };
+        let working = match data.get("working") {
+            Some(Val::Str(name)) => [LIGHT, MEDIUM, HEAVY].into_iter().find(|&level| level == name.as_str()),
+            _ => None,
+        };
+        let defer = matches!(data.get("defer_startup_load"), Some(Val::Bool(true)));
+        (working.unwrap_or(HEAVY), working.is_some() && defer)
     }
 
     /// `model`'s row of the engine's `GET /earendel/downloads`, when it answers.
@@ -513,11 +522,7 @@ pub trait Prepare {
                 match self.watched(model, || self.touch(model)) {
                     Ok(_) => return Ok(model),
                     Err(error) if matches!(memory_actor(&error), Some(HEAVY | MEDIUM)) => {}
-                    Err(error) if error.is("Exception") => {
-                        let reason = ollama_reason(&error);
-                        return Err(if model == LIGHT { self.light_not_loaded(&reason) }
-                            else { runtime(not_loaded(label(model).unwrap_or(model), &reason)) });
-                    }
+                    Err(error) if error.is("Exception") => return Err(self.probe_not_loaded(model, &error)),
                     Err(error) => return Err(error),
                 }
             }
@@ -670,6 +675,21 @@ pub trait Prepare {
         (need > budget + 1e-9).then_some((need, budget))
     }
 
+    /// Name the model that received the probe. Memory refusals keep their
+    /// existing handling, as do older engines without this field.
+    fn probe_not_loaded(&self, requested: &str, error: &PyExc) -> PyExc {
+        let reason = ollama_reason(error);
+        if let Some((_, 400 | 404 | 500, _, body)) = &error.http {
+            if let Ok(data) = pyjson::loads_bytes(body) {
+                if let Some(Val::Str(name)) = data.get("probe_model") {
+                    return runtime(not_loaded(name, &reason));
+                }
+            }
+        }
+        if requested == LIGHT { self.light_not_loaded(&reason) }
+        else { runtime(not_loaded(label(requested).unwrap_or(requested), &reason)) }
+    }
+
     /// Why Light did not load, and the one thing to do: [`too_big`] when the engine's numbers say it
     /// can never fit this Mac, else [`not_loaded`].
     fn light_not_loaded(&self, reason: &str) -> PyExc {
@@ -688,21 +708,22 @@ pub trait Prepare {
         std::env::var("EARENDEL_MODEL_ENGINE").is_ok_and(|v| v.trim() == "ollama")
     }
 
-    /// Startup with the embedded engine: every model of the menu that is not on disk is
-    /// downloaded through the engine (pinned manifest, SHA-256 per file, resumed after an
-    /// interruption), Light first so the chat can start as soon as possible. Then Heavy and
-    /// Light are loaded (Light last: every chat message is routed by it) at 262144 tokens and
-    /// kept together by the engine (docs/research/embedded-engine.md).
+    /// Embedded startup checks Light on disk first. Once the planned model is installed,
+    /// the engine can leave memory free until the first request.
     fn prepare_embedded(&self) -> PyResult<()> {
-        // Progressive start (EAR-132): only Light before the window opens; the engine downloads
-        // the others in the background (EMBEDDED_ORDER) and loads Heavy when it is on disk.
+        // Progressive start (EAR-132): only Light must have finished downloading.
         self.pull(LIGHT)?;
         let models = self.installed()?;
         let present = |m: &str| current(m, &models);
         if !present(LIGHT) {
             return Err(runtime("Arc Light non è disponibile dopo il download. Premi Riprova."));
         }
-        let working = self.working();
+        let (working, defer) = self.startup_plan();
+        if defer && present(working) {
+            // In one-model mode even a Light probe can load the planned model.
+            self.report("ready", "La chat è pronta.", "Per lasciare libera la memoria, caricherò il modello alla prima richiesta.", Val::int(100));
+            return Ok(());
+        }
         if working != HEAVY {
             return self.prepare_level(working, &models);
         }
@@ -722,7 +743,7 @@ pub trait Prepare {
         if let Some(error) = &light_error {
             let reason = ollama_reason(error);
             if memory_actor(error) != Some(working) {
-                return Err(self.light_not_loaded(&reason));
+                return Err(self.probe_not_loaded(LIGHT, error));
             }
             // The engine loads the largest level that fits in place of the planned one: startup
             // waits for it, never ends without a chat while some level fits.
@@ -804,7 +825,7 @@ pub trait Prepare {
         if let Some(error) = &light_error {
             let reason = ollama_reason(error);
             if working == LIGHT || memory_actor(error) != Some(working) {
-                return Err(self.light_not_loaded(&reason));
+                return Err(self.probe_not_loaded(LIGHT, error));
             }
             let level = self.wait_for_level(level_error.as_deref().unwrap_or(&reason))?;
             if level != working {

@@ -44,7 +44,7 @@ export type Say = { text: string; problem?: boolean } | null;
  * One row: its title and detail (from the search index when `item` names it), the control on the right,
  * and an optional line below (`say`, orange when it is a problem) or content under it (`below`).
  */
-export function Row({ item, title, detail, children, below, say }: { item?: string; title?: string; detail?: ReactNode; children?: ReactNode; below?: ReactNode; say?: Say }) {
+export function Row({ item, title, detail, children, below, say }: { item?: string; title?: ReactNode; detail?: ReactNode; children?: ReactNode; below?: ReactNode; say?: Say }) {
   const t = useT();
   const entry = item ? settingsItem(item) : undefined;
   return (

@@ -613,6 +613,9 @@ pub struct Extra<'a> {
     pub references: &'a str,
     /// The person's Memoria as this model may read it ([super::runner]), after the date line.
     pub profile: &'a str,
+    /// Local project notes go only in the transient user message, never into
+    /// the system prompt, the history, retrieval queries or source citations.
+    pub project_memory: &'a str,
     /// The person's skills ([super::skills]): their text at the end of the system message before
     /// the chats read, and each question's mentions as names before its words.
     pub skills: Option<&'a super::skills::SkillsTurn>,
@@ -662,7 +665,8 @@ pub fn prompt(
     let skills_text = extra.skills.and_then(|s| s.effect.system.as_deref()).unwrap_or_default();
     let tool_bytes: usize = tools.iter().map(cx::estimate_text).sum();
     let mut files_budget = budget.saturating_sub(
-        chats.values().map(|(title, text)| title.len() + text.len()).sum::<usize>() + skills_text.len() + extra.model_prompt.map_or(0, str::len),
+        chats.values().map(|(title, text)| title.len() + text.len()).sum::<usize>() + skills_text.len()
+            + extra.model_prompt.map_or(0, str::len) + extra.project_memory.len(),
     );
     let question = input.history.iter().rev().find(|m| m.role == Role::User).map(words_of).unwrap_or_default();
 
@@ -985,7 +989,7 @@ pub fn prompt(
     if let Some(last) = messages.iter_mut().rev().find(|m| m["role"] == "user") {
         // Transient turn data only. Keep the writer source out of system messages,
         // retrieval queries, stored citations and earlier conversation turns.
-        let text = last["content"].as_str().unwrap_or_default().to_string() + &revision + &tail;
+        let text = last["content"].as_str().unwrap_or_default().to_string() + extra.project_memory + &revision + &tail;
         last["content"] = json!(text);
     }
 
